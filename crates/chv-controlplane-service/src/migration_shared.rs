@@ -208,6 +208,31 @@ pub(crate) fn refusal(code: &str, reason: impl std::fmt::Display) -> ChvError {
     }
 }
 
+/// Map a destination node/Core admission refusal onto the shared-migration
+/// contract vocabulary; other dispatch errors stay `MIGRATION_DEST_UNREACHABLE`.
+fn destination_dispatch_error(error: &ChvError, context: &str) -> ChvError {
+    if let ChvError::Precondition { code, reason } = error {
+        if let Some(mapped) = crate::hugepage::map_node_hugepage_refusal_code(code) {
+            return refusal(mapped, reason.clone());
+        }
+    }
+    ChvError::BackendUnavailable {
+        backend: "agent".to_string(),
+        reason: format!("MIGRATION_DEST_UNREACHABLE: {context}: {error}"),
+    }
+}
+
+fn destination_ack_refusal_code(raw_code: &str) -> String {
+    let token = raw_code.split_whitespace().next().unwrap_or("");
+    crate::hugepage::map_node_hugepage_refusal_code(token)
+        .map(str::to_owned)
+        .or_else(|| {
+            (token.starts_with("MIGRATION_") && token.len() > "MIGRATION_".len())
+                .then(|| token.to_owned())
+        })
+        .unwrap_or_else(|| "MIGRATION_DEST_UNREACHABLE".to_owned())
+}
+
 /// Execute the shared-storage live-migration state machine.
 ///
 /// The caller has already journaled the `MigrateVm` row (`phase = Pending`,
@@ -440,7 +465,7 @@ async fn run_shared_state_machine(
         }
     };
     let create_op_id = format!("{}-dest-standby", state.operation_id);
-    if let Err(e) = dest_client
+    match dest_client
         .apply_vm_desired_state(
             &state.dest_node_id,
             &state.vm_id,
@@ -451,18 +476,41 @@ async fn run_shared_state_machine(
         )
         .await
     {
-        rollback_before_send(
-            orchestrator,
-            state,
-            &prepared,
-            Some(&mut dest_client),
-            &format!("destination standby create dispatch failed: {e}"),
-        )
-        .await;
-        return Err(ChvError::BackendUnavailable {
-            backend: "agent".to_string(),
-            reason: format!("MIGRATION_DEST_UNREACHABLE: standby create failed: {e}"),
-        });
+        Ok(ack) => {
+            if let Some(meta) = ack.result.as_ref() {
+                if meta
+                    .status
+                    .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
+                {
+                    let code = destination_ack_refusal_code(&meta.error_code);
+                    let reason = format!(
+                        "destination standby create refused: {} {}",
+                        meta.error_code, meta.human_summary
+                    );
+                    rollback_before_send(
+                        orchestrator,
+                        state,
+                        &prepared,
+                        Some(&mut dest_client),
+                        &reason,
+                    )
+                    .await;
+                    return Err(refusal(&code, reason));
+                }
+            }
+        }
+        Err(e) => {
+            let mapped = destination_dispatch_error(&e, "standby create failed");
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &format!("destination standby create dispatch failed: {e}"),
+            )
+            .await;
+            return Err(mapped);
+        }
     }
     if let Err(e) = wait_for_destination_vm(&mut dest_client, state).await {
         rollback_before_send(
@@ -512,6 +560,8 @@ async fn run_shared_state_machine(
     {
         Ok(ack) => ack,
         Err(e) => {
+            let mapped =
+                destination_dispatch_error(&e, "destination receive-migration dispatch failed");
             rollback_before_send(
                 orchestrator,
                 state,
@@ -520,12 +570,30 @@ async fn run_shared_state_machine(
                 &format!("destination receive-migration dispatch failed: {e}"),
             )
             .await;
-            return Err(ChvError::BackendUnavailable {
-                backend: "agent".to_string(),
-                reason: format!("MIGRATION_DEST_UNREACHABLE: {e}"),
-            });
+            return Err(mapped);
         }
     };
+    if let Some(meta) = dest_ack.result.as_ref() {
+        if meta
+            .status
+            .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
+        {
+            let code = destination_ack_refusal_code(&meta.error_code);
+            let reason = format!(
+                "destination receive-migration refused: {} {}",
+                meta.error_code, meta.human_summary
+            );
+            rollback_before_send(
+                orchestrator,
+                state,
+                &prepared,
+                Some(&mut dest_client),
+                &reason,
+            )
+            .await;
+            return Err(refusal(&code, reason));
+        }
+    }
     let receiver_url = dest_ack
         .result
         .as_ref()
@@ -931,8 +999,15 @@ async fn prepare_handoff_tickets(
     Ok(prepared)
 }
 
-/// `(vms.node_id, hv_memory_shared, hv_memory_hugepages, desired_power_state)`.
-type VmMigrationSettings = (Option<String>, Option<bool>, Option<bool>, Option<String>);
+/// `(vms.node_id, hv_memory_shared, hv_memory_hugepages,
+/// hv_memory_hugepage_size_bytes, desired_power_state)`.
+type VmMigrationSettings = (
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+    Option<i64>,
+    Option<String>,
+);
 
 /// The three identifiers a read-only shared-storage preflight needs.
 ///
@@ -1007,10 +1082,12 @@ pub(crate) async fn preflight_local_precopy_request(
     pool: &chv_controlplane_store::StorePool,
     cidr: Option<chv_config::Ipv4Cidr>,
     policy: &crate::migration_tls::MigrationTlsPolicy,
+    vm_id: &str,
     source_node_id: &str,
     dest_node_id: &str,
     deadline_unix_ms: i64,
 ) -> Result<(), ChvError> {
+    crate::hugepage::refuse_local_precopy_hugepages(pool, vm_id).await?;
     let Some(cidr) = cidr else {
         return Err(refusal(
             "MIGRATION_NETWORK_UNISOLATED",
@@ -1049,7 +1126,8 @@ pub(crate) async fn shared_preflight_for(
     deadline_unix_ms: i64,
 ) -> Result<SharedPlan, ChvError> {
     let vm_row: Option<VmMigrationSettings> = sqlx::query_as(
-        r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages, vds.desired_power_state
+        r#"SELECT v.node_id, v.hv_memory_shared, v.hv_memory_hugepages,
+                  v.hv_memory_hugepage_size_bytes, vds.desired_power_state
            FROM vms v
            JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
            WHERE v.vm_id = ?"#,
@@ -1060,11 +1138,16 @@ pub(crate) async fn shared_preflight_for(
     .map_err(|e| ChvError::Internal {
         reason: format!("failed to read VM hypervisor settings: {e}"),
     })?;
-    let (vm_node_id, vm_memory_shared, vm_memory_hugepages, desired_power_state) = vm_row
-        .ok_or_else(|| ChvError::NotFound {
-            resource: "vm".to_string(),
-            id: target.vm_id.clone(),
-        })?;
+    let (
+        vm_node_id,
+        vm_memory_shared,
+        vm_memory_hugepages,
+        vm_memory_hugepage_size_bytes,
+        desired_power_state,
+    ) = vm_row.ok_or_else(|| ChvError::NotFound {
+        resource: "vm".to_string(),
+        id: target.vm_id.clone(),
+    })?;
 
     // The request's `source` must be the VM's durable placement. Migrating
     // from a node that does not hold the VM would dispatch `send-migration`
@@ -1090,6 +1173,28 @@ pub(crate) async fn shared_preflight_for(
         })?;
     let memory_shared = vm_memory_shared.unwrap_or(global.memory_shared);
     let memory_hugepages = vm_memory_hugepages.unwrap_or(global.memory_hugepages);
+    let memory_hugepage_size_bytes = match vm_memory_hugepage_size_bytes {
+        Some(size) if size > 0 => Some(size as u64),
+        Some(size) => {
+            return Err(ChvError::InvalidArgument {
+                field: "memory_hugepage_size_bytes".to_string(),
+                reason: format!(
+                    "vm {} persisted hugepage size {size} must be positive",
+                    target.vm_id
+                ),
+            })
+        }
+        None => None,
+    };
+    if memory_hugepage_size_bytes.is_some() && !memory_hugepages {
+        return Err(ChvError::InvalidArgument {
+            field: "memory_hugepage_size_bytes".to_string(),
+            reason: format!(
+                "vm {} persisted memory_hugepage_size_bytes requires effective memory_hugepages=true",
+                target.vm_id
+            ),
+        });
+    }
     if !memory_shared && !memory_hugepages {
         return Err(refusal(
             "MIGRATION_MEMORY_NOT_SHARED",
@@ -1099,6 +1204,16 @@ pub(crate) async fn shared_preflight_for(
                 target.vm_id
             ),
         ));
+    }
+
+    if memory_hugepages {
+        crate::hugepage::preflight_migration_hugepages(
+            pool,
+            &target.vm_id,
+            &target.source_node_id,
+            &target.dest_node_id,
+        )
+        .await?;
     }
 
     if !desired_power_state
@@ -3002,6 +3117,11 @@ async fn core_dispatch_destination(
         )
         .await
         .map_err(|error| {
+            if let ChvError::Precondition { code, reason } = &error {
+                if let Some(mapped) = crate::hugepage::map_node_hugepage_refusal_code(code) {
+                    return refusal(mapped, reason.clone());
+                }
+            }
             refusal(
                 "MIGRATION_DEST_UNREACHABLE",
                 format!("destination Core migrate dispatch failed: {error}"),
@@ -3481,12 +3601,21 @@ pub(crate) async fn execute_core_migration(
                                     .status
                                     .eq_ignore_ascii_case(chv_common::ACK_STATUS_FAILED)
                                 {
+                                    let raw_code =
+                                        meta.error_code.split_whitespace().next().unwrap_or("");
+                                    let code =
+                                        crate::hugepage::map_node_hugepage_refusal_code(raw_code)
+                                            .map(str::to_owned)
+                                            .or_else(|| {
+                                                (raw_code.starts_with("MIGRATION_")
+                                                    && raw_code.len() > "MIGRATION_".len())
+                                                .then(|| raw_code.to_owned())
+                                            })
+                                            .unwrap_or_else(|| {
+                                                "MIGRATION_DEST_UNREACHABLE".to_owned()
+                                            });
                                     let error = refusal(
-                                        meta.error_code
-                                            .split_whitespace()
-                                            .next()
-                                            .filter(|code| code.starts_with("MIGRATION_"))
-                                            .unwrap_or("MIGRATION_DEST_UNREACHABLE"),
+                                        &code,
                                         format!(
                                             "destination Core migrate refused: {} {}",
                                             meta.error_code, meta.human_summary
@@ -5337,9 +5466,17 @@ mod tests {
         let policy = crate::migration_tls::test_support::test_policy();
         let deadline = chv_common::now_unix_ms() + 60_000;
 
-        preflight_local_precopy_request(&pool, Some(cidr()), &policy, "node-a", "node-b", deadline)
-            .await
-            .expect("valid local_precopy TLS metadata passes preflight");
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-preflight",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("valid local_precopy TLS metadata passes preflight");
 
         let dest = NodeId::new("node-b").unwrap();
         chv_controlplane_store::MigrationTlsMetadataRepository::new(pool.clone())
@@ -5350,6 +5487,7 @@ mod tests {
             &pool,
             Some(cidr()),
             &policy,
+            "vm-preflight",
             "node-a",
             "node-b",
             deadline,
@@ -10596,5 +10734,113 @@ mod tests {
         assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
         assert_eq!(lease.owner_node_id.as_str(), "node-b");
         assert_eq!(lease.epoch, 8);
+    }
+
+    #[tokio::test]
+    async fn shared_preflight_hugepage_token_inventory_and_capacity_fail_before_journal() {
+        use chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY;
+        use chv_controlplane_store::{
+            HugepageInventoryInput, HugepageInventoryRepository, HugepagePoolInput,
+            HugepageProbeStatus,
+        };
+
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+        sqlx::query(
+            "UPDATE vms SET hv_memory_hugepages = 1, hv_memory_hugepage_size_bytes = 2097152 WHERE vm_id = 'vm-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark vm hugepage");
+
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("token absence refuses hugepage migration");
+        match err {
+            ChvError::Precondition { code, .. } => {
+                assert_eq!(code, "MIGRATION_HUGE_PAGE_UNSUPPORTED")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let node_repo = NodeRepository::new(pool.clone());
+        let now = chv_common::now_unix_ms();
+        for node_id in ["node-a", "node-b"] {
+            let node = NodeId::new(node_id).expect("node id");
+            let mut capabilities = node_repo
+                .get_feature_capabilities(&node)
+                .await
+                .expect("read capabilities");
+            capabilities.push(HUGE_PAGE_ACCOUNTING_CAPABILITY.to_string());
+            node_repo
+                .set_feature_capabilities(&node, &capabilities, now)
+                .await
+                .expect("seed capability");
+        }
+        let inventory = HugepageInventoryRepository::new(pool.clone());
+        let input = |node_id: &str, total: i64, free: i64, probed: i64| HugepageInventoryInput {
+            node_id: NodeId::new(node_id).expect("node id"),
+            default_page_size_bytes: 2_097_152,
+            probed_unix_ms: probed,
+            status: HugepageProbeStatus::Ok,
+            detail: None,
+            pools: vec![HugepagePoolInput {
+                page_size_bytes: 2_097_152,
+                total_pages: total,
+                free_pages: free,
+                reserved_pages: 0,
+                surplus_pages: 0,
+            }],
+        };
+        inventory
+            .replace(&input("node-a", 2048, 2048, now))
+            .await
+            .expect("source inventory");
+        inventory
+            .replace(&input("node-b", 1024, 256, now))
+            .await
+            .expect("destination inventory");
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("insufficient destination inventory fast-fails");
+        match err {
+            ChvError::Precondition { code, .. } => {
+                assert_eq!(code, "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        inventory
+            .replace(&input("node-b", 4096, 2048, now))
+            .await
+            .expect("destination inventory with capacity");
+        shared_preflight(&orchestrator, &state)
+            .await
+            .expect("valid hugepage migration preflight");
+
+        let stale = now - chv_controlplane_store::HUGEPAGE_INVENTORY_STALE_AFTER_MS - 1;
+        inventory
+            .replace(&input("node-b", 4096, 2048, stale))
+            .await
+            .expect("stale destination inventory");
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("stale inventory fails closed");
+        match err {
+            ChvError::Precondition { code, .. } => {
+                assert_eq!(code, "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let journaled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("count migrations");
+        assert_eq!(
+            journaled, 0,
+            "preflight refusals must leave no migration journal row"
+        );
     }
 }

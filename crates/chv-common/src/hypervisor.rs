@@ -7,6 +7,8 @@ pub struct HypervisorOverrides {
     pub cpu_kvm_hyperv: Option<bool>,
     pub memory_mergeable: Option<bool>,
     pub memory_hugepages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_hugepage_size_bytes: Option<u64>,
     pub memory_shared: Option<bool>,
     pub memory_prefault: Option<bool>,
     pub iommu: Option<bool>,
@@ -25,6 +27,14 @@ pub const DEFAULT_CPU_AMX: bool = false;
 pub const DEFAULT_CPU_KVM_HYPERV: bool = false;
 pub const DEFAULT_MEMORY_MERGEABLE: bool = false;
 pub const DEFAULT_MEMORY_HUGEPAGES: bool = false;
+/// Explicit supported hugepage sizes (ADR-055 §6, slice 2).
+pub const HUGEPAGE_SIZE_2MIB_BYTES: u64 = 2_097_152;
+pub const HUGEPAGE_SIZE_1GIB_BYTES: u64 = 1_073_741_824;
+pub const SUPPORTED_HUGEPAGE_SIZES_BYTES: &[u64] =
+    &[HUGEPAGE_SIZE_2MIB_BYTES, HUGEPAGE_SIZE_1GIB_BYTES];
+/// Compatibility-matrix feature token advertised by slice-2 agents that
+/// enforce host hugepage inventory and durable reservation accounting.
+pub const HUGE_PAGE_ACCOUNTING_CAPABILITY: &str = "hugepage-accounting";
 pub const DEFAULT_MEMORY_SHARED: bool = false;
 pub const DEFAULT_MEMORY_PREFAULT: bool = false;
 pub const DEFAULT_IOMMU: bool = false;
@@ -91,6 +101,43 @@ pub fn validate_tpm_type(tpm: &str) -> Result<(), String> {
     } else {
         Err(format!("tpm_type must be one of {:?}", VALID_TPM_TYPES))
     }
+}
+
+/// Validate an explicit hugepage size against the fixed slice-2 supported
+/// constant set (2 MiB or 1 GiB bytes). Host architecture/hstate support is
+/// intentionally not inspected here; node admission checks the live probe.
+pub fn validate_hugepage_size_bytes(size: u64) -> Result<(), String> {
+    if SUPPORTED_HUGEPAGE_SIZES_BYTES.contains(&size) && size.is_power_of_two() {
+        Ok(())
+    } else {
+        Err(format!(
+            "must be one of the supported hugepage sizes {:?} bytes",
+            SUPPORTED_HUGEPAGE_SIZES_BYTES
+        ))
+    }
+}
+
+/// Validate the hugepage policy coherence and memory alignment rules shared
+/// by the legacy spec boundary and Core definition validation.
+pub fn validate_hugepage_policy(
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
+) -> Result<(), String> {
+    if let Some(size) = memory_hugepage_size_bytes {
+        validate_hugepage_size_bytes(size)?;
+        if memory_hugepages != Some(true) {
+            return Err("memory_hugepage_size_bytes requires memory_hugepages=true".to_string());
+        }
+        if let Some(memory_bytes) = memory_bytes {
+            if memory_bytes == 0 || memory_bytes % size != 0 {
+                return Err(format!(
+                    "memory_bytes ({memory_bytes}) must be a positive exact multiple of hugepage size {size}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Maximum vCPU count supported by the pinned Cloud Hypervisor configuration
@@ -441,5 +488,83 @@ mod tests {
             resolve_cpu_placement(2, None, Some(topology), Some(CoreScheduling::Vm)).unwrap();
         assert_eq!(resolved.topology, Some(topology));
         assert_eq!(resolved.core_scheduling, Some(CoreScheduling::Vm));
+    }
+
+    #[test]
+    fn hugepage_constants_and_validation_match_slice_two_contract() {
+        assert_eq!(HUGEPAGE_SIZE_2MIB_BYTES, 2_097_152);
+        assert_eq!(HUGEPAGE_SIZE_1GIB_BYTES, 1_073_741_824);
+        assert_eq!(
+            SUPPORTED_HUGEPAGE_SIZES_BYTES,
+            &[HUGEPAGE_SIZE_2MIB_BYTES, HUGEPAGE_SIZE_1GIB_BYTES]
+        );
+        assert_eq!(HUGE_PAGE_ACCOUNTING_CAPABILITY, "hugepage-accounting");
+        for size in SUPPORTED_HUGEPAGE_SIZES_BYTES {
+            assert!(validate_hugepage_size_bytes(*size).is_ok());
+        }
+        for bad in [0u64, 1, 4_096, 4_194_304, 1_048_576, u64::MAX] {
+            assert!(
+                validate_hugepage_size_bytes(bad).is_err(),
+                "size {bad} must be refused"
+            );
+        }
+        assert!(validate_hugepage_policy(None, None, None).is_ok());
+        assert!(validate_hugepage_policy(Some(false), None, Some(1_073_741_824)).is_ok());
+        assert!(validate_hugepage_policy(Some(true), None, Some(1_073_741_824)).is_ok());
+        assert!(validate_hugepage_policy(
+            Some(true),
+            Some(HUGEPAGE_SIZE_2MIB_BYTES),
+            Some(4_194_304)
+        )
+        .is_ok());
+        assert!(validate_hugepage_policy(
+            Some(true),
+            Some(HUGEPAGE_SIZE_2MIB_BYTES),
+            Some(4_194_305)
+        )
+        .is_err());
+        assert!(
+            validate_hugepage_policy(Some(true), Some(HUGEPAGE_SIZE_2MIB_BYTES), Some(0)).is_err()
+        );
+        assert!(validate_hugepage_policy(None, Some(HUGEPAGE_SIZE_2MIB_BYTES), None).is_err());
+        assert!(
+            validate_hugepage_policy(Some(false), Some(HUGEPAGE_SIZE_2MIB_BYTES), None).is_err()
+        );
+    }
+
+    #[test]
+    fn hugepage_size_serde_is_additive_and_omits_when_absent() {
+        let legacy = HypervisorOverrides {
+            memory_hugepages: Some(true),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            encoded.get("memory_hugepage_size_bytes").is_none(),
+            "absent size must omit key: {encoded}"
+        );
+        assert_eq!(
+            encoded.get("memory_hugepages"),
+            Some(&serde_json::json!(true))
+        );
+        let decoded: HypervisorOverrides = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, legacy);
+
+        let sized = HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(HUGEPAGE_SIZE_2MIB_BYTES),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&sized).unwrap();
+        assert_eq!(
+            encoded.get("memory_hugepage_size_bytes"),
+            Some(&serde_json::json!(HUGEPAGE_SIZE_2MIB_BYTES))
+        );
+        let decoded: HypervisorOverrides = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, sized);
+
+        let pre_field: HypervisorOverrides =
+            serde_json::from_str(r#"{"memory_hugepages":true}"#).unwrap();
+        assert_eq!(pre_field.memory_hugepage_size_bytes, None);
     }
 }

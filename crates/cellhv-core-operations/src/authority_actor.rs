@@ -6,16 +6,16 @@
 //! deliberately transport-neutral and has no VMM or provider execution hooks.
 
 use crate::{
-    AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationDestinationStaging,
-    MigrationInspection, MigrationPhase, MigrationRecord, MigrationRestartClass,
-    MigrationStartFence, MigrationStatus, OperationJournalEntry, OperationService,
-    OperationServiceError, RequeueCreateSubmission, RestartOperation, SubmitMutation,
-    TerminalOutcome,
+    AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord,
+    HugePageMaterializationEvidence, LatestCreateState, MigrationCancellation,
+    MigrationCancellationOutcome, MigrationDestinationStaging, MigrationInspection, MigrationPhase,
+    MigrationRecord, MigrationRestartClass, MigrationStartFence, MigrationStatus,
+    OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
+    RestartOperation, SubmitMutation, TerminalOutcome,
 };
 use async_channel::Sender;
 use cellhv_core_types::{
-    MigrationId, MigrationRole, OperationEvent, OperationId, VmDefinition, VmId,
+    MigrationId, MigrationRole, OperationEvent, OperationId, OperationKind, VmDefinition, VmId,
 };
 use std::sync::OnceLock;
 use std::thread;
@@ -65,6 +65,12 @@ enum Request {
     LatestCreateStates(Reply<Vec<(VmId, Option<LatestCreateState>)>>),
     RestartOperations(Reply<Vec<RestartOperation>>),
     PersistObservedVmState(VmId, cellhv_core_types::ObservedPowerState, Reply<()>),
+    RevalidateHugePageMaterialization(
+        VmId,
+        OperationKind,
+        HugePageMaterializationEvidence,
+        Reply<()>,
+    ),
     ClaimAttempt(OperationId, AttemptToken, Reply<ClaimResult>),
     Finish(
         OperationId,
@@ -392,6 +398,24 @@ impl AuthorityHandle {
             .await
             .map_err(|_| AuthorityActorError::Unavailable)?
             .map_err(AuthorityActorError::Service)
+    }
+
+    /// #1256 slice 2: revalidate hugepage admission at VMM materialization.
+    /// The runtime holds its node-local materialization lock around this
+    /// authority call and the subsequent adapter materialization call.
+    pub async fn revalidate_hugepage_materialization(
+        &self,
+        vm_id: VmId,
+        operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
+    ) -> Result<()> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::RevalidateHugePageMaterialization(vm_id, operation_kind, evidence, reply),
+            receive,
+        )
+        .await
     }
 
     pub async fn host(&self) -> Result<HostRecord> {
@@ -1234,6 +1258,16 @@ impl AuthorityActor {
                         }
                         Request::PersistObservedVmState(vm_id, observed, reply) => {
                             let _ = reply.send(service.persist_observed_vm_state(&vm_id, observed));
+                        }
+                        Request::RevalidateHugePageMaterialization(
+                            vm_id,
+                            kind,
+                            evidence,
+                            reply,
+                        ) => {
+                            let _ = reply.send(
+                                service.revalidate_hugepage_materialization(&vm_id, kind, evidence),
+                            );
                         }
 
                         Request::RestartOperations(reply) => {

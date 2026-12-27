@@ -23,6 +23,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 
+mod hugepage;
+pub use hugepage::{
+    HugePageHostSnapshot, HugePageMaterializationEvidence, HugePagePoolSnapshot,
+    HugePageProbeStatus, HugePageReservationOwner, HugePageReservationProjection,
+    HUGEPAGE_INVENTORY_FUTURE_SKEW_MS, HUGEPAGE_INVENTORY_STALE_AFTER_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_SECONDS,
+};
+
 const APPLICATION_ID: i32 = 0x4348_5643; // CHVC
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_SQL: &str = include_str!("../migrations/0001_core_authority.sql");
@@ -1261,9 +1269,46 @@ impl CoreStore {
         Ok(())
     }
 
+    /// #1256 slice 2: revalidate hugepage admission at materialization inside
+    /// a fresh `BEGIN IMMEDIATE` transaction. The caller supplies the fresh
+    /// host probe snapshot and holds the node-local materialization lock
+    /// across this call and the VMM materialization effect.
+    pub fn revalidate_hugepage_materialization(
+        &mut self,
+        vm_id: &VmId,
+        operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        hugepage::enforce_materialization_admission(
+            &tx,
+            vm_id.as_str(),
+            operation_kind,
+            evidence,
+            snapshot,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically writes the operation, scoped idempotency mapping, and first
     /// correlated event before a caller may execute external side effects.
     pub fn accept_operation(&mut self, request: &AcceptOperation<'_>) -> Result<AcceptedOperation> {
+        self.accept_operation_with_hugepage_admission(request, None)
+    }
+
+    /// #1256 slice 2: accept an ordinary mutation while enforcing fresh host
+    /// hugepage inventory and durable reservation invariants inside the same
+    /// `BEGIN IMMEDIATE` transaction. `snapshot` is required for mutations
+    /// that request or materialize effective hugepages.
+    pub fn accept_operation_with_hugepage_admission(
+        &mut self,
+        request: &AcceptOperation<'_>,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
         if request.idempotency_scope.trim().is_empty() {
             return Err(StoreError::InvalidDomain(
                 "idempotency scope must not be empty".to_owned(),
@@ -1382,6 +1427,7 @@ impl CoreStore {
                 }
             }
         }
+        hugepage::enforce_operation_admission(&tx, operation, request.desired_vm, snapshot)?;
         let update_vm_classification = derive_update_vm_effect(&tx, request)?;
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
         tx.execute(
@@ -1432,6 +1478,17 @@ impl CoreStore {
     pub fn accept_migration_operation(
         &mut self,
         request: &AcceptMigration<'_>,
+    ) -> Result<AcceptedOperation> {
+        self.accept_migration_operation_with_hugepage_admission(request, None)
+    }
+
+    /// #1256 slice 2: accept a migration role operation while enforcing
+    /// fresh host hugepage inventory and durable reservation invariants
+    /// inside the acceptance transaction.
+    pub fn accept_migration_operation_with_hugepage_admission(
+        &mut self,
+        request: &AcceptMigration<'_>,
+        snapshot: Option<&HugePageHostSnapshot>,
     ) -> Result<AcceptedOperation> {
         if request.idempotency_scope.trim().is_empty() {
             return Err(StoreError::InvalidDomain(
@@ -1544,6 +1601,7 @@ impl CoreStore {
                     ));
                 }
                 let mut staged_destination: Option<(VmDefinition, String, ResourceVersion)> = None;
+                let mut destination_existing: Option<(i64, Option<String>)> = None;
                 if let Some(definition) = destination_definition {
                     if role != MigrationRole::Destination {
                         return Err(StoreError::InvalidDomain(
@@ -1604,46 +1662,10 @@ impl CoreStore {
                     staged_definition.resource_version = staged_version;
                     staged_definition.requested_power_state = RequestedPowerState::Stopped;
                     staged_definition.observed_power_state = ObservedPowerState::Unknown;
-                    let definition_json = serde_json::to_string(&staged_definition)?;
                     let fingerprint =
                         canonical_request_fingerprint(&serde_json::to_value(&staged_definition)?)?;
-                    match existing {
-                        None => {
-                            tx.execute(
-                                "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,?3,?4,?5)",
-                                params![
-                                    vm_id.as_str(),
-                                    definition_json,
-                                    requested_text(staged_definition.requested_power_state),
-                                    observed_text(staged_definition.observed_power_state),
-                                    version_i64(staged_version)?,
-                                ],
-                            )
-                            .map_err(|error| map_constraint(error, "vm", vm_id.as_str()))?;
-                        }
-                        Some(_) => {
-                            let changed = tx.execute(
-                                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,deleted_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NOT NULL",
-                                params![
-                                    definition_json,
-                                    requested_text(staged_definition.requested_power_state),
-                                    observed_text(staged_definition.observed_power_state),
-                                    version_i64(staged_version)?,
-                                    vm_id.as_str(),
-                                    version_i64(expected)?,
-                                ],
-                            )?;
-                            if changed != 1 {
-                                return Err(StoreError::Conflict {
-                                    kind: "vm",
-                                    id: vm_id.to_string(),
-                                });
-                            }
-                            tx.execute("DELETE FROM attachments WHERE vm_id=?1", [vm_id.as_str()])?;
-                        }
-                    }
-                    insert_attachments(&tx, &staged_definition)?;
                     staged_destination = Some((staged_definition, fingerprint, staged_version));
+                    destination_existing = existing;
                 }
                 if staged_destination.is_none() {
                     let current = vm_version(&tx, vm_id)?;
@@ -1664,7 +1686,56 @@ impl CoreStore {
                         id: active,
                     });
                 }
+                hugepage::enforce_migration_admission(
+                    &tx,
+                    role,
+                    peer_node_id.as_str(),
+                    staged_destination
+                        .as_ref()
+                        .map(|(definition, _, _)| definition),
+                    vm_id.as_str(),
+                    snapshot,
+                )?;
                 enforce_legacy_generation_fence(&tx, operation, request.metadata)?;
+                if let Some((staged_definition, _, staged_version)) = staged_destination.as_ref() {
+                    let definition_json = serde_json::to_string(staged_definition)?;
+                    match destination_existing {
+                        None => {
+                            tx.execute(
+                                "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,?3,?4,?5)",
+                                params![
+                                    vm_id.as_str(),
+                                    definition_json,
+                                    requested_text(staged_definition.requested_power_state),
+                                    observed_text(staged_definition.observed_power_state),
+                                    version_i64(*staged_version)?,
+                                ],
+                            )
+                            .map_err(|error| map_constraint(error, "vm", vm_id.as_str()))?;
+                        }
+                        Some(_) => {
+                            let changed = tx.execute(
+                                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,deleted_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NOT NULL",
+                                params![
+                                    definition_json,
+                                    requested_text(staged_definition.requested_power_state),
+                                    observed_text(staged_definition.observed_power_state),
+                                    version_i64(*staged_version)?,
+                                    vm_id.as_str(),
+                                    version_i64(expected)?,
+                                ],
+                            )?;
+                            if changed != 1 {
+                                return Err(StoreError::Conflict {
+                                    kind: "vm",
+                                    id: vm_id.to_string(),
+                                });
+                            }
+                            tx.execute("DELETE FROM attachments WHERE vm_id=?1", [vm_id.as_str()])?;
+                        }
+                    }
+                    insert_attachments(&tx, staged_definition)?;
+                }
                 tx.execute(
                     "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries,requested_by,external_operation_id,request_unix_ms,legacy_generation) VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                     params![operation.id.as_str(), operation_kind_text(operation.kind), vm_id.as_str(), operation.request_fingerprint, request_json, operation_status_text(operation.status), i64::from(operation.attempt_count), i64::from(operation.max_attempts), request.metadata.requested_by, request.metadata.external_operation_id, request.metadata.request_unix_ms, legacy_generation_i64(request.metadata.legacy_generation)?],
@@ -6565,11 +6636,21 @@ fn derive_update_vm_effect(
     let current: VmDefinition = serde_json::from_str(&current_json)?;
     let compute_changed = desired.compute != current.compute;
     let balloon_changed = desired.balloon != current.balloon;
+    let hugepage_pair_changed = desired
+        .hypervisor_tuning
+        .as_ref()
+        .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+        != current
+            .hypervisor_tuning
+            .as_ref()
+            .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes));
     let platform_assigned = current.platform.is_none() && desired.platform.is_some();
     let effect = if compute_changed {
         UpdateVmEffect::ComputeChanged
     } else if balloon_changed {
         UpdateVmEffect::BalloonTargetChanged
+    } else if hugepage_pair_changed {
+        UpdateVmEffect::HugepagePolicyChanged
     } else {
         UpdateVmEffect::MetadataOnly
     };
@@ -25692,5 +25773,1501 @@ mod tests {
         .unwrap();
         assert_eq!(replay.disposition, Acceptance::Replay);
         assert_eq!(replay.operation.id.as_str(), "op-balloon-effect");
+    }
+
+    fn hugepage_now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn hugepage_snapshot(
+        default_page_size_bytes: u64,
+        pools: Vec<HugePagePoolSnapshot>,
+    ) -> HugePageHostSnapshot {
+        HugePageHostSnapshot::ok(default_page_size_bytes, hugepage_now_ms(), pools)
+    }
+
+    fn huge_pool(page_size_bytes: u64, total_pages: u64, free_pages: u64) -> HugePagePoolSnapshot {
+        HugePagePoolSnapshot {
+            page_size_bytes,
+            total_pages,
+            free_pages,
+            reserved_pages: 0,
+            surplus_pages: 0,
+        }
+    }
+
+    fn huge_vm(
+        id: &str,
+        resource_version: u64,
+        memory_bytes: u64,
+        size: Option<u64>,
+        bool_value: bool,
+    ) -> VmDefinition {
+        use cellhv_core_types::HypervisorTuning;
+        let mut definition = vm(id, resource_version);
+        definition.compute = ComputeSpec::new(2, memory_bytes).unwrap();
+        definition.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(bool_value),
+            memory_hugepage_size_bytes: size,
+            ..HypervisorTuning::default()
+        });
+        definition
+    }
+
+    fn accept_update_vm_with_snapshot(
+        store: &mut CoreStore,
+        desired: &VmDefinition,
+        request: &serde_json::Value,
+        operation_id: &str,
+        key: &str,
+        expected: u64,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let operation = Operation {
+            kind: OperationKind::UpdateVm,
+            subject: OperationSubject::Vm(desired.id.clone()),
+            ..operation(
+                operation_id,
+                &canonical_request_fingerprint(request).unwrap(),
+            )
+        };
+        store.accept_operation_with_hugepage_admission(
+            &AcceptOperation {
+                operation: &operation,
+                request,
+                desired_vm: Some(desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                expected_vm_version: Some(version(expected)),
+            },
+            snapshot,
+        )
+    }
+
+    fn accept_delete_vm_op(
+        store: &mut CoreStore,
+        vm_id: &str,
+        expected: u64,
+        operation_id: &str,
+    ) -> Operation {
+        let request = serde_json::json!({
+            "command": {"delete_vm": {"vm_id": vm_id}},
+            "expected_vm_version": expected,
+        });
+        let op = Operation {
+            id: OperationId::new(operation_id).unwrap(),
+            kind: OperationKind::DeleteVm,
+            subject: OperationSubject::Vm(VmId::new(vm_id).unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &IdempotencyKey::new(format!("key-{operation_id}")).unwrap(),
+                expected_vm_version: Some(version(expected)),
+            })
+            .unwrap();
+        op
+    }
+
+    fn accept_start_vm_op(
+        store: &mut CoreStore,
+        current: &VmDefinition,
+        operation_id: &str,
+        key: &str,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let expected = current.resource_version.get();
+        let mut desired = current.clone();
+        desired.resource_version = version(expected + 1);
+        desired.requested_power_state = RequestedPowerState::Running;
+        let request = serde_json::json!({
+            "command": {"start_vm": {"vm_id": current.id.as_str()}},
+            "expected_vm_version": expected,
+        });
+        let op = Operation {
+            id: OperationId::new(operation_id).unwrap(),
+            kind: OperationKind::StartVm,
+            subject: OperationSubject::Vm(current.id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store.accept_operation_with_hugepage_admission(
+            &AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                expected_vm_version: Some(version(expected)),
+            },
+            snapshot,
+        )
+    }
+
+    #[test]
+    fn hugepage_reservation_projection_counts_all_states_and_unproven_tombstones() {
+        let (_directory, _path, mut store) = new_store();
+        let huge = huge_vm("vm-huge", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        let one_gib = huge_vm(
+            "vm-huge-1g",
+            1,
+            2 * 1024 * 1024 * 1024,
+            Some(1_073_741_824),
+            true,
+        );
+        let plain = vm("vm-plain", 1);
+        store.create_vm(&huge).unwrap();
+        store.create_vm(&one_gib).unwrap();
+        store.create_vm(&plain).unwrap();
+
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(projection.reserved_pages(2_097_152), 8);
+        assert_eq!(projection.reserved_pages(1_073_741_824), 2);
+        assert_eq!(projection.owners.len(), 2, "plain VM reserves nothing");
+
+        // Created/Stopped/Running/Paused/Failed all retain their reservation.
+        for observed in [
+            ObservedPowerState::Created,
+            ObservedPowerState::Stopped,
+            ObservedPowerState::Running,
+            ObservedPowerState::Paused,
+            ObservedPowerState::Failed,
+            ObservedPowerState::Unknown,
+        ] {
+            store
+                .persist_observed_vm_state(&VmId::new("vm-huge").unwrap(), observed)
+                .unwrap();
+            let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+            assert_eq!(
+                projection.reserved_pages(2_097_152),
+                8,
+                "observed state {observed:?} must retain reservation"
+            );
+        }
+
+        // Legacy boolean-only hugepages is accounted at host default size.
+        let legacy = huge_vm("vm-legacy", 1, 16 * 1024 * 1024, None, true);
+        store.create_vm(&legacy).unwrap();
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(projection.reserved_pages(2_097_152), 16);
+        assert!(
+            store.hugepage_reservation_projection(0).is_err(),
+            "legacy boolean-only reservation needs a known host default"
+        );
+
+        // Delete acceptance tombstones the row but keeps its reservation until
+        // proven terminal cleanup.
+        accept_delete_vm_op(&mut store, "vm-huge", 1, "op-delete-huge");
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(
+            projection.reserved_pages(2_097_152),
+            16,
+            "accepted delete tombstone must still own pages"
+        );
+    }
+
+    #[test]
+    fn hugepage_delete_tombstone_releases_only_on_proven_cleanup_or_operator_resolution() {
+        let (_directory, _path, mut store) = new_store();
+        let huge = huge_vm("vm-delete", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        store.create_vm(&huge).unwrap();
+        let op = accept_delete_vm_op(&mut store, "vm-delete", 1, "op-delete");
+        let op_id = op.id.clone();
+
+        // Claimed/running delete remains counted.
+        store.claim_operation(&op_id, "attempt-delete").unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8
+        );
+        // In-flight operation interrupted -> InspectRequired/ambiguous stays
+        // counted until an operator resolution proves cleanup.
+        let interrupted = store
+            .classify_running_operations_interrupted(
+                &serde_json::json!({"source":"restart-classification"}),
+            )
+            .unwrap();
+        assert!(interrupted.contains(&op_id));
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "ambiguous interrupted delete must retain reservation"
+        );
+        // Failed resolution does not prove cleanup.
+        store
+            .resolve_interrupted_operation(
+                &op_id,
+                OperationStatus::Failed,
+                Some(&serde_json::json!({"code":"DELETE_UNPROVEN"})),
+                &serde_json::json!({"source":"operator-resolution","cleaned":false}),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "failed delete resolution must retain reservation"
+        );
+
+        // A separate VM whose delete runs to terminal success releases only
+        // on the succeeded terminal proof.
+        let vm2 = huge_vm("vm-delete-ok", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        store.create_vm(&vm2).unwrap();
+        let op2 = accept_delete_vm_op(&mut store, "vm-delete-ok", 1, "op-delete-ok");
+        store.claim_operation(&op2.id, "attempt-delete-ok").unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            16
+        );
+        store
+            .persist_terminal_operation(
+                &op2.id,
+                "attempt-delete-ok",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"cleaned":true})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "succeeded delete proof releases exactly its own pages"
+        );
+
+        // Operator-resolved destructive recovery of the interrupted delete
+        // proves cleanup and releases the remaining reservation.
+        let vm3 = huge_vm(
+            "vm-delete-operator",
+            1,
+            16 * 1024 * 1024,
+            Some(2_097_152),
+            true,
+        );
+        store.create_vm(&vm3).unwrap();
+        let op3 = accept_delete_vm_op(&mut store, "vm-delete-operator", 1, "op-delete-op");
+        store.claim_operation(&op3.id, "attempt-delete-op").unwrap();
+        store
+            .classify_running_operations_interrupted(
+                &serde_json::json!({"source":"restart-classification"}),
+            )
+            .unwrap();
+        store
+            .resolve_interrupted_operation(
+                &op3.id,
+                OperationStatus::Succeeded,
+                None,
+                &serde_json::json!({"source":"operator-resolution","cleaned":true}),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "operator-resolved delete releases only its own pages"
+        );
+    }
+
+    #[test]
+    fn hugepage_update_contract_is_atomic_and_only_for_non_live_pair() {
+        use cellhv_core_types::HypervisorTuning;
+        let (_directory, _path, mut store) = new_store();
+        let snapshot = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 64, 64)]);
+
+        // Created/Stopped/Failed hugepage updates accept atomically with the
+        // reservation delta.
+        for (state, id) in [
+            (ObservedPowerState::Created, "vm-created"),
+            (ObservedPowerState::Stopped, "vm-stopped"),
+            (ObservedPowerState::Failed, "vm-failed"),
+        ] {
+            let mut original = vm(id, 1);
+            original.compute = ComputeSpec::new(2, 16 * 1024 * 1024).unwrap();
+            store.create_vm(&original).unwrap();
+            store
+                .persist_observed_vm_state(&VmId::new(id).unwrap(), state)
+                .unwrap();
+            let original = store.get_vm(&VmId::new(id).unwrap()).unwrap();
+            let mut desired = original.clone();
+            desired.resource_version = version(2);
+            desired.hypervisor_tuning = Some(HypervisorTuning {
+                memory_hugepages: Some(true),
+                memory_hugepage_size_bytes: Some(2_097_152),
+                ..HypervisorTuning::default()
+            });
+            let request = serde_json::json!({
+                "command": {"update_vm": {"definition": desired}},
+                "expected_vm_version": 1,
+            });
+            let accepted = accept_update_vm_with_snapshot(
+                &mut store,
+                &desired,
+                &request,
+                &format!("op-update-{id}"),
+                &format!("key-update-{id}"),
+                1,
+                Some(&snapshot),
+            )
+            .unwrap();
+            assert_eq!(accepted.disposition, Acceptance::Accepted);
+            assert_eq!(
+                store
+                    .operation_entry(&accepted.operation.id)
+                    .unwrap()
+                    .update_vm_effect,
+                Some(UpdateVmEffect::HugepagePolicyChanged)
+            );
+            assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
+            store
+                .claim_operation(&accepted.operation.id, "attempt-enable")
+                .unwrap();
+            store
+                .persist_terminal_operation(
+                    &accepted.operation.id,
+                    "attempt-enable",
+                    OperationStatus::Succeeded,
+                    Some(&serde_json::json!({"applied":true})),
+                    None,
+                )
+                .unwrap();
+            let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+            assert!(projection
+                .owners
+                .iter()
+                .any(|owner| owner.vm_id == id && owner.pages == 8));
+            // Disabling clears the size and releases reservation without
+            // requiring a host probe.
+            let mut disabled = desired.clone();
+            disabled.resource_version = version(3);
+            disabled.hypervisor_tuning = Some(HypervisorTuning {
+                memory_hugepages: Some(false),
+                memory_hugepage_size_bytes: None,
+                ..HypervisorTuning::default()
+            });
+            let disable_request = serde_json::json!({
+                "command": {"update_vm": {"definition": disabled}},
+                "expected_vm_version": 2,
+            });
+            accept_update_vm_with_snapshot(
+                &mut store,
+                &disabled,
+                &disable_request,
+                &format!("op-disable-{id}"),
+                &format!("key-disable-{id}"),
+                2,
+                None,
+            )
+            .unwrap();
+            assert_eq!(store.get_vm(&disabled.id).unwrap(), disabled);
+        }
+
+        // Live/unknown states refuse typed before persistence or journaling.
+        for (state, code) in [
+            (
+                ObservedPowerState::Running,
+                "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+            ),
+            (
+                ObservedPowerState::Paused,
+                "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+            ),
+            (
+                ObservedPowerState::Unknown,
+                "HUGE_PAGE_UPDATE_REQUIRES_STOPPED",
+            ),
+        ] {
+            let id = format!("vm-live-{}", observed_text(state));
+            let mut original = vm(&id, 1);
+            original.compute = ComputeSpec::new(2, 16 * 1024 * 1024).unwrap();
+            store.create_vm(&original).unwrap();
+            store
+                .persist_observed_vm_state(&VmId::new(id.as_str()).unwrap(), state)
+                .unwrap();
+            let original = store.get_vm(&VmId::new(id.as_str()).unwrap()).unwrap();
+            let mut desired = original.clone();
+            desired.resource_version = version(2);
+            desired.hypervisor_tuning = Some(HypervisorTuning {
+                memory_hugepages: Some(true),
+                memory_hugepage_size_bytes: Some(2_097_152),
+                ..HypervisorTuning::default()
+            });
+            let request = serde_json::json!({
+                "command": {"update_vm": {"definition": desired}},
+                "expected_vm_version": 1,
+            });
+            let error = accept_update_vm_with_snapshot(
+                &mut store,
+                &desired,
+                &request,
+                &format!("op-live-{id}"),
+                &format!("key-live-{id}"),
+                1,
+                Some(&snapshot),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with(code)),
+                "state {state:?}: {error:?}"
+            );
+            assert_eq!(
+                store.get_vm(&VmId::new(id.as_str()).unwrap()).unwrap(),
+                original,
+                "refused update must not mutate persisted definition"
+            );
+        }
+
+        // Other tuning changes remain immutable.
+        let id = "vm-immutable";
+        let mut original = huge_vm(id, 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        original.observed_power_state = ObservedPowerState::Stopped;
+        store.create_vm(&original).unwrap();
+        let mut desired = original.clone();
+        desired.resource_version = version(2);
+        let tuning = desired.hypervisor_tuning.as_mut().unwrap();
+        tuning.cpu_nested = Some(true);
+        tuning.memory_hugepage_size_bytes = None;
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let error = accept_update_vm_with_snapshot(
+            &mut store,
+            &desired,
+            &request,
+            "op-immutable",
+            "key-immutable",
+            1,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.contains("only the coherent hugepage policy pair")),
+            "{error:?}"
+        );
+
+        // In-flight lifecycle op and active migration both refuse the pair
+        // update as requiring a stopped VM with no in-flight work.
+        let id = "vm-inflight";
+        let mut original = vm(id, 1);
+        original.compute = ComputeSpec::new(2, 16 * 1024 * 1024).unwrap();
+        original.observed_power_state = ObservedPowerState::Stopped;
+        store.create_vm(&original).unwrap();
+        accept_start_vm_op(
+            &mut store,
+            &original,
+            "op-inflight-start",
+            "key-inflight-start",
+            None,
+        )
+        .unwrap();
+        let mut desired = original.clone();
+        desired.resource_version = version(2);
+        desired.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 2,
+        });
+        let error = accept_update_vm_with_snapshot(
+            &mut store,
+            &desired,
+            &request,
+            "op-inflight-update",
+            "key-inflight-update",
+            2,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_UPDATE_REQUIRES_STOPPED")),
+            "{error:?}"
+        );
+
+        // Capacity exhaustion refuses before persistence/operation writes.
+        let id = "vm-capacity";
+        let mut original = vm(id, 1);
+        original.compute = ComputeSpec::new(2, 16 * 1024 * 1024).unwrap();
+        original.observed_power_state = ObservedPowerState::Stopped;
+        store.create_vm(&original).unwrap();
+        let mut desired = original.clone();
+        desired.resource_version = version(2);
+        desired.hypervisor_tuning = Some(HypervisorTuning {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        let small_snapshot = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 4, 4)]);
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let error = accept_update_vm_with_snapshot(
+            &mut store,
+            &desired,
+            &request,
+            "op-capacity-update",
+            "key-capacity-update",
+            1,
+            Some(&small_snapshot),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        assert_eq!(store.get_vm(&VmId::new(id).unwrap()).unwrap(), original);
+        assert!(store
+            .operation(&OperationId::new("op-capacity-update").unwrap())
+            .is_err());
+    }
+
+    fn accept_create_vm_with_snapshot(
+        store: &mut CoreStore,
+        definition: &VmDefinition,
+        operation_id: &str,
+        key: &str,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let request = serde_json::json!({
+            "command": {"create_vm": {"definition": definition}},
+            "expected_vm_version": definition.resource_version.get(),
+        });
+        let op = Operation {
+            id: OperationId::new(operation_id).unwrap(),
+            kind: OperationKind::CreateVm,
+            subject: OperationSubject::Vm(definition.id.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store.accept_operation_with_hugepage_admission(
+            &AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: Some(definition),
+                metadata: &test_metadata(),
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                expected_vm_version: Some(definition.resource_version),
+            },
+            snapshot,
+        )
+    }
+
+    fn accept_journal_only_vm_op(
+        store: &mut CoreStore,
+        kind: OperationKind,
+        vm_id: &str,
+        operation_id: &str,
+        key: &str,
+        expected: u64,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let request = serde_json::json!({
+            "command": {"journal_only": {"vm_id": vm_id}},
+            "expected_vm_version": expected,
+        });
+        let op = Operation {
+            id: OperationId::new(operation_id).unwrap(),
+            kind,
+            subject: OperationSubject::Vm(VmId::new(vm_id).unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store.accept_operation_with_hugepage_admission(
+            &AcceptOperation {
+                operation: &op,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                expected_vm_version: Some(version(expected)),
+            },
+            snapshot,
+        )
+    }
+
+    #[test]
+    fn hugepage_create_start_probe_freshness_size_and_capacity_refusals_write_nothing() {
+        let (_directory, _path, mut store) = new_store();
+        let definition = huge_vm("vm-create-huge", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        let good = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 16)]);
+
+        let expect_refusal =
+            |store: &mut CoreStore, code: &str, snapshot: Option<&HugePageHostSnapshot>| {
+                let error = accept_create_vm_with_snapshot(
+                    store,
+                    &definition,
+                    &format!("op-create-{code}"),
+                    &format!("key-create-{code}"),
+                    snapshot,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with(code)),
+                    "expected {code}: {error:?}"
+                );
+                assert!(store.get_vm(&definition.id).is_err());
+                let ops: i64 = store
+                    .conn
+                    .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(ops, 0, "{code}: refused create must journal nothing");
+                let keys: i64 = store
+                    .conn
+                    .query_row("SELECT count(*) FROM idempotency_keys", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(keys, 0);
+            };
+
+        expect_refusal(&mut store, "HUGE_PAGE_INVENTORY_UNAVAILABLE", None);
+
+        let mut partial = good.clone();
+        partial.status = HugePageProbeStatus::Partial;
+        partial.detail = Some("degraded".into());
+        expect_refusal(
+            &mut store,
+            "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+            Some(&partial),
+        );
+
+        let mut stale = good.clone();
+        stale.probed_unix_ms = hugepage_now_ms() - HUGEPAGE_INVENTORY_STALE_AFTER_MS - 1;
+        expect_refusal(&mut store, "HUGE_PAGE_INVENTORY_UNAVAILABLE", Some(&stale));
+
+        let mut future = good.clone();
+        future.probed_unix_ms = hugepage_now_ms() + HUGEPAGE_INVENTORY_FUTURE_SKEW_MS + 60_000;
+        expect_refusal(&mut store, "HUGE_PAGE_INVENTORY_UNAVAILABLE", Some(&future));
+
+        let mut duplicate = good.clone();
+        duplicate.pools.push(huge_pool(2_097_152, 1, 1));
+        expect_refusal(
+            &mut store,
+            "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+            Some(&duplicate),
+        );
+
+        let no_pool = hugepage_snapshot(2_097_152, vec![huge_pool(1_073_741_824, 4, 4)]);
+        expect_refusal(&mut store, "HUGE_PAGE_SIZE_UNSUPPORTED", Some(&no_pool));
+
+        let low_total = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 4, 4)]);
+        expect_refusal(&mut store, "HUGE_PAGE_CAPACITY_EXHAUSTED", Some(&low_total));
+
+        let low_free = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 7)]);
+        expect_refusal(&mut store, "HUGE_PAGE_CAPACITY_EXHAUSTED", Some(&low_free));
+
+        // Legacy boolean-only hugepages requires a known host default size.
+        let legacy = huge_vm("vm-create-legacy", 1, 16 * 1024 * 1024, None, true);
+        let no_default = hugepage_snapshot(0, vec![huge_pool(2_097_152, 16, 16)]);
+        let error = accept_create_vm_with_snapshot(
+            &mut store,
+            &legacy,
+            "op-create-legacy",
+            "key-create-legacy",
+            Some(&no_default),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_SIZE_UNSUPPORTED")),
+            "{error:?}"
+        );
+        // With host default 2 MiB it admits under default-size accounting.
+        accept_create_vm_with_snapshot(
+            &mut store,
+            &legacy,
+            "op-create-legacy-ok",
+            "key-create-legacy-ok",
+            Some(&good),
+        )
+        .unwrap();
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(projection.reserved_pages(2_097_152), 8);
+
+        // Explicit 1 GiB allocation and insufficient total/free refusal.
+        let one_gib = huge_vm(
+            "vm-create-1g",
+            1,
+            2 * 1024 * 1024 * 1024,
+            Some(1_073_741_824),
+            true,
+        );
+        let one_gib_low = hugepage_snapshot(
+            2_097_152,
+            vec![huge_pool(2_097_152, 16, 16), huge_pool(1_073_741_824, 1, 1)],
+        );
+        let error = accept_create_vm_with_snapshot(
+            &mut store,
+            &one_gib,
+            "op-create-1g-low",
+            "key-create-1g-low",
+            Some(&one_gib_low),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        let one_gib_ok = hugepage_snapshot(
+            2_097_152,
+            vec![huge_pool(2_097_152, 16, 16), huge_pool(1_073_741_824, 2, 2)],
+        );
+        accept_create_vm_with_snapshot(
+            &mut store,
+            &one_gib,
+            "op-create-1g-ok",
+            "key-create-1g-ok",
+            Some(&one_gib_ok),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(1_073_741_824),
+            2
+        );
+
+        // StartVm stop/start revalidation refuses low free pages and writes
+        // nothing; a fresh probe admits it.
+        let start_vm = huge_vm("vm-start-huge", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        let mut start_vm = start_vm;
+        start_vm.observed_power_state = ObservedPowerState::Stopped;
+        store.create_vm(&start_vm).unwrap();
+        let big = hugepage_snapshot(
+            2_097_152,
+            vec![huge_pool(2_097_152, 64, 64), huge_pool(1_073_741_824, 2, 2)],
+        );
+        let free_zero = hugepage_snapshot(
+            2_097_152,
+            vec![huge_pool(2_097_152, 64, 0), huge_pool(1_073_741_824, 2, 2)],
+        );
+        let error = accept_start_vm_op(
+            &mut store,
+            &start_vm,
+            "op-start-huge-low",
+            "key-start-huge-low",
+            Some(&free_zero),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        assert!(matches!(
+            store.get_vm(&start_vm.id).unwrap(),
+            ref stored if stored == &start_vm
+        ));
+        assert!(store
+            .operation(&OperationId::new("op-start-huge-low").unwrap())
+            .is_err());
+        accept_start_vm_op(
+            &mut store,
+            &start_vm,
+            "op-start-huge-ok",
+            "key-start-huge-ok",
+            Some(&big),
+        )
+        .unwrap();
+
+        // Snapshot capture adds no reservation; same-VM restore reuses the
+        // existing one (free check applies only when not already live) and a
+        // stopped restore without free pages fails closed.
+        let restored = huge_vm(
+            "vm-restore-huge",
+            1,
+            16 * 1024 * 1024,
+            Some(2_097_152),
+            true,
+        );
+        let mut restored = restored;
+        restored.observed_power_state = ObservedPowerState::Stopped;
+        store.create_vm(&restored).unwrap();
+        let before = store.hugepage_reservation_projection(2_097_152).unwrap();
+        accept_journal_only_vm_op(
+            &mut store,
+            OperationKind::SnapshotVm,
+            "vm-restore-huge",
+            "op-snapshot-huge",
+            "key-snapshot-huge",
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            store.hugepage_reservation_projection(2_097_152).unwrap(),
+            before,
+            "snapshot capture adds no reservation"
+        );
+        let mut running = restored.clone();
+        running.observed_power_state = ObservedPowerState::Running;
+        store
+            .persist_observed_vm_state(
+                &VmId::new("vm-restore-huge").unwrap(),
+                ObservedPowerState::Running,
+            )
+            .unwrap();
+        accept_journal_only_vm_op(
+            &mut store,
+            OperationKind::RestoreSnapshot,
+            "vm-restore-huge",
+            "op-restore-running",
+            "key-restore-running",
+            1,
+            Some(&free_zero),
+        )
+        .unwrap();
+        assert_eq!(
+            store.hugepage_reservation_projection(2_097_152).unwrap(),
+            before,
+            "same-VM restore reuses reservation"
+        );
+        store
+            .persist_observed_vm_state(
+                &VmId::new("vm-restore-huge").unwrap(),
+                ObservedPowerState::Stopped,
+            )
+            .unwrap();
+        let error = accept_journal_only_vm_op(
+            &mut store,
+            OperationKind::RestoreSnapshot,
+            "vm-restore-huge",
+            "op-restore-stopped-low",
+            "key-restore-stopped-low",
+            1,
+            Some(&free_zero),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        accept_journal_only_vm_op(
+            &mut store,
+            OperationKind::RestoreSnapshot,
+            "vm-restore-huge",
+            "op-restore-stopped-ok",
+            "key-restore-stopped-ok",
+            1,
+            Some(&big),
+        )
+        .unwrap();
+    }
+
+    fn huge_migration_vm(id: &str) -> VmDefinition {
+        use cellhv_core_types::HypervisorTuning;
+        let mut definition = migration_vm(id);
+        definition.compute = ComputeSpec::new(2, 16 * 1024 * 1024).unwrap();
+        definition.hypervisor_tuning = Some(HypervisorTuning {
+            memory_shared: Some(true),
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        definition
+    }
+
+    fn accept_staged_destination_huge(
+        store: &mut CoreStore,
+        migration_id: &str,
+        vm_id: &str,
+        definition: &VmDefinition,
+        expected_vm_version: u64,
+        metadata: &OperationRequestMetadata,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let operation_id = format!("migration:{migration_id}:destination");
+        let request =
+            staged_destination_request(migration_id, vm_id, definition, expected_vm_version);
+        let operation =
+            migration_operation(&operation_id, OperationKind::MigrateVm, vm_id, &request);
+        let migration_id_typed = MigrationId::new(migration_id).unwrap();
+        let vm_id_typed = VmId::new(vm_id).unwrap();
+        let peer = HostId::new("peer-node-1").unwrap();
+        let key = IdempotencyKey::new(format!("key-{migration_id}")).unwrap();
+        store.accept_migration_operation_with_hugepage_admission(
+            &AcceptMigration {
+                operation: &operation,
+                request: &request,
+                metadata,
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(expected_vm_version)),
+                migration: MigrationAccept::Migrate {
+                    migration_id: &migration_id_typed,
+                    vm_id: &vm_id_typed,
+                    role: MigrationRole::Destination,
+                    peer_node_id: &peer,
+                    mode: MigrationMode::SharedStorageMemory,
+                    placement_generation: version(3),
+                    handoff_epoch: version(4),
+                    receiver_url: "tcp://10.0.0.1:49200",
+                    destination_definition: Some(definition),
+                },
+            },
+            snapshot,
+        )
+    }
+
+    fn accept_source_migration_huge(
+        store: &mut CoreStore,
+        migration_id: &str,
+        vm_id: &str,
+        expected_vm_version: u64,
+        metadata: &OperationRequestMetadata,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<AcceptedOperation> {
+        let operation_id = format!("migration:{migration_id}:source");
+        let request = serde_json::json!({
+            "command": {"migrate_vm": {"migration_id": migration_id, "vm_id": vm_id, "role": "source"}},
+            "expected_vm_version": expected_vm_version,
+        });
+        let operation =
+            migration_operation(&operation_id, OperationKind::MigrateVm, vm_id, &request);
+        let migration_id_typed = MigrationId::new(migration_id).unwrap();
+        let vm_id_typed = VmId::new(vm_id).unwrap();
+        let peer = HostId::new("peer-node-2").unwrap();
+        let key = IdempotencyKey::new(format!("key-{migration_id}")).unwrap();
+        store.accept_migration_operation_with_hugepage_admission(
+            &AcceptMigration {
+                operation: &operation,
+                request: &request,
+                metadata,
+                idempotency_scope: "hugepage-tests",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(expected_vm_version)),
+                migration: MigrationAccept::Migrate {
+                    migration_id: &migration_id_typed,
+                    vm_id: &vm_id_typed,
+                    role: MigrationRole::Source,
+                    peer_node_id: &peer,
+                    mode: MigrationMode::SharedStorageMemory,
+                    placement_generation: version(3),
+                    handoff_epoch: version(4),
+                    receiver_url: "tcp://10.0.0.2:49152",
+                    destination_definition: None,
+                },
+            },
+            snapshot,
+        )
+    }
+
+    #[test]
+    fn hugepage_migration_staging_dedupe_cleanup_release_and_same_node_or_capacity_refusals() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let definition = huge_migration_vm("vm-huge-mig");
+        let snapshot = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 16)]);
+
+        // Destination staging reserves once (staging row + canonical row are
+        // the same owner, never double counted).
+        accept_staged_destination_huge(
+            &mut store,
+            "m-huge-dest",
+            "vm-huge-mig",
+            &definition,
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap();
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(
+            projection.reserved_pages(2_097_152),
+            8,
+            "staged destination reserves once, never duplicated with canonical row"
+        );
+        let op_id = OperationId::new("migration:m-huge-dest:destination").unwrap();
+        store.claim_operation(&op_id, "attempt-huge-dest").unwrap();
+        store
+            .cleanup_migration_destination_staging(
+                &MigrationId::new("m-huge-dest").unwrap(),
+                &op_id,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            0,
+            "cleaned staging tombstone proves no VMM materialized and releases"
+        );
+
+        // A staging tombstone that is not proven cleaned stays counted once.
+        let mut def2 = huge_migration_vm("vm-huge-mig-tombstone");
+        def2.resource_version = version(1);
+        accept_staged_destination_huge(
+            &mut store,
+            "m-huge-tomb",
+            "vm-huge-mig-tombstone",
+            &def2,
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),resource_version=2,definition_json=json_set(definition_json,'$.resource_version',2) WHERE vm_id='vm-huge-mig-tombstone'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "unproven staging tombstone remains counted exactly once"
+        );
+
+        // Destination capacity exhaustion refuses before staging/vms writes.
+        let low = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 4, 4)]);
+        let cap_vm = "vm-huge-mig-cap";
+        let error = accept_staged_destination_huge(
+            &mut store,
+            "m-huge-cap",
+            cap_vm,
+            &huge_migration_vm(cap_vm),
+            1,
+            &metadata,
+            Some(&low),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        assert!(store.get_vm(&VmId::new(cap_vm).unwrap()).is_err());
+        assert!(store
+            .migration_record(
+                &MigrationId::new("m-huge-cap").unwrap(),
+                MigrationRole::Destination
+            )
+            .unwrap()
+            .is_none());
+
+        // Invalid destination hugepage definition refuses before any writes.
+        use cellhv_core_types::HypervisorTuning;
+        let mut invalid = huge_migration_vm("vm-huge-mig-invalid");
+        invalid.hypervisor_tuning = Some(HypervisorTuning {
+            memory_shared: Some(true),
+            memory_hugepages: Some(false),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..HypervisorTuning::default()
+        });
+        let ops_before: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        let error = accept_staged_destination_huge(
+            &mut store,
+            "m-huge-invalid",
+            "vm-huge-mig-invalid",
+            &invalid,
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidDomain(_)), "{error:?}");
+        assert!(store
+            .get_vm(&VmId::new("vm-huge-mig-invalid").unwrap())
+            .is_err());
+        assert!(store
+            .migration_record(
+                &MigrationId::new("m-huge-invalid").unwrap(),
+                MigrationRole::Destination
+            )
+            .unwrap()
+            .is_none());
+        let ops_after: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ops_after, ops_before, "refused staging must write nothing");
+
+        // Same-node hugepage transfer fails closed because local host id is
+        // the legacy destination peer id.
+        sqlx_noop();
+        store
+            .conn
+            .execute(
+                "INSERT INTO host_identity (singleton_key,host_id,capabilities_json,resource_version) VALUES (1,'peer-node-1',?1,1)",
+                [serde_json::to_string(&cellhv_core_types::HostCapabilities::default()).unwrap()],
+            )
+            .unwrap();
+        let same_vm = "vm-huge-mig-same";
+        let error = accept_staged_destination_huge(
+            &mut store,
+            "m-huge-same",
+            same_vm,
+            &huge_migration_vm(same_vm),
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("MIGRATION_HUGE_PAGE_UNSUPPORTED")),
+            "{error:?}"
+        );
+        assert!(store.get_vm(&VmId::new(same_vm).unwrap()).is_err());
+    }
+
+    fn sqlx_noop() {}
+
+    #[test]
+    fn hugepage_migration_source_keeps_reservation_until_completion_proof_then_reacquires_on_start()
+    {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let definition = huge_migration_vm("vm-source-huge");
+        store.create_vm(&definition).unwrap();
+        let snapshot = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 16)]);
+        accept_source_migration_huge(
+            &mut store,
+            "m-source-huge",
+            "vm-source-huge",
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "migration source keeps reservation while active"
+        );
+        let migration_id = MigrationId::new("m-source-huge").unwrap();
+        let op_id = OperationId::new("migration:m-source-huge:source").unwrap();
+        store
+            .claim_operation(&op_id, "attempt-source-huge")
+            .unwrap();
+        store
+            .record_migration_source_intent(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&migration_id, &op_id, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "cutover observation alone does not release source pages"
+        );
+        store
+            .record_migration_source_completed(&migration_id, &op_id, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            0,
+            "durable source completion proof releases reservation"
+        );
+
+        // The live source row re-acquires admission when started again.
+        let stored = store.get_vm(&VmId::new("vm-source-huge").unwrap()).unwrap();
+        accept_start_vm_op(
+            &mut store,
+            &stored,
+            "op-start-after-migration",
+            "key-start-after-migration",
+            Some(&snapshot),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8,
+            "released source reacquires reservation on start"
+        );
+    }
+
+    #[test]
+    fn hugepage_migration_destination_activation_promotes_without_double_count() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let vm = "vm-huge-activate";
+        let definition = huge_migration_vm(vm);
+        let snapshot = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 16)]);
+        accept_staged_destination_huge(
+            &mut store,
+            "m-huge-activate",
+            vm,
+            &definition,
+            1,
+            &metadata,
+            Some(&snapshot),
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-huge-activate").unwrap();
+        let op_id = OperationId::new("migration:m-huge-activate:destination").unwrap();
+        store.claim_operation(&op_id, "attempt-activate").unwrap();
+        store
+            .record_migration_standby_preparing(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receive_completed(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_activation_observed(&migration_id, &op_id, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .hugepage_reservation_projection(2_097_152)
+                .unwrap()
+                .reserved_pages(2_097_152),
+            8
+        );
+        store
+            .record_migration_activated(&migration_id, &op_id, None)
+            .unwrap();
+        let projection = store.hugepage_reservation_projection(2_097_152).unwrap();
+        assert_eq!(
+            projection.reserved_pages(2_097_152),
+            8,
+            "cutover promotion keeps one canonical owner, never double-counted"
+        );
+        assert_eq!(projection.owners.len(), 1);
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_rejects_externally_consumed_free_pages() {
+        let (_directory, _path, mut store) = new_store();
+        // Total 16 pages, only 12 free (4 externally occupied). Two stopped
+        // 8-page VMs both pass acceptance independently because accepted
+        // reservations already fit total, but only one may materialize.
+        let total = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 12)]);
+        let vm_a = huge_vm("vm-mat-a", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        let vm_b = huge_vm("vm-mat-b", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        for (definition, id) in [(&vm_a, "a"), (&vm_b, "b")] {
+            accept_create_vm_with_snapshot(
+                &mut store,
+                definition,
+                &format!("op-mat-create-{id}"),
+                &format!("key-mat-create-{id}"),
+                Some(&total),
+            )
+            .unwrap();
+            store
+                .persist_observed_vm_state(&definition.id, ObservedPowerState::Stopped)
+                .unwrap();
+        }
+        // First materialization sees free=12 and succeeds.
+        store
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+                Some(&total),
+            )
+            .unwrap();
+        // After the first VMM consumes 8 pages the fresh probe reports free=4;
+        // the second stopped 8-page start must refuse before materialization.
+        let consumed = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 4)]);
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        // Missing probe fails closed as inventory unavailable.
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_a.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_INVENTORY_UNAVAILABLE")),
+            "{error:?}"
+        );
+        // A durable observed Running row is NOT proof of a live VMM: without
+        // explicit proven-live-VMM evidence it must still require free pages.
+        store
+            .persist_observed_vm_state(&vm_b.id, ObservedPowerState::Running)
+            .unwrap();
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+        // Only explicit live-VMM-owner evidence lets a mutating operation on
+        // the existing VMM skip fresh free pages.
+        store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::StartVm,
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                Some(&consumed),
+            )
+            .unwrap();
+        // Creation always requires free pages, even with live-owner evidence
+        // or a stale observed Running row (re-create of a former instance).
+        let error = store
+            .revalidate_hugepage_materialization(
+                &vm_b.id,
+                cellhv_core_types::OperationKind::CreateVm,
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                Some(&consumed),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn hugepage_materialization_revalidation_rejects_stale_observed_running_or_paused() {
+        let (_directory, _path, mut store) = new_store();
+        let accepted = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 12)]);
+        let consumed = hugepage_snapshot(2_097_152, vec![huge_pool(2_097_152, 16, 4)]);
+        let vm = huge_vm("vm-mat-stale", 1, 16 * 1024 * 1024, Some(2_097_152), true);
+        accept_create_vm_with_snapshot(
+            &mut store,
+            &vm,
+            "op-stale-create",
+            "key-stale-create",
+            Some(&accepted),
+        )
+        .unwrap();
+
+        for (observed, operation_kind) in [
+            (
+                ObservedPowerState::Running,
+                cellhv_core_types::OperationKind::StartVm,
+            ),
+            (
+                ObservedPowerState::Paused,
+                cellhv_core_types::OperationKind::ResumeVm,
+            ),
+            (
+                ObservedPowerState::Running,
+                cellhv_core_types::OperationKind::RebootVm,
+            ),
+        ] {
+            store.persist_observed_vm_state(&vm.id, observed).unwrap();
+            let error = store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::RequiresFreePages,
+                    Some(&consumed),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+                "{observed:?}/{operation_kind:?}: {error:?}"
+            );
+            store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                    Some(&consumed),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{observed:?}/{operation_kind:?} live owner: {error:?}")
+                });
+        }
+        // Create, restore, and migration destination materialization always
+        // require fresh free pages even when the evidence claims an existing
+        // live owner or the durable observed row says Running/Paused.
+        store
+            .persist_observed_vm_state(&vm.id, ObservedPowerState::Paused)
+            .unwrap();
+        for operation_kind in [
+            cellhv_core_types::OperationKind::CreateVm,
+            cellhv_core_types::OperationKind::RestoreSnapshot,
+            cellhv_core_types::OperationKind::MigrateVm,
+        ] {
+            let error = store
+                .revalidate_hugepage_materialization(
+                    &vm.id,
+                    operation_kind,
+                    HugePageMaterializationEvidence::ProvenLiveVmmOwner,
+                    Some(&consumed),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::InvalidDomain(ref message) if message.starts_with("HUGE_PAGE_CAPACITY_EXHAUSTED")),
+                "{operation_kind:?}: {error:?}"
+            );
+        }
     }
 }

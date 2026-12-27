@@ -9400,6 +9400,35 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
+        // #1256 slice 2: create has no per-request hugepage fields, so its
+        // effective policy is the global hypervisor setting. Enforce the
+        // target node's durable accounting capability before journaling or
+        // desired-state mutation; the node stays schedulable for other work.
+        let global_memory_hugepages =
+            crate::hugepage::load_global_memory_hugepages(self.operation_repo.pool())
+                .await
+                .map_err(|error| ControlPlaneServiceError::Internal(error.to_string()))?;
+        if global_memory_hugepages {
+            let advertised = self
+                .node_repo
+                .has_feature_capability(
+                    &node_id,
+                    chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
+                )
+                .await?;
+            if !advertised {
+                return Err(ControlPlaneServiceError::ClusterApi {
+                    status: 501,
+                    code: "FEATURE_UNAVAILABLE".to_string(),
+                    message: format!(
+                        "node {} does not advertise {}; global memory_hugepages=true requires hugepage policy accounting and the node remains schedulable for other work",
+                        node_id.as_str(),
+                        chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY
+                    ),
+                });
+            }
+        }
+
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
                 "CreateVm",
@@ -14165,12 +14194,17 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )
                 .await
             } else if unix_local {
-                Ok(())
+                crate::hugepage::refuse_local_precopy_hugepages(
+                    self.operation_repo.pool(),
+                    vm_id.as_str(),
+                )
+                .await
             } else {
                 crate::migration_shared::preflight_local_precopy_request(
                     self.operation_repo.pool(),
                     self.migration_network_cidr,
                     &self.migration_tls_policy,
+                    vm_id.as_str(),
                     &request.source_node_id,
                     &request.destination_node_id,
                     deadline_unix_ms,

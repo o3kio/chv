@@ -91,6 +91,37 @@ message NodeInventory {
   // ADR-056: public metadata of the agent's current migration TLS identity
   // material. Never contains private keys, PEM bodies, or CSR bodies.
   MigrationTlsInventory migration_tls = 20;
+  // #1256 slice 2: host hugepage inventory probed from sysfs/meminfo. Absent
+  // or non-OK withdraws persisted facts so stale pools can never look
+  // eligible. Additive field; older control planes ignore it.
+  HugepageInventory hugepage_inventory = 21;
+}
+
+// #1256 slice 2: status of the agent's host hugepage probe.
+enum HugepageProbeStatus {
+  HUGEPAGE_PROBE_STATUS_UNSPECIFIED = 0;
+  HUGEPAGE_PROBE_STATUS_OK = 1;
+  HUGEPAGE_PROBE_STATUS_PARTIAL = 2;
+  HUGEPAGE_PROBE_STATUS_UNAVAILABLE = 3;
+}
+
+// #1256 slice 2: one kernel hstate pool (`hugepages-<N>kB`).
+message HugepagePool {
+  uint64 page_size_bytes = 1;
+  uint64 total_pages = 2;
+  uint64 free_pages = 3;
+  uint64 reserved_pages = 4;
+  uint64 surplus_pages = 5;
+}
+
+// #1256 slice 2: host hugepage facts for scheduling and inventory-based
+// migration fast-fail. Never carries Core durable reservation state.
+message HugepageInventory {
+  repeated HugepagePool pools = 1;
+  uint64 default_page_size_bytes = 2;
+  int64 probed_unix_ms = 3;
+  HugepageProbeStatus status = 4;
+  string detail = 5;
 }
 
 // ADR-056: agent-observed local state of its migration TLS material.

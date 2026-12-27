@@ -306,6 +306,7 @@ impl InventoryReporter {
             // route their copies through legacy replay.
             legacy_copy_replay_v1: matches!(self.authority_mode, AgentAuthorityMode::Legacy),
             migration_tls,
+            hugepage_inventory: Some(probe_hugepage_inventory()),
         }
     }
 
@@ -321,6 +322,7 @@ impl InventoryReporter {
                 "live-migration".to_string(),
                 "live-migration.shared-storage".to_string(),
                 chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
+                chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY.to_string(),
             ],
         };
         proto::ServiceVersions {
@@ -364,6 +366,286 @@ fn probe_memory_bytes() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .map(|c| parse_meminfo_total(&c))
         .unwrap_or(0)
+}
+
+/// Strictly parse an unsigned decimal sysfs integer: ASCII digits only,
+/// optionally followed by a single trailing newline. Signs, whitespace,
+/// suffixes, and empty content are malformed.
+fn parse_strict_decimal_u64(content: &str) -> Result<u64, String> {
+    let trimmed = content.strip_suffix('\n').unwrap_or(content);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "expected strict decimal integer, got {:?}",
+            content
+        ));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|error| format!("decimal integer out of range: {error}"))
+}
+
+fn parse_meminfo_hugepagesize(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Hugepagesize:") {
+            let rest = rest.trim();
+            if let Some(kb_str) = rest.strip_suffix("kB") {
+                let kb_str = kb_str.trim();
+                if kb_str.is_empty() || !kb_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let kb = kb_str.parse::<u64>().ok()?;
+                return kb.checked_mul(1024);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Pure parser for `/sys/kernel/mm/hugepages` plus `/proc/meminfo`
+/// `Hugepagesize`. Directory presence proves kernel support even when
+/// `nr_hugepages=0`; any unreadable/malformed fact makes the probe non-OK
+/// and never fabricates a pool.
+pub fn parse_hugepage_inventory(
+    sysfs_root: &Path,
+    meminfo_path: &Path,
+    probed_unix_ms: i64,
+) -> proto::HugepageInventory {
+    use std::fmt::Write as _;
+
+    let mut detail = String::new();
+    let mut status = proto::HugepageProbeStatus::Ok;
+    let mut pools = Vec::new();
+    let degraded = |detail: &mut String, message: String| {
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        let _ = write!(detail, "{message}");
+    };
+
+    match std::fs::read_dir(sysfs_root) {
+        Ok(entries) => {
+            let mut pool_dirs: Vec<(u64, std::path::PathBuf)> = Vec::new();
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        status = proto::HugepageProbeStatus::Partial;
+                        degraded(
+                            &mut detail,
+                            format!("hugepages directory entry unreadable: {error}"),
+                        );
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(kb) = name
+                    .strip_prefix("hugepages-")
+                    .and_then(|rest| rest.strip_suffix("kB"))
+                else {
+                    continue;
+                };
+                if kb.is_empty() || !kb.bytes().all(|b| b.is_ascii_digit()) {
+                    status = proto::HugepageProbeStatus::Partial;
+                    degraded(
+                        &mut detail,
+                        format!("malformed hugepage hstate directory {name:?}"),
+                    );
+                    continue;
+                }
+                let Ok(kb) = kb.parse::<u64>() else {
+                    status = proto::HugepageProbeStatus::Partial;
+                    degraded(
+                        &mut detail,
+                        format!("hugepage hstate size out of range in {name:?}"),
+                    );
+                    continue;
+                };
+                let Some(size_bytes) = kb.checked_mul(1024) else {
+                    status = proto::HugepageProbeStatus::Partial;
+                    degraded(
+                        &mut detail,
+                        format!("hugepage hstate byte size overflow in {name:?}"),
+                    );
+                    continue;
+                };
+                if kb == 0 || !entry.path().is_dir() {
+                    status = proto::HugepageProbeStatus::Partial;
+                    degraded(
+                        &mut detail,
+                        format!("invalid hugepage hstate entry {name:?}"),
+                    );
+                    continue;
+                }
+                if pool_dirs
+                    .iter()
+                    .any(|(existing, _)| *existing == size_bytes)
+                {
+                    status = proto::HugepageProbeStatus::Partial;
+                    degraded(
+                        &mut detail,
+                        format!("duplicate hugepage hstate {size_bytes} bytes"),
+                    );
+                    continue;
+                }
+                pool_dirs.push((size_bytes, entry.path()));
+            }
+            pool_dirs.sort_by_key(|(size, _)| *size);
+            for (size_bytes, dir) in pool_dirs {
+                let mut fields = [0u64; 4];
+                let mut pool_ok = true;
+                for (index, name) in [
+                    "nr_hugepages",
+                    "free_hugepages",
+                    "resv_hugepages",
+                    "surplus_hugepages",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let path = dir.join(name);
+                    match std::fs::read_to_string(&path)
+                        .map_err(|error| format!("{} unreadable: {error}", path.display()))
+                        .and_then(|content| parse_strict_decimal_u64(&content))
+                    {
+                        Ok(value) => fields[index] = value,
+                        Err(error) => {
+                            pool_ok = false;
+                            status = proto::HugepageProbeStatus::Partial;
+                            degraded(
+                                &mut detail,
+                                format!("hugepage pool {size_bytes} bytes {error}"),
+                            );
+                        }
+                    }
+                }
+                if pool_ok {
+                    pools.push(proto::HugepagePool {
+                        page_size_bytes: size_bytes,
+                        total_pages: fields[0],
+                        free_pages: fields[1],
+                        reserved_pages: fields[2],
+                        surplus_pages: fields[3],
+                    });
+                }
+            }
+        }
+        Err(error) => {
+            status = proto::HugepageProbeStatus::Unavailable;
+            degraded(
+                &mut detail,
+                format!(
+                    "hugepages sysfs {} unreadable: {error}",
+                    sysfs_root.display()
+                ),
+            );
+        }
+    }
+
+    let default_page_size_bytes = match std::fs::read_to_string(meminfo_path) {
+        Ok(content) => match parse_meminfo_hugepagesize(&content) {
+            Some(size) if pools.iter().any(|pool| pool.page_size_bytes == size) => size,
+            Some(size) => {
+                if status != proto::HugepageProbeStatus::Unavailable {
+                    status = proto::HugepageProbeStatus::Partial;
+                }
+                degraded(
+                    &mut detail,
+                    format!(
+                        "meminfo Hugepagesize {size} bytes does not match any reported hugepage pool"
+                    ),
+                );
+                0
+            }
+            None => {
+                if status != proto::HugepageProbeStatus::Unavailable {
+                    status = proto::HugepageProbeStatus::Partial;
+                }
+                degraded(
+                    &mut detail,
+                    format!(
+                        "{} Hugepagesize missing or malformed; default hugepage size unknown",
+                        meminfo_path.display()
+                    ),
+                );
+                0
+            }
+        },
+        Err(error) => {
+            if status != proto::HugepageProbeStatus::Unavailable {
+                status = proto::HugepageProbeStatus::Partial;
+            }
+            degraded(
+                &mut detail,
+                format!(
+                    "{} unreadable: {error}; default hugepage size unknown",
+                    meminfo_path.display()
+                ),
+            );
+            0
+        }
+    };
+
+    proto::HugepageInventory {
+        pools,
+        default_page_size_bytes,
+        probed_unix_ms,
+        status: status as i32,
+        detail,
+    }
+}
+
+fn probe_hugepage_inventory() -> proto::HugepageInventory {
+    parse_hugepage_inventory(
+        Path::new("/sys/kernel/mm/hugepages"),
+        Path::new("/proc/meminfo"),
+        chv_common::now_unix_ms(),
+    )
+}
+
+/// Snapshot the live host hugepage inventory in the transport-neutral Core
+/// admission shape. Any probe degradation is preserved as a non-OK status so
+/// Core admission fails closed instead of fabricating capacity.
+pub fn probe_core_hugepage_snapshot() -> cellhv_core_operations::HugePageHostSnapshot {
+    core_hugepage_snapshot_from_proto(&probe_hugepage_inventory())
+}
+
+/// Convert the proto wire inventory into the neutral Core admission snapshot.
+pub fn core_hugepage_snapshot_from_proto(
+    inventory: &proto::HugepageInventory,
+) -> cellhv_core_operations::HugePageHostSnapshot {
+    use cellhv_core_operations::{HugePagePoolSnapshot, HugePageProbeStatus};
+    let status = match proto::HugepageProbeStatus::try_from(inventory.status) {
+        Ok(proto::HugepageProbeStatus::Ok) => HugePageProbeStatus::Ok,
+        Ok(proto::HugepageProbeStatus::Partial) => HugePageProbeStatus::Partial,
+        _ => HugePageProbeStatus::Unavailable,
+    };
+    let probed_unix_ms = u64::try_from(inventory.probed_unix_ms).unwrap_or(0);
+    let detail = if inventory.detail.trim().is_empty() {
+        None
+    } else {
+        Some(inventory.detail.clone())
+    };
+    cellhv_core_operations::HugePageHostSnapshot {
+        status,
+        default_page_size_bytes: inventory.default_page_size_bytes,
+        probed_unix_ms,
+        pools: inventory
+            .pools
+            .iter()
+            .map(|pool| HugePagePoolSnapshot {
+                page_size_bytes: pool.page_size_bytes,
+                total_pages: pool.total_pages,
+                free_pages: pool.free_pages,
+                reserved_pages: pool.reserved_pages,
+                surplus_pages: pool.surplus_pages,
+            })
+            .collect(),
+        detail,
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +754,7 @@ mod tests {
                     "live-migration".to_string(),
                     "live-migration.shared-storage".to_string(),
                     chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
+                    chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY.to_string(),
                 ],
                 "{mode:?} must advertise both migration tokens and the TLS capability"
             );
@@ -777,5 +1060,127 @@ mod tests {
         let inventory = reporter
             .build_inventory_with_nfs_and_fabric_identity(FabricIdentity::default(), Some(&report));
         assert_eq!(inventory.storage_classes, vec!["nfs"]);
+    }
+
+    fn write_pool(
+        root: &std::path::Path,
+        kb: u64,
+        nr: &str,
+        free: &str,
+        resv: &str,
+        surplus: &str,
+    ) {
+        let dir = root.join(format!("hugepages-{kb}kB"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nr_hugepages"), nr).unwrap();
+        std::fs::write(dir.join("free_hugepages"), free).unwrap();
+        std::fs::write(dir.join("resv_hugepages"), resv).unwrap();
+        std::fs::write(dir.join("surplus_hugepages"), surplus).unwrap();
+    }
+
+    #[test]
+    fn hugepage_probe_parses_strict_pools_and_zero_total_support() {
+        let dir = tempdir().unwrap();
+        let sysfs = dir.path().join("hugepages");
+        std::fs::create_dir_all(&sysfs).unwrap();
+        write_pool(&sysfs, 2048, "4\n", "3\n", "0\n", "0\n");
+        write_pool(&sysfs, 1048576, "0\n", "0\n", "0\n", "0\n");
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(&meminfo, "MemTotal: 1024 kB\nHugepagesize: 2048 kB\n").unwrap();
+        let inventory = parse_hugepage_inventory(&sysfs, &meminfo, 1234);
+        assert_eq!(inventory.status, proto::HugepageProbeStatus::Ok as i32);
+        assert_eq!(inventory.default_page_size_bytes, 2_097_152);
+        assert_eq!(inventory.probed_unix_ms, 1234);
+        assert!(inventory.detail.is_empty(), "{}", inventory.detail);
+        assert_eq!(inventory.pools.len(), 2);
+        assert_eq!(inventory.pools[0].page_size_bytes, 2_097_152);
+        assert_eq!(inventory.pools[0].total_pages, 4);
+        assert_eq!(inventory.pools[0].free_pages, 3);
+        assert_eq!(inventory.pools[1].page_size_bytes, 1_073_741_824);
+        assert_eq!(
+            inventory.pools[1].total_pages, 0,
+            "directory presence proves support even nr=0"
+        );
+    }
+
+    #[test]
+    fn hugepage_probe_malformed_or_missing_facts_never_fabricate_pools() {
+        let dir = tempdir().unwrap();
+        let sysfs = dir.path().join("hugepages");
+        std::fs::create_dir_all(&sysfs).unwrap();
+        write_pool(&sysfs, 2048, "4\n", "garbage\n", "0\n", "0\n");
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(&meminfo, "Hugepagesize: 2048 kB\n").unwrap();
+        let partial = parse_hugepage_inventory(&sysfs, &meminfo, 1);
+        assert_eq!(partial.status, proto::HugepageProbeStatus::Partial as i32);
+        assert!(
+            partial.pools.is_empty(),
+            "malformed pool must not be invented"
+        );
+        assert_eq!(partial.default_page_size_bytes, 0);
+        assert!(
+            !partial.detail.is_empty(),
+            "degradation detail must be reported"
+        );
+
+        let missing_sysfs = dir.path().join("does-not-exist");
+        let unavailable = parse_hugepage_inventory(&missing_sysfs, &meminfo, 1);
+        assert_eq!(
+            unavailable.status,
+            proto::HugepageProbeStatus::Unavailable as i32
+        );
+        assert!(unavailable.pools.is_empty());
+
+        let sysfs2 = dir.path().join("hugepages2");
+        std::fs::create_dir_all(&sysfs2).unwrap();
+        write_pool(&sysfs2, 2048, "+4\n", "1\n", "0\n", "0\n");
+        let malformed_number = parse_hugepage_inventory(&sysfs2, &meminfo, 1);
+        assert_eq!(
+            malformed_number.status,
+            proto::HugepageProbeStatus::Partial as i32
+        );
+        assert!(malformed_number.pools.is_empty());
+
+        let bad_meminfo = dir.path().join("bad-meminfo");
+        std::fs::write(&bad_meminfo, "Hugepagesize: 4096 kB\n").unwrap();
+        let sysfs3 = dir.path().join("hugepages3");
+        std::fs::create_dir_all(&sysfs3).unwrap();
+        write_pool(&sysfs3, 2048, "4\n", "1\n", "0\n", "0\n");
+        let mismatch = parse_hugepage_inventory(&sysfs3, &bad_meminfo, 1);
+        assert_eq!(mismatch.status, proto::HugepageProbeStatus::Partial as i32);
+        assert_eq!(mismatch.default_page_size_bytes, 0);
+    }
+
+    #[test]
+    fn hugepage_proto_converts_to_neutral_core_snapshot() {
+        let inventory = proto::HugepageInventory {
+            pools: vec![proto::HugepagePool {
+                page_size_bytes: 2_097_152,
+                total_pages: 8,
+                free_pages: 6,
+                reserved_pages: 1,
+                surplus_pages: 0,
+            }],
+            default_page_size_bytes: 2_097_152,
+            probed_unix_ms: 99,
+            status: proto::HugepageProbeStatus::Partial as i32,
+            detail: "degraded".to_string(),
+        };
+        let snapshot = core_hugepage_snapshot_from_proto(&inventory);
+        assert_eq!(
+            snapshot.status,
+            cellhv_core_operations::HugePageProbeStatus::Partial
+        );
+        assert_eq!(snapshot.default_page_size_bytes, 2_097_152);
+        assert_eq!(snapshot.probed_unix_ms, 99);
+        assert_eq!(snapshot.pools.len(), 1);
+        assert_eq!(snapshot.pools[0].total_pages, 8);
+        assert_eq!(snapshot.detail.as_deref(), Some("degraded"));
+        let mut unknown = inventory.clone();
+        unknown.status = 999;
+        assert_eq!(
+            core_hugepage_snapshot_from_proto(&unknown).status,
+            cellhv_core_operations::HugePageProbeStatus::Unavailable
+        );
     }
 }

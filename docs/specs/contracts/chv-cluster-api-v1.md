@@ -103,6 +103,7 @@ projection (§3.7). The BFF's `ListNodes`/`GetNode`/`ListClusters` project it.
 | `health` | enum | `Unknown` default; never rendered healthy without a fresh observation. |
 | `labels` | map | Scheduling and anti-affinity selectors. |
 | `inventory` | object | `cpu_threads`, `memory_bytes`, `storage_classes`, `network_capabilities`, `hypervisor_capabilities`, `authority_mode`. |
+| `hugepage_inventory` | object \| null | Additive slice-2 readback of persisted host hugepage facts: `status`, `default_page_size_bytes`, `probed_unix_ms`, derived freshness, `detail`, and `pools` (size bytes, total/free/reserved/surplus pages). JSON `null` when absent or withdrawn; non-OK probes are rendered verbatim and never fabricated. |
 | `certificate_serial` | string | Denylist key (ADR-029 §3). |
 | `last_seen_at` | timestamp | Freshness source. |
 | `removed_at` | timestamp \| null | Tombstone marker. |
@@ -165,29 +166,64 @@ the dimensions the resize actually changes.
 ### 3.5.2 VM metadata (`POST /v1/vms/metadata`)
 
 Operator/admin, VM-owner-gated metadata mutation for display name, description,
-and labels:
+labels, and the coherent hugepage policy pair:
 
 ```json
 {"vm_id":"vm-a","name":"web-frontend","description":"public web","labels":{"env":"prod"}}
+{"vm_id":"vm-a","hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":2097152}}
 ```
 
-At least one of `name`, `description`, or `labels` is required. `name`
-(`display_name` is accepted as an alias and must agree when both are present)
-uses the bounded display-name vocabulary; `description` is bounded and `null`
-or `""` clears it; `labels` is a bounded string map and `null` clears it to
-`{}`; optional `expected_generation` is a positive compare-and-swap fence.
-Malformed payloads are rejected before journaling. Accepted requests answer
-`{accepted, task_id, vm_id, summary, next_refresh_path}` and journal
-`UpdateVmMetadata` with an idempotency key derived from the canonical payload;
-an identical replay of a live/succeeded operation returns the recorded
+At least one of `name`, `description`, `labels`, or `hypervisor_overrides` is
+required. `name` (`display_name` is accepted as an alias and must agree when
+both are present) uses the bounded display-name vocabulary; `description` is
+bounded and `null` or `""` clears it; `labels` is a bounded string map and
+`null` clears it to `{}`; optional `expected_generation` is a positive
+compare-and-swap fence. `hypervisor_overrides` accepts only
+`memory_hugepages` (boolean) and `memory_hugepage_size_bytes` (supported
+`2097152`/`1073741824` bytes) with tri-state update decoding: omitted preserves
+the persisted value, an integer replaces it, explicit JSON `null` clears the
+size, and setting `memory_hugepages=false` clears the size in the same update.
+An explicit size requires effective `memory_hugepages=true` (per-VM override
+else global `hypervisor_settings.memory_hugepages`), and `memory_bytes` must be
+a positive exact multiple of the size; other tuning fields remain immutable.
+Validation runs before desired-state mutation. This route is mounted by both
+the BFF router and the authoritative CP admin router, with the same tri-state
+and validation behavior. A hugepage pair update on a VM that is not non-live
+`Created`/`Stopped`/`Failed`, or that has an in-flight
+lifecycle/migration/restore/snapshot operation, refuses typed
+`HUGE_PAGE_UPDATE_REQUIRES_STOPPED` (HTTP 409) before mutation; in-flight
+blocking excludes every terminal operation status (including `Rejected` and
+`Conflict`) and every terminal migration phase (including `NeedsAttention`)
+derived from the shared vocabularies, while unknown values remain fail-closed.
+When the final effective policy enables hugepages (including a metadata-only
+update inheriting the global `hypervisor_settings.memory_hugepages=true`
+default), the owning node must advertise the `hugepage-accounting` token;
+absence—including after capability withdrawal—refuses `FEATURE_UNAVAILABLE`
+(HTTP 501, terminal for the operation, node remains schedulable for other
+work) before desired-state mutation, generation bump, or journaling. Clearing
+hugepages to `false` in the same update needs no token. Malformed payloads and
+unknown/raw hypervisor overrides are rejected before journaling.
+Accepted requests answer `{accepted, task_id, vm_id, summary,
+next_refresh_path}` and journal `UpdateVmMetadata` with an idempotency key
+derived from the canonical payload (including the raw `hypervisor_overrides`
+patch); an identical replay of a live/succeeded operation returns the recorded
 operation with `recorded_status`, while a retry after a terminal failure
 retires the key with `:superseded:<operation_id>` and mints a fresh operation
 (disclosed as `retried_after`) instead of replaying `accepted: true`.
 On core-managed nodes CP dispatches the update through generation ≥ 2 desired
-state so Core derives and executes a metadata-only `UpdateVm` without touching
-the VMM, config file, or power state. `POST /v1/vms` accepts `filters.label`
+state so Core derives and executes `UpdateVm` without touching a live VMM;
+metadata-only updates do not touch the VMM, config file, or power state, while
+a coherent hugepage policy pair update rewrites verified next-boot config only
+for a non-live VM with no live VMM. `POST /v1/vms` accepts `filters.label`
 (`key` or `key=value`) and matches labels in `filters.query`; list/detail
-responses include additive `description` and `labels` fields.
+responses include additive `description`, `labels`, and `hugepage_policy`
+fields. `hugepage_policy` reports persisted `memory_hugepages`/size, effective
+boolean, explicit effective size (never a fabricated host-default size), and
+`effective_hugepage_size_source` (`explicit`/`host_default`/null). On create,
+absent/null `hypervisor_overrides.memory_hugepage_size_bytes` is unset and an
+integer sets the size (coalescing explicit `memory_hugepages=true`); the same
+boundary validation and `FEATURE_UNAVAILABLE` token check run before any
+desired-state or journal write.
 
 ### 3.5.3 Clone-target reclaim (`POST /v1/volumes/reclaim-clone-target`)
 

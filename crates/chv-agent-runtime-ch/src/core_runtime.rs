@@ -45,8 +45,8 @@ use crate::restore_marker::{
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
     AuthorityActorError, AuthorityHandle, CanonicalRequest, ErrorClass,
-    MigrationCancellationOutcome, MigrationRecord, MutationCommand, OperationJournalEntry,
-    OperationServiceError,
+    HugePageMaterializationEvidence, MigrationCancellationOutcome, MigrationRecord,
+    MutationCommand, OperationJournalEntry, OperationServiceError,
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, migration_cancel_operation_id, migration_operation_id,
@@ -299,6 +299,7 @@ fn tuning_to_legacy(
         cpu_kvm_hyperv: tuning.cpu_kvm_hyperv,
         memory_mergeable: tuning.memory_mergeable,
         memory_hugepages: tuning.memory_hugepages,
+        memory_hugepage_size_bytes: tuning.memory_hugepage_size_bytes,
         memory_shared: tuning.memory_shared,
         memory_prefault: tuning.memory_prefault,
         iommu: tuning.iommu,
@@ -661,6 +662,12 @@ pub struct CloudHypervisorCoreRuntime {
     /// the runtime owner after the authority actor starts and before the
     /// executor can claim operations.
     migration_authority: Mutex<Option<AuthorityHandle>>,
+    /// #1256 slice 2: node-local serialized critical section for hugepage
+    /// materialization revalidation (fresh probe + Core `BEGIN IMMEDIATE`)
+    /// through the adapter VMM materialization call. Held across both so
+    /// parallel create/start/restore/standby attempts cannot both consume the
+    /// same remaining host hugepage free pages.
+    materialization_lock: tokio::sync::Mutex<()>,
     /// Bounded wait for CP-internal destination activation/promotion.
     migration_activation_timeout: Duration,
     /// Bounded wait for the destination receiver listener after the receive
@@ -718,6 +725,24 @@ enum CoreMarkerVmProbe {
 /// attachment open.
 type StorageOpenPlan = (String, String, HashMap<String, String>, Option<String>);
 
+/// #1256 slice 2: pre-materialization hugepage admission gate failure.
+enum MaterializationRevalidationError {
+    Refused {
+        code: String,
+        reason: String,
+        failure: RuntimeFailure,
+    },
+    Other(RuntimeFailure),
+}
+
+impl MaterializationRevalidationError {
+    fn into_failure(self) -> RuntimeFailure {
+        match self {
+            Self::Refused { failure, .. } | Self::Other(failure) => failure,
+        }
+    }
+}
+
 impl CloudHypervisorCoreRuntime {
     pub fn new(
         adapter: Arc<dyn CloudHypervisorAdapter>,
@@ -739,6 +764,7 @@ impl CloudHypervisorCoreRuntime {
             lease_fence: None,
             migration_fence: None,
             migration_authority: Mutex::new(None),
+            materialization_lock: tokio::sync::Mutex::new(()),
             migration_activation_timeout: Duration::from_secs(60),
             migration_receiver_ready_timeout: Duration::from_secs(5),
             migration_post_receiver_ready_gate: Mutex::new(None),
@@ -901,6 +927,150 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    /// #1256 slice 2: map a materialization-time authority refusal to the
+    /// contract's typed runtime failure while retaining the stable code/reason
+    /// for pre-send migration cleanup evidence.
+    fn map_materialization_revalidation_error(
+        error: AuthorityActorError,
+    ) -> MaterializationRevalidationError {
+        match error {
+            AuthorityActorError::Service(OperationServiceError::Refused { code, reason }) => {
+                warn!(
+                    code = %code,
+                    reason = %reason,
+                    "hugepage materialization admission refused"
+                );
+                let failure = Self::hugepage_failure_for_code(&code, reason.clone())
+                    .or_else(|| Self::migration_failure_for_code(&code))
+                    .unwrap_or(RuntimeFailure::Internal);
+                MaterializationRevalidationError::Refused {
+                    code,
+                    reason,
+                    failure,
+                }
+            }
+            other => {
+                warn!(
+                    error = %other,
+                    "hugepage materialization admission authority failure; refusing before VMM materialization"
+                );
+                MaterializationRevalidationError::Other(RuntimeFailure::Internal)
+            }
+        }
+    }
+
+    /// Acquire the node-local materialization lock and revalidate hugepage
+    /// admission (fresh host probe + Core `BEGIN IMMEDIATE`) before the adapter
+    /// materializes a VMM. The returned guard must be held until the adapter
+    /// materialization call completes so concurrent attempts serialize.
+    ///
+    /// `evidence` is runtime-derived evidence of whether a live VMM already
+    /// owns the VM's hugepage allocation; durable `observed_power_state`
+    /// alone is never treated as live-owner proof.
+    async fn begin_hugepage_materialization(
+        &self,
+        vm_id: &str,
+        operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, MaterializationRevalidationError>
+    {
+        let guard = self.materialization_lock.lock().await;
+        let Some(authority) = self.bound_migration_authority() else {
+            // Unit/embedder runtimes without an authority binding retain
+            // pre-slice-2 behavior; production composition binds the Core
+            // authority before the executor claims any operation.
+            return Ok(guard);
+        };
+        self.revalidate_hugepage_materialization_under_guard(
+            &guard,
+            authority,
+            vm_id,
+            operation_kind,
+            evidence,
+        )
+        .await?;
+        Ok(guard)
+    }
+
+    /// Acquire the materialization lock and revalidate start/reboot/resume
+    /// admission. Most operations are decided by the conservative
+    /// `RequiresFreePages` check first (which also short-circuits VMs without
+    /// effective hugepage policy without an extra adapter probe). Only when
+    /// that check refuses capacity exhaustion do we probe actual VMM liveness
+    /// (adapter `vm_info` corroborated by the runtime-dir `/proc` socket-owner
+    /// scan) and retry with `ProvenLiveVmmOwner`. A dead, missing, or unknown
+    /// VMM keeps the capacity refusal; durable `observed_power_state` is never
+    /// consulted as live-owner proof.
+    async fn begin_hugepage_materialization_with_live_probe(
+        &self,
+        vm_id: &str,
+        operation_kind: OperationKind,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, MaterializationRevalidationError>
+    {
+        let guard = self.materialization_lock.lock().await;
+        let Some(authority) = self.bound_migration_authority() else {
+            return Ok(guard);
+        };
+        let refusal = match self
+            .revalidate_hugepage_materialization_under_guard(
+                &guard,
+                authority.clone(),
+                vm_id,
+                operation_kind,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
+            .await
+        {
+            Ok(()) => return Ok(guard),
+            Err(error) => error,
+        };
+        let capacity_refusal = matches!(
+            &refusal,
+            MaterializationRevalidationError::Refused { code, .. }
+                if code == "HUGE_PAGE_CAPACITY_EXHAUSTED"
+        );
+        if !capacity_refusal {
+            return Err(refusal);
+        }
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let evidence = match self.probe_marker_vm_liveness(vm_id, &vm_dir).await {
+            CoreMarkerVmProbe::Live { .. } | CoreMarkerVmProbe::LiveWithoutInfo { .. } => {
+                HugePageMaterializationEvidence::ProvenLiveVmmOwner
+            }
+            CoreMarkerVmProbe::ProvenDead | CoreMarkerVmProbe::Unknown { .. } => {
+                return Err(refusal);
+            }
+        };
+        self.revalidate_hugepage_materialization_under_guard(
+            &guard,
+            authority,
+            vm_id,
+            operation_kind,
+            evidence,
+        )
+        .await?;
+        Ok(guard)
+    }
+
+    async fn revalidate_hugepage_materialization_under_guard(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        authority: AuthorityHandle,
+        vm_id: &str,
+        operation_kind: OperationKind,
+        evidence: HugePageMaterializationEvidence,
+    ) -> std::result::Result<(), MaterializationRevalidationError> {
+        let parsed = VmId::new(vm_id)
+            .map_err(|_| MaterializationRevalidationError::Other(RuntimeFailure::InvalidRequest))?;
+        match authority
+            .revalidate_hugepage_materialization(parsed, operation_kind, evidence)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Self::map_materialization_revalidation_error(error)),
+        }
+    }
+
     /// Map Cloud Hypervisor's `vm.info` state to Core's observed power
     /// vocabulary. `Shutdown` is a stopped guest (`--no-shutdown` keeps only
     /// the VMM shell); any other state is the non-running `Created` shell.
@@ -1028,10 +1198,13 @@ impl CloudHypervisorCoreRuntime {
             ChvError::SnapshotUnsupportedBackend { .. }
             | ChvError::Unimplemented { .. }
             | ChvError::FeatureDisabled { .. } => RuntimeFailure::Unsupported,
-            ChvError::Precondition { code, .. } => Self::migration_failure_for_code(&code)
-                .or_else(|| Self::inject_nmi_failure_for_code(&code))
-                .or_else(|| Self::boot_artifact_failure_for_code(&code))
-                .unwrap_or(RuntimeFailure::Conflict),
+            ChvError::Precondition { code, reason } => {
+                Self::hugepage_failure_for_code(&code, reason.clone())
+                    .or_else(|| Self::migration_failure_for_code(&code))
+                    .or_else(|| Self::inject_nmi_failure_for_code(&code))
+                    .or_else(|| Self::boot_artifact_failure_for_code(&code))
+                    .unwrap_or(RuntimeFailure::Conflict)
+            }
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
             ChvError::MigrationTimeoutCanceled { .. } => RuntimeFailure::MigrationTimeoutCanceled,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
@@ -1113,6 +1286,18 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_SOURCE_UNREACHABLE" => Some(RuntimeFailure::MigrationSourceUnreachable),
             "MIGRATION_DEST_UNREACHABLE" => Some(RuntimeFailure::MigrationDestUnreachable),
             "MIGRATION_DID_NOT_CONVERGE" => Some(RuntimeFailure::MigrationDidNotConverge),
+            "MIGRATION_HUGE_PAGE_UNSUPPORTED" => {
+                Some(RuntimeFailure::MigrationHugePageUnsupported(String::new()))
+            }
+            "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE" => Some(
+                RuntimeFailure::MigrationHugePageInventoryUnavailable(String::new()),
+            ),
+            "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED" => Some(
+                RuntimeFailure::MigrationHugePageCapacityExhausted(String::new()),
+            ),
+            "MIGRATION_HUGE_PAGE_POLICY_MISMATCH" => Some(
+                RuntimeFailure::MigrationHugePagePolicyMismatch(String::new()),
+            ),
             "AMBIGUOUS" => Some(RuntimeFailure::Ambiguous),
             _ => None,
         }
@@ -1130,6 +1315,36 @@ impl CloudHypervisorCoreRuntime {
             "BOOT_IDENTITY_MISMATCH" => Some(RuntimeFailure::BootIdentityMismatch),
             "BOOT_PAYLOAD_MISMATCH" => Some(RuntimeFailure::BootPayloadMismatch),
             "BOOT_SNAPSHOT_MISMATCH" => Some(RuntimeFailure::BootSnapshotMismatch),
+            _ => None,
+        }
+    }
+
+    /// Map #1256 slice 2 hugepage admission/update refusal codes to their
+    /// additive typed failures, preserving the operator-facing reason.
+    fn hugepage_failure_for_code(code: &str, reason: String) -> Option<RuntimeFailure> {
+        match code {
+            "HUGE_PAGE_INVENTORY_UNAVAILABLE" => {
+                Some(RuntimeFailure::HugePageInventoryUnavailable(reason))
+            }
+            "HUGE_PAGE_SIZE_UNSUPPORTED" => Some(RuntimeFailure::HugePageSizeUnsupported(reason)),
+            "HUGE_PAGE_CAPACITY_EXHAUSTED" => {
+                Some(RuntimeFailure::HugePageCapacityExhausted(reason))
+            }
+            "HUGE_PAGE_UPDATE_REQUIRES_STOPPED" => {
+                Some(RuntimeFailure::HugePageUpdateRequiresStopped(reason))
+            }
+            "MIGRATION_HUGE_PAGE_UNSUPPORTED" => {
+                Some(RuntimeFailure::MigrationHugePageUnsupported(reason))
+            }
+            "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE" => Some(
+                RuntimeFailure::MigrationHugePageInventoryUnavailable(reason),
+            ),
+            "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED" => {
+                Some(RuntimeFailure::MigrationHugePageCapacityExhausted(reason))
+            }
+            "MIGRATION_HUGE_PAGE_POLICY_MISMATCH" => {
+                Some(RuntimeFailure::MigrationHugePagePolicyMismatch(reason))
+            }
             _ => None,
         }
     }
@@ -1206,7 +1421,8 @@ impl CloudHypervisorCoreRuntime {
                     kind,
                     "Core authority refused migration transition"
                 );
-                Self::migration_failure_for_code(&code)
+                Self::hugepage_failure_for_code(&code, reason)
+                    .or_else(|| Self::migration_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::MigrationPreconditionFailed)
             }
             other => {
@@ -1240,7 +1456,8 @@ impl CloudHypervisorCoreRuntime {
             DestinationReceiveEarlyFailure::Precondition { code, reason }
                 if code != chv_common::migration_tls::MIGRATION_TLS_HANDSHAKE_FAILED =>
             {
-                let mapped = Self::migration_failure_for_code(&code)
+                let mapped = Self::hugepage_failure_for_code(&code, reason.clone())
+                    .or_else(|| Self::migration_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::MigrationPreconditionFailed);
                 (
                     mapped,
@@ -1551,6 +1768,17 @@ impl CloudHypervisorCoreRuntime {
         } = self
             .resolve_definition_boot(&definition)
             .map_err(Self::map_err)?;
+        // #1256 slice 2: revalidate hugepage admission inside the node-local
+        // serialized materialization critical section before any VMM/runtime
+        // side effect, and hold it through VMM materialization.
+        let _hugepage_materialization_guard = self
+            .begin_hugepage_materialization(
+                vm_id,
+                OperationKind::CreateVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
+            .await
+            .map_err(MaterializationRevalidationError::into_failure)?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         ensure_vm_runtime_dir(&vm_dir)
             .await
@@ -1763,7 +1991,7 @@ impl CloudHypervisorCoreRuntime {
         // plane must see the distinct `BOOT_DID_NOT_EXECUTE` code and must
         // not release the boot volume as "never materialised" (#1036/#1015).
         if definition.requested_power_state == RequestedPowerState::Running {
-            if let Err(failure) = self.boot_guest_with_fence(vm_id, op_id).await {
+            if let Err(failure) = self.boot_guest_with_fence(vm_id, op_id, false).await {
                 // #1032 review: a fail-closed console generation barrier
                 // (`RuntimeUnavailable`) is a RETRYABLE lifecycle failure that
                 // deliberately never issued `vm.boot`. Preserve it instead of
@@ -5415,6 +5643,10 @@ impl CloudHypervisorCoreRuntime {
             .map_err(|_| RuntimeFailure::InvalidRequest)?
             .as_str();
         self.consult_resume_fence(vm_id, op_id).await?;
+        let _hugepage_materialization_guard = self
+            .begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::ResumeVm)
+            .await
+            .map_err(MaterializationRevalidationError::into_failure)?;
         if let Err(error) = self.adapter.resume_vm(vm_id, Some(op_id)).await {
             self.refresh_observed_power_state(vm_id).await;
             return Err(Self::map_err(error));
@@ -5432,8 +5664,18 @@ impl CloudHypervisorCoreRuntime {
         &self,
         vm_id: &str,
         op_id: &str,
+        revalidate_materialization: bool,
     ) -> std::result::Result<(), RuntimeFailure> {
         self.consult_start_fence(vm_id, op_id).await?;
+        let _hugepage_materialization_guard = if revalidate_materialization {
+            Some(
+                self.begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::StartVm)
+                    .await
+                    .map_err(MaterializationRevalidationError::into_failure)?,
+            )
+        } else {
+            None
+        };
         if let Err(error) = self.adapter.start_vm(vm_id, Some(op_id)).await {
             // Keep the adapter's own error visible before it is collapsed to a
             // runtime-neutral code. For a create this is the underlying cause
@@ -5470,10 +5712,14 @@ impl CloudHypervisorCoreRuntime {
             // `execute` calls this for the start-family kinds; `CreateVm` is
             // accepted so a caller can reuse the same fence-checked boot.
             OperationKind::StartVm | OperationKind::CreateVm => {
-                self.boot_guest_with_fence(vm_id, op_id).await?;
+                self.boot_guest_with_fence(vm_id, op_id, true).await?;
             }
             OperationKind::RebootVm => {
                 self.consult_start_fence(vm_id, op_id).await?;
+                let _hugepage_materialization_guard = self
+                    .begin_hugepage_materialization_with_live_probe(vm_id, OperationKind::RebootVm)
+                    .await
+                    .map_err(MaterializationRevalidationError::into_failure)?;
                 if let Err(error) = self.adapter.reboot_vm(vm_id, Some(op_id)).await {
                     self.refresh_observed_power_state(vm_id).await;
                     return Err(Self::map_err(error));
@@ -6573,6 +6819,32 @@ impl CloudHypervisorCoreRuntime {
             );
             return Ok(None);
         }
+        if operation.update_vm_effect
+            == Some(cellhv_core_types::UpdateVmEffect::HugepagePolicyChanged)
+        {
+            let (memory_hugepages, memory_hugepage_size_bytes) = definition
+                .hypervisor_tuning
+                .as_ref()
+                .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+                .unwrap_or((None, None));
+            self.adapter
+                .update_vm_hugepage_policy(
+                    vm_id,
+                    memory_hugepages,
+                    memory_hugepage_size_bytes,
+                    Some(op_id),
+                )
+                .await
+                .map_err(Self::map_update_err)?;
+            info!(
+                vm_id,
+                operation_id = op_id,
+                memory_hugepages = ?memory_hugepages,
+                memory_hugepage_size_bytes = ?memory_hugepage_size_bytes,
+                "vm hugepage policy update converged for next boot"
+            );
+            return Ok(None);
+        }
         if operation.update_vm_effect == Some(cellhv_core_types::UpdateVmEffect::MetadataOnly) {
             match (operation.update_vm_platform_assigned, &definition.platform) {
                 (Some(true), Some(platform)) => {
@@ -7346,6 +7618,18 @@ impl CloudHypervisorCoreRuntime {
         })?;
         match marker {
             None => {
+                // A marker-less restore always materializes a fresh VMM (the
+                // adapter refuses if a live VMM already exists), so it must
+                // require fresh free pages regardless of a durable observed
+                // Running/Paused row.
+                let _hugepage_materialization_guard = self
+                    .begin_hugepage_materialization(
+                        vm_id.as_str(),
+                        OperationKind::RestoreSnapshot,
+                        HugePageMaterializationEvidence::RequiresFreePages,
+                    )
+                    .await
+                    .map_err(MaterializationRevalidationError::into_failure)?;
                 Self::write_restore_marker_file(
                     &vm_dir,
                     RestorePhase::RestoreIntent,
@@ -7412,6 +7696,14 @@ impl CloudHypervisorCoreRuntime {
                                 ));
                             }
                         }
+                        let _hugepage_materialization_guard = self
+                            .begin_hugepage_materialization(
+                                vm_id.as_str(),
+                                OperationKind::RestoreSnapshot,
+                                HugePageMaterializationEvidence::RequiresFreePages,
+                            )
+                            .await
+                            .map_err(MaterializationRevalidationError::into_failure)?;
                         self.complete_fresh_snapshot_restore(
                             vm_id.as_str(),
                             &canonical_path,
@@ -7463,6 +7755,14 @@ impl CloudHypervisorCoreRuntime {
                                     operation_id = op_id,
                                     "restored_paused retry: no live VMM, revalidating and re-restoring"
                                 );
+                                let _hugepage_materialization_guard = self
+                                    .begin_hugepage_materialization(
+                                        vm_id.as_str(),
+                                        OperationKind::RestoreSnapshot,
+                                        HugePageMaterializationEvidence::RequiresFreePages,
+                                    )
+                                    .await
+                                    .map_err(MaterializationRevalidationError::into_failure)?;
                                 self.complete_fresh_snapshot_restore(
                                     vm_id.as_str(),
                                     &canonical_path,
@@ -7684,17 +7984,18 @@ impl CloudHypervisorCoreRuntime {
                 );
                 RuntimeFailure::MigrationDestConflict
             }
-            ChvError::Precondition { code, .. } => {
-                Self::migration_failure_for_code(&code)
-                    .or_else(|| Self::boot_artifact_failure_for_code(&code))
-                    .unwrap_or_else(|| {
-                        warn!(
-                            code = %code,
-                            "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
-                        );
-                        RuntimeFailure::MigrationPreconditionFailed
-                    })
-            }
+            ChvError::Precondition { code, reason } => Self::hugepage_failure_for_code(
+                &code, reason,
+            )
+            .or_else(|| Self::migration_failure_for_code(&code))
+            .or_else(|| Self::boot_artifact_failure_for_code(&code))
+            .unwrap_or_else(|| {
+                warn!(
+                    code = %code,
+                    "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
+                );
+                RuntimeFailure::MigrationPreconditionFailed
+            }),
             other => Self::map_err(other),
         }
     }
@@ -7896,6 +8197,43 @@ impl CloudHypervisorCoreRuntime {
                 "MIGRATION_PRECONDITION_FAILED",
                 format!(
                     "source vm {vm_id} persisted balloon configuration does not match the live VM definition: {reason}"
+                ),
+            )
+        })
+    }
+
+    /// Prove the source's persisted authorized `vm-config.json` hugepage
+    /// policy (boolean + explicit singular size) matches the live definition.
+    /// Divergence fails closed with `MIGRATION_HUGE_PAGE_POLICY_MISMATCH`.
+    fn validate_source_applied_hugepage_spec(
+        &self,
+        vm_id: &str,
+        definition: &VmDefinition,
+    ) -> Result<(), ChvError> {
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let persisted = restore_marker::read_vm_config_json(&vm_dir).map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                format!(
+                    "source vm {vm_id} persisted vm-config.json could not be resolved for hugepage policy validation ({reason})"
+                ),
+            )
+        })?;
+        let (memory_hugepages, memory_hugepage_size_bytes) = definition
+            .hypervisor_tuning
+            .as_ref()
+            .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes))
+            .unwrap_or((None, None));
+        restore_marker::validate_persisted_hugepage_policy_matches_config(
+            &persisted,
+            memory_hugepages,
+            memory_hugepage_size_bytes,
+        )
+        .map_err(|reason| {
+            Self::migration_precondition(
+                "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+                format!(
+                    "source vm {vm_id} persisted hugepage policy does not match the live VM definition: {reason}"
                 ),
             )
         })
@@ -9976,7 +10314,8 @@ impl CloudHypervisorCoreRuntime {
         let mut preflight = live_state
             .and_then(|()| self.validate_migration_definition(&definition))
             .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition))
-            .and_then(|()| self.validate_source_applied_balloon_spec(vm_id.as_str(), &definition));
+            .and_then(|()| self.validate_source_applied_balloon_spec(vm_id.as_str(), &definition))
+            .and_then(|()| self.validate_source_applied_hugepage_spec(vm_id.as_str(), &definition));
         if preflight.is_ok() {
             preflight = match self.adapter.vm_info(vm_id.as_str()).await {
                 Ok(info) => restore_marker::validate_live_platform_matches_identity(
@@ -11727,6 +12066,80 @@ impl CloudHypervisorCoreRuntime {
                 .await);
         }
 
+        // #1256 slice 2: serialize destination standby VMM materialization
+        // with a fresh host probe + Core BEGIN IMMEDIATE admission check. A
+        // refusal happens before `adapter.create_vm`, unwinds through the
+        // pre-send cleanup path (adapter_created=false), and releases the
+        // staging reservation only under proven cleanup.
+        let _hugepage_materialization_guard = match self
+            .begin_hugepage_materialization(
+                vm_id.as_str(),
+                OperationKind::MigrateVm,
+                HugePageMaterializationEvidence::RequiresFreePages,
+            )
+            .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                let (mapped_code, reason, mapped) = match error {
+                    MaterializationRevalidationError::Refused {
+                        code,
+                        reason,
+                        failure,
+                    } => {
+                        let mapped_code = match code.as_str() {
+                            "HUGE_PAGE_INVENTORY_UNAVAILABLE" => {
+                                "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE".to_string()
+                            }
+                            "HUGE_PAGE_SIZE_UNSUPPORTED" | "HUGE_PAGE_UPDATE_REQUIRES_STOPPED" => {
+                                "MIGRATION_HUGE_PAGE_UNSUPPORTED".to_string()
+                            }
+                            "HUGE_PAGE_CAPACITY_EXHAUSTED" => {
+                                "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED".to_string()
+                            }
+                            _ => code,
+                        };
+                        let mapped = Self::hugepage_failure_for_code(&mapped_code, reason.clone())
+                            .unwrap_or(failure);
+                        (mapped_code, reason, mapped)
+                    }
+                    MaterializationRevalidationError::Other(failure) => {
+                        let code = failure.code().to_string();
+                        (
+                            code.clone(),
+                            format!(
+                                "destination hugepage materialization revalidation failed ({code})"
+                            ),
+                            failure,
+                        )
+                    }
+                };
+                let cleanup = DestinationCleanupTarget {
+                    vm_id: vm_id.as_str(),
+                    vm_dir: &vm_dir,
+                    nics: &attached_nic_ids,
+                    volumes: &opened_volumes,
+                    op_id,
+                    adapter_created: false,
+                    migration_tls_dir: migration_tls_dir.as_deref(),
+                };
+                return Err(self
+                    .unwind_destination_pre_send(
+                        &authority,
+                        &migration_id,
+                        &operation_id,
+                        None,
+                        DestinationPreSendTransition::Refuse {
+                            code: &mapped_code,
+                            reason,
+                            failure: mapped,
+                        },
+                        Some(cleanup),
+                    )
+                    .await);
+            }
+        };
+
         let vsock = match &definition.vsock {
             Some(_) => {
                 let runtime_dir = self.runtime_dir.clone();
@@ -11834,6 +12247,7 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await);
         }
+        drop(_hugepage_materialization_guard);
         let mut networks: Vec<String> = Vec::new();
         for network in &definition.networks {
             if !networks.contains(&network.network_ref) {
@@ -13388,6 +13802,7 @@ mod tests {
             cpu_kvm_hyperv: Some(true),
             memory_mergeable: Some(false),
             memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
             memory_shared: Some(false),
             memory_prefault: Some(true),
             iommu: Some(false),
@@ -13975,6 +14390,47 @@ mod tests {
                 RuntimeFailure::Ambiguous
             ),
             "post-live persisted failure must stay Ambiguous, never terminal Failed"
+        );
+    }
+
+    #[test]
+    fn hugepage_and_migration_hugepage_refusals_map_to_typed_failures() {
+        for (code, check) in [
+            (
+                "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+                (|f: RuntimeFailure| matches!(f, RuntimeFailure::HugePageInventoryUnavailable(_)))
+                    as fn(RuntimeFailure) -> bool,
+            ),
+            ("HUGE_PAGE_SIZE_UNSUPPORTED", |f| {
+                matches!(f, RuntimeFailure::HugePageSizeUnsupported(_))
+            }),
+            ("HUGE_PAGE_CAPACITY_EXHAUSTED", |f| {
+                matches!(f, RuntimeFailure::HugePageCapacityExhausted(_))
+            }),
+            ("HUGE_PAGE_UPDATE_REQUIRES_STOPPED", |f| {
+                matches!(f, RuntimeFailure::HugePageUpdateRequiresStopped(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_UNSUPPORTED", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageUnsupported(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageInventoryUnavailable(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePageCapacityExhausted(_))
+            }),
+            ("MIGRATION_HUGE_PAGE_POLICY_MISMATCH", |f| {
+                matches!(f, RuntimeFailure::MigrationHugePagePolicyMismatch(_))
+            }),
+        ] {
+            let failure =
+                CloudHypervisorCoreRuntime::hugepage_failure_for_code(code, "reason".to_string())
+                    .unwrap_or_else(|| panic!("expected typed mapping for {code}"));
+            assert!(check(failure), "wrong mapping for {code}");
+        }
+        assert!(
+            CloudHypervisorCoreRuntime::hugepage_failure_for_code("NOT_HUGEPAGE", "r".into())
+                .is_none()
         );
     }
 }

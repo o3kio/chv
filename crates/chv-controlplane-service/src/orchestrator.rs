@@ -5490,6 +5490,96 @@ impl Orchestrator {
         ))
     }
 
+    /// #1256 slice 2: enforce the node's authoritative hugepage accounting
+    /// capability for desired-state create/update dispatch. A VM inherits the
+    /// global default when its persisted override is absent; an explicit
+    /// hugepage size also requires capability so no explicit hugepage fields
+    /// reach a non-advertising agent. Resolve the persisted columns from the
+    /// raw `vms` row (including a succeeded-delete tombstone), matching
+    /// `build_agent_vm_spec_inner`; otherwise a tombstoned row or deleted-id
+    /// reuse that retains hugepage columns could dispatch them to a node that
+    /// does not advertise `hugepage-accounting`. A truly absent VM row is left
+    /// to the existing desired-state build/error path.
+    async fn enforce_desired_state_hugepage_capability(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> Result<bool, ChvError> {
+        let policy = match crate::hugepage::load_vm_hugepage_policy_including_tombstones(
+            &self.pool,
+            &row.resource_id,
+        )
+        .await
+        {
+            Ok(policy) => policy,
+            Err(ChvError::NotFound { .. }) => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let global = crate::hugepage::load_global_memory_hugepages(&self.pool).await?;
+        let requires_accounting =
+            policy.effective_hugepages(global) || policy.memory_hugepage_size_bytes.is_some();
+        if !requires_accounting {
+            return Ok(true);
+        }
+        if crate::hugepage::node_advertises_hugepage_accounting(&self.pool, node_id, "target")
+            .await?
+        {
+            return Ok(true);
+        }
+        self.fail_hugepage_capability_unavailable(row, node_id)
+            .await?;
+        Ok(false)
+    }
+
+    async fn fail_hugepage_capability_unavailable(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> Result<(), ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some("FEATURE_UNAVAILABLE".into()),
+            error_message: Some(format!(
+                "vm {} requires hugepages but node {node_id} does not advertise {}; {} was not dispatched and the node remains schedulable for other work",
+                row.resource_id,
+                chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
+                row.operation_type
+            )),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self
+            .complete_terminal_and_clear_snapshot_intent(
+                row,
+                &status_update,
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await?;
+        if applied {
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                vm_id = %row.resource_id,
+                node_id = %node_id,
+                "refusing desired-state hugepage dispatch: node does not advertise hugepage-accounting"
+            );
+        } else {
+            info!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                node_id = %node_id,
+                "hugepage capability refusal skipped: operation was already terminal"
+            );
+        }
+        Ok(())
+    }
+
     /// #1079: Core mode has no force-stop mutation. The legacy adapter rejects
     /// `force=true`, so dispatching a `ForceStopVm` there can only produce a
     /// refusal (or, on an older/looser agent, an unintended non-Core path).
@@ -5861,6 +5951,7 @@ impl Orchestrator {
             config.stream_security = proto_config.stream_security;
             config.migration_tls_ca_sha256 = proto_config.migration_tls_ca_sha256;
         } else {
+            crate::hugepage::refuse_local_precopy_hugepages(&self.pool, &row.resource_id).await?;
             let mut proto_config = config.to_proto();
             if chv_common::migration_tls::is_unix_migration_url(&config.receiver_url) {
                 self.migration_tls_policy
@@ -5877,6 +5968,7 @@ impl Orchestrator {
                     &self.pool,
                     Some(cidr),
                     &self.migration_tls_policy,
+                    &row.resource_id,
                     &source_node_id,
                     &dest_node_id,
                     deadline_unix_ms,
@@ -6487,6 +6579,23 @@ impl Orchestrator {
                 node_id = %node_id,
                 "refusing dispatch to a removed node"
             );
+            return Ok(());
+        }
+
+        // #1256 slice 2: a create/update desired-state dispatch builds an
+        // explicit hugepage override pair (including the global default). Do
+        // not send it to a node that stopped advertising authoritative
+        // `hugepage-accounting` after accept. Refuse before endpoint
+        // resolution, dispatch-attempt accounting, or any agent RPC, and
+        // terminalise as the contract's FEATURE_UNAVAILABLE failure while the
+        // node remains schedulable for non-hugepage work.
+        if matches!(
+            row.operation_type.as_str(),
+            "create" | "CreateVm" | "ResizeVm" | "UpdateVmMetadata" | "RecreateVm"
+        ) && !self
+            .enforce_desired_state_hugepage_capability(row, node_id)
+            .await?
+        {
             return Ok(());
         }
 
@@ -11884,6 +11993,7 @@ impl Orchestrator {
                 v.hv_cpu_kvm_hyperv,
                 v.hv_memory_mergeable,
                 v.hv_memory_hugepages,
+                v.hv_memory_hugepage_size_bytes,
                 v.hv_memory_shared,
                 v.hv_memory_prefault,
                 v.hv_iommu,
@@ -12366,6 +12476,27 @@ impl Orchestrator {
             .desired_power_state
             .unwrap_or_else(|| "Running".to_string());
 
+        let memory_hugepages_effective = vm_row
+            .hv_memory_hugepages
+            .unwrap_or(global.memory_hugepages);
+        let memory_hugepage_size_bytes = match vm_row.hv_memory_hugepage_size_bytes {
+            Some(size) if size > 0 => Some(size as u64),
+            Some(size) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "memory_hugepage_size_bytes".to_string(),
+                    reason: format!("persisted hugepage size {size} must be positive"),
+                })
+            }
+            None => None,
+        };
+        if memory_hugepage_size_bytes.is_some() && !memory_hugepages_effective {
+            return Err(ChvError::InvalidArgument {
+                field: "memory_hugepage_size_bytes".to_string(),
+                reason: "memory_hugepage_size_bytes requires effective memory_hugepages=true"
+                    .to_string(),
+            });
+        }
+        let vm_memory_bytes = vm_row.memory_bytes.unwrap_or(0).max(0) as u64;
         let overrides = HypervisorOverrides {
             cpu_nested: Some(vm_row.hv_cpu_nested.unwrap_or(global.cpu_nested)),
             cpu_amx: Some(vm_row.hv_cpu_amx.unwrap_or(global.cpu_amx)),
@@ -12375,11 +12506,8 @@ impl Orchestrator {
                     .hv_memory_mergeable
                     .unwrap_or(global.memory_mergeable),
             ),
-            memory_hugepages: Some(
-                vm_row
-                    .hv_memory_hugepages
-                    .unwrap_or(global.memory_hugepages),
-            ),
+            memory_hugepages: Some(memory_hugepages_effective),
+            memory_hugepage_size_bytes,
             memory_shared: Some(vm_row.hv_memory_shared.unwrap_or(global.memory_shared)),
             memory_prefault: Some(vm_row.hv_memory_prefault.unwrap_or(global.memory_prefault)),
             iommu: Some(vm_row.hv_iommu.unwrap_or(global.iommu)),
@@ -12421,7 +12549,7 @@ impl Orchestrator {
                 .or_else(|| chv_common::hypervisor::DEFAULT_TPM_SOCKET_PATH.map(|s| s.to_string())),
         };
 
-        if let Err(e) = validate_merged_overrides(&overrides) {
+        if let Err(e) = validate_merged_overrides(&overrides, vm_memory_bytes) {
             return Err(ChvError::InvalidArgument {
                 field: "hypervisor_overrides".to_string(),
                 reason: e,
@@ -12627,10 +12755,19 @@ impl Orchestrator {
     }
 }
 
-fn validate_merged_overrides(overrides: &HypervisorOverrides) -> Result<(), String> {
+fn validate_merged_overrides(
+    overrides: &HypervisorOverrides,
+    memory_bytes: u64,
+) -> Result<(), String> {
     if overrides.iommu == Some(true) && overrides.memory_shared != Some(true) {
         return Err("iommu=true requires memory_shared=true".to_string());
     }
+    chv_common::hypervisor::validate_hugepage_policy(
+        overrides.memory_hugepages,
+        overrides.memory_hugepage_size_bytes,
+        (memory_bytes > 0).then_some(memory_bytes),
+    )
+    .map_err(|reason| format!("memory_hugepage_size_bytes: {reason}"))?;
     Ok(())
 }
 
@@ -12876,6 +13013,7 @@ struct VmDesiredStateRow {
     hv_cpu_kvm_hyperv: Option<bool>,
     hv_memory_mergeable: Option<bool>,
     hv_memory_hugepages: Option<bool>,
+    hv_memory_hugepage_size_bytes: Option<i64>,
     hv_memory_shared: Option<bool>,
     hv_memory_prefault: Option<bool>,
     hv_iommu: Option<bool>,
@@ -15164,6 +15302,373 @@ mod tests {
         assert_eq!(error_code, None);
         assert_eq!(retry_count, 0);
         assert!(completed_at.is_some());
+    }
+
+    async fn spawn_hugepage_reconcile_agent(
+        pattern: &str,
+        node_id: &str,
+        agent: MockReconcileAgent,
+    ) {
+        let socket = pattern.replace("{node_id}", node_id);
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        let service = proto::reconcile_service_server::ReconcileServiceServer::new(agent);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+    }
+
+    /// #1256 slice 2 finding 1: desired-state create/update dispatch must
+    /// enforce the node's authoritative `hugepage-accounting` capability
+    /// before endpoint resolution, dispatch-attempt accounting, or any agent
+    /// RPC. Absence terminalizes `FEATURE_UNAVAILABLE` (no retry), leaves the
+    /// node schedulable, and guarantees explicit hugepage-size fields never
+    /// reach a non-advertising agent even when the global default enables
+    /// hugepages.
+    #[tokio::test]
+    async fn desired_state_dispatch_refuses_hugepages_without_capability_token() {
+        struct DispatchCase {
+            label: &'static str,
+            operation_type: &'static str,
+            global_hugepages: bool,
+            vm_hugepages: Option<bool>,
+            vm_size: Option<i64>,
+        }
+        let cases = [
+            DispatchCase {
+                label: "create-inherits-global",
+                operation_type: "CreateVm",
+                global_hugepages: true,
+                vm_hugepages: None,
+                vm_size: None,
+            },
+            DispatchCase {
+                label: "update-inherits-global",
+                operation_type: "UpdateVmMetadata",
+                global_hugepages: true,
+                vm_hugepages: None,
+                vm_size: None,
+            },
+            DispatchCase {
+                label: "update-explicit-size",
+                operation_type: "UpdateVmMetadata",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+        ];
+        for DispatchCase {
+            label,
+            operation_type,
+            global_hugepages,
+            vm_hugepages,
+            vm_size,
+        } in cases
+        {
+            let pool = create_test_pool().await;
+            let node = "node-hp-dispatch";
+            let vm = "vm-hp-dispatch";
+            let op = "op-hp-dispatch";
+            seed_node(&pool, node).await;
+            seed_node_tenant_ready(&pool, node).await;
+            seed_vm(&pool, vm, node).await;
+            if global_hugepages {
+                sqlx::query("UPDATE hypervisor_settings SET memory_hugepages = 1 WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("enable global hugepages");
+            }
+            if vm_hugepages.is_some() || vm_size.is_some() {
+                sqlx::query(
+                    "UPDATE vms SET hv_memory_hugepages = ?, \
+                     hv_memory_hugepage_size_bytes = ? WHERE vm_id = ?",
+                )
+                .bind(vm_hugepages)
+                .bind(vm_size)
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("seed VM hugepage policy");
+            }
+            let generation = if operation_type == "UpdateVmMetadata" {
+                sqlx::query("UPDATE vm_desired_state SET desired_generation = 2 WHERE vm_id = ?")
+                    .bind(vm)
+                    .execute(&pool)
+                    .await
+                    .expect("advance desired generation");
+                2
+            } else {
+                1
+            };
+            seed_lifecycle_op(&pool, op, operation_type, vm, generation, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockReconcileAgent::default();
+            spawn_hugepage_reconcile_agent(&pattern, node, agent.clone()).await;
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch tick");
+
+            assert_eq!(
+                agent.vm_applies.lock().unwrap().len(),
+                0,
+                "{label}: non-advertising agent must receive no ApplyVmDesiredState"
+            );
+            let (state, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(state, "Failed", "{label}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("FEATURE_UNAVAILABLE"),
+                "{label}"
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("hugepage-accounting")),
+                "{label}: refusal must name capability: {error_message:?}"
+            );
+            assert_eq!(retry_count, 0, "{label}: FEATURE_UNAVAILABLE is terminal");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(
+                dispatch_attempts(&pool, op).await,
+                0,
+                "{label}: refusal must precede dispatch-attempt accounting"
+            );
+            orchestrator
+                .require_node_schedulable(node)
+                .await
+                .expect("capability refusal must leave the node schedulable");
+        }
+    }
+
+    /// #1256 slice 2 finding 1 follow-up: capability gating must read the
+    /// same raw `vms` row that desired-state spec construction reads. A
+    /// succeeded `DeleteVm` tombstone hides the row from `live_vms` but keeps
+    /// its hugepage columns, and deleted-id reuse (`CreateVm` upsert) also
+    /// preserves them when the global hugepage default is off. Pending
+    /// desired-state operations (`CreateVm`, `ResizeVm`, `UpdateVmMetadata`)
+    /// must therefore still refuse `FEATURE_UNAVAILABLE` on a non-advertising
+    /// node before endpoint resolution, dispatch-attempt accounting, or any
+    /// agent RPC, while leaving the node schedulable for other work.
+    #[tokio::test]
+    async fn desired_state_dispatch_refuses_tombstoned_or_reused_hugepages_without_capability_token(
+    ) {
+        struct TombstoneCase {
+            label: &'static str,
+            operation_type: &'static str,
+            global_hugepages: bool,
+            vm_hugepages: Option<bool>,
+            vm_size: Option<i64>,
+        }
+        let cases = [
+            TombstoneCase {
+                label: "tombstone-pending-resize",
+                operation_type: "ResizeVm",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "tombstone-pending-metadata",
+                operation_type: "UpdateVmMetadata",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "deleted-id-reuse-create",
+                operation_type: "CreateVm",
+                global_hugepages: false,
+                vm_hugepages: Some(true),
+                vm_size: Some(2_097_152),
+            },
+            TombstoneCase {
+                label: "deleted-id-reuse-inherits-global",
+                operation_type: "CreateVm",
+                global_hugepages: true,
+                vm_hugepages: None,
+                vm_size: None,
+            },
+        ];
+        for TombstoneCase {
+            label,
+            operation_type,
+            global_hugepages,
+            vm_hugepages,
+            vm_size,
+        } in cases
+        {
+            let pool = create_test_pool().await;
+            let node = "node-hp-tombstone";
+            let vm = "vm-hp-tombstone";
+            let op = "op-hp-tombstone";
+            seed_node(&pool, node).await;
+            seed_node_tenant_ready(&pool, node).await;
+            seed_vm(&pool, vm, node).await;
+            if global_hugepages {
+                sqlx::query("UPDATE hypervisor_settings SET memory_hugepages = 1 WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("enable global hugepages");
+            }
+            if vm_hugepages.is_some() || vm_size.is_some() {
+                sqlx::query(
+                    "UPDATE vms SET hv_memory_hugepages = ?, \
+                     hv_memory_hugepage_size_bytes = ? WHERE vm_id = ?",
+                )
+                .bind(vm_hugepages)
+                .bind(vm_size)
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("seed retained VM hugepage columns");
+            }
+            // A succeeded DeleteVm tombstone hides the raw row from live_vms
+            // while retaining its hugepage columns.
+            seed_lifecycle_op(
+                &pool,
+                "op-hp-delete-succeeded",
+                "DeleteVm",
+                vm,
+                1,
+                "Succeeded",
+            )
+            .await;
+            let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms WHERE vm_id = ?")
+                .bind(vm)
+                .fetch_one(&pool)
+                .await
+                .expect("count live vms");
+            assert_eq!(
+                live, 0,
+                "{label}: tombstone must hide the row from live_vms"
+            );
+            sqlx::query("UPDATE vm_desired_state SET desired_generation = 2 WHERE vm_id = ?")
+                .bind(vm)
+                .execute(&pool)
+                .await
+                .expect("advance desired generation for reuse/pending op");
+            seed_lifecycle_op(&pool, op, operation_type, vm, 2, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockReconcileAgent::default();
+            spawn_hugepage_reconcile_agent(&pattern, node, agent.clone()).await;
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch tick");
+
+            assert_eq!(
+                agent.vm_applies.lock().unwrap().len(),
+                0,
+                "{label}: non-advertising agent must receive no ApplyVmDesiredState"
+            );
+            let (state, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(state, "Failed", "{label}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("FEATURE_UNAVAILABLE"),
+                "{label}"
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("hugepage-accounting")),
+                "{label}: refusal must name capability: {error_message:?}"
+            );
+            assert_eq!(retry_count, 0, "{label}: FEATURE_UNAVAILABLE is terminal");
+            assert_eq!(next_retry_at, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(
+                dispatch_attempts(&pool, op).await,
+                0,
+                "{label}: refusal must precede dispatch-attempt accounting"
+            );
+            orchestrator
+                .require_node_schedulable(node)
+                .await
+                .expect("capability refusal must leave the node schedulable");
+        }
+    }
+
+    /// #1256 slice 2 finding 1 companion: advertising the capability allows
+    /// the desired-state update to dispatch with the explicit coherent
+    /// hugepage override pair.
+    #[tokio::test]
+    async fn desired_state_dispatch_allows_explicit_hugepages_with_capability_token() {
+        let pool = create_test_pool().await;
+        let node = "node-hp-dispatch-ok";
+        let vm = "vm-hp-dispatch-ok";
+        let op = "op-hp-dispatch-ok";
+        seed_node(&pool, node).await;
+        seed_node_tenant_ready(&pool, node).await;
+        seed_vm(&pool, vm, node).await;
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) \
+             VALUES (?, '[\"hugepage-accounting\"]')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("grant hugepage capability");
+        sqlx::query(
+            "UPDATE vms SET hv_memory_hugepages = 1, hv_memory_hugepage_size_bytes = 2097152 \
+             WHERE vm_id = ?",
+        )
+        .bind(vm)
+        .execute(&pool)
+        .await
+        .expect("seed VM hugepage policy");
+        sqlx::query("UPDATE vm_desired_state SET desired_generation = 2 WHERE vm_id = ?")
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .expect("advance desired generation");
+        seed_lifecycle_op(&pool, op, "UpdateVmMetadata", vm, 2, "Accepted").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockReconcileAgent::default();
+        spawn_hugepage_reconcile_agent(&pattern, node, agent.clone()).await;
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let applies = agent.vm_applies.lock().unwrap().clone();
+        assert_eq!(applies.len(), 1, "one desired-state dispatch: {applies:?}");
+        let spec: serde_json::Value =
+            serde_json::from_slice(&applies[0].fragment.as_ref().unwrap().spec_json)
+                .expect("agent spec JSON");
+        assert_eq!(spec["hypervisor_overrides"]["memory_hugepages"], true);
+        assert_eq!(
+            spec["hypervisor_overrides"]["memory_hugepage_size_bytes"],
+            2_097_152
+        );
+        let (state, error_code, _, retry_count, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(state, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, op).await, 1);
     }
 
     /// #1079 boundary: only the core-managed, executor-backed StopVm joins

@@ -3899,6 +3899,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -4161,6 +4162,7 @@ async fn test_enrollment_registers_fabric_identity() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -4246,6 +4248,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
+                hugepage_inventory: None,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -4321,6 +4324,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -4425,6 +4429,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -4501,6 +4506,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -4559,6 +4565,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
+                hugepage_inventory: None,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -6892,6 +6899,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -7491,6 +7499,375 @@ async fn test_create_vm_creates_operation() {
     .unwrap();
     let status: String = sqlx::Row::get(&row, "status");
     assert_eq!(status, "Accepted");
+}
+
+/// #1256 slice 2 finding 1: create has no per-request hugepage fields, so the
+/// global `hypervisor_settings.memory_hugepages=true` default requires the
+/// target node's authoritative `hugepage-accounting` capability. Absence must
+/// refuse typed before any operation journaling or desired-state mutation and
+/// must not make the node unschedulable; advertising the capability unblocks
+/// the same create.
+#[tokio::test]
+async fn create_vm_global_hugepages_requires_hugepage_accounting_capability() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-hp-create";
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hypervisor_settings SET memory_hugepages = 1 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let service = LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+    let request = || proto::CreateVmRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: String::new(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        vm: Some(proto::VmMutationSpec {
+            vm_id: "vm-hp-create".into(),
+            vm_spec_json: b"{}".to_vec(),
+        }),
+    };
+
+    let refusal = service
+        .create_vm(request(), None)
+        .await
+        .expect_err("global hugepages without capability must refuse");
+    match refusal {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status, 501);
+            assert_eq!(code, "FEATURE_UNAVAILABLE");
+            assert!(
+                message.contains("hugepage-accounting"),
+                "refusal must name the capability: {message}"
+            );
+        }
+        other => panic!("expected typed FEATURE_UNAVAILABLE, got {other:?}"),
+    }
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let desired: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0, "refusal must not journal an operation");
+    assert_eq!(desired, 0, "refusal must not mutate desired state");
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        removed_at, None,
+        "capability refusal must leave the node present and schedulable"
+    );
+
+    sqlx::query(
+        "INSERT INTO node_feature_capabilities (node_id, capabilities_json) \
+         VALUES (?, '[\"hugepage-accounting\"]')",
+    )
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let accepted = service
+        .create_vm(request(), None)
+        .await
+        .expect("advertising node must accept hugepage create");
+    assert!(
+        accepted.result.is_some(),
+        "accepted create must carry a result"
+    );
+    let operation_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'CreateVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(operation_status, "Accepted");
+    let desired: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(desired, 1);
+}
+
+/// #1256 slice 2 finding 5: the authoritative CP admin router mounts the
+/// shared BFF `/v1/vms/metadata` boundary. Exercise that merged route with a
+/// real authenticated request to pin omitted/null/integer tri-state semantics,
+/// validation-before-mutation, rejection of raw/unknown hypervisor overrides,
+/// and post-BFF capability withdrawal behaviour.
+#[tokio::test]
+async fn admin_router_vm_metadata_hugepage_tristate_validation_and_capability_withdrawal() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn post_metadata(
+        app: &axum::Router,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/vms/metadata")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, body)
+    }
+
+    async fn read_pair(pool: &StorePool, vm_id: &str) -> (Option<bool>, Option<i64>) {
+        sqlx::query_as(
+            "SELECT hv_memory_hugepages, hv_memory_hugepage_size_bytes \
+             FROM vms WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn finish_operations(pool: &StorePool, vm_id: &str) {
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded' \
+             WHERE resource_kind = 'vm' AND resource_id = ?",
+        )
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-hp-meta";
+    let vm_id = "vm-hp-meta";
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, display_name, owner_id, node_id) \
+         VALUES (?, 'VM hp meta', 'u-operator', ?)",
+    )
+    .bind(vm_id)
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, requested_by, \
+          cpu_count, memory_bytes) \
+         VALUES (?, 1, 'Running', 'Running', 'u-operator', 2, 2147483648)",
+    )
+    .bind(vm_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, observed_power_state) \
+         VALUES (?, 1, 'Stopped', 'Stopped')",
+    )
+    .bind(vm_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_feature_capabilities (node_id, capabilities_json) \
+         VALUES (?, '[\"hugepage-accounting\"]')",
+    )
+    .bind(node_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = cp_admin_app(pool.clone());
+    let token = test_token_for_role("operator");
+    let operation_count = || {
+        let pool = pool.clone();
+        let vm_id = vm_id.to_string();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM operations \
+                 WHERE resource_kind = 'vm' AND resource_id = ? \
+                   AND operation_type = 'UpdateVmMetadata'",
+            )
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Validation (including raw/passthrough override rejection) refuses
+    // before any desired-state mutation or journaling.
+    for payload in [
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepages": false, "memory_hugepage_size_bytes": 2097152u64}}),
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 3145728u64}}),
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepage_size_bytes": 2097152u64}, "description": "x"}),
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"raw_config": {"memory": "hugepages"}}}),
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"cpu_nested": true}}),
+    ] {
+        let (status, body) = post_metadata(&app, &token, payload.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
+        assert_eq!(
+            body["code"]
+                .as_str()
+                .or_else(|| body["error"]["code"].as_str()),
+            Some("INVALID_ARGUMENT"),
+            "{payload}: {body}"
+        );
+        assert_eq!(read_pair(&pool, vm_id).await, (None, None));
+        assert_eq!(operation_count().await, 0);
+    }
+    let generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM vm_desired_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(generation, 1, "validation refusal must not bump generation");
+
+    // Explicit true + integer sets the coherent pair.
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepages": true, "memory_hugepage_size_bytes": 2097152u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_pair(&pool, vm_id).await, (Some(true), Some(2_097_152)));
+    assert_eq!(operation_count().await, 1);
+    finish_operations(&pool, vm_id).await;
+
+    // Omitted size preserves the persisted integer.
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepages": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_pair(&pool, vm_id).await, (Some(true), Some(2_097_152)));
+    assert_eq!(operation_count().await, 2);
+    finish_operations(&pool, vm_id).await;
+
+    // Integer replaces the persisted size.
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepage_size_bytes": 1073741824u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        read_pair(&pool, vm_id).await,
+        (Some(true), Some(1_073_741_824))
+    );
+    assert_eq!(operation_count().await, 3);
+    finish_operations(&pool, vm_id).await;
+
+    // Explicit null clears only the size.
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepage_size_bytes": null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_pair(&pool, vm_id).await, (Some(true), None));
+    assert_eq!(operation_count().await, 4);
+    finish_operations(&pool, vm_id).await;
+
+    // Withdraw the node's authoritative token after policy persisted: a
+    // metadata-only update that inherits/preserves hugepages must refuse
+    // before mutating names, generation, or journaling.
+    sqlx::query("UPDATE node_feature_capabilities SET capabilities_json = '[]' WHERE node_id = ?")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before: (String, i64) = sqlx::query_as(
+        "SELECT v.display_name, vds.desired_generation FROM vms v \
+         JOIN vm_desired_state vds ON vds.vm_id = v.vm_id WHERE v.vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "name": "Renamed Without Capability"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(
+        body["code"]
+            .as_str()
+            .or_else(|| body["error"]["code"].as_str()),
+        Some("FEATURE_UNAVAILABLE"),
+        "{body}"
+    );
+    let after: (String, i64) = sqlx::query_as(
+        "SELECT v.display_name, vds.desired_generation FROM vms v \
+         JOIN vm_desired_state vds ON vds.vm_id = v.vm_id WHERE v.vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(operation_count().await, 4);
+
+    // Clearing hugepages to false needs no capability token.
+    let (status, body) = post_metadata(
+        &app,
+        &token,
+        serde_json::json!({"vm_id": vm_id, "hypervisor_overrides": {"memory_hugepages": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_pair(&pool, vm_id).await, (Some(false), None));
+    assert_eq!(operation_count().await, 5);
 }
 
 #[tokio::test]
@@ -18970,6 +19347,7 @@ async fn report_node_inventory_persists_authority_mode() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     };
 
@@ -19181,6 +19559,7 @@ fn nfs_inventory_report(
             nfs_mount,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     }
 }
@@ -25720,6 +26099,7 @@ fn endpoint_inventory_report(
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
     }
 }
@@ -25903,6 +26283,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             nfs_mount: None,
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
+            hugepage_inventory: None,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),

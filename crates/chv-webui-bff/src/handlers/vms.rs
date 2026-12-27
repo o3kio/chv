@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use axum::{
     extract::{Extension, Query, State},
@@ -17,8 +18,10 @@ use crate::router::AppState;
 use crate::BffError;
 use chv_common::hypervisor::HypervisorOverrides;
 use chv_controlplane_store::{
-    NodeRepository, PlacementError, PlacementPolicy, PlacementRepository, PlacementRequest,
+    HypervisorSettingsRepository, NodeRepository, PlacementError, PlacementPolicy,
+    PlacementRepository, PlacementRequest,
 };
+use chv_controlplane_types::OperationStatus;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Sanity ceilings for user-supplied sizes (see S2 overflow hardening):
@@ -348,6 +351,8 @@ pub async fn list_vms(
             vds.balloon_size_bytes AS balloon_size_bytes,
             vds.balloon_deflate_on_oom AS balloon_deflate_on_oom,
             vds.balloon_free_page_reporting AS balloon_free_page_reporting,
+            v.hv_memory_hugepages AS hv_memory_hugepages,
+            v.hv_memory_hugepage_size_bytes AS hv_memory_hugepage_size_bytes,
             COALESCE(volume_counts.volume_count, 0) AS volume_count,
             COALESCE(nic_counts.nic_count, 0) AS nic_count,
             COALESCE(
@@ -381,9 +386,23 @@ pub async fn list_vms(
         .await
         .map_err(|e| BffError::Internal(format!("failed to list vms: {}", e)))?;
 
+    let global_memory_hugepages = sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT memory_hugepages FROM hypervisor_settings WHERE id = 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read hypervisor settings: {e}")))?
+    .flatten()
+    .unwrap_or(chv_common::hypervisor::DEFAULT_MEMORY_HUGEPAGES);
+
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| -> Result<Value, BffError> {
+            let hugepage_policy = vm_hugepage_policy_json(
+                r.hv_memory_hugepages,
+                r.hv_memory_hugepage_size_bytes,
+                global_memory_hugepages,
+            );
             let boot_mode = project_boot_mode(BootV1Projection {
                 vm_id: &r.vm_id,
                 boot_contract_version: r.boot_contract_version,
@@ -452,6 +471,7 @@ pub async fn list_vms(
                 "memory_actual_bytes": r
                     .memory_actual_bytes
                     .map_or(Value::Null, |bytes| json!(bytes)),
+                "hugepage_policy": hugepage_policy,
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -608,6 +628,8 @@ pub async fn get_vm(
             vds.balloon_size_bytes AS balloon_size_bytes,
             vds.balloon_deflate_on_oom AS balloon_deflate_on_oom,
             vds.balloon_free_page_reporting AS balloon_free_page_reporting,
+            v.hv_memory_hugepages AS hv_memory_hugepages,
+            v.hv_memory_hugepage_size_bytes AS hv_memory_hugepage_size_bytes,
             vds.platform_uuid AS platform_uuid,
             vds.boot_contract_version AS boot_contract_version,
             vds.boot_v1_mode AS boot_v1_mode,
@@ -636,6 +658,19 @@ pub async fn get_vm(
 
     match row {
         Some(r) => {
+            let global_memory_hugepages = sqlx::query_scalar::<_, Option<bool>>(
+                "SELECT memory_hugepages FROM hypervisor_settings WHERE id = 1",
+            )
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to read hypervisor settings: {e}")))?
+            .flatten()
+            .unwrap_or(chv_common::hypervisor::DEFAULT_MEMORY_HUGEPAGES);
+            let hugepage_policy = vm_hugepage_policy_json(
+                r.hv_memory_hugepages,
+                r.hv_memory_hugepage_size_bytes,
+                global_memory_hugepages,
+            );
             let recent_tasks = sqlx::query_as::<_, RecentTaskRow>(
                 r#"
                 SELECT
@@ -860,6 +895,7 @@ pub async fn get_vm(
                     "memory_actual_bytes": r
                         .memory_actual_bytes
                         .map_or(Value::Null, |bytes| json!(bytes)),
+                    "hugepage_policy": hugepage_policy,
                 }
             })))
         }
@@ -1267,6 +1303,122 @@ struct DirectBootResolution {
     architecture: String,
 }
 
+#[derive(Debug, Default, Clone)]
+struct HugepagePolicyPatch {
+    present: bool,
+    memory_hugepages: Option<bool>,
+    /// `Some(None)` = explicit JSON null (clear size); `Some(Some(v))` = replace.
+    memory_hugepage_size_bytes: Option<Option<u64>>,
+}
+
+fn parse_hugepage_policy_patch(payload: &Value) -> Result<HugepagePolicyPatch, BffError> {
+    let Some(raw) = payload.get("hypervisor_overrides") else {
+        return Ok(HugepagePolicyPatch::default());
+    };
+    if raw.is_null() {
+        return Err(BffError::ClusterApi {
+            status: 400,
+            code: "INVALID_ARGUMENT".into(),
+            message: "hypervisor_overrides must be an object".into(),
+        });
+    }
+    let map = raw.as_object().ok_or_else(|| BffError::ClusterApi {
+        status: 400,
+        code: "INVALID_ARGUMENT".into(),
+        message: "hypervisor_overrides must be an object".into(),
+    })?;
+    let mut patch = HugepagePolicyPatch {
+        present: true,
+        ..Default::default()
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "memory_hugepages" => {
+                patch.memory_hugepages =
+                    Some(value.as_bool().ok_or_else(|| BffError::ClusterApi {
+                        status: 400,
+                        code: "INVALID_ARGUMENT".into(),
+                        message: "hypervisor_overrides.memory_hugepages must be a boolean".into(),
+                    })?);
+            }
+            "memory_hugepage_size_bytes" => {
+                patch.memory_hugepage_size_bytes = match value {
+                    Value::Null => Some(None),
+                    _ => Some(Some(value.as_u64().ok_or_else(|| BffError::ClusterApi {
+                        status: 400,
+                        code: "INVALID_ARGUMENT".into(),
+                        message: "hypervisor_overrides.memory_hugepage_size_bytes must be a non-negative integer or null".into(),
+                    })?)),
+                };
+            }
+            other => {
+                return Err(BffError::ClusterApi {
+                    status: 400,
+                    code: "INVALID_ARGUMENT".into(),
+                    message: format!(
+                        "hypervisor_overrides field '{other}' is immutable; only the coherent hugepage policy pair (memory_hugepages, memory_hugepage_size_bytes) is mutable"
+                    ),
+                });
+            }
+        }
+    }
+    if patch.memory_hugepages.is_none() && patch.memory_hugepage_size_bytes.is_none() {
+        return Err(BffError::ClusterApi {
+            status: 400,
+            code: "INVALID_ARGUMENT".into(),
+            message: "hypervisor_overrides update requires memory_hugepages or memory_hugepage_size_bytes".into(),
+        });
+    }
+    Ok(patch)
+}
+
+fn hugepage_policy_error(message: String) -> BffError {
+    BffError::ClusterApi {
+        status: 400,
+        code: "INVALID_ARGUMENT".into(),
+        message: format!("memory_hugepage_size_bytes: {message}"),
+    }
+}
+
+fn hugepage_feature_unavailable(node_id: &str) -> BffError {
+    BffError::ClusterApi {
+        status: 501,
+        code: "FEATURE_UNAVAILABLE".into(),
+        message: format!(
+            "node {node_id} does not advertise {}; hugepage policy accounting is unavailable and the node remains schedulable for other work",
+            chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY
+        ),
+    }
+}
+
+fn hugepage_update_requires_stopped(reason: String) -> BffError {
+    BffError::ClusterApi {
+        status: 409,
+        code: "HUGE_PAGE_UPDATE_REQUIRES_STOPPED".into(),
+        message: reason,
+    }
+}
+
+/// Terminal operation statuses derived from the shared domain vocabulary,
+/// used with `NOT IN` to decide whether a live mutation/migration blocks a
+/// hugepage policy update. Terminal statuses (`Succeeded`, `Failed`,
+/// `Rejected`, `Cancelled`, `Stale`, `Conflict`) never block; any unknown
+/// status stays fail-closed as active.
+static TERMINAL_OPERATION_STATUSES_SQL: LazyLock<String> = LazyLock::new(|| {
+    OperationStatus::ALL
+        .iter()
+        .filter(|status| status.is_terminal())
+        .map(|status| format!("'{}'", status.as_str().to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ")
+});
+
+/// Terminal durable migration phases derived from the store vocabulary so
+/// `NeedsAttention` (and any future terminal phase) never blocks an update;
+/// unknown phases remain fail-closed as active.
+static TERMINAL_MIGRATION_PHASES_SQL: LazyLock<String> =
+    LazyLock::new(chv_controlplane_store::terminal_migration_phases_sql);
+
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -1336,6 +1488,48 @@ pub async fn create_vm(
             "memory must be between 1 byte and 1 TiB".into(),
         ));
     }
+
+    let global_hypervisor_settings = HypervisorSettingsRepository::new(state.pool.clone())
+        .get_settings()
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to read hypervisor settings: {e}")))?;
+    let global_memory_hugepages = global_hypervisor_settings.memory_hugepages;
+    let mut hypervisor_overrides: Option<HypervisorOverrides> = match payload
+        .get("hypervisor_overrides")
+    {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let parsed: HypervisorOverrides = serde_json::from_value(raw.clone()).map_err(|e| {
+                BffError::BadRequest(format!("invalid hypervisor_overrides: {}", e))
+            })?;
+            validate_vm_overrides(&parsed).map_err(BffError::BadRequest)?;
+            Some(parsed)
+        }
+    };
+    if let Some(overrides) = hypervisor_overrides.as_mut() {
+        if let Some(size) = overrides.memory_hugepage_size_bytes {
+            let effective = overrides
+                .memory_hugepages
+                .unwrap_or(global_memory_hugepages);
+            if !effective {
+                return Err(hugepage_policy_error(
+                    "memory_hugepage_size_bytes requires effective memory_hugepages=true".into(),
+                ));
+            }
+            chv_common::hypervisor::validate_hugepage_policy(
+                Some(true),
+                Some(size),
+                Some(memory_bytes as u64),
+            )
+            .map_err(hugepage_policy_error)?;
+            // Coherence: persist explicit per-VM true alongside the explicit size.
+            overrides.memory_hugepages = Some(true);
+        }
+    }
+    let effective_create_hugepages = hypervisor_overrides
+        .as_ref()
+        .and_then(|o| o.memory_hugepages)
+        .unwrap_or(global_memory_hugepages);
 
     // #1254: optional virtio-balloon device. Absent/null preserves the
     // historical balloon-less create byte-for-byte; a present object is
@@ -1828,6 +2022,23 @@ pub async fn create_vm(
         }
     }
 
+    if effective_create_hugepages {
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+            .map_err(|e| BffError::Internal(format!("invalid placement node id: {e}")))?;
+        let advertised = NodeRepository::has_feature_capability_on(
+            &mut tx,
+            &node,
+            chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
+        )
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!("failed to read node feature capabilities: {e}"))
+        })?;
+        if !advertised {
+            return Err(hugepage_feature_unavailable(&node_id));
+        }
+    }
+
     // Insert VM. `placement_generation` starts at 1: this insert is the VM's
     // first placement commit, and later moves fence on the stored value.
     sqlx::query(
@@ -1926,13 +2137,7 @@ pub async fn create_vm(
     .map_err(|e| BffError::Internal(format!("failed to insert vm_desired_state: {}", e)))?;
 
     // Persist hypervisor overrides if provided
-    if let Some(hv_payload) = payload.get("hypervisor_overrides") {
-        let overrides: HypervisorOverrides = serde_json::from_value(hv_payload.clone())
-            .map_err(|e| BffError::BadRequest(format!("invalid hypervisor_overrides: {}", e)))?;
-        if let Err(msg) = validate_vm_overrides(&overrides) {
-            return Err(BffError::BadRequest(msg));
-        }
-
+    if let Some(overrides) = hypervisor_overrides.as_ref() {
         sqlx::query(
             r#"
             UPDATE vms SET
@@ -1941,6 +2146,7 @@ pub async fn create_vm(
                 hv_cpu_kvm_hyperv = COALESCE(?, hv_cpu_kvm_hyperv),
                 hv_memory_mergeable = COALESCE(?, hv_memory_mergeable),
                 hv_memory_hugepages = COALESCE(?, hv_memory_hugepages),
+                hv_memory_hugepage_size_bytes = COALESCE(?, hv_memory_hugepage_size_bytes),
                 hv_memory_shared = COALESCE(?, hv_memory_shared),
                 hv_memory_prefault = COALESCE(?, hv_memory_prefault),
                 hv_iommu = COALESCE(?, hv_iommu),
@@ -1960,17 +2166,18 @@ pub async fn create_vm(
         .bind(overrides.cpu_kvm_hyperv)
         .bind(overrides.memory_mergeable)
         .bind(overrides.memory_hugepages)
+        .bind(overrides.memory_hugepage_size_bytes.map(|size| size as i64))
         .bind(overrides.memory_shared)
         .bind(overrides.memory_prefault)
         .bind(overrides.iommu)
-        .bind(overrides.rng_src)
+        .bind(overrides.rng_src.clone())
         .bind(overrides.watchdog)
         .bind(overrides.landlock_enable)
-        .bind(overrides.serial_mode)
-        .bind(overrides.console_mode)
+        .bind(overrides.serial_mode.clone())
+        .bind(overrides.console_mode.clone())
         .bind(overrides.pvpanic)
-        .bind(overrides.tpm_type)
-        .bind(overrides.tpm_socket_path)
+        .bind(overrides.tpm_type.clone())
+        .bind(overrides.tpm_socket_path.clone())
         .bind(&vm_id)
         .execute(&mut *tx)
         .await
@@ -2891,6 +3098,15 @@ fn parse_vm_labels(raw: Option<&str>) -> Value {
 /// operation is dispatched through the desired-state path so Core-managed
 /// nodes derive/execute it as a Core `UpdateVm` (metadata-only, no VMM
 /// touch); legacy nodes keep truthful desired-state semantics.
+type VmMetadataStateRow = (
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<i64>,
+    Option<i64>,
+);
+
 pub async fn update_vm_metadata(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -2968,9 +3184,15 @@ pub async fn update_vm_metadata(
         }
     };
 
-    if display_name.is_none() && description.is_none() && labels.is_none() {
+    let hugepage_patch = parse_hugepage_policy_patch(&payload)?;
+
+    if display_name.is_none()
+        && description.is_none()
+        && labels.is_none()
+        && !hugepage_patch.present
+    {
         return Err(BffError::BadRequest(
-            "at least one of name, description or labels is required".into(),
+            "at least one of name, description, labels or hypervisor_overrides is required".into(),
         ));
     }
 
@@ -2994,6 +3216,9 @@ pub async fn update_vm_metadata(
     if labels.is_some() {
         changed_fields.push("labels");
     }
+    if hugepage_patch.present {
+        changed_fields.push("hypervisor_overrides");
+    }
     let summary = format!(
         "Updating VM '{vm_id}' metadata ({})",
         changed_fields.join(", ")
@@ -3014,6 +3239,15 @@ pub async fn update_vm_metadata(
     }
     if let Some(expected) = expected_generation {
         hash_value.insert("expected_generation".into(), json!(expected));
+    }
+    if hugepage_patch.present {
+        hash_value.insert(
+            "hypervisor_overrides".into(),
+            payload
+                .get("hypervisor_overrides")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
     }
     let fingerprint = cellhv_core_types::canonical_request_fingerprint(&Value::Object(hash_value))
         .map_err(|e| BffError::Internal(format!("failed to fingerprint metadata update: {e}")))?;
@@ -3087,9 +3321,14 @@ pub async fn update_vm_metadata(
         None
     };
 
-    let current: (Option<i64>, Option<String>) = sqlx::query_as(
+    let current: VmMetadataStateRow = sqlx::query_as(
         r#"
-        SELECT vds.desired_generation, n.removed_at
+        SELECT vds.desired_generation,
+               n.removed_at,
+               COALESCE(vds.target_node_id, v.node_id),
+               v.hv_memory_hugepages,
+               v.hv_memory_hugepage_size_bytes,
+               vds.memory_bytes
         FROM live_vms v
         JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
         LEFT JOIN nodes n ON n.node_id = COALESCE(vds.target_node_id, v.node_id)
@@ -3120,6 +3359,163 @@ pub async fn update_vm_metadata(
         });
     }
 
+    let global_memory_hugepages: bool = sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT memory_hugepages FROM hypervisor_settings WHERE id = 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to read hypervisor settings: {e}")))?
+    .flatten()
+    .unwrap_or(false);
+
+    let existing_hv_hugepages = current.3;
+    let existing_hv_size = current.4;
+    let existing_memory_bytes = current.5.unwrap_or(0);
+    let mut new_hv_hugepages = existing_hv_hugepages;
+    let mut new_hv_size = existing_hv_size;
+    if hugepage_patch.present {
+        if let Some(value) = hugepage_patch.memory_hugepages {
+            new_hv_hugepages = Some(value);
+            if !value {
+                new_hv_size = None;
+            }
+        }
+        if let Some(size_patch) = hugepage_patch.memory_hugepage_size_bytes {
+            match size_patch {
+                None => new_hv_size = None,
+                Some(size) => {
+                    let effective = new_hv_hugepages.unwrap_or(global_memory_hugepages);
+                    if !effective {
+                        return Err(hugepage_policy_error(
+                            "memory_hugepage_size_bytes requires effective memory_hugepages=true"
+                                .into(),
+                        ));
+                    }
+                    if existing_memory_bytes <= 0 {
+                        return Err(hugepage_policy_error(
+                            "VM memory_bytes must be positive to align hugepages".into(),
+                        ));
+                    }
+                    chv_common::hypervisor::validate_hugepage_policy(
+                        Some(true),
+                        Some(size),
+                        Some(existing_memory_bytes as u64),
+                    )
+                    .map_err(hugepage_policy_error)?;
+                    if size > i64::MAX as u64 {
+                        return Err(hugepage_policy_error(
+                            "hugepage size exceeds signed 64-bit storage bound".into(),
+                        ));
+                    }
+                    new_hv_hugepages = Some(true);
+                    new_hv_size = Some(size as i64);
+                }
+            }
+        }
+        let final_effective_hugepages = new_hv_hugepages.unwrap_or(global_memory_hugepages);
+        if let Some(size) = new_hv_size {
+            if !final_effective_hugepages {
+                return Err(hugepage_policy_error(
+                    "persisted hugepage size requires effective memory_hugepages=true".into(),
+                ));
+            }
+            chv_common::hypervisor::validate_hugepage_policy(
+                Some(true),
+                Some(size as u64),
+                (existing_memory_bytes > 0).then_some(existing_memory_bytes as u64),
+            )
+            .map_err(hugepage_policy_error)?;
+        }
+        let hugepage_pair_changed =
+            new_hv_hugepages != existing_hv_hugepages || new_hv_size != existing_hv_size;
+        if hugepage_pair_changed {
+            let observed: Option<Option<String>> = sqlx::query_scalar(
+                r#"SELECT COALESCE(NULLIF(TRIM(vos.observed_power_state), ''), vos.runtime_status)
+                   FROM live_vms v
+                   LEFT JOIN vm_observed_state vos ON vos.vm_id = v.vm_id
+                   WHERE v.vm_id = ?"#,
+            )
+            .bind(&vm_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to read VM observed state: {e}")))?;
+            let observed_state = observed
+                .flatten()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty() && value != "unknown");
+            let non_live = matches!(
+                observed_state.as_deref(),
+                Some("created" | "stopped" | "failed")
+            );
+            if !non_live {
+                return Err(hugepage_update_requires_stopped(format!(
+                    "hugepage policy update requires a non-live VM in Created, Stopped, or Failed observed state (observed {:?})",
+                    observed_state
+                )));
+            }
+            let in_flight_sql = format!(
+                r#"SELECT EXISTS(
+                       SELECT 1 FROM operations
+                       WHERE resource_kind = 'vm' AND resource_id = ?
+                         AND LOWER(status) NOT IN ({})
+                   )"#,
+                TERMINAL_OPERATION_STATUSES_SQL.as_str()
+            );
+            let in_flight: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(in_flight_sql))
+                .bind(&vm_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to inspect in-flight operations: {e}"))
+                })?;
+            let active_migration_sql = format!(
+                r#"SELECT EXISTS(
+                       SELECT 1 FROM migrations
+                       WHERE vm_id = ? AND phase NOT IN ({})
+                   )"#,
+                TERMINAL_MIGRATION_PHASES_SQL.as_str()
+            );
+            let active_migration: bool =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(active_migration_sql))
+                    .bind(&vm_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        BffError::Internal(format!("failed to inspect active migrations: {e}"))
+                    })?;
+            if in_flight || active_migration {
+                return Err(hugepage_update_requires_stopped(
+                    "hugepage policy update requires no in-flight lifecycle, migration, restore, or snapshot operation".into(),
+                ));
+            }
+        }
+    }
+    // The effective hugepage policy can be inherited from the global setting
+    // even when this request carries no hugepage patch, and dispatch builds an
+    // explicit override pair for every desired-state update. Enforce the
+    // owning node's durable capability before any mutation/journaling so a
+    // non-advertising agent is never asked to apply hugepages.
+    let final_effective_hugepages = new_hv_hugepages.unwrap_or(global_memory_hugepages);
+    if final_effective_hugepages || new_hv_size.is_some() {
+        let node_id = current.2.as_deref().ok_or_else(|| {
+            hugepage_update_requires_stopped("hugepage policy update requires a placed node".into())
+        })?;
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.to_string())
+            .map_err(|e| BffError::Internal(format!("invalid VM node id: {e}")))?;
+        let advertised = NodeRepository::has_feature_capability_on(
+            &mut tx,
+            &node,
+            chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY,
+        )
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!("failed to read node feature capabilities: {e}"))
+        })?;
+        if !advertised {
+            return Err(hugepage_feature_unavailable(node_id));
+        }
+    }
+
     let description_present = description.is_some();
     let description_value = description.clone().flatten();
     let labels_present = labels.is_some();
@@ -3134,6 +3530,8 @@ pub async fn update_vm_metadata(
         SET display_name = COALESCE(?, display_name),
             description = CASE WHEN ? THEN ? ELSE description END,
             labels = CASE WHEN ? THEN ? ELSE labels END,
+            hv_memory_hugepages = CASE WHEN ? THEN ? ELSE hv_memory_hugepages END,
+            hv_memory_hugepage_size_bytes = CASE WHEN ? THEN ? ELSE hv_memory_hugepage_size_bytes END,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
         WHERE vm_id = ?
         "#,
@@ -3143,6 +3541,10 @@ pub async fn update_vm_metadata(
     .bind(&description_value)
     .bind(labels_present)
     .bind(&labels_json)
+    .bind(hugepage_patch.present)
+    .bind(new_hv_hugepages)
+    .bind(hugepage_patch.present)
+    .bind(new_hv_size)
     .bind(&vm_id)
     .execute(&mut *tx)
     .await
@@ -3972,6 +4374,34 @@ fn project_boot_mode(fields: BootV1Projection<'_>) -> Result<String, BffError> {
     }
 }
 
+/// #1256 slice 2: additive VM hugepage policy readback. Persisted override
+/// values are reported verbatim and the effective boolean resolves against the
+/// global setting. Legacy boolean-only hugepages never fabricate a host
+/// default size here; the effective size source names `host_default` instead.
+fn vm_hugepage_policy_json(
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<i64>,
+    global_memory_hugepages: bool,
+) -> Value {
+    let size = memory_hugepage_size_bytes.filter(|size| *size > 0);
+    let effective = memory_hugepages.unwrap_or(global_memory_hugepages);
+    let effective_size = if effective { size } else { None };
+    let effective_size_source = if !effective {
+        None
+    } else if size.is_some() {
+        Some("explicit")
+    } else {
+        Some("host_default")
+    };
+    json!({
+        "memory_hugepages": memory_hugepages,
+        "memory_hugepage_size_bytes": size,
+        "effective_memory_hugepages": effective,
+        "effective_hugepage_size_bytes": effective_size,
+        "effective_hugepage_size_source": effective_size_source,
+    })
+}
+
 /// #1254: truthful readback of a VM's configured virtio-balloon target.
 /// Absent SQL columns mean no device was configured (never fabricate a
 /// disabled device). Actual memory is the live runtime-reported observation;
@@ -4047,6 +4477,8 @@ struct VmRow {
     balloon_size_bytes: Option<i64>,
     balloon_deflate_on_oom: Option<i64>,
     balloon_free_page_reporting: Option<i64>,
+    hv_memory_hugepages: Option<bool>,
+    hv_memory_hugepage_size_bytes: Option<i64>,
     volume_count: i32,
     nic_count: i32,
     last_task: String,
@@ -4084,6 +4516,8 @@ struct VmSummaryRow {
     balloon_size_bytes: Option<i64>,
     balloon_deflate_on_oom: Option<i64>,
     balloon_free_page_reporting: Option<i64>,
+    hv_memory_hugepages: Option<bool>,
+    hv_memory_hugepage_size_bytes: Option<i64>,
     platform_uuid: Option<String>,
     boot_contract_version: Option<i64>,
     boot_v1_mode: Option<String>,
@@ -4907,5 +5341,87 @@ mod network_binding_tests {
             row.legacy_compatible(),
             "NULL/default legacy columns must stay placeable"
         );
+    }
+}
+
+#[cfg(test)]
+mod hugepage_policy_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hugepage_policy_patch_preserves_omitted_null_and_integer_tristate() {
+        let absent = parse_hugepage_policy_patch(&json!({})).expect("absent");
+        assert!(!absent.present);
+        let empty = parse_hugepage_policy_patch(&json!({"hypervisor_overrides": {}}))
+            .expect_err("empty overrides must not look like a mutation");
+        assert!(matches!(empty, BffError::ClusterApi { status: 400, .. }));
+
+        let bool_only = parse_hugepage_policy_patch(
+            &json!({"hypervisor_overrides": {"memory_hugepages": true}}),
+        )
+        .expect("boolean patch");
+        assert!(bool_only.present);
+        assert_eq!(bool_only.memory_hugepages, Some(true));
+        assert_eq!(
+            bool_only.memory_hugepage_size_bytes, None,
+            "omitted size preserves the stored value"
+        );
+
+        let clear = parse_hugepage_policy_patch(&json!({
+            "hypervisor_overrides": {"memory_hugepage_size_bytes": null}
+        }))
+        .expect("explicit null clears size");
+        assert_eq!(clear.memory_hugepages, None);
+        assert_eq!(clear.memory_hugepage_size_bytes, Some(None));
+
+        let replace = parse_hugepage_policy_patch(&json!({
+            "hypervisor_overrides": {"memory_hugepage_size_bytes": 2_097_152u64}
+        }))
+        .expect("integer replaces size");
+        assert_eq!(replace.memory_hugepage_size_bytes, Some(Some(2_097_152)));
+
+        assert!(matches!(
+            parse_hugepage_policy_patch(&json!({
+                "hypervisor_overrides": {"memory_hugepages": "yes"}
+            })),
+            Err(BffError::ClusterApi { status: 400, .. })
+        ));
+        assert!(matches!(
+            parse_hugepage_policy_patch(&json!({
+                "hypervisor_overrides": {"cpu_nested": true}
+            })),
+            Err(BffError::ClusterApi { status: 400, code, .. }) if code == "INVALID_ARGUMENT"
+        ));
+    }
+
+    #[test]
+    fn vm_hugepage_policy_json_reports_explicit_host_default_and_disabled() {
+        let explicit = vm_hugepage_policy_json(Some(true), Some(2_097_152), false);
+        assert_eq!(explicit["memory_hugepages"], true);
+        assert_eq!(explicit["memory_hugepage_size_bytes"], 2_097_152);
+        assert_eq!(explicit["effective_memory_hugepages"], true);
+        assert_eq!(explicit["effective_hugepage_size_bytes"], 2_097_152);
+        assert_eq!(explicit["effective_hugepage_size_source"], "explicit");
+
+        let host_default = vm_hugepage_policy_json(Some(true), None, false);
+        assert_eq!(host_default["memory_hugepage_size_bytes"], Value::Null);
+        assert_eq!(
+            host_default["effective_hugepage_size_bytes"],
+            Value::Null,
+            "legacy boolean-only must not fabricate a host size"
+        );
+        assert_eq!(
+            host_default["effective_hugepage_size_source"],
+            "host_default"
+        );
+
+        let global = vm_hugepage_policy_json(None, None, true);
+        assert_eq!(global["memory_hugepages"], Value::Null);
+        assert_eq!(global["effective_memory_hugepages"], true);
+        assert_eq!(global["effective_hugepage_size_source"], "host_default");
+
+        let disabled = vm_hugepage_policy_json(Some(false), None, true);
+        assert_eq!(disabled["effective_memory_hugepages"], false);
+        assert_eq!(disabled["effective_hugepage_size_source"], Value::Null);
     }
 }

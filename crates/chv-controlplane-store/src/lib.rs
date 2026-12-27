@@ -65,6 +65,7 @@ mod desired_state;
 mod enrollment;
 mod events;
 mod generation;
+mod hugepage_inventory;
 mod hypervisor_settings;
 mod images;
 mod migration_endpoints;
@@ -143,6 +144,11 @@ pub use enrollment::{
 };
 pub use events::{EventAppendInput, EventRepository};
 pub use generation::{allocate_generation, DESIRED_GENERATION_AUTO};
+pub use hugepage_inventory::{
+    HugepageInventoryInput, HugepageInventoryRecord, HugepageInventoryRepository,
+    HugepagePoolInput, HugepagePoolRecord, HugepageProbeStatus, HUGEPAGE_INVENTORY_FUTURE_SKEW_MS,
+    HUGEPAGE_INVENTORY_STALE_AFTER_MS,
+};
 pub use hypervisor_settings::{HypervisorSettingsRepository, HypervisorSettingsRow};
 pub use images::{ImageRepository, ImageRow};
 pub use migration_endpoints::{
@@ -156,9 +162,10 @@ pub use migration_tls_metadata::{
     MIGRATION_TLS_METADATA_KEY_PREFIX,
 };
 pub use migrations::{
-    is_terminal_phase, CoreDispatchParkOutcome, CoreMigrationRecoveryOutcome,
-    InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
-    NewCoreMigration, PendingAgentCancel, SendInvocation,
+    is_terminal_phase, terminal_migration_phases_sql, CoreDispatchParkOutcome,
+    CoreMigrationRecoveryOutcome, InterruptedMigrationOutcome, InterruptedMigrationUpdate,
+    MigrationRecord, MigrationRepository, NewCoreMigration, PendingAgentCancel, SendInvocation,
+    ALL_MIGRATION_PHASES,
 };
 pub use monitoring_agents::{
     AgentAuthError, AgentCredential, AgentOsMetadata, ClaimConsumeError, ConsumedClaim,

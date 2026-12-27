@@ -466,6 +466,7 @@ mod tests {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             migration_tls: None,
+            hugepage_inventory: None,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

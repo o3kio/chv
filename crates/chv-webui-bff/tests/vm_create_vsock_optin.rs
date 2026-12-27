@@ -443,3 +443,82 @@ async fn vm_create_assigns_stable_platform_uuid_and_detail_exposes_it_read_only(
     chv_common::platform::validate_platform_uuid(&other_uuid).expect("canonical UUIDv4");
     assert_ne!(uuid, other_uuid, "each VM receives its own platform UUID");
 }
+
+async fn grant_hugepage_capability(state: &AppState) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO node_feature_capabilities (node_id, capabilities_json) VALUES ('n-1', '[\"hugepage-accounting\"]')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("grant hugepage capability");
+}
+
+#[tokio::test]
+async fn vm_create_hugepage_policy_validates_before_journal_and_requires_capability() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    // Model validation runs before any desired-state mutation.
+    for payload in [
+        r#"{"name":"vm-invalid","image_ref":"/tmp/x.img","memory_bytes":3145728,"hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":2097152}}"#,
+        r#"{"name":"vm-invalid","image_ref":"/tmp/x.img","memory_bytes":16777216,"hypervisor_overrides":{"memory_hugepages":false,"memory_hugepage_size_bytes":2097152}}"#,
+        r#"{"name":"vm-invalid","image_ref":"/tmp/x.img","memory_bytes":16777216,"hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":4194304}}"#,
+    ] {
+        let (status, body) = create_vm(&state, &token, payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let code = body["error"]["code"]
+            .as_str()
+            .or_else(|| body["code"].as_str());
+        assert_eq!(code, Some("INVALID_ARGUMENT"), "body: {body}");
+        assert_create_journaled_nothing(&state).await;
+    }
+
+    // Node token absence is terminal FEATURE_UNAVAILABLE (HTTP 501) before
+    // any VM/operation row is written; the node remains schedulable.
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-no-cap","image_ref":"/tmp/x.img","memory_bytes":16777216,"hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":2097152}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "body: {body}");
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str());
+    assert_eq!(code, Some("FEATURE_UNAVAILABLE"), "body: {body}");
+    assert_create_journaled_nothing(&state).await;
+
+    grant_hugepage_capability(&state).await;
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-huge","image_ref":"/tmp/x.img","memory_bytes":16777216,"hypervisor_overrides":{"memory_hugepages":true,"memory_hugepage_size_bytes":2097152}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create body: {body}");
+    let vm_id = body["vm_id"].as_str().expect("vm_id").to_string();
+    let persisted: (Option<bool>, Option<i64>) = sqlx::query_as(
+        "SELECT hv_memory_hugepages, hv_memory_hugepage_size_bytes FROM vms WHERE vm_id = ?",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("persisted hugepage columns");
+    assert_eq!(persisted, (Some(true), Some(2_097_152)));
+
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        &token,
+        &serde_json::json!({ "vm_id": vm_id }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail body: {detail}");
+    let policy = &detail["summary"]["hugepage_policy"];
+    assert_eq!(policy["memory_hugepages"], true);
+    assert_eq!(policy["memory_hugepage_size_bytes"], 2_097_152);
+    assert_eq!(policy["effective_memory_hugepages"], true);
+    assert_eq!(policy["effective_hugepage_size_bytes"], 2_097_152);
+    assert_eq!(policy["effective_hugepage_size_source"], "explicit");
+}

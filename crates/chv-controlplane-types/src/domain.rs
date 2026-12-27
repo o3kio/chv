@@ -322,6 +322,24 @@ pub enum OperationStatus {
 }
 
 impl OperationStatus {
+    /// Complete shared operation-status vocabulary. Callers that build SQL or
+    /// persist status vocabularies derive terminal/non-terminal sets from this
+    /// slice and [`Self::is_terminal`] so they cannot drift from the domain
+    /// enum.
+    pub const ALL: &'static [Self] = &[
+        Self::Pending,
+        Self::Accepted,
+        Self::Running,
+        Self::RetryPending,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Rejected,
+        Self::Cancelled,
+        Self::Stale,
+        Self::Conflict,
+        Self::AwaitingOperatorInput,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "Pending",
@@ -638,7 +656,12 @@ mod tests {
         assert!(OperationStatus::Succeeded.is_terminal());
         assert!(OperationStatus::Cancelled.is_terminal());
         assert!(OperationStatus::Conflict.is_terminal());
+        assert!(OperationStatus::Rejected.is_terminal());
         assert!(!OperationStatus::AwaitingOperatorInput.is_terminal());
         assert!(OperationStatus::AwaitingOperatorInput.is_active());
+        assert_eq!(OperationStatus::ALL.len(), 11);
+        assert!(OperationStatus::ALL
+            .iter()
+            .all(|status| status.is_terminal() ^ status.is_active()));
     }
 }

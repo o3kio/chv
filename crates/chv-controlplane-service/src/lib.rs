@@ -15,6 +15,7 @@ pub mod dispatch_tls;
 mod enrollment;
 mod error;
 mod fabric_planner;
+mod hugepage;
 mod inventory;
 mod lifecycle;
 pub mod migration;

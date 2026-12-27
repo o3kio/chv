@@ -5331,6 +5331,7 @@ impl ProcessCloudHypervisorAdapter {
 
     fn validate_vm_config(&self, config: &VmConfig) -> Result<(), ChvError> {
         validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
+        validate_vm_hugepage_config(config)?;
         if !self.chv_binary.exists() {
             return Err(ChvError::InvalidArgument {
                 field: "chv_binary_path".to_string(),
@@ -5521,6 +5522,19 @@ fn read_stderr_tail(path: &std::path::Path) -> String {
         return "<empty>".to_string();
     }
     lines.join(" | ")
+}
+
+fn validate_vm_hugepage_config(config: &VmConfig) -> Result<(), ChvError> {
+    let hv = config.hypervisor_overrides.as_ref();
+    chv_common::hypervisor::validate_hugepage_policy(
+        hv.and_then(|h| h.memory_hugepages),
+        hv.and_then(|h| h.memory_hugepage_size_bytes),
+        Some(config.memory_bytes),
+    )
+    .map_err(|reason| ChvError::InvalidArgument {
+        field: "hypervisor_overrides.memory_hugepage_size_bytes".to_string(),
+        reason,
+    })
 }
 
 fn validate_cpu_placement_fields(
@@ -5977,6 +5991,7 @@ fn build_vm_create_payload(
     vm_runtime_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ChvError> {
     validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
+    validate_vm_hugepage_config(config)?;
     // #1250: validate the identity and VM-id serial before mutating the
     // payload so an invalid identity can never reach a partial/config payload.
     if let Some(platform) = &config.platform_identity {
@@ -6150,6 +6165,9 @@ fn build_vm_create_payload(
     }
     if let Some(v) = hv.and_then(|h| h.memory_hugepages) {
         memory["hugepages"] = serde_json::json!(v);
+    }
+    if let Some(v) = hv.and_then(|h| h.memory_hugepage_size_bytes) {
+        memory["hugepage_size"] = serde_json::json!(v);
     }
     if let Some(v) = hv.and_then(|h| h.memory_shared) {
         memory["shared"] = serde_json::json!(v);
@@ -9205,6 +9223,213 @@ fn rewrite_persisted_platform_payload(
             serde_json::json!(identity.oem_strings),
         );
     }
+    Ok(true)
+}
+
+fn hugepage_update_requires_stopped(vm_id: &str, detail: String) -> ChvError {
+    ChvError::Precondition {
+        code: "HUGE_PAGE_UPDATE_REQUIRES_STOPPED".to_string(),
+        reason: format!("hugepage policy update for vm {vm_id} requires a non-live VMM: {detail}"),
+    }
+}
+
+fn persisted_hugepage_pair(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<(Option<bool>, Option<u64>, u64), ChvError> {
+    let memory = payload
+        .get("memory")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} has no memory object",
+                path.display()
+            ),
+        })?;
+    let memory_bytes = memory
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} memory.size is missing or not an unsigned integer",
+                path.display()
+            ),
+        })?;
+    let hugepages = match memory.get("hugepages") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config {} memory.hugepages is not a boolean",
+                    path.display()
+                ),
+            });
+        }
+    };
+    let hugepage_size = match memory.get("hugepage_size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} memory.hugepage_size is not an unsigned integer",
+                path.display()
+            ),
+        })?),
+    };
+    Ok((hugepages, hugepage_size, memory_bytes))
+}
+
+/// Rewrite only the persisted `memory.hugepages` / `memory.hugepage_size`
+/// keys to the desired coherent hugepage policy, validating the model and
+/// memory alignment first. Returns whether the payload changed. Clearing the
+/// explicit size always removes the `hugepage_size` key.
+fn rewrite_persisted_hugepage_payload(
+    payload: &mut serde_json::Value,
+    path: &Path,
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<u64>,
+) -> Result<bool, ChvError> {
+    let (existing_hugepages, existing_size, memory_bytes) = persisted_hugepage_pair(payload, path)?;
+    chv_common::hypervisor::validate_hugepage_policy(
+        memory_hugepages,
+        memory_hugepage_size_bytes,
+        Some(memory_bytes),
+    )
+    .map_err(|reason| ChvError::InvalidArgument {
+        field: "hypervisor_tuning.memory_hugepage_size_bytes".to_string(),
+        reason,
+    })?;
+    if existing_hugepages == memory_hugepages && existing_size == memory_hugepage_size_bytes {
+        return Ok(false);
+    }
+    let memory = payload
+        .get_mut("memory")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} has no memory object",
+                path.display()
+            ),
+        })?;
+    match memory_hugepages {
+        Some(value) => {
+            memory.insert("hugepages".to_string(), serde_json::Value::Bool(value));
+        }
+        None => {
+            memory.remove("hugepages");
+        }
+    }
+    match memory_hugepage_size_bytes {
+        Some(size) => {
+            memory.insert("hugepage_size".to_string(), serde_json::Value::from(size));
+        }
+        None => {
+            memory.remove("hugepage_size");
+        }
+    }
+    Ok(true)
+}
+
+fn update_persisted_hugepage_config(
+    vm_dir: &Path,
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<u64>,
+) -> Result<bool, ChvError> {
+    update_persisted_hugepage_config_with_writer(
+        vm_dir,
+        memory_hugepages,
+        memory_hugepage_size_bytes,
+        write_vm_config_atomically,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn update_persisted_hugepage_config_with_writer<W>(
+    vm_dir: &Path,
+    memory_hugepages: Option<bool>,
+    memory_hugepage_size_bytes: Option<u64>,
+    mut write_config: W,
+) -> Result<bool, ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot update persisted hugepage policy: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot update persisted hugepage policy: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
+    if !rewrite_persisted_hugepage_payload(
+        &mut payload,
+        &path,
+        memory_hugepages,
+        memory_hugepage_size_bytes,
+    )? {
+        return Ok(false);
+    }
+    let serialized = serde_json::to_string(&payload).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize updated vm-config payload: {error}"),
+    })?;
+    let intended: serde_json::Value =
+        serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
+            reason: format!("updated vm-config payload does not reparse: {error}"),
+        })?;
+    let (intended_hugepages, intended_size, _) = persisted_hugepage_pair(&intended, &path)?;
+    if (intended_hugepages, intended_size) != (memory_hugepages, memory_hugepage_size_bytes) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "updated vm-config payload for {} does not carry the target hugepage policy",
+                path.display()
+            ),
+        });
+    }
+    let mut verify_readback = |readback_path: &Path| -> Result<(), String> {
+        let readback = std::fs::read_to_string(readback_path).map_err(|error| {
+            format!(
+                "updated vm-config {} could not be read back after rename: {error}",
+                readback_path.display()
+            )
+        })?;
+        let readback_payload: serde_json::Value =
+            serde_json::from_str(&readback).map_err(|error| {
+                format!(
+                    "updated vm-config {} could not be reparsed after rename: {error}",
+                    readback_path.display()
+                )
+            })?;
+        let (actual_hugepages, actual_size, _) =
+            persisted_hugepage_pair(&readback_payload, readback_path)
+                .map_err(|error| error.to_string())?;
+        if (actual_hugepages, actual_size) != (memory_hugepages, memory_hugepage_size_bytes) {
+            return Err(format!(
+                "updated vm-config {} readback did not converge to the target hugepage policy",
+                readback_path.display()
+            ));
+        }
+        Ok(())
+    };
+    persist_config_and_sidecar(
+        vm_dir,
+        &body,
+        &serialized,
+        None,
+        "vm.update-hugepage-policy",
+        PersistedConfigWriters {
+            write_config: &mut write_config,
+            write_sidecar: &mut |_vm_dir: &Path,
+                                 _document: &crate::vm_boot_identity::PersistedVmBootIdentity|
+             -> Result<(), ChvError> { Ok(()) },
+            verify_readback: &mut verify_readback,
+        },
+    )?;
     Ok(true)
 }
 
@@ -17015,6 +17240,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         .await
     }
 
+    async fn update_vm_hugepage_policy(
+        &self,
+        vm_id: &str,
+        memory_hugepages: Option<bool>,
+        memory_hugepage_size_bytes: Option<u64>,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.update_vm_hugepage_policy_with_persist(
+            vm_id,
+            memory_hugepages,
+            memory_hugepage_size_bytes,
+            operation_id,
+            update_persisted_hugepage_config,
+        )
+        .await
+    }
+
     async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
         let api_socket = self.get_vm_socket(vm_id).await?;
 
@@ -20122,6 +20364,256 @@ impl ProcessCloudHypervisorAdapter {
     /// payload instead of `/vm.boot`ing stale config. Missing persisted config
     /// means this node never materialized the VM and is a no-op; a malformed
     /// payload or indeterminate liveness fails closed.
+    async fn update_vm_hugepage_policy_with_persist<F>(
+        &self,
+        vm_id: &str,
+        memory_hugepages: Option<bool>,
+        memory_hugepage_size_bytes: Option<u64>,
+        operation_id: Option<&str>,
+        persist: F,
+    ) -> Result<(), ChvError>
+    where
+        F: Fn(&Path, Option<bool>, Option<u64>) -> Result<bool, ChvError> + Send + Sync,
+    {
+        let mut __guard = VmOpGuard::new("update_hugepages");
+        chv_common::hypervisor::validate_hugepage_policy(
+            memory_hugepages,
+            memory_hugepage_size_bytes,
+            None,
+        )
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "hypervisor_tuning.memory_hugepage_size_bytes".to_string(),
+            reason,
+        })?;
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        if let Some(api_socket) = tracked_socket {
+            let vm_dir = api_socket
+                .parent()
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "api socket path has no parent directory for vm {vm_id}: {}",
+                        api_socket.display()
+                    ),
+                })?
+                .to_path_buf();
+            let info =
+                Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await;
+            match info {
+                Ok((200, body)) => {
+                    let response_json: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                            reason: format!(
+                                "failed to parse vm.info during hugepage policy update for vm {vm_id}: {error}"
+                            ),
+                        })?;
+                    let state = response_json
+                        .get("state")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let state_key = state.to_ascii_lowercase();
+                    match state_key.as_str() {
+                        "running" | "paused" | "breakpoint" => {
+                            return Err(hugepage_update_requires_stopped(
+                                vm_id,
+                                format!("observed VMM state {state:?}"),
+                            ));
+                        }
+                        "stopped" | "created" | "shutdown" => {
+                            let changed =
+                                persist(&vm_dir, memory_hugepages, memory_hugepage_size_bytes)?;
+                            let removed = self.vms.write().await.remove(vm_id);
+                            let mut lifecycle = Some(lifecycle);
+                            let mut teardown = match removed {
+                                Some(proc) => {
+                                    proc.console_fanout.clear_scrollback();
+                                    let guard = lifecycle.take().ok_or_else(|| {
+                                        ChvError::Internal {
+                                            reason: format!(
+                                                "lifecycle lock missing during hugepage policy update teardown for vm {vm_id}"
+                                            ),
+                                        }
+                                    })?;
+                                    let mut teardown = RemovedVmmTeardown::new(
+                                        self,
+                                        vm_id,
+                                        proc,
+                                        Some(CancelledStopCleanup {
+                                            vm_dir: Some(vm_dir.clone()),
+                                            vsock_relay: self.vsock_relay.clone(),
+                                            boot_liveness_pending: Some(Arc::clone(
+                                                &self.boot_liveness_pending,
+                                            )),
+                                        }),
+                                        guard,
+                                    );
+                                    self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
+                                    Some(teardown)
+                                }
+                                None => None,
+                            };
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    "rotated console.log → console.log.last on hugepage policy update teardown"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    error = %e,
+                                    "failed to rotate console.log on hugepage policy update teardown"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            if let Some(teardown) = &mut teardown {
+                                teardown.complete();
+                            }
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                state = %state,
+                                changed,
+                                op = operation_id.unwrap_or("-"),
+                                "persisted hugepage policy and retired non-running VMM for next boot"
+                            );
+                            drop(teardown);
+                            drop(lifecycle);
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(hugepage_update_requires_stopped(
+                                vm_id,
+                                format!("unrecognized VMM state {state:?}"),
+                            ));
+                        }
+                    }
+                }
+                Ok((status, body)) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "vm.info returned unexpected status {status} during hugepage policy update for vm {vm_id}: {body}"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    let liveness = {
+                        let mut vms = self.vms.write().await;
+                        match vms.get_mut(vm_id) {
+                            Some(proc) => proc.child.prove_exited(&api_socket),
+                            None => {
+                                return Err(ChvError::Internal {
+                                    reason: format!(
+                                        "runtime entry for vm {vm_id} disappeared during hugepage policy inspection"
+                                    ),
+                                });
+                            }
+                        }
+                    };
+                    match liveness {
+                        Liveness::Exited => {
+                            let changed =
+                                persist(&vm_dir, memory_hugepages, memory_hugepage_size_bytes)?;
+                            let removed = self.vms.write().await.remove(vm_id);
+                            if let Some(proc) = &removed {
+                                proc.console_fanout.clear_scrollback();
+                            }
+                            let mut teardown = RemovedVmmTeardown::new_removed(
+                                self,
+                                vm_id,
+                                removed,
+                                Some(CancelledStopCleanup {
+                                    vm_dir: Some(vm_dir.clone()),
+                                    vsock_relay: self.vsock_relay.clone(),
+                                    boot_liveness_pending: Some(Arc::clone(
+                                        &self.boot_liveness_pending,
+                                    )),
+                                }),
+                                lifecycle,
+                            );
+                            teardown.finish_dead();
+                            let _ = rotate_console_log(&vm_dir).await;
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            teardown.complete();
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                changed,
+                                op = operation_id.unwrap_or("-"),
+                                "persisted hugepage policy for exited vm"
+                            );
+                            drop(teardown);
+                            return Ok(());
+                        }
+                        Liveness::Alive => {
+                            return Err(hugepage_update_requires_stopped(
+                                vm_id,
+                                format!("VMM api unavailable ({error}) but process is alive"),
+                            ));
+                        }
+                        Liveness::Unknown(probe_error) => {
+                            return Err(hugepage_update_requires_stopped(
+                                vm_id,
+                                format!("cannot determine VMM liveness ({probe_error}): {error}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let vm_dir = vms_root.join("vms").join(vm_id);
+        if !vm_config_file(&vm_dir).is_file() {
+            return Ok(());
+        }
+        let api_socket = vm_dir.join("vm.sock");
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                return Err(hugepage_update_requires_stopped(
+                    vm_id,
+                    format!(
+                        "untracked live cloud-hypervisor process (pid {pid}) owns its runtime dir"
+                    ),
+                ));
+            }
+            UntrackedVmmScan::Unreadable(error) => {
+                return Err(hugepage_update_requires_stopped(
+                    vm_id,
+                    format!("cannot prove stopped: live VMM scan failed ({error})"),
+                ));
+            }
+        }
+        let changed = persist(&vm_dir, memory_hugepages, memory_hugepage_size_bytes)?;
+        __guard.succeeded = true;
+        info!(
+            vm_id = %vm_id,
+            changed,
+            op = operation_id.unwrap_or("-"),
+            "persisted next-boot hugepage policy for stopped vm"
+        );
+        Ok(())
+    }
+
     async fn update_vm_platform_identity_with_persist<F>(
         &self,
         vm_id: &str,
@@ -21165,6 +21657,7 @@ mod tests {
     use super::rewrite_persisted_platform_payload;
     use super::tcp_listener_present;
     use super::update_persisted_compute_config;
+    use super::update_persisted_hugepage_config;
     use super::update_persisted_platform_config;
     use super::validate_disk_queue_config;
     use super::validate_net_queue_config;
@@ -53540,5 +54033,162 @@ while True:
             "readback failure rolls back the persisted payload to its previous target"
         );
         teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[test]
+    fn vm_create_payload_hugepage_policy_is_exact_and_validated() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-hugepages");
+        let base = balloon_test_vm_config("vm-hugepages", &vm_dir);
+        let plain = build_vm_create_payload(&base, None, &vm_dir).unwrap();
+        assert!(
+            plain["memory"].get("hugepages").is_none()
+                && plain["memory"].get("hugepage_size").is_none(),
+            "absent hugepage config must not emit keys: {plain}"
+        );
+
+        let mut legacy = base.clone();
+        legacy.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            ..Default::default()
+        });
+        let legacy_payload = build_vm_create_payload(&legacy, None, &vm_dir).unwrap();
+        assert_eq!(
+            legacy_payload["memory"]["hugepages"],
+            serde_json::json!(true)
+        );
+        assert!(
+            legacy_payload["memory"].get("hugepage_size").is_none(),
+            "boolean-only hugepages keeps historical payload without hugepage_size: {legacy_payload}"
+        );
+        assert!(
+            legacy_payload["memory"].get("hugepages_size").is_none(),
+            "plural key must never be emitted"
+        );
+        let mut stripped = legacy_payload.clone();
+        stripped["memory"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hugepages");
+        assert_eq!(stripped, plain);
+
+        let mut sized = base.clone();
+        sized.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        });
+        let sized_payload = build_vm_create_payload(&sized, None, &vm_dir).unwrap();
+        assert_eq!(
+            sized_payload["memory"],
+            serde_json::json!({
+                "size": 512 * 1024 * 1024u64,
+                "hugepages": true,
+                "hugepage_size": 2_097_152
+            })
+        );
+
+        let mut one_gib = base.clone();
+        one_gib.memory_bytes = 2 * 1024 * 1024 * 1024;
+        one_gib.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(1_073_741_824),
+            ..Default::default()
+        });
+        let one_gib_payload = build_vm_create_payload(&one_gib, None, &vm_dir).unwrap();
+        assert_eq!(
+            one_gib_payload["memory"]["hugepage_size"],
+            serde_json::json!(1_073_741_824u64)
+        );
+
+        let mut misaligned = base.clone();
+        misaligned.memory_bytes = 512 * 1024 * 1024 + 1;
+        misaligned.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        });
+        let error = build_vm_create_payload(&misaligned, None, &vm_dir).unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { field, .. } if field == "memory_hugepage_size_bytes" || field == "hypervisor_overrides.memory_hugepage_size_bytes"),
+            "{error:?}"
+        );
+
+        let mut incoherent = base.clone();
+        incoherent.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(false),
+            memory_hugepage_size_bytes: Some(2_097_152),
+            ..Default::default()
+        });
+        assert!(matches!(
+            build_vm_create_payload(&incoherent, None, &vm_dir).unwrap_err(),
+            ChvError::InvalidArgument { .. }
+        ));
+
+        let mut unsupported = base;
+        unsupported.hypervisor_overrides = Some(HypervisorOverrides {
+            memory_hugepages: Some(true),
+            memory_hugepage_size_bytes: Some(4_194_304),
+            ..Default::default()
+        });
+        assert!(build_vm_create_payload(&unsupported, None, &vm_dir).is_err());
+        assert!(
+            !vm_dir.exists(),
+            "payload validation must reject before creating runtime files"
+        );
+    }
+
+    #[test]
+    fn persisted_hugepage_policy_update_rewrites_and_clears_atomically() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-huge");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = super::vm_config_file(&vm_dir);
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "memory": {
+                    "size": 536_870_912u64,
+                    "hugepages": true,
+                    "hugepage_size": 2_097_152u64
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let changed = update_persisted_hugepage_config(&vm_dir, Some(false), None).unwrap();
+        assert!(changed);
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(payload["memory"]["hugepages"], serde_json::json!(false));
+        assert!(
+            payload["memory"].get("hugepage_size").is_none(),
+            "clearing hugepages must remove hugepage_size key: {payload}"
+        );
+        // Idempotent no-change write is a no-op.
+        assert!(!update_persisted_hugepage_config(&vm_dir, Some(false), None).unwrap());
+
+        assert!(update_persisted_hugepage_config(&vm_dir, Some(true), Some(2_097_152)).unwrap());
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(payload["memory"]["hugepages"], serde_json::json!(true));
+        assert_eq!(
+            payload["memory"]["hugepage_size"],
+            serde_json::json!(2_097_152u64)
+        );
+
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        let error = update_persisted_hugepage_config(&vm_dir, Some(false), Some(2_097_152))
+            .expect_err("incoherent update must refuse");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before,
+            "refused rewrite must not mutate persisted config"
+        );
     }
 }

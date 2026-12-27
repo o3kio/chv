@@ -225,7 +225,13 @@ desired-state acceptance, legacy spec adapter, agent runtime, and CLI/BFF):
   attempts to change `max_vcpus`, `max_memory_bytes`, or
   `memory_hotplug_method` before journaling or side effects, just as it
   rejects changes to boot, topology, storage, network, or tuning. Raising a
-  ceiling requires recreating the VM.
+  ceiling requires recreating the VM. The sole tuning exception is the
+  ADR-055 slice-2 coherent hugepage policy pair
+  (`memory_hugepages`/`memory_hugepage_size_bytes`), which may change only for
+  a non-live `Created`/`Stopped`/`Failed` VM with no live VMM or in-flight
+  lifecycle/migration/restore/snapshot operation and is refused
+  `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` in every live or transient state; it
+  does not authorize changing reservation bounds.
 - Existing definitions/rows without reservation fields are **unreserved**
   and remain compatible: stopped/next-boot compute edits continue to work as
   today, and a respawn builds the payload with `max == boot` and no hotplug

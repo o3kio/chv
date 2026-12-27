@@ -833,6 +833,26 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         })
     }
 
+    /// Converge a VM's next-boot hugepage memory policy under the adapter's
+    /// per-VM lifecycle lock (#1256 slice 2). Implementations MUST refuse
+    /// live-VMM states (including Running/Paused) typed `Precondition`
+    /// `HUGE_PAGE_UPDATE_REQUIRES_STOPPED` before any config or VMM mutation,
+    /// atomically rewrite/readback/verify the persisted next-boot config for
+    /// non-live states, clear the explicit size key when absent, and retire a
+    /// stale non-running tracked VMM only after durable convergence. The
+    /// default fails closed as `Unimplemented`.
+    async fn update_vm_hugepage_policy(
+        &self,
+        _vm_id: &str,
+        _memory_hugepages: Option<bool>,
+        _memory_hugepage_size_bytes: Option<u64>,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "hugepage policy update is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
     /// Retarget a VM's configured virtio-balloon live under the adapter's
     /// per-VM lifecycle lock (#1254).
     ///

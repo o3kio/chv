@@ -166,6 +166,7 @@ impl From<ControlPlaneServiceError> for tonic::Status {
                 403 => Status::permission_denied(format!("{code}: {message}")),
                 404 => Status::not_found(format!("{code}: {message}")),
                 409 => Status::failed_precondition(format!("{code}: {message}")),
+                501 => Status::unimplemented(format!("{code}: {message}")),
                 503 => Status::unavailable(format!("{code}: {message}")),
                 _ => Status::internal(format!("{code}: {message}")),
             },
@@ -219,6 +220,21 @@ mod tests {
         ));
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert!(status.message().contains("node-scoped"));
+    }
+
+    /// Contract §5: capability-unavailable refusals carry HTTP 501
+    /// (`FEATURE_UNAVAILABLE`) and must surface as gRPC `UNIMPLEMENTED`,
+    /// never as an internal error.
+    #[test]
+    fn cluster_api_501_feature_unavailable_maps_to_tonic_unimplemented() {
+        let status = tonic::Status::from(ControlPlaneServiceError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".into(),
+            message: "hugepage-accounting capability is absent".into(),
+        });
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(status.message().contains("FEATURE_UNAVAILABLE"));
+        assert!(status.message().contains("hugepage-accounting"));
     }
 
     /// #384: the clone target materialization's strict insert loses a
