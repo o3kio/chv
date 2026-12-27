@@ -1,6 +1,6 @@
 # Issue #1253: ADR-022 direct-kernel and firmware boot live qualification
 
-**Dates:** 2026-12-26 (initial live run), 2026-12-27 (boot-identity-reuse live increment)
+**Dates:** 2026-12-26 (initial live run), 2026-12-27 (boot-identity-reuse live increment and Wave 6 L3a full-stack increment)
 **Verdict:** Live KVM direct-kernel boot and basic lifecycle smoke checks
 completed for the pinned Cloud Hypervisor v53.0
 `ProcessCloudHypervisorAdapter` path on Ubuntu 24.04.5 LTS (Noble). An
@@ -18,14 +18,21 @@ boot stage timings recorded for both modes. A 2026-12-27 live increment at
 post-hardening baseline `6db401bb` additionally proved that the persisted
 `vm-config.json` and `vm-boot-identity.json` bytes, direct-kernel boot-set
 digest, payload, cmdline, and platform identity remain identical across
-initial boot, reboot, graceful stop, and stop/start respawn.
+initial boot, reboot, graceful stop, and stop/start respawn. A separate
+2026-12-27 Wave 6 L3a full-stack increment at candidate `35881aed` proved the
+real `chvctl -> BFF -> CP -> agent -> nwd` direct-kernel path plus a full
+`chv-agent` process restart, and completed Ubuntu and Debian firmware
+lifecycle checks; see the L3a addendum below. Debian 12 direct-kernel
+prepare-boot correctly refused with `BOOT_IMAGE_UNSUPPORTED`, so second
+direct-kernel image-family coverage remains unqualified.
 
 **Support state:** Firmware boot keeps its existing support level. Direct
 kernel boot remains **CODE-SUPPORTED, UNQUALIFIED** because the full
 qualification matrix below is not complete; these runs provide live evidence
-for the direct-boot, cloud-init, basic lifecycle, timing, and explicit
-reboot/stop-start boot-identity reuse items on this host/profile, but do not
-claim full-stack, migration/snapshot, or full-agent-restart qualification.
+for the direct-boot, cloud-init, basic lifecycle, timing, reboot/stop-start
+boot-identity reuse, and (in the Wave 6 L3a addendum) full-stack lifecycle and
+full `chv-agent` process-restart items on this host/profile, but do not claim
+snapshot/migration, multi-node, or broader distro qualification.
 
 **Scope disclosure (non-claim):** The initial live run exercised
 `BootArtifactStore::register_artifact_bytes`, `register_manifest`,
@@ -36,17 +43,21 @@ real KVM. The 2026-12-27 increment exercised `register_artifact_file`,
 `register_manifest`, `resolve_boot_set`, `read_boot_identity`, and the
 `ProcessCloudHypervisorAdapter` create/start/reboot/stop/start/delete paths
 with real Cloud Hypervisor v53.0 and real KVM, without a NIC, cloud-init
-user-data, firmware leg, or fresh-adapter adoption leg. Neither run executed a
-full `chvctl -> BFF -> CP -> agent -> nwd` stack, multi-node artifact
-distribution, a full agent process restart, or live snapshot/migration of a
-direct-kernel VM. Artifact-missing, digest-mismatch, wrong-architecture,
-missing-set, and no-fallback refusals are proven by automated
-store/spec/runtime/BFF tests (listed below), not by booting a VMM with a bad
-artifact; by design those refusals occur before VMM mutation. Control-plane
-destination-definition tests cover incomplete/invalid v1 identity
-construction and never substitute configured defaults, but they do not
-resolve artifacts. Both temporary ignored integration tests were removed
-before commit.
+user-data, firmware leg, or fresh-adapter adoption leg. Neither of those two
+earlier runs executed a full `chvctl -> BFF -> CP -> agent -> nwd` stack, multi-node
+artifact distribution, a full agent process restart, or live
+snapshot/migration of a direct-kernel VM. The Wave 6 L3a addendum below did
+execute the full stack and a full `chv-agent` process restart, but did not
+execute multi-node artifact distribution or live snapshot/migration.
+Artifact-missing, digest-mismatch, wrong-architecture, missing-set, and
+no-fallback refusals are proven by automated store/spec/runtime/BFF tests
+(listed below), not by booting a VMM with a bad artifact; by design those
+refusals occur before VMM mutation. Control-plane destination-definition
+tests cover incomplete/invalid v1 identity construction and never substitute
+configured defaults, but they do not resolve artifacts. Both temporary
+ignored integration tests were removed before commit; the L3a harness was
+external under `/tmp/opencode/qual-1253-fullstack` and created no temporary
+crate test files.
 
 **Post-live hardening (initial full run not re-run live):** The initial live harness ran at commit
 `c0d34256bf288f4c535cb5304669e3aa6ad5aa6e` (the initial implementation). The
@@ -385,12 +396,210 @@ migration, or full-agent process restart, so `#1253` stays open and
 
 ### Remaining qualification gaps (direct-kernel stays UNQUALIFIED)
 
-- Live full-stack create/prepare-boot/BFF/CP/agent/nwd qualification.
 - Live snapshot/restore and cross-host migration of a direct-kernel VM.
-- Full `chv-agent` process restart (rather than fresh-adapter adoption) and
-  broader distro/image-family coverage.
-- Firmware lifecycle compatibility beyond the direct-kernel legacy firmware
-  regression exercised here.
-- Post-hardening re-run of the initial cloud-init/userspace, networking, and
-  firmware-regression legs at `6db401bb`; the 2026-12-27 increment re-ran only
-  the direct-kernel boot/reboot/stop-start identity path.
+- Broader direct-kernel distro/image-family coverage. The Debian 12 image
+  tested in the L3a addendum refused prepare-boot with
+  `BOOT_IMAGE_UNSUPPORTED` because it does not expose the supported
+  `/boot/vmlinuz` and `/boot/initrd.img` links; only Ubuntu Noble direct-kernel
+  was qualified in these runs.
+- Multi-node artifact distribution and full-stack network validation beyond
+  the cloud-init user-data/marker checks exercised in the L3a run.
+- Firmware lifecycle compatibility beyond the Ubuntu and Debian firmware legs
+  exercised here (including firmware full-agent-restart coverage, which was
+  not run).
+- Post-hardening re-runs of the initial run's network-ping and boot-stage
+  timing legs when those specific claims are made; the L3a addendum re-ran
+  cloud-init user-data marker/boot identity and firmware lifecycle legs on
+  Ubuntu and Debian.
+
+## 2026-12-27 Wave 6 L3a addendum: full-stack direct-kernel lifecycle and full `chv-agent` restart
+
+**Scope:** Nested-KVM live qualification of the real
+`chvctl -> BFF -> CP -> agent -> nwd` path under pinned Cloud Hypervisor v53.0
+for the direct-kernel boot contract, plus a full `chv-agent` process restart
+(SIGTERM) while a direct-kernel VM remained `Running`. The run also exercised
+firmware lifecycle checks for the Ubuntu Noble image family and a Debian 12
+qcow2 image family, including an attempt to prepare Debian for direct-kernel
+boot. This is an evidence/docs-only lane: no production code, migration, CLI,
+UI, or capability-token behavior was changed.
+
+| Item | Value |
+|------|-------|
+| Candidate commit | `35881aed689bbef505b81083bf0c9783ec061888` (`origin/main`, branch `evidence/1253-fullstack-lifecycle`) |
+| Release candidate binaries | Staged at `/var/lib/chv-qual/bin` from a release build of the candidate worktree (`CANDIDATE_SHA=35881aed689bbef505b81083bf0c9783ec061888`) |
+| Host | Ubuntu 24.04.5 LTS, x86_64, host kernel `6.8.0-155-generic`, 32 CPUs, `/dev/kvm` present |
+| Hypervisor binary | `/usr/local/bin/cloud-hypervisor` v53.0, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc` |
+| Firmware | sha256 `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`, size 4,194,304 bytes |
+| Direct-kernel image | `/var/lib/chv-qual/images/ubuntu-noble-direct.raw`, sha256 `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584` |
+| Ubuntu firmware image | `/var/lib/chv-qual/images/noble-server-cloudimg-amd64.img`, sha256 `b1c9e511d5f0e68583f7ceffb9bceffe3544727be4ce390c255685cdda179ee9` |
+| Debian firmware image | `/var/lib/chv-qual/images/debian-12-genericcloud-amd64.qcow2`, sha256 `bb108e06add4bcab69b0a4d2129d5cdb9024c51a996d9b8c0ff83993e07db3cb` |
+| Wrapper run interval (UTC) | `2026-12-27T14:00:26Z` to `2026-12-27T14:07:16Z`; scenario export finished `14:07:09Z` |
+| Run log | `/tmp/opencode/qual-1253-fullstack/live-run.log`, sha256 `9a9946e473e8d5fd365c6daf329011d2366069d0b6604115d67b5e5fe583f9f2` |
+| Evidence export | `/tmp/opencode/qual-1253-fullstack/artifacts/run-20261227T140109Z/` (consoles, markers, persisted state/config/store snapshots, VM dirs, DB backups, logs) |
+| Scenario result | `scenario_rc=0`, `qual_errors=0`, `qual_warnings=0`, 255 `[QUAL][PASS]` lines before teardown (260 total in `live-run.log`, including 5 teardown PASS lines) |
+| Lab workdir | `/tmp/opencode/qual-1253-fullstack` (external harness/logs/artifacts; no committed dependency) |
+
+Candidate release binary sha256 values:
+`chv-controlplane` `e9246d946bc486674e973c0496b45cea518ed60e28af1aecd671da48926382a6`,
+`chv-agent` `489b2518484f3ed835c8e5311849cf8f31ec916d9b2c79efd8aceafa65a6281c`,
+`chv-stord` `0f7638b1e98bd8d970882e04628f1d395f1049a85b51c2d3e7be46f7563c8da7`,
+`chv-nwd` `34b91333d5259e2e084c43b3a41aad254eca99be7ae08f9ff6f04c2f055dc979`,
+`chvctl` `842377e4afdcd03acb91db6dc196958214abe0ea901cef315ef1ca1713ae0496`.
+
+Exact command and result:
+
+```bash
+cd /tmp/opencode/chv-1253-fullstack
+/tmp/opencode/qual-1253-fullstack/run-qualification.sh
+# wrapper stops/backs up the host CHV stack and /run/chv/nwd + /var/lib/chv/nwd,
+# runs:
+#   GUEST_IMAGE=noble-server-cloudimg-amd64.img \
+#     scripts/integration/qual/deploy.sh --exec \
+#     /tmp/opencode/qual-1253-fullstack/fullstack-lifecycle.sh
+# deploy rc=0; scenario rc=0; errors=0; warnings=0
+```
+
+The wrapper restored the host system CHV services (`chv-controlplane`,
+`chv-stord`, `chv-nwd`, `chv-agent` active) and `/run/chv/nwd` and
+`/var/lib/chv/nwd` after the run. Pre-existing lab Cloud Hypervisor processes
+PIDs `1426518`, `1426521`, and `1426525` were unchanged and alive. The harness
+teardown's host-wide `assert_no_ch_residue` reported `[QUAL][FAIL] teardown
+(FORBIDDEN: 3 cloud-hypervisor process(es) remain)` because it counts those
+three unrelated lab VMs; no qualification `cloud-hypervisor` process remained,
+and the failure is a harness artifact, not a product failure. Teardown
+therefore preserved `/var/lib/chv-qual/deployments/chv-qual-failed-chv-qual-CROMxv`
+for post-mortem; its exported evidence is in the run artifact directory.
+An earlier 2026-12-27 harness attempt (`artifacts/run-20261227T131230Z`,
+`live-run-run1.log`) had only harness defects (direct verifier mode-string and
+shell default-expansion bugs, and firmware marker persistence timing after a
+hard reset before guest writes flushed). The external harness was corrected
+with `sync` before the guest marker and after unit enablement; the clean rerun
+above recorded zero scenario errors. This does not claim crash consistency of
+un-synced guest writes and made no product change.
+
+### Direct-kernel full-stack proof
+
+- **Import and prepare-boot through BFF:** raw image import returned HTTP 200
+  with `image_id=bc09e50f5d231c63b978294034e2f38f`; the image row recorded
+  format `raw`, architecture `x86_64`, the source checksum, and initially
+  capability `0`. BFF `prepare-boot` returned HTTP 200 with
+  `boot_mode=direct_kernel`, `architecture=x86_64`,
+  `initramfs_present=true`, `created=true`, and
+  `boot_set_digest=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`
+  (regression match to prior evidence), kernel release
+  `6.8.0-147-generic` (regression match), manifest kernel digest
+  `sha256:41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f`
+  (15,083,912 bytes) and initramfs digest
+  `sha256:bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186`
+  (30,707,872 bytes). The CP DB image capability became `1` and an
+  `image_boot_sets` row recorded the set digest, architecture, kernel release,
+  and source image digest.
+- **Create/start through chvctl and CP/agent/nwd:** VM
+  `a8eda8570bd622134b95f15e64dbdd19` (`qual-direct-1253`) was created via
+  `chvctl` with response `boot_mode=direct_kernel`, boot-set digest above, and
+  kernel release `6.8.0-147-generic`; `chvctl vm start` transitioned it to
+  `Running`. BFF VM views at initial boot, reboot, stop/start, and after agent
+  restart reported `boot_mode=direct_kernel`, the same boot-set digest,
+  kernel release `6.8.0-147-generic`, cmdline
+  `console=ttyS0 root=/dev/vda1 rw`, and empty `firmware_digest`.
+  Persisted `vm-config.json` sha256 was
+  `9253f4eb3afd9523eb86088504e3abeb1d81d4ae83feab27ede365ee25d86f8c` and
+  `vm-boot-identity.json` sha256 was
+  `8a2ae1e5b3fa81aef95e52e3ee6a5d8cc6d83b881fa6b21272f76b25edfc6c51` at every
+  snapshot; seed files and the boot-artifact store hashes were unchanged.
+  Platform identity UUID `967c7c57-b6b7-4ff2-b6d2-398f1352dec0` and serial
+  `a8eda8570bd622134b95f15e64dbdd19` matched config, sidecar, and guest DMI.
+- **Guest lifecycle stages:** the external `verify_state.py` re-read persisted
+  `vm-config.json`, `vm-boot-identity.json`, manifest/object bytes, payload
+  kernel/initramfs paths, cmdline, platform identity, and the guest marker at
+  every stage (`verify_ok=1`):
+  - Initial boot: CH process PID `2975056`; fresh kernel banner and userspace
+    marker boot_id `fa2c760f-48cb-4a74-a070-cb5f1ac574c0`; guest kernel
+    `6.8.0-147-generic`, cmdline `console=ttyS0 root=/dev/vda1 rw`, root
+    `/dev/vda1`, DMI identity matching platform config.
+  - Reboot: same CH PID `2975056`, second fresh kernel banner, fresh marker
+    boot_id `4bef058d-3ad9-476e-8c7d-21c5125b3bee`; persisted bytes unchanged.
+  - Graceful stop: scoped CH process gone, BFF power state `Stopped`,
+    `console.log` rotated to `console.log.last`; persisted bytes unchanged.
+  - Second start: fresh CH process PID `2979500`; fresh kernel banner and
+    marker boot_id `c270ed2c-4536-4a88-a637-b7f866438f36`; persisted bytes
+    unchanged.
+- **Full `chv-agent` process restart:** the initial agent PID `2972529` exited
+  after graceful SIGTERM (`agent_stop_mode=graceful-sigterm`). During the
+  complete agent outage the VM's CH process PID `2979500` remained alive with
+  the same PID and the Cloud Hypervisor API `vm.info` reported state `Running`
+  with the same kernel/initramfs/cmdline and platform identity. A new agent
+  process PID `2980777` was started against the same candidate binary/config;
+  agent API/core sockets came back, the node reported `TenantReady` and
+  healthy with a fresh health report, the VM remained `Running` on the same CH
+  PID `2979500`, persisted config/sidecar/seed/store bytes matched the
+  baseline, and guest marker boot_id remained
+  `c270ed2c-4536-4a88-a637-b7f866438f36`. Operation history was unchanged
+  before/after (`ops=5 events=15 tasks_sha=803959f91450ef4b`), with no new
+  operations/tasks journaled by the restart.
+
+### Additional image family and firmware lifecycle checks
+
+- **Ubuntu Noble firmware lifecycle:** VM
+  `d0ba87df3f28b7a906d7d687a1d1dbe4` (`qual-fw-ubuntu-1253`) booted through
+  firmware with fresh markers on initial boot
+  (`b6bb4637-ee38-4711-afa6-84bcbf46be95`), guest reboot on the same CH PID
+  `2983191` (`deb6fafd-c4c4-4783-b156-f01562893bdb`), and second start on
+  fresh CH PID `2986449` (`663d80bf-08b2-4b18-b336-b8c0aaa4dd39`). Graceful
+  stop reaped the CH process and retained the post-reboot manifest/marker
+  (boot_id `deb6fafd-c4c4-4783-b156-f01562893bdb`) for stopped-stage
+  verification, while stop/start preserved persisted identity. Persisted
+  `vm-config.json` sha256
+  `4c7a09b272dfb33007a994ca855e5c0722f782502dbe59f684c65142234f3112` and
+  `vm-boot-identity.json` sha256
+  `dacf31c5e662bd61c5e69b81e4ba4387b9173877cb60bdf1d1c691474b64c2ac`
+  stayed byte-identical at every stage, with firmware digest/size, platform
+  UUID/serial `d67766f1-d247-4e50-917e-2c4e96be0623` /
+  `d0ba87df3f28b7a906d7d687a1d1dbe4`, guest kernel `6.8.0-147-generic`,
+  cmdline `BOOT_IMAGE=/vmlinuz-6.8.0-147-generic root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0`,
+  and `verify_ok=1` at each stage.
+- **Debian 12 direct-kernel gap:** image import
+  `2c3d4ef4c0997f7d3383aa6b07c3377e` (`debian-12-genericcloud`, qcow2)
+  returned HTTP 200, but BFF `prepare-boot` returned HTTP 422 with
+  `{"code":"BOOT_IMAGE_UNSUPPORTED","message":"image does not expose the supported Linux boot links",...}`.
+  The image does not expose the supported `/boot/vmlinuz` and
+  `/boot/initrd.img` links, so Debian direct-kernel boot is explicitly
+  **unqualified and refused**; this is the expected typed refusal, not a
+  product regression and not a second direct-kernel family qualification.
+- **Debian 12 firmware lifecycle:** VM
+  `2c5f64671a05734cb70e6994d34b41e7` (`qual-fw-debian-1253`) booted firmware
+  with fresh markers on initial boot
+  (`4886f38a-1bb4-4377-af08-f942c65ac63f`, kernel
+  `6.1.0-59-cloud-amd64`, root `/dev/vda1`), guest reboot on the same CH PID
+  `2987952` (`6e99f823-ce28-4b38-9d49-cf5dc9ef0ead`), and second start on
+  fresh CH PID `2992147` (`679929c1-bc70-4eb6-9b98-90ad609045e1`). Graceful
+  stop reaped the CH process and retained the post-reboot manifest/marker
+  (boot_id `6e99f823-ce28-4b38-9d49-cf5dc9ef0ead`) for stopped-stage
+  verification, while stop/start preserved persisted identity. Persisted
+  `vm-config.json` sha256
+  `575d8575749a86b4d50bc3422d87adcd68209156ca5c8a255bc3217489e7bc84` and
+  `vm-boot-identity.json` sha256
+  `067e84fef6ed3b5ff4534fcde0fdab57c48f936c5289524ddf6939e8b96b670c`
+  stayed byte-identical at every stage, with firmware digest/size, platform
+  UUID/serial `1ae6fb25-30da-4a96-bbdb-33647eac4654` /
+  `2c5f64671a05734cb70e6994d34b41e7`, and `verify_ok=1` at each stage.
+
+### Proven / not proven
+
+**Proven by this increment:** real full-stack
+`chvctl -> BFF -> CP -> agent -> nwd` direct-kernel import, prepare-boot,
+create, start, guest userspace marker/boot-identity verification, guest reboot,
+graceful stop/start, and full `chv-agent` SIGTERM process restart with VMM
+survival and persisted config/sidecar/boot-set/payload/cmdline/platform
+identity reuse; firmware create/reboot/graceful-stop/start lifecycle with
+fresh guest markers and persisted identity reuse on Ubuntu Noble and Debian 12;
+and typed `BOOT_IMAGE_UNSUPPORTED` refusal for Debian direct-kernel
+prepare-boot.
+
+**Not proven / remaining gaps:** Debian or any second image family in
+direct-kernel mode; live snapshot/restore; cross-host migration; multi-node
+artifact distribution; full-stack network connectivity (only cloud-init
+user-data and marker/boot identity were exercised in this increment);
+firmware full-agent-restart; un-synced guest crash consistency; and the
+initial run's timing measurements. Direct-kernel remains **CODE-SUPPORTED,
+UNQUALIFIED**, and `#1253` stays open.
