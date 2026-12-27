@@ -333,3 +333,350 @@ QUAL1203_DONE
   without a diagnosed kernel cause, not as a product defect.
 - See [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) for
   the O3/O4 acceptance contract and remaining unqualified scope.
+
+---
+
+## Wave 7 Lane L4 full-stack qualification addendum (2026-12-27)
+
+**Status:** **Not qualified; `#1203` remains open.** This addendum records a
+bounded isolated full-stack run on production-default binaries and on
+diagnostic-only binaries with the online resize/attach gates temporarily
+enabled. The production-default refusal path was proven live. The
+diagnostic-enabled path exposed three defect categories (four observed
+failure modes), including a Core-result projection defect affecting both
+online attach and online resize that required an isolated agent restart
+workaround before a single online resize could complete. That post-restart
+pass is recorded as diagnostic evidence only, not as qualification of the
+feature.
+
+No production code, proto, generated file, migration, capability
+advertisement, token, release artifact, UI/CLI online verb, or production
+default enablement was committed or changed by this lane. The temporary
+diagnostic patch was reverted before this evidence commit.
+
+### Environment, commits, and artifacts
+
+| Item | Value |
+|------|-------|
+| Worktree / branch | `/tmp/opencode/chv-1203-fullstack` on `evidence/1203-online-resize-fullstack` |
+| Base commit | `origin/main@ed1205327ad6683d157ae39f886f2ec476786b3c`; evidence commit is the commit containing this addendum |
+| Host services / lab | Existing systemd `chv-controlplane/chv-agent/chv-stord/chv-nwd` and `/tmp/opencode/lab` nodes were not stopped, killed, restarted, or mutated. Host PIDs remained `3566934` (controlplane), `3567059` (agent), `3566943` (stord), `3566941` (nwd); lab CH PIDs remained `1426518/1426521/1426525` |
+| Guest root image | `/var/lib/chv-qual/images/ubuntu-noble-direct.raw`, 3,758,096,384 B, sha256 `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584` |
+| Guest kernel | `6.8.0-147-generic` (Ubuntu 24.04 cloud image); diagnostic stack guest boot id `cbdb6aac-b302-4b66-bcf2-f57b7170d34e` |
+| Firmware | `/var/lib/chv-qual/q1203j/firmware/hypervisor-fw`, 4,194,304 B, sha256 `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| Hypervisor | `/usr/bin/cloud-hypervisor` -> `/usr/local/bin/cloud-hypervisor`, `cloud-hypervisor v53.0`, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc` |
+| Isolated harness | `/tmp/opencode/qual-1203-fullstack-harness/` (`launch-stack.sh`, `stop-stack.sh`, `run-enabled.sh`, `marker-datadisk-user-data.yaml`); not committed |
+| Inert nwd health stub | `/tmp/opencode/qual-1203-fullstack-nwd-stub-target/release/qual-nwd-health-stub`, sha256 `99e2f0e9462aefa7fc8a02b162f30b078915fea79c7393fdc845902feb6cbfed`; only empty `ListNamespaceState` and successful `GetFabricIdentity`, all other RPCs unimplemented; no network creation |
+| Isolated stack paths/ports | `qual-1203-node`; HTTP `127.0.0.1:18080`, gRPC `127.0.0.1:18443`, metrics CP `19103`, agent `18444/19100`, stord `19101`; test dirs `/var/lib/chv-qual/q1203i` and `/var/lib/chv-qual/q1203j` |
+| Production binaries | `/var/lib/chv-qual/chv-1203-prod-bin/`: `chv-controlplane` sha256 `0b34253614778f8b893b93bad9f151a2efa430284a4ff825e8ebc2e0288a72fc`, `chv-agent` `7ce6010438a91ccb34969203d80c1e470069c91fdef17c6edc265961c76becbf`, `chv-stord` `ed19aeb895226d21ecddbf82b6d0c001af9305d134d9a864924d009e1efdcc35`, `chvctl` `5bdd89bfdd1b7d1c20ce2a41ed5ee3da8cdd45ad053e3f63632947dee8aced81`; manifest `prod-binaries.sha256` sha256 `0ee6b40f8e36cee28e2418e1dac05a0353e2f2de1a35cfbfee39ff4ea568d7d1` |
+| Diagnostic binaries | `/var/lib/chv-qual/chv-1203-diag2-bin/`: `chv-controlplane` sha256 `0707662212f653f6d57d007708f92e9940cc2ff5983b3f1d8587c0eeeb29dbb2`, `chv-agent` `729079184669612231af5ce8c92415357e48c5591cba3aa347a166e6fb74fdbe`, `chv-stord` `544e6fcdc324e5b9ba79df65346bad0d288c8a5e8b56ac23a94b4021ed1ac62b`, `chvctl` `5bdd89bfdd1b7d1c20ce2a41ed5ee3da8cdd45ad053e3f63632947dee8aced81`; manifest `diag2-binaries.sha256` sha256 `1e224afdd076971a69b6f03a64be3c4489efd22ba23d962ebec3226984983e36` |
+| Baseline artifact manifest | `/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-qual-manifest-20261227T212605Z.sha256`, 198 lines, sha256 `eba473dbca5bfd764bc2cb52ffb79cceee144234090e3d4cbd6d95775b3466a4` |
+| Host baseline/after snapshots | `/tmp/opencode/qual-1203-fullstack-harness/artifacts/host-snapshot-before-20261227T204303Z` and `host-snapshot-after-20261227T212556Z` |
+
+### Temporary diagnostic patch (never committed, reverted)
+
+The diagnostic build changed only local working-tree files to enable both
+`online-volume-resize` and `online-volume-attach` on the control-plane
+lifecycle and mutation services and advertise both capability strings from
+the agent inventory:
+
+- `cmd/chv-controlplane/src/bootstrap.rs`: added
+  `.with_online_volume_resize_enabled(true)` and
+  `.with_online_volume_attach_enabled(true)` to both
+  `LifecycleServiceImplementation` and `ControlPlaneMutationService`.
+- `crates/chv-agent-core/src/inventory.rs`: appended
+  `"online-volume-resize"` and `"online-volume-attach"` to the capability
+  list.
+
+The exact diff is preserved at
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/diagnostic-patch.diff`
+(sha256 `1864642a85f4239a3f183145249c4e2ce8fbd14a89773c78720a1725890f27be`).
+After building the diagnostic binaries, both files were reverted with
+`git checkout --`; `git status --short` and `git diff --stat` were empty at
+`ed1205327ad6683d157ae39f886f2ec476786b3c`, with restored source hashes
+`bootstrap.rs` `8d0e27789e5e4bdf67d41a32d17b07c7fe7766b78aea6363ecd26cb960a4eb0e`
+and `inventory.rs` `fe2f21ed9c37b7bd344c656506665ea99fe345066aa4e1b743f985ab0d9ae8f2`.
+The diagnostic patch is not part of the evidence commit.
+
+### Production-default gate refusal proof (completed)
+
+An isolated production-binary stack `/var/lib/chv-qual/deployments/chv-1203-prod-20261227T204744Z`
+was started with the inert nwd stub. A real 1 MiB raw local data volume
+`47ed46c704010c6b8724ce98777465a8` was created through
+`POST /v1/volumes/create` and converged to `CreateVolume=Succeeded`.
+Requests were sent to `POST /v1/volumes/mutate` with the volume's real
+`expected_generation=1` (except intentionally stale/missing cases):
+
+| Request case | HTTP | Exact response code/message |
+|---|---|---|
+| Valid online resize (`action=resize`, `online=true`, `attachment_id=<volume>`, `expected_generation=1`) | 501 | `FEATURE_UNAVAILABLE`: `online-volume-resize capability is disabled and not advertised on this control plane; refusing online volume resize before journaling` |
+| Stale generation (`expected_generation=999`) | 501 | Same `FEATURE_UNAVAILABLE` gate refusal |
+| Nonexistent volume (`doesnotexist1203`) | 501 | Same `FEATURE_UNAVAILABLE` gate refusal before volume lookup/journaling |
+| Online request without `expected_generation` | 501 | Same `FEATURE_UNAVAILABLE` gate refusal |
+| Missing `attachment_id` | 400 | `BAD_REQUEST`: `online volume resize requires a non-empty attachment_id` |
+| `attachment_id` with `online=false` | 400 | `BAD_REQUEST`: `attachment_id requires online = true on volume resize` |
+| Unknown field `online_resize=true` | 400 | `BAD_REQUEST`: `unknown field 'online_resize' for volume resize action` |
+
+Evidence is under
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/prod-refusal-20261227T204847Z/`:
+request/response/status/header files for every case, DB snapshots and logs.
+The canonical DB snapshot JSON hash was identical before and after
+(`5700918fecd589ae71bffb13369040523625b9738e72edc5eae516bde99e8ca5` both
+sides); no operation/journal row was added for any refused request; the
+backing file remained 1,048,576 B with unchanged sha256
+`30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58`, stat,
+and inode; stord/agent/controlplane log sizes were unchanged; CLI/UI absence
+capture showed no online resize verb or `attachment_id` field in `chvctl`
+and no UI online-resize implementation. Isolated stack teardown recorded in
+`teardown.log`.
+
+### Diagnostic-enabled isolated stack and one-guest matrix
+
+Stack `/var/lib/chv-qual/q1203j` was launched from the diagnostic binaries
+with both capability strings advertised
+(`["live-migration","live-migration.shared-storage","live-migration.memory-stream-tls","hugepage-accounting","online-volume-resize","online-volume-attach"]`).
+Because the inert nwd stub creates no network and the qualification VM was
+deliberately zero-NIC, two **qualification-only SQLite triggers** were
+installed in the isolated control-plane DB:
+`qual1203_drop_vm_nic` (`AFTER INSERT ON vm_nic_desired_state`) and
+`qual1203_drop_network_desired` (`AFTER INSERT ON network_desired_state`).
+Both desired-state row counts were verified `0`; this is documented
+test-harness DB behavior, not production code.
+
+Setup (`enabled-20261227T211918Z`) created:
+
+- image `943f6d15ffa2a6cb130383fdf22a087c` imported from the guest root
+  image and prepared (`boot_mode=direct_kernel`, kernel
+  `6.8.0-147-generic`);
+- volume `ff56808ee2d9c1256bda3b738e57af95`, 64 MiB (`67108864` B), raw,
+  local, `migratable=false`, `CreateVolume=Succeeded`;
+- VM `58b0dbb5021d5b2413a3c18bafed5c62`, `CreateVm=Succeeded`, guest boot
+  marker `boot_id=cbdb6aac-b302-4b66-bcf2-f57b7170d34e`;
+- online attach `POST /v1/volumes/mutate`
+  `{"volume_id":"ff56808ee2d9c1256bda3b738e57af95","action":"attach","online":true,"vm_id":"58b0dbb5021d5b2413a3c18bafed5c62","attachment_id":"disk-qual-1203-a"}`
+  -> HTTP 200 task
+  `AttachVolume-92079b220e0543181379c23c03cb8b9b`, `Succeeded`.
+
+The online attach hot-added the data disk with explicit `image_type=Raw` in
+`vm-config.json`; stord session row recorded
+`attachment_handle=disk-qual-1203-a`, `runtime_status=attached`. The guest
+data-disk service observed `/dev/vdc` (`131072` sectors, `67108864` B),
+formatted whole-disk ext4 in the guest without host-side `mkfs`, mounted it,
+and emitted:
+
+```text
+CHV-QUAL-DATADISK phase=detected device=/dev/vdc sectors=131072 size_bytes=67108864
+CHV-QUAL-DATADISK phase=ready device=/dev/vdc fstype=ext4 sectors=131072 size_bytes=67108864 fs_blocks=16384 fs_block_size=4096 before_sha256=16ed0e9806881ca605b92814afe6d37c80fcb8f6a2b5a5284a912a584543b2b0
+```
+
+### Defect 1 — offline attach handle mismatch and CH missing-image_type (q1203i)
+
+The earlier diagnostic stack `q1203i` used offline attach of volume
+`beef8aa20accc2498c06e11fe3163c4b` to stopped VM
+`a7fea8fa85386be0e313aa274239d6d5`:
+
+- **CH raw-image / missing `image_type` anomaly:** the offline-staged disk in
+  `vm-config.json` lacked `image_type`. Cloud Hypervisor v53.0 logged
+  `DEPRECATION: auto-detection of disk image type...`, `No image_type
+  specified - detected as raw...`, `Autodetected raw image type. Disabling
+  sector 0 writes.`, then rejected guest sector-0 writes (`Attempting to
+  write to sector 0 on a disk without specifying image_type` / `ReadOnly`).
+  Guest `mkfs.ext4`/mount failed (`phase=mount-failed`). Evidence is saved at
+  `/tmp/opencode/qual-1203-fullstack-harness/artifacts/attach-missing-image-type-observation/`.
+  A disclosed host-side `mkfs.ext4` workaround was used only to continue the
+  offline-attach test to the resize attempt.
+- **Online resize handle mismatch:** the projected disk attachment id was the
+  volume id `beef8aa20accc2498c06e11fe3163c4b`, while stord's offline attach
+  session handle was
+  `local-beef8aa20accc2498c06e11fe3163c4b-beef8aa20accc2498c06e11fe3163c4b.img`.
+  `POST /v1/volumes/mutate` online resize accepted HTTP 200 task
+  `ResizeVolume-64a8fcad79b27d869a0d9370a95d4219`, then failed with
+  `CONFLICT`: `Conflict { resource: "volume", id: "resize operation online
+  resize attachment_id 'beef8aa20accc2498c06e11fe3163c4b' does not match
+  active session handle
+  'local-beef8aa20accc2498c06e11fe3163c4b-beef8aa20accc2498c06e11fe3163c4b.img'"
+  }. The backing file stayed `67108864` B, no guest grow markers occurred,
+  and `volume_desired_state.desired_generation` advanced from
+  `1798405788057` to `1798406126713`. Evidence:
+  `/tmp/opencode/qual-1203-fullstack-harness/artifacts/online-resize-positive-20261227T211526Z/`.
+
+### Defect 2 — online attach and online resize Core results are not projected into NodeCache (q1203j)
+
+After online attach on `q1203j`, an immediate BFF online resize with matching
+`attachment_id=disk-qual-1203-a`, `expected_generation=1798406417619` and
+`resize_bytes=134217728` was accepted HTTP 200 as task
+`ResizeVolume-f08d7ee20a18390fb14a53febd6e8cc7`, then went
+Accepted -> RetryPending -> Failed with public error code
+`RESIZE_ATTACHED_VM_REQUIRED`; the message reported the core operation was
+terminally `Failed`. No backing growth or guest grow markers occurred, while
+`volume_desired_state.desired_generation` advanced to `1798406426828`.
+Evidence:
+`/tmp/opencode/qual-1203-fullstack-harness/artifacts/online-resize-positive-20261227T212026Z/`.
+
+Observed cause/evidence:
+
+- The agent Core operation row for attach stored a non-null `result_json`
+  (`{"attachment_id":"disk-qual-1203-a","guest_visibility":false,"observed_device_present":true,"vm_id":"58b0dbb5021d5b2413a3c18bafed5c62","volume_id":"ff56808ee2d9c1256bda3b738e57af95"}`).
+- `ProjectingCoreRuntime::execute` only invokes compatibility projection when
+  the inner outcome is `Ok(None)`. The online-attach `Ok(Some(result))` path
+  therefore skipped `cache.project_attach_disk`.
+- The captured pre-restart `agent-cache.json` contained only the boot volume
+  in `vm_attachments` and `vm_fragments[VM].disks`; it had no data-disk entry
+  or attachment id. `resize_online_attachment` consequently returned
+  `ResizeAttachmentEvidence::Detached`, which maps to
+  `RESIZE_ATTACHED_VM_REQUIRED`.
+- An isolated-only agent restart (old agent PID `3926193` -> new PID
+  `3936663`; host agent untouched) reloaded the Core DB; the rebuilt cache
+  then contained `disk-qual-1203-a` / volume
+  `ff56808ee2d9c1256bda3b738e57af95` in the VM fragment and attachment axis.
+  Startup logged `WARN cellhv_core_startup: retained NodeCache cannot be
+  planned as an import source... malformed NodeCache: volume_fragments and
+  volume_generations must contain identical IDs`, but the Core database
+  remained authoritative and the adopted running CH process was PID `3929294`.
+  This restart is a disclosed workaround, not a production qualification of
+  online attach projection.
+- **The same projection skip affects a successful online resize.** Its agent
+  Core operation row also stored a non-null `result_json`
+  (`{"attached_vm_id":"58b0dbb5021d5b2413a3c18bafed5c62","attachment_id":"disk-qual-1203-a","capacity_bytes":134217728,"capacity_exposed":true,"guest_grown":false,"volume_id":"ff56808ee2d9c1256bda3b738e57af95"}`),
+  so the compatibility projection was skipped for `ResizeVolume` as well.
+  After the operation reached `Succeeded` with control-plane desired
+  generation `1798406595905`, the captured post-run
+  `agent-cache.json` still held
+  `observed_volume_generations["ff56808ee2d9c1256bda3b738e57af95"].generation = "1798406426828"`.
+  The agent Core database at `/var/lib/chv-qual/q1203j/agent/core.db` retains
+  the operation rows and `result_json` values. A subsequent online mutation
+  relying on the compatibility cache would observe stale resize state until
+  another agent restart.
+
+### Post-restart diagnostic online resize pass (one case; not qualification)
+
+With the rebuilt cache, the same online resize request was issued with
+`expected_generation=1798406426828`:
+
+```json
+{"volume_id":"ff56808ee2d9c1256bda3b738e57af95","action":"resize","resize_bytes":134217728,"expected_generation":1798406426828,"online":true,"attachment_id":"disk-qual-1203-a"}
+```
+
+Observed result (artifact
+`online-resize-after-restart-20261227T212315Z`):
+
+- HTTP 200 accepted; task `ResizeVolume-c890834abc9eb7523883db372027cfc3`;
+  operation terminal state `Succeeded`; correlation
+  `size=134217728;volume-resize-authority=core-managed;attached_vm_id=58b0dbb5021d5b2413a3c18bafed5c62;online=true;attachment_id=disk-qual-1203-a`;
+  `expected_generation=1798406426828`,
+  `desired_generation=1798406595905`; audit action `volume.mutate` HTTP 200.
+- Agent Core events `resize.storage_grown` and `resize.device_resized`
+  succeeded; agent core result recorded
+  `capacity_bytes=134217728`, `capacity_exposed=true`,
+  `guest_grown=false` (agent does not directly observe guest filesystem).
+- stord session remained `attachment_handle=disk-qual-1203-a`,
+  `runtime_status=attached`, and stord logged `resized detached local raw
+  volume carrier ... expected_old_size_bytes=67108864
+  new_size_bytes=134217728`.
+- Backing file grew `67108864 -> 134217728` B (stat and inode preserved;
+  post-run sha256 `c29c499f21b1f135f78ef62cb8ca7e468ae4fbfe028b70403df55668c7f9a4b7`).
+- Guest data-disk service emitted:
+
+```text
+CHV-QUAL-DATADISK phase=blockdev-grown device=/dev/vdc old_bytes=67108864 new_bytes=134217728 sectors=262144
+CHV-QUAL-DATADISK phase=fs-grown device=/dev/vdc rc=0 blocks=32768 size_bytes=134217728 sectors=262144 resize2fs_out=resize2fs 1.47.0 (5-Feb-2023) Filesystem at /dev/vdc is mounted on /mnt/data; on-line resizing required old_desc_blocks = 1, new_desc_blocks = 1 The filesystem on /dev/vdc is now 32768 (4k) blocks long.
+```
+
+The guest's pre-resize `/mnt/data/before.txt` hash recorded at ready time was
+`16ed0e9806881ca605b92814afe6d37c80fcb8f6a2b5a5284a912a584543b2b0`; no
+post-resize guest file hash was captured. Filesystem blocks grew 16384 ->
+32768 (4 KiB blocks), and guest boot id stayed
+`cbdb6aac-b302-4b66-bcf2-f57b7170d34e`. CH PID
+`3929294` was the same adopted process from agent restart through teardown.
+Because the sequence required an agent restart between attach and resize,
+this is not claimed as a clean no-downtime full-stack qualification; it only
+demonstrates that the resize execution path itself works once attachment
+evidence is present in the cache.
+
+### Negative checks on the diagnostic-enabled stack
+
+Artifacts: `/tmp/opencode/qual-1203-fullstack-harness/artifacts/enabled-negative-20261227T212346Z/`.
+
+- **Stale generation refused live (pass):** online resize requesting
+  `expected_generation=1798406426828` when current desired generation was
+  `1798406595905` returned HTTP 409
+  `{"code":"CONFLICT","message":"expected_generation 1798406426828 does not match volume ff56808ee2d9c1256bda3b738e57af95 current generation 1798406595905",...}`.
+  Captured desired-state row remained at generation `1798406595905`.
+- **Wrong attachment id stuck non-terminal (defect):** online resize with
+  `attachment_id=disk-qual-1203-b`, `expected_generation=1798406595905`,
+  `resize_bytes=268435456` was accepted HTTP 200 as task
+  `ResizeVolume-6ab6f40c7034e999c89cbb502144a650`. It never reached a
+  terminal operation state: captured status `RetryPending`,
+  `error_message="core-managed operation execution state is unknown after a
+  dispatch error"`, `dispatch_attempts=52` and still retrying at capture (54
+  at a subsequent check), `next_retry_at` advancing. No agent Core operation
+  row was created for it. `volume_desired_state.desired_generation` advanced
+  to `1798406627029` with `resize_to_bytes=268435456`, while the backing file
+  remained `134217728` B and guest markers did not change. The retry loop was
+  halted only by scoped stack teardown, leaving the operation non-terminal.
+
+### Teardown, host comparison, and disclosures
+
+- Diagnostic stack `q1203j` was stopped with the scoped `stop-stack.sh`;
+  `diag-teardown-q1203j.txt` records `agent 3936663`, `stord 3925949`,
+  `nwd-stub 3926070`, `controlplane 3925548` stopped and scoped CH PID
+  `3929294` killed. Earlier stack `q1203i` was stopped with its own scoped
+  teardown log. No `q1203j` processes remained.
+- Host comparison snapshot `host-snapshot-after-20261227T212556Z` shows all
+  four host systemd services still `active` with the same main PIDs, the three
+  lab CH PIDs unchanged, `/run/chv` tree unchanged, and host listeners
+  `8443/8444/9101/9102/9103` unchanged.
+- **Disclosed side effect:** starting isolated control-plane instances wrote
+  nine pre-migration backup files into the shared host directory
+  `/var/lib/chv/backups/` (`controlplane.db.20261227204746.bak` through
+  `controlplane.db.20261227211837.bak`, 4096 B each, root-owned). This was
+  observed in the after diff and was not deleted or otherwise hidden. Host
+  `/var/lib/chv/controlplane.db` and `monitoring.db` file sizes and
+  `monitoring.db-wal` size also changed while host services kept running;
+  active host services were not stopped, restarted, or directly mutated.
+
+### O3 accounting for this addendum
+
+| Item | Result for this lane |
+|---|---|
+| Production-default online resize gate refusal before journaling | **Proven live** (HTTP 501 typed `FEATURE_UNAVAILABLE`; DB/backing/logs unchanged; malformed/unknown fields HTTP 400) |
+| Production-default online attach/UI/CLI enablement | **Absent / unqualified**; no online verb or default token committed |
+| Diagnostic online attach with explicit `attachment_id` | **Live attach and guest ext4 ready observed**, but projection into NodeCache is broken until agent restart (defect 2) |
+| Diagnostic online resize end-to-end (stord growth + CH device resize + guest blockdev/ext4 growth) | **Observed pass only after agent restart workaround**; not clean qualification; post-success `ResizeVolume` projection is also skipped, leaving observed generation at `1798406426828` vs desired `1798406595905` (defect 2) |
+| Offline attach + online resize | **Failed live** with stord handle mismatch; offline staged disk also lacked `image_type` and triggered CH sector-0 write refusal (defect 1) |
+| Stale expected generation | **Refused live** (HTTP 409, no mutation) |
+| Wrong/mismatched attachment id | **Defect: accepted into non-terminal RetryPending retry loop** after dispatch error; backing unchanged only because dispatch failed before side effects |
+| Lost reply, storage-grown/device-pending partial retry, restart/startup inspection, fault injection, lifecycle/race edges | **Not exercised live**; existing automated tests only; explicit gap |
+| Broader guest/filesystem/storage matrix; online NIC attach; ADR-053 O4 enablement | **Unqualified** |
+
+### Gaps, non-claims, and follow-up
+
+- `#1203` remains open. The full-stack online disk-resize/attach matrix is not
+  qualified: the only successful resize required a diagnostic-only build and
+  an agent restart workaround, and four live failure modes were observed
+  across three defect categories: (1) offline attach handle mismatch and
+  missing `image_type`; (2) online attach and online resize projection skipped
+  for non-null Core results, causing pre-restart `RESIZE_ATTACHED_VM_REQUIRED`
+  and a stale post-success observed generation; and (3) wrong attachment id
+  stuck in non-terminal `RetryPending`. No production fix or production
+  enablement was made in this evidence branch.
+- Non-injectable live fault/lifecycle edges remain unexercised: lost reply /
+  ambiguous outcome, stord storage-grown/device-pending partial retry,
+  agent/stord/control-plane restart inspection, lifecycle lock/race edges,
+  and broader storage/guest/filesystem combinations. These remain
+  automated-test-only or unqualified and should be addressed in a separate
+  test-only or implementation change, not mixed into this evidence commit.
+- Recommended test-only follow-up (separate from this branch): cover dynamic
+  online attach/resize projection when Core returns a non-null result payload
+  (including post-resize observed generation), assert terminal vs retry
+  behavior for dispatch/validation errors such as attachment-id mismatch, and
+  assert offline attach/online resize attachment identity and `image_type`
+  consistency. No claim is made that any such fix exists in this evidence
+  commit.
+- No production code, proto, generated file, migration, capability token,
+  release artifact, UI, or CLI online verb was changed. All harness scripts,
+  diagnostic binaries, SQLite triggers, guest markers, and artifact paths
+  remain test-only external artifacts under `/tmp/opencode` and
+  `/var/lib/chv-qual`; they are not committed dependencies.
+- See [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) for
+  the O3/O4 acceptance contract and remaining unqualified scope.
