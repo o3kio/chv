@@ -475,6 +475,15 @@ mod tests {
         );
     }
 
+    fn pool_node_serial(seed: &str) -> String {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in seed.bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        format!("{hash:08x}")
+    }
+
     async fn seed_pool_node(db: &TestDb, node_id: &str) {
         use chv_controlplane_store::{NodeRepository, NodeUpsertInput};
         use chv_controlplane_types::domain::NodeId;
@@ -483,8 +492,8 @@ mod tests {
                 node_id: NodeId::new(node_id.to_string()).unwrap(),
                 hostname: "host".into(),
                 display_name: node_id.into(),
-                certificate_serial: Some("0a3f7b2c".into()),
-                server_certificate_serial: Some("0b4c8d3e".into()),
+                certificate_serial: Some(pool_node_serial(&format!("client:{node_id}"))),
+                server_certificate_serial: Some(pool_node_serial(&format!("server:{node_id}"))),
                 agent_version: None,
                 control_plane_version: None,
                 agent_transport: Some(chv_controlplane_types::transport::NodeTransport::Tcp),
