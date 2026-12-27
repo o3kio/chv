@@ -87,9 +87,10 @@ do not treat unit/integration tests as production qualification.
 Inventory reports the committed agent identity generation and public certificate
 metadata only; preflight requires a non-empty safe generation and exact
 public-field equality with one issued identity for that node (prior still-valid
-generations allowed). The CP records issued serials globally uniquely (schema
-migration `0114_certificate_serial_global_uniqueness`; upgrade fails closed
-naming duplicate holders without rewriting rows) and stores append-only public
+generations allowed). The CP enforces issued-serial uniqueness across nodes
+and kinds in its atomic enrollment/rotation checks and transactions (no new
+schema migration or DB unique index is added in L3b; a DB-level global unique
+index remains an explicit follow-up) and stores append-only public
 issued-identity history atomically with enrollment/rotation. A classified
 destination runtime TLS handshake failure never counts as source-running proof:
 the destination record still parks `NeedsAttention`/`MIGRATION_CUTOVER_UNKNOWN`

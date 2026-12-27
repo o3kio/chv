@@ -249,12 +249,13 @@ does not qualify or authorize an encrypted-migration support claim.
   Public metadata only is reported in `NodeInventory.migration_tls`, including
   the committed agent identity generation (`generation = 14`); the capability
   token is `live-migration.memory-stream-tls`; additive carriers and exact
-  proto tags/config fields are in ADR-056 §8. Issued serials are globally
-  unique across nodes and kinds (schema migration `0114` unique index with a
-  fail-closed duplicate-holder preflight), recorded atomically with append-only
-  public issued-identity metadata; preflight requires a non-empty safe
-  generation and exact public-field equality with one issued identity for that
-  node (prior still-valid generations allowed, mixed/unissued/revoked refused).
+  proto tags/config fields are in ADR-056 §8. Issued serials are unique across
+  nodes and kinds as enforced by CP issuance checks/transactions (no new schema
+  migration or DB unique index is added in L3b), recorded atomically with
+  append-only public issued-identity metadata; preflight requires a non-empty
+  safe generation and exact public-field equality with one issued identity for
+  that node (prior still-valid generations allowed, mixed/unissued/revoked
+  refused).
 - Each agent materializes an immutable, confined per-migration snapshot under
   its runtime state (`{runtime_dir}/migration-tls/<vm_id>/<migration_id>/<role>/`,
   directories `0700`, files `0600`, regular files only, symlinks/traversal
@@ -486,9 +487,9 @@ automatic source resume without observed proof.
    `migration_tls_ca_sha256 = 15`, `NodeInventory.migration_tls = 20`
    (`MigrationTlsInventory.generation = 14`), the enrollment/rotation
    CSR/identity fields, and the `live-migration.memory-stream-tls` token are
-   additive (ADR-056 §8); schema migration
-   `0114_certificate_serial_global_uniqueness` adds the global serial unique
-   index. A CP
+   additive (ADR-056 §8); serial uniqueness is enforced by CP issuance
+   checks/transactions, not a new DB unique index (a DB-level unique index is an
+   explicit follow-up). A CP
    implementing ADR-056 MUST refuse a `tcp:` migration to a node that does not
    advertise the token (`MIGRATION_TLS_UNSUPPORTED`) before journaling and MUST
    NOT send TLS fields to a pre-TLS agent that would ignore them and run

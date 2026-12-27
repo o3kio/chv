@@ -213,15 +213,17 @@ CP server CA, CP client CA, and stord trust configuration.**
     materialized directory contains that trust anchor. The agent trusts this CA
     for the peer certificate; the CP records issued migration serials and
     enforces revocation.
-  - **Global serial uniqueness and issued-metadata binding (implemented).**
-    Issued certificate serials are globally unique across all nodes and
-    certificate kinds because revocation is keyed by serial alone. Schema
-    migration `0114_certificate_serial_global_uniqueness` adds a unique index on
-    `node_certificate_issued_serials(serial)`; its upgrade preflight fails
-    closed with an actionable diagnostic naming every holder of a duplicate
-    serial and never rewrites rows. Serial selection rejects all previously
-    issued and currently revoked serials (retrying collisions) inside the same
-    atomic enrollment/rotation transaction that records serials and the
+  - **Serial uniqueness and issued-metadata binding (implemented).**
+    Because revocation is keyed by serial alone, the control plane prevents
+    reusing any previously issued or currently revoked certificate serial
+    across all nodes and certificate kinds: serial selection rejects issued
+    history and the live revocation cache (retrying collisions), and the atomic
+    enrollment/rotation transaction's issuance checks reject any conflicting
+    serial and roll back all writes. Serial uniqueness is therefore enforced by
+    CP issuance checks and transactions; L3b adds no schema migration or
+    DB-level global unique index (a DB-level constraint/index over
+    `node_certificate_issued_serials(serial)` remains an explicit follow-up,
+    not implemented). The same transaction records issued serials and the
     append-only public issued-identity metadata
     (`node_migration_tls_issued:<node_id>` in `system_settings`, containing
     fingerprints, serials, validity windows, and server IP SANs — no keys, PEM,
@@ -365,7 +367,8 @@ contract) plus the CP's configured migration CA/capability. It validates:
    safe agent generation is present and every public field exactly matches one
    identity the CP issued to that node (append-only issued metadata), CA
    fingerprint equals the CP migration CA and equals each other, serials
-   correspond to issued, globally unique, non-revoked certificates, required
+   correspond to issued certificates that do not collide with previously
+   issued or revoked serials and are non-revoked, required
    EKUs/SANs are present, destination server IP SAN equals the destination's
    `[migration] advertise_address`, and client/server key material is loaded by
    the agent;
@@ -522,9 +525,10 @@ TLS is not an operator option. `ResultMeta.receiver_url` is unchanged.
   node metadata and append-only issued-identity history use `system_settings`
   keys `node_migration_tls:<node_id>` and
   `node_migration_tls_issued:<node_id>`, with no secret persistence in CP
-  journals. Schema migration `0114_certificate_serial_global_uniqueness` adds
-  the global unique index on issued serials; its preflight rejects preexisting
-  duplicate holders with an actionable diagnostic and no row rewriting.
+  journals. Serial uniqueness is enforced by CP issuance checks and
+  transactions (rejecting previously issued and revoked serials); L3b adds no
+  schema migration or DB-level global unique index, and a DB-level unique
+  index remains an explicit follow-up/non-claim.
 
 ### 9. Compatibility and rollout
 
@@ -638,8 +642,8 @@ qualification):
    `migration_without_tls_materializer_fails_closed_on_both_roles`),
    destination pre-readiness config-validation refusal
    (`destination_tls_config_validation_failure_refuses_typed_before_receiver_ready`),
-   store global-serial uniqueness/rollback tests, and migration `0114`
-   preflight/duplicate-race tests.
+   CP serial-minting collision tests against issued history and the revocation
+   cache, and store serial conflict/transactional rollback tests.
 4. Dispatch recheck: material changed/removed after inventory; source agent
    refuses before `migration_intent`; destination refuses before standby/receive;
    cleanup removes partial dirs. Covered by

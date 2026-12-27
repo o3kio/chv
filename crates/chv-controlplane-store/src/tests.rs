@@ -23719,9 +23719,9 @@ async fn node_removal_network_revert_fails_closed_on_missing_or_malformed_correl
 
 include!("tests_1081_authoritative_clear.rs");
 
-/// Stage a file-backed database through `max_version` for migration-preflight
-/// regression tests.
-async fn pre_migration_database(db_name: &str, max_version: u64) -> (tempfile::TempDir, StorePool) {
+/// Stage a file-backed database through migration 0104 (the schema before
+/// `0105_vm_nic_addressing_unique`) for migration-preflight regression tests.
+async fn pre_0105_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
     use crate::ControlPlaneStoreConfig;
     use std::str::FromStr;
 
@@ -23741,7 +23741,7 @@ async fn pre_migration_database(db_name: &str, max_version: u64) -> (tempfile::T
         let Some(version) = migration_version(&entry) else {
             continue;
         };
-        if version > max_version {
+        if version > 104 {
             continue;
         }
         std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
@@ -23771,31 +23771,16 @@ async fn pre_migration_database(db_name: &str, max_version: u64) -> (tempfile::T
     };
     crate::migrator(Some(&old_config))
         .await
-        .expect("pre-migration migrator")
+        .expect("pre-0105 migrator")
         .run(&pool)
         .await
-        .expect("apply staged migrations");
+        .expect("apply migrations through 0104");
     let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .expect("max applied version");
-    assert_eq!(
-        applied, max_version as i64,
-        "fixture must stop at migration {max_version}"
-    );
+    assert_eq!(applied, 104, "fixture must stop at pre-0105 schema");
     (dir, pool)
-}
-
-/// Stage a file-backed database through migration 0104 (the schema before
-/// `0105_vm_nic_addressing_unique`) for migration-preflight regression tests.
-async fn pre_0105_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
-    pre_migration_database(db_name, 104).await
-}
-
-/// Stage a file-backed database through migration 0113 (the schema before
-/// `0114_certificate_serial_global_uniqueness`).
-async fn pre_0114_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
-    pre_migration_database(db_name, 113).await
 }
 
 type Pre0105NicRow<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>);
@@ -23943,13 +23928,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0114");
+        .expect("clean populated pre-0105 database must upgrade through 0113");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        114
+        113
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24058,195 +24043,6 @@ async fn migration_0105_post_preflight_duplicate_insert_reports_conflict_and_sta
         .unwrap();
     assert_eq!(
         rows, 2,
-        "conflicting rows must be preserved for operator resolution"
-    );
-}
-
-async fn seed_pre_0114_serial_rows(pool: &StorePool, rows: &[(&str, &str, &str)]) {
-    let mut seeded_nodes = std::collections::BTreeSet::new();
-    for (node_id, serial, kind) in rows {
-        if seeded_nodes.insert(*node_id) {
-            sqlx::query(
-                "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
-            )
-            .bind(node_id)
-            .execute(pool)
-            .await
-            .expect("seed node");
-        }
-        sqlx::query(
-            "INSERT INTO node_certificate_issued_serials (node_id, serial, kind, issued_at) \
-             VALUES (?, ?, ?, '2026-01-01T00:00:00Z')",
-        )
-        .bind(node_id)
-        .bind(serial)
-        .bind(kind)
-        .execute(pool)
-        .await
-        .expect("seed issued serial");
-    }
-}
-
-#[tokio::test]
-async fn migration_0114_preflight_rejects_duplicate_serials_without_touching_database() {
-    let (_dir, pool) = pre_0114_database("dirty-0114.db").await;
-    seed_pre_0114_serial_rows(
-        &pool,
-        &[
-            ("node-dup-a", "dup-serial", "client"),
-            ("node-dup-b", "dup-serial", "server"),
-            ("node-uniq", "unique-serial", "client"),
-        ],
-    )
-    .await;
-
-    let error = crate::run_migrations(&pool, None)
-        .await
-        .expect_err("duplicate issued serials must fail startup migration preflight");
-    let StoreError::InvalidConfiguration { reason } = &error else {
-        panic!("expected typed InvalidConfiguration startup error, got {error:?}");
-    };
-    assert!(
-        reason.contains("0114_certificate_serial_global_uniqueness"),
-        "diagnostic must name the migration: {reason}"
-    );
-    assert!(
-        reason.contains("dup-serial")
-            && reason.contains("node-dup-a:client")
-            && reason.contains("node-dup-b:server"),
-        "diagnostic must name the duplicated serial and every holder: {reason}"
-    );
-    assert!(
-        !reason.contains("unique-serial"),
-        "uniquely held serials must not be flagged: {reason}"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        113,
-        "failed preflight must leave the database at its pre-0114 migration state"
-    );
-    let indexes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'index' AND name = 'idx_node_certificate_issued_serials_serial_unique'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        indexes, 0,
-        "preflight refusal must not create the 0114 index"
-    );
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_certificate_issued_serials")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        rows, 3,
-        "preflight refusal must not delete or rewrite existing rows"
-    );
-}
-
-#[tokio::test]
-async fn migration_0114_clean_upgrade_enforces_raw_global_uniqueness() {
-    let (_dir, pool) = pre_0114_database("clean-0114.db").await;
-    seed_pre_0114_serial_rows(
-        &pool,
-        &[
-            ("node-clean-a", "clean-client-a", "client"),
-            ("node-clean-a", "clean-server-a", "server"),
-            ("node-clean-b", "clean-client-b", "client"),
-        ],
-    )
-    .await;
-
-    crate::run_migrations(&pool, None)
-        .await
-        .expect("clean populated pre-0114 database must upgrade");
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        114
-    );
-    let indexes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'index' AND name = 'idx_node_certificate_issued_serials_serial_unique'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(indexes, 1, "0114 global serial unique index must exist");
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_certificate_issued_serials")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 3, "clean upgrade must preserve every existing row");
-
-    let duplicate = sqlx::query(
-        "INSERT INTO node_certificate_issued_serials (node_id, serial, kind, issued_at) \
-         VALUES ('node-clean-b', 'clean-client-a', 'server', '2026-01-01T00:00:00Z')",
-    )
-    .execute(&pool)
-    .await;
-    assert!(
-        duplicate.is_err(),
-        "post-upgrade duplicate serial across nodes/kinds must be rejected by the unique index"
-    );
-}
-
-#[tokio::test]
-async fn migration_0114_post_preflight_duplicate_race_reports_conflict_and_stays_pre_0114() {
-    let (_dir, pool) = pre_0114_database("race-0114.db").await;
-    seed_pre_0114_serial_rows(
-        &pool,
-        &[
-            ("node-serial-race-base", "serial-race-dup", "client"),
-            ("node-serial-race", "serial-race-other", "client"),
-        ],
-    )
-    .await;
-    crate::db::POST_PREFLIGHT_SERIAL_DUPLICATE_INJECTED
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = crate::run_migrations(&pool, None).await;
-    crate::db::POST_PREFLIGHT_SERIAL_DUPLICATE_INJECTED
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let error = result.expect_err("post-preflight duplicate must fail with actionable conflict");
-    let StoreError::InvalidConfiguration { reason } = &error else {
-        panic!("expected InvalidConfiguration after migration race, got {error:?}");
-    };
-    assert!(
-        reason.contains("0114_certificate_serial_global_uniqueness")
-            && reason.contains("serial-race-dup")
-            && reason.contains("node-serial-race-base:client")
-            && reason.contains("node-serial-race:client"),
-        "race diagnostic must name migration and conflicting holders: {reason}"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        113,
-        "failed unique-index migration must leave the database at pre-0114"
-    );
-    let indexes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master \
-         WHERE type = 'index' AND name = 'idx_node_certificate_issued_serials_serial_unique'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(indexes, 0, "failed migration must not leave the 0114 index");
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_certificate_issued_serials")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        rows, 3,
         "conflicting rows must be preserved for operator resolution"
     );
 }
@@ -25095,11 +24891,12 @@ async fn rotation_and_update_record_migration_serials_atomically() {
     );
 }
 
-/// ADR-029 §3 / ADR-056 §2: issued certificate serials are globally unique
-/// across nodes and kinds, and a duplicate serial fails rotation atomically
-/// without committing any write.
+/// ADR-029 §3 / ADR-056 §2: the control plane's issuance checks reject
+/// previously issued serials across nodes and kinds, and a duplicate serial
+/// fails enrollment/rotation atomically without committing any write (no new
+/// schema migration or DB-level unique index is relied on).
 #[tokio::test]
-async fn issued_certificate_serials_are_globally_unique_and_conflicts_roll_back() {
+async fn issued_certificate_serials_conflicts_roll_back_transactionally() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();
     let node_repo = NodeRepository::new(pool.clone());

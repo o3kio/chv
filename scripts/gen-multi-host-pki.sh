@@ -29,7 +29,9 @@
 #     --refresh-leaves reissue only cp-server/cp-client from the existing CAs
 #                      (safe: enrolled nodes pin the node CA, not these leaves);
 #                      if a legacy PKI lacks migration-ca, create that CA too
-#                      without rotating the existing node/CP CAs
+#                      without rotating the existing node/CP CAs; an existing
+#                      migration CA pair is validated (key match, CA:TRUE,
+#                      unexpired) before reuse, otherwise rotate the whole PKI
 #     --months N       leaf lifetime in months (default 27)
 #     --ca-years N     CA lifetime in years (default 10)
 #
@@ -106,6 +108,38 @@ refuse_existing() {
   fi
 }
 
+fail() {
+  echo "FATAL: $*" >&2
+  exit 1
+}
+
+cert_pubkey_hash() {
+  local cert=$1
+  openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
+    | openssl pkey -pubin -outform DER 2>/dev/null \
+    | sha256sum | awk '{print $1}'
+}
+
+validate_ca_pair_for_refresh() {
+  local name=$1 cert="$OUT/$1.crt" key="$OUT/$1.key"
+  local rotate="rotate the whole PKI with --force and re-enroll every node"
+  local cert_pub key_pub constraints
+  openssl x509 -in "$cert" -noout >/dev/null 2>&1 \
+    || fail "cannot read existing $name certificate $cert; $rotate"
+  openssl pkey -in "$key" -noout -passin pass: >/dev/null 2>&1 \
+    || fail "cannot read existing $name private key $key; $rotate"
+  cert_pub="$(cert_pubkey_hash "$cert")"
+  key_pub="$(openssl pkey -in "$key" -pubout -outform DER -passin pass: 2>/dev/null \
+    | sha256sum | awk '{print $1}')"
+  [[ $cert_pub == "$key_pub" ]] \
+    || fail "existing $name certificate and private key do not match; $rotate"
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 \
+    || fail "existing $name certificate is expired (openssl x509 -checkend 0 failed); $rotate"
+  constraints="$(openssl x509 -in "$cert" -noout -ext basicConstraints 2>/dev/null || true)"
+  [[ $constraints == *CA:TRUE* ]] \
+    || fail "existing $name certificate is not a CA (basicConstraints CA:TRUE missing); $rotate"
+}
+
 san_for() {
   local san="IP:$CP_IP"
   if [[ -n ${CP_DNS:-} ]]; then
@@ -165,6 +199,7 @@ if [[ $REFRESH_LEAVES -eq 1 ]]; then
       echo "FATAL: --refresh-leaves found an incomplete migration CA pair at $OUT/migration-ca.{crt,key}; restore the missing file or rotate the whole PKI with --force" >&2
       exit 1
     fi
+    validate_ca_pair_for_refresh migration-ca
     echo "==> reusing existing migration CA"
   else
     echo "==> migration CA (legacy PKI lacked it; existing node/CP CAs stay untouched)"
@@ -199,18 +234,6 @@ fi
 # Separation proofs. These are the trust-separation properties the control
 # plane depends on; failing here is cheaper than failing at startup.
 # ---------------------------------------------------------------------------
-fail() {
-  echo "FATAL: $*" >&2
-  exit 1
-}
-
-cert_pubkey_hash() {
-  local cert=$1
-  openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
-    | openssl pkey -pubin -outform DER 2>/dev/null \
-    | sha256sum | awk '{print $1}'
-}
-
 ca_names=(node-ca cp-server-ca cp-client-ca migration-ca)
 for ((i = 0; i < ${#ca_names[@]}; i++)); do
   for ((j = i + 1; j < ${#ca_names[@]}; j++)); do

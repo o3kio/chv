@@ -9,6 +9,8 @@
 #   - cp-server carries the dialled IP (and optional DNS) and serverAuth;
 #   - cp-server/cp-client do NOT verify against the node or migration CA;
 #   - --refresh-leaves preserves all CAs and adds a missing legacy migration CA;
+#   - --refresh-leaves validates an existing migration CA pair and refuses a
+#     mismatched or non-CA pair with full-PKI rotation guidance;
 #   - private keys are 0600 and certificates are 0644;
 #   - one bootstrap certificate names exactly one node id and chains to the
 #     node CA with clientAuth;
@@ -190,6 +192,56 @@ if "${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$LEGACY_REFRES
     FAIL "--refresh-leaves accepted a partial migration CA pair"
 else
     pass "--refresh-leaves refuses a partial migration CA pair"
+fi
+
+# An existing migration CA pair is validated before reuse rather than checked
+# only for non-emptiness. A key that does not match the certificate must fail
+# with actionable full-PKI rotation guidance and must never print "reusing".
+MISMATCH_REFRESH="$TMP/mismatch-refresh"
+cp -a "$PKI" "$MISMATCH_REFRESH"
+openssl genrsa -out "$MISMATCH_REFRESH/migration-ca.key" 2048 2>/dev/null
+mismatch_before="$(sha256sum "$MISMATCH_REFRESH/migration-ca.crt" | awk '{print $1}')"
+if mismatch_out="$("${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$MISMATCH_REFRESH" "$CP_IP" "$CP_DNS" 2>&1)"; then
+    FAIL "--refresh-leaves accepted a mismatched migration CA pair"
+else
+    case "$mismatch_out" in
+        *"do not match"*"rotate the whole PKI with --force"*)
+            pass "--refresh-leaves refuses a mismatched migration CA pair with rotation guidance" ;;
+        *)
+            FAIL "mismatched migration CA refusal lacked rotation guidance: $mismatch_out" ;;
+    esac
+    case "$mismatch_out" in
+        *"reusing existing migration CA"*)
+            FAIL "mismatched migration CA refusal still claimed to reuse the CA" ;;
+    esac
+fi
+mismatch_after="$(sha256sum "$MISMATCH_REFRESH/migration-ca.crt" | awk '{print $1}')"
+[ "$mismatch_before" = "$mismatch_after" ] \
+    && pass "--refresh-leaves leaves a mismatched migration CA untouched" \
+    || FAIL "--refresh-leaves modified a mismatched migration CA"
+
+# A matching, unexpired keypair whose certificate is not a CA must also fail
+# closed before reuse.
+NONCA_REFRESH="$TMP/nonca-refresh"
+cp -a "$PKI" "$NONCA_REFRESH"
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$NONCA_REFRESH/migration-ca.key" \
+    -out "$NONCA_REFRESH/migration-ca.crt" \
+    -days 30 -sha256 -subj "/O=CHV/CN=not-a-migration-ca" \
+    -addext "basicConstraints=critical,CA:FALSE" >/dev/null 2>&1
+if nonca_out="$("${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$NONCA_REFRESH" "$CP_IP" "$CP_DNS" 2>&1)"; then
+    FAIL "--refresh-leaves accepted a non-CA migration CA certificate"
+else
+    case "$nonca_out" in
+        *"not a CA"*"rotate the whole PKI with --force"*)
+            pass "--refresh-leaves refuses a non-CA migration CA pair with rotation guidance" ;;
+        *)
+            FAIL "non-CA migration CA refusal lacked rotation guidance: $nonca_out" ;;
+    esac
+    case "$nonca_out" in
+        *"reusing existing migration CA"*)
+            FAIL "non-CA migration CA refusal still claimed to reuse the CA" ;;
+    esac
 fi
 
 # --refresh-leaves reissues only the CP leaves; the node CA (and therefore

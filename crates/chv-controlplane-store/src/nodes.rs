@@ -1067,9 +1067,11 @@ async fn record_issued_certificate_serial_on(
     let Some(serial) = serial.map(str::trim).filter(|serial| !serial.is_empty()) else {
         return Ok(());
     };
-    // Issued serials are globally unique across nodes and kinds (ADR-029 §3,
-    // ADR-056 §2) because revocation is keyed by serial alone. An exact retry
-    // of the same row is idempotent; any other holder is a conflict.
+    // The control plane enforces issued-serial uniqueness across nodes and
+    // kinds (ADR-029 §3, ADR-056 §2) through checks in issuance transactions
+    // because revocation is keyed by serial alone; no DB-level global unique
+    // index is added. An exact retry of the same row is idempotent; any other
+    // holder is a conflict.
     let existing: Option<(String, String)> = sqlx::query_as(
         "SELECT node_id, kind FROM node_certificate_issued_serials WHERE serial = ? LIMIT 1",
     )

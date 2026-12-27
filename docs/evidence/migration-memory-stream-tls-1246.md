@@ -30,7 +30,10 @@ This document does **not** claim:
   behavior on a live host;
 - D-CL7 network-isolation proof, E09 qualification, or any change to `unix:`
   same-node migration, the stord disk-migration mTLS channel, or existing
-  `allow_insecure_*` stord disk-token flags.
+  `allow_insecure_*` stord disk-token flags;
+- a database-level global unique index/constraint on issued certificate
+  serials (CP issuance checks/transactions enforce no-reuse; a schema-level
+  constraint remains an explicit follow-up and is not implemented in L3b).
 
 Unit, integration, wire-shape, store-atomicity, and contract tests are present
 and listed below, but passing tests alone are **not** qualification.
@@ -44,24 +47,24 @@ and listed below, but passing tests alone are **not** qualification.
   preflight/migration refuses `MIGRATION_TLS_MATERIAL_MISSING`. The node and
   migration trust domains are separate; only the control plane holds the
   migration CA issuer key.
-- **Agent-local CSR issuance and global serial uniqueness.** Agents generate
-  migration client/server keypairs locally and submit only CSRs plus
+- **Agent-local CSR issuance and CP-enforced serial uniqueness.** Agents
+  generate migration client/server keypairs locally and submit only CSRs plus
   `migration_advertise_addr` during enrollment/rotation. The CP binds the CSR
   template to the authenticated node id, ignores CSR-requested SAN/EKU/CA/
   constraint fields, fixes EKUs/CN/DNS SAN, requires a canonical unicast IPv4
   advertise address inside `[migration] network_cidr` that matches the reported
   address, and issues a server leaf with that exact IP SAN. Private keys never
   reach the CP, journals, inventory, logs, CSR payloads, or proto responses.
-  Issued serials are globally unique across all nodes and kinds because
-  revocation is keyed by serial alone: schema migration
-  `0114_certificate_serial_global_uniqueness` adds a unique index, and its
-  upgrade preflight fails closed with an actionable diagnostic naming every
-  holder of a duplicate serial and never rewrites rows. Serial minting rejects
-  all issued history and the live revocation cache, regenerates on collision,
-  and records node/migration serials atomically with enrollment/rotation; any
-  failure rolls back serials, credential, issued public metadata history, and
-  audit outbox together. The CP also persists append-only public issued
-  identity metadata (`node_migration_tls_issued:<node_id>` in
+  Because revocation is keyed by serial alone, the CP prevents reusing any
+  previously issued or currently revoked certificate serial across all nodes
+  and kinds. Serial minting rejects all issued history and the live revocation
+  cache, regenerates on collision, and enrollment/rotation transactions re-check
+  the issued serial table and roll back serials, credential, issued public
+  metadata history, and audit outbox together on any conflict. This uniqueness
+  is enforced by CP issuance checks and transactions, not by a new schema
+  migration or DB-level unique index (a DB-level global unique index remains an
+  explicit follow-up, not implemented in L3b). The CP persists append-only
+  public issued identity metadata (`node_migration_tls_issued:<node_id>` in
   `system_settings`: fingerprints, serials, validity windows, server IP SANs —
   no keys/PEM/CSR bodies). Address changes require migration identity rotation.
 - **Agent generation carrier.** `MigrationTlsInventory.generation = 14` (and
@@ -97,7 +100,7 @@ and listed below, but passing tests alone are **not** qualification.
   or `migration_intent`, preflight checks both nodes' capability token
   (`live-migration.memory-stream-tls`), fresh public material metadata,
   configured CP migration CA, certificate validity/expiry horizon, CA
-  fingerprint/trust, serial issuance/global uniqueness/revocation, exact
+  fingerprint/trust, serial issuance/no-reuse/revocation, exact
   public-field match against one issued identity for the node, and the D-CL7
   endpoint/CIDR proof. Both shared-storage and `local_precopy` `tcp:` paths are
   covered; legacy `local_precopy` performs read-only admission preflight,
@@ -140,10 +143,12 @@ and listed below, but passing tests alone are **not** qualification.
   fourth independent migration CA in fresh mode and proves separation
   (distinct cert/key material, control-plane leaves do not verify against the
   migration CA). `--refresh-leaves` preserves existing node/CP CAs and adds a
-  missing migration CA on legacy PKIs while refusing a partial migration CA
-  pair. `scripts/install.sh` renders `[migration]` CA paths for the
-  control-plane role, refreshes a legacy PKI without rotating the node CA, and
-  keeps migration CA keys off agent roles.
+  missing migration CA on legacy PKIs, refuses a partial migration CA pair, and
+  validates an existing migration CA pair (key/cert match, `CA:TRUE`,
+  unexpired) before reuse, refusing mismatched or non-CA pairs with full-PKI
+  rotation guidance. `scripts/install.sh` renders `[migration]` CA paths for
+  the control-plane role, refreshes a legacy PKI without rotating the node CA,
+  and keeps migration CA keys off agent roles.
 
 ## 3. Verification performed
 
@@ -173,9 +178,9 @@ Executed against the implementation worktree:
     generation, expired-material-after-preflight refusal without resume/retry,
     source handshake durable rollback and persistence-failure fence semantics,
     and destination handshake cleanup-after-worker/park semantics;
-  - store global serial uniqueness, atomic rollback on collisions, migration
-    `0114` fail-closed duplicate-holder preflight and post-preflight race
-    re-scan, and handshake-failed transition preconditions;
+  - CP serial-minting collision handling against issued history and the
+    revocation cache, store serial conflict/transactional rollback across
+    nodes and kinds, and handshake-failed transition preconditions;
   - terminal refusal registry parity, reaper terminal-refusal blocking, and
     orchestration refusal-before-migration-row tests.
 - Workspace `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`,
@@ -195,11 +200,11 @@ nested-KVM or packet-capture qualification.
 This change is high-risk under `CONTRIBUTING.md` ("High-risk changes"):
 
 - **mTLS / authentication boundary:** adds a new migration CA trust domain,
-  agent-local CSR issuance, global serial uniqueness schema migration `0114`
-  with fail-closed duplicate-holder preflight, issued public identity metadata
-  binding, generation carrier validation, serial/revocation validation, and
-  runtime mTLS materialization; node and migration CAs are validated as
-  separate.
+  agent-local CSR issuance, CP-enforced serial uniqueness (issuance checks and
+  transactional conflict rollback, with no new DB migration/unique index),
+  issued public identity metadata binding, generation carrier validation,
+  serial/revocation validation, and runtime mTLS materialization; node and
+  migration CAs are validated as separate.
 - **VM lifecycle / migration data path:** gates `tcp:` send/receive migration,
   persists no migration row on preflight refusal, modifies admission/dispatch
   ordering, materializes per-migration secrets, and changes handshake-failure
@@ -212,9 +217,10 @@ This change is high-risk under `CONTRIBUTING.md` ("High-risk changes"):
   the migration CA key on the control plane.
 - **Isolation:** does not weaken D-CL7; TLS is additive and isolation remains
   mandatory.
-- **Schema/data safety:** migration `0114` rejects preexisting duplicate issued
-  serials with an actionable diagnostic and leaves rows/database untouched;
-  serial collisions roll back enrollment/rotation transactions atomically.
+- **Schema/data safety:** L3b adds no database migration or schema change.
+  Serial conflicts roll back enrollment/rotation transactions atomically, and
+  CP issuance checks reject previously issued/revoked serials (a DB-level global
+  unique index remains an explicit follow-up/non-claim).
 
 ## 5. Remaining qualification work (why #1246 stays open)
 

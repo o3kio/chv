@@ -11,9 +11,9 @@
 //!
 //! Both documents contain only public certificate metadata — never private
 //! keys, PEM bodies, or CSR bodies. These documents reuse the existing
-//! `system_settings` table; schema migration
-//! `0114_certificate_serial_global_uniqueness` separately adds the global
-//! unique index on issued certificate serials.
+//! `system_settings` table; no new schema migration is added. Issued-serial
+//! uniqueness is enforced by control-plane issuance checks and transactions,
+//! not by a DB-level global unique index.
 
 use chv_controlplane_types::domain::NodeId;
 use serde::{Deserialize, Serialize};

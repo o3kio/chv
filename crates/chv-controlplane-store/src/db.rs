@@ -411,7 +411,6 @@ pub async fn run_migrations(
     }
 
     preflight_0105_vm_nic_addressing_unique(pool).await?;
-    preflight_0114_certificate_serial_global_uniqueness(pool).await?;
     #[cfg(test)]
     if POST_PREFLIGHT_DUPLICATE_INJECTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
         sqlx::query(
@@ -422,36 +421,16 @@ pub async fn run_migrations(
         .execute(pool)
         .await?;
     }
-    #[cfg(test)]
-    if POST_PREFLIGHT_SERIAL_DUPLICATE_INJECTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        sqlx::query(
-            "INSERT INTO node_certificate_issued_serials (node_id, serial, kind, issued_at) \
-             VALUES ('node-serial-race', 'serial-race-dup', 'client', '2026-01-01T00:00:00Z')",
-        )
-        .execute(pool)
-        .await?;
-    }
     match migrator.run(pool).await {
         Ok(()) => Ok(()),
         Err(migration_error) => {
-            // A concurrent writer may insert a conflicting row after the
+            // A concurrent writer may insert a conflicting NIC row after the
             // preflight scan and before the unique-index migration commits.
-            // Re-run the diagnostic scans so the operator still receives the
+            // Re-run the diagnostic scan so the operator still receives the
             // actionable conflict report instead of a generic SQLite
             // constraint error; the failed migration transaction leaves the
-            // database at its pre-migration schema and version.
+            // database at its pre-0105 schema and version.
             match preflight_0105_vm_nic_addressing_unique(pool).await {
-                Err(StoreError::InvalidConfiguration { reason }) => {
-                    return Err(StoreError::InvalidConfiguration {
-                        reason: format!(
-                            "{reason} (the migration attempt failed with: {migration_error})"
-                        ),
-                    });
-                }
-                Err(other) => return Err(other),
-                Ok(()) => {}
-            }
-            match preflight_0114_certificate_serial_global_uniqueness(pool).await {
                 Err(StoreError::InvalidConfiguration { reason }) => {
                     Err(StoreError::InvalidConfiguration {
                         reason: format!(
@@ -468,10 +447,6 @@ pub async fn run_migrations(
 
 #[cfg(test)]
 pub(crate) static POST_PREFLIGHT_DUPLICATE_INJECTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) static POST_PREFLIGHT_SERIAL_DUPLICATE_INJECTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 async fn sqlite_table_exists(pool: &StorePool, table: &str) -> Result<bool, StoreError> {
@@ -559,60 +534,6 @@ async fn preflight_0105_vm_nic_addressing_unique(pool: &StorePool) -> Result<(),
         });
     }
     Ok(())
-}
-
-/// Fail-closed preflight for `0114_certificate_serial_global_uniqueness`.
-///
-/// `CREATE UNIQUE INDEX` aborts with a generic SQLite constraint error when a
-/// pre-0114 database already holds the same issued certificate serial on more
-/// than one node or kind. Scan before applying the migration so operators get
-/// an actionable diagnostic naming the duplicated serial and every holder, and
-/// so the database stays untouched at its pre-0114 schema. Rows are never
-/// deleted or rewritten automatically: revocation is keyed by serial alone, so
-/// an operator must resolve which issuance owns the serial.
-async fn preflight_0114_certificate_serial_global_uniqueness(
-    pool: &StorePool,
-) -> Result<(), StoreError> {
-    if sqlite_table_exists(pool, "_sqlx_migrations").await? {
-        let applied: Option<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 114")
-                .fetch_optional(pool)
-                .await?;
-        if applied.is_some() {
-            return Ok(());
-        }
-    }
-    if !sqlite_table_exists(pool, "node_certificate_issued_serials").await? {
-        return Ok(());
-    }
-
-    let duplicate_serials = sqlx::query(
-        "SELECT serial, group_concat(node_id || ':' || kind, ', ') AS holders \
-         FROM node_certificate_issued_serials \
-         GROUP BY serial \
-         HAVING COUNT(*) > 1 \
-         ORDER BY serial",
-    )
-    .fetch_all(pool)
-    .await?;
-    if duplicate_serials.is_empty() {
-        return Ok(());
-    }
-
-    let mut conflicts = Vec::new();
-    for row in duplicate_serials {
-        let serial: String = row.try_get("serial")?;
-        let holders: String = row.try_get("holders")?;
-        conflicts.push(format!(
-            "duplicate serial '{serial}' issued to holders: {holders}"
-        ));
-    }
-    Err(StoreError::InvalidConfiguration {
-        reason: format!(
-            "cannot apply migration 0114_certificate_serial_global_uniqueness: node_certificate_issued_serials contains serials issued to more than one node or certificate kind, which violate the new global serial uniqueness index; no rows were modified and the database remains at its pre-0114 state. Conflicting rows: {}. Resolve or remove the conflicting issued-serial rows and restart so the migration can run.",
-            conflicts.join("; ")
-        ),
-    })
 }
 
 #[cfg(all(test, unix))]
