@@ -47,7 +47,7 @@ product decision, qualification gate, or bounded design.
 | `#1208` | Decision-blocked | Streamed BFF-to-stord image upload. Maintainer decisions D1-D8 in the design plan must be recorded before coding. |
 | `#1213` | Decision-blocked | Stopped-VM ISO media and boot-order editing. Seven maintainer decisions in the plan block implementation. |
 | `#1244` | Tracking epic | Cloud Hypervisor v53 capability parity; stays open while children remain. |
-| `#1246` | Qualification-gated | `tls_dir` migration memory-stream implementation merged (`#1287`) with ADR-056; unqualified. Remaining gaps are live nested-KVM and packet-capture evidence for both `tcp:` paths. |
+| `#1246` | Qualification-gated | `tls_dir` migration memory-stream implementation merged (`#1287`) with ADR-056; unqualified. Remaining gaps are live nested-KVM/packet-capture evidence for both `tcp:` paths plus full ADR-056 §11 refusal-matrix and §12 pinned-binary assumption verification. |
 | `#1253` | Qualification-gated | Direct-kernel implementation merged (`#1281`) plus initial live evidence and Wave 5 boot-identity-reuse evidence. Remaining gaps include full-stack control-plane path, full agent restart, snapshot/restore, cross-host migration, and wider guest coverage. |
 | `#1255` | Design-first backlog | VFIO PCI passthrough needs IOMMU/security/device-assignment design. |
 | `#1256` | Partially implemented | ADR-055 plus slice 1 merged (`#1284`). Slice 2 (`memory.hugepage_size` and cross-VM/migration capacity accounting) is normative but unimplemented and cross-layer. |
@@ -155,15 +155,21 @@ and
 ### Scope
 
 - Run a release-profile nested-KVM harness against pinned
-  `/usr/local/bin/cloud-hypervisor` v53.0 and a representative guest, starting
-  from `origin/main`.
+  `/usr/local/bin/cloud-hypervisor` v53.0, starting from `origin/main`, with an
+  explicit guest matrix (at minimum the Ubuntu 24.04 ext4 local-raw guest; add
+  another representative guest/image family if the lab supports it, otherwise
+  record the gap rather than claiming universal coverage).
 - Prove online `/vm.resize-disk` on a running VM with a matching virtio disk
   id, exact old/new sizes, and no VM downtime.
 - Observe guest block-device capacity refresh, the required guest rescan/uevent
   and filesystem-growth operator procedure, and truthful pre/post capacity.
 - Exercise no-op/retry idempotence, storage-grown/device-pending failure,
-  lost-reply/restart inspection, and refusal cases that must not degrade to a
-  stopped/offline path.
+  lost-reply/restart inspection, refusal cases that must not degrade to a
+  stopped/offline path, and interaction checks with lifecycle races (start/
+  stop/reboot/pause), stord/nwd/agent restart, and the documented
+  snapshot/migration/stopped-path limits. Record which of these are live-proven
+  versus only covered by existing automated tests; keep `#1203` open for any
+  remaining O3 item.
 - Record exact commit, artifacts, commands, guest image/kernel, markers,
   hashes, and non-claims.
 
@@ -190,16 +196,32 @@ explicitly records that no nested-KVM migration or packet-capture qualification
 was performed. The remaining list is:
 
 - separate live runs of both `shared_storage_memory` and `local_precopy` `tcp:`
-  paths;
+  paths, with explicit disclosure if either path is proven only at adapter
+  level rather than through full CP orchestration;
 - packet capture on the migration port range (`49152–49200`) showing TLS
   records and no plaintext guest-memory canary absent TLS;
-- preflight refusal before journaling/`migration_intent` for missing, malformed,
-  expired, or mismatched TLS material;
+- the complete ADR-056 §11 refusal matrix before journaling/`migration_intent`
+  or HTTP/intent: missing/malformed/expired/not-yet-valid material, CA
+  fingerprint/trust mismatch, wrong EKU/SAN, unsafe mode or confinement,
+  insufficient validity horizon, revoked/unissued serial, missing capability
+  token, absent/invalid `stream_security`, missing/unsafe generation, and
+  tampered issued metadata (with numeric/unit coverage labelled separately from
+  live runs);
 - mismatched-CA handshake failure leaving the source observed `Running` and
   resumable with attributable diagnostics;
 - generation rotation isolation during an in-flight transfer;
-- confinement, cleanup, and orphan-sweep behavior; and
+- confinement, cleanup, orphan-sweep, and runtime access behavior; and
 - unchanged `unix:` behavior (no `tls_dir`).
+
+Also verify the ADR-056 §12 assumptions against pinned CH v53.0: `tls_dir`
+JSON/file validation and exact config-validation vs TLS error stage; IPv4
+destination hostname verification against the server leaf IP SAN; key/PEM
+(ECDSA P-256 PKCS#8) and chain interop; mismatched-CA source restoration and
+destination liveness/stderr diagnostics; all connections encrypted with
+`connections > 1`; material read/cleanup timing and VMM seccomp access to
+confined `0700`/`0600` files; `advertise_address` rotation ordering; CSR
+interop; and old/new peer compatibility fail-closed behavior. If any assumption
+is false, update the ADR/contract/implementation before claiming qualification.
 
 ### Scope and deliverables
 
@@ -229,7 +251,9 @@ are:
 - live full-stack create/prepare-boot/BFF/CP/agent/nwd path;
 - full `chv-agent` process restart rather than only fresh-adapter adoption;
 - live snapshot/restore and cross-host migration of a direct-kernel VM;
-- broader distro/image-family coverage; and
+- broader distro/image-family coverage;
+- firmware-lifecycle compatibility beyond the direct-kernel regression leg;
+  and
 - post-hardening re-runs of initial cloud-init/userspace, networking, and
   firmware-regression legs when claimed.
 
@@ -240,8 +264,9 @@ with pinned CH v53.0 and a direct-kernel boot contract: prepare boot set, create
 VM, start/boot to a fresh kernel/userspace marker, reboot, stop/start, and
 perform a full `chv-agent` process restart while re-verifying persisted
 `vm-config.json`, `vm-boot-identity.json`, boot-set digest, cmdline, payload,
-and platform identity. Include one additional guest/image family if the lab
-supports it; otherwise record that gap explicitly. Prefer extending the
+and platform identity. Include one additional guest/image family and
+firmware-lifecycle checks beyond the existing firmware-regression leg if the
+lab supports it; otherwise record those gaps explicitly. Prefer extending the
 existing `docs/evidence/adr-022-direct-kernel-1253.md` with a dated addendum or
 creating a linked issue-specific evidence file.
 
@@ -251,10 +276,13 @@ Scope: starting from the L3a full-stack environment and the L2 migration lab
 harness, prove live snapshot and restore plus cross-host migration of a
 direct-kernel VM, asserting preservation of the exact v1 boot identity, boot-set
 digest, cmdline, artifact paths, and platform identity, and asserting typed
-refusals for missing/invalid/mismatched destination boot identity. Use a
-separate evidence addendum/file. If the lab setup cannot reuse L2/L3a within a
-bounded run, stop and leave this lane for a later wave rather than recording a
-partial run as qualified.
+refusals for missing/invalid/mismatched destination boot identity. Prove the
+ADR-022 §9 destination boot-artifact resolution and verification boundary,
+including missing artifact, digest mismatch, no firmware fallback, multi-node
+artifact availability, and the typed migration-target digest-mismatch refusal.
+Use a separate evidence addendum/file. If the lab setup cannot reuse L2/L3a
+within a bounded run, stop and leave this lane for a later wave rather than
+recording a partial run as qualified.
 
 ### Non-claims
 
