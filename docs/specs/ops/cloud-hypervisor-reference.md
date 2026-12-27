@@ -445,4 +445,7 @@ hatches, or a boot-time SLO/default-mode change. Multi-node artifact
 distribution/remote fetch is not implemented in v1: a destination or restored
 node without the exact referenced local artifact refuses with a typed
 precondition. See [`docs/evidence/adr-022-direct-kernel-1253.md`](../../evidence/adr-022-direct-kernel-1253.md)
-for the qualification evidence and exact blockers.
+for the qualification evidence and exact blockers. Live snapshot/restore and
+cross-host migration qualification evidence (including the current
+snapshot-destination-directory blocker and unproven restore/migration scope) is
+in [`docs/evidence/adr-022-direct-kernel-1253-snapshot-migration.md`](../../evidence/adr-022-direct-kernel-1253-snapshot-migration.md).
