@@ -8695,9 +8695,18 @@ where
 }
 
 /// Read the persisted balloon configuration `(memory_bytes, BalloonConfig)`
-/// from a `vm.create` payload. `Ok(None)` means the payload has no `balloon`
-/// object (the VM was created without a balloon device); a malformed balloon
-/// object fails closed (exact canonical key set, types, bounds).
+/// from a persisted `vm-config.json` payload. `Ok(None)` means the payload has
+/// no `balloon` object (the VM was created without a balloon device).
+///
+/// Canonical create-time payloads carry exactly `size`, `deflate_on_oom`, and
+/// `free_page_reporting`. Migrated/adopted configs persisted from Cloud
+/// Hypervisor v53 `vm.info` can additionally carry v53's flattened
+/// `PciDeviceCommonConfig` fields (`id`, `iommu`, `pci_segment`,
+/// `pci_device_id`). Those optional fields are accepted only when strictly
+/// valid and default-valued (`id` absent/null, `iommu` absent/false,
+/// `pci_segment` absent/0, `pci_device_id` absent/null); any unknown key,
+/// missing required key, malformed type/range, or non-default PCI field fails
+/// closed.
 fn persisted_balloon_config_from_payload(
     payload: &serde_json::Value,
     path: &Path,
@@ -8712,12 +8721,28 @@ fn persisted_balloon_config_from_payload(
         ),
     })?;
     let canonical = ["size", "deflate_on_oom", "free_page_reporting"];
-    if object.len() != canonical.len() || canonical.iter().any(|key| !object.contains_key(*key)) {
+    let allowed = [
+        "size",
+        "deflate_on_oom",
+        "free_page_reporting",
+        "id",
+        "iommu",
+        "pci_segment",
+        "pci_device_id",
+    ];
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(ChvError::Internal {
             reason: format!(
-                "persisted vm-config {} balloon object must carry exactly {:?}",
-                path.display(),
-                canonical
+                "persisted vm-config {} balloon object has unknown key {key:?}",
+                path.display()
+            ),
+        });
+    }
+    if let Some(key) = canonical.iter().find(|key| !object.contains_key(**key)) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon object is missing required key {key:?}",
+                path.display()
             ),
         });
     }
@@ -8748,6 +8773,94 @@ fn persisted_balloon_config_from_payload(
                 path.display()
             ),
         })?;
+    // Cloud Hypervisor v53 flattens `PciDeviceCommonConfig` into the balloon
+    // object. Validate each optional field's type/range strictly before
+    // deciding whether it is default-valued; non-default PCI fields must never
+    // be silently dropped from a persisted config.
+    if let Some(value) = object.get("id") {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(_) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config {} balloon.id is a non-default PCI field and is refused",
+                        path.display()
+                    ),
+                });
+            }
+            _ => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config {} balloon.id must be a string or null",
+                        path.display()
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(value) = object.get("iommu") {
+        let iommu = value.as_bool().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.iommu must be a boolean",
+                path.display()
+            ),
+        })?;
+        if iommu {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config {} balloon.iommu must be false (non-default PCI field is refused)",
+                    path.display()
+                ),
+            });
+        }
+    }
+    if let Some(value) = object.get("pci_segment") {
+        let raw = value.as_u64().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.pci_segment must be an unsigned integer",
+                path.display()
+            ),
+        })?;
+        let segment = u16::try_from(raw).map_err(|_| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} balloon.pci_segment must fit in an unsigned 16-bit integer",
+                path.display()
+            ),
+        })?;
+        if segment != 0 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config {} balloon.pci_segment must be 0 (non-default PCI field is refused)",
+                    path.display()
+                ),
+            });
+        }
+    }
+    if let Some(value) = object.get("pci_device_id") {
+        match value {
+            serde_json::Value::Null => {}
+            _ => {
+                let raw = value.as_u64().ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config {} balloon.pci_device_id must be an unsigned integer or null",
+                        path.display()
+                    ),
+                })?;
+                let device_id = u8::try_from(raw).map_err(|_| ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config {} balloon.pci_device_id must fit in an unsigned 8-bit integer",
+                        path.display()
+                    ),
+                })?;
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config {} balloon.pci_device_id ({device_id}) is a non-default PCI field and is refused",
+                        path.display()
+                    ),
+                });
+            }
+        }
+    }
     let memory_bytes = payload
         .get("memory")
         .and_then(|memory| memory.get("size"))
@@ -52337,6 +52450,330 @@ while True:
         );
     }
 
+    /// #1254 / ADR-054: migrated/adopted VM configs persisted from Cloud
+    /// Hypervisor v53 `vm.info` carry default-valued flattened PCI common
+    /// fields (notably `pci_segment: 0`); reading and updating only `size` must
+    /// accept them and preserve every other field intact.
+    #[test]
+    fn persisted_balloon_update_accepts_ch_v53_default_pci_fields_and_preserves_them() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-persisted-balloon-v53");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+
+        // Exact field set observed in a CH v53 `vm.info` config after migration.
+        let minimal = serde_json::json!({
+            "memory": { "size": 4096 },
+            "balloon": {
+                "size": 512,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+                "pci_segment": 0
+            }
+        });
+        assert_eq!(
+            super::persisted_balloon_settings_from_payload(&minimal, &config_path).unwrap(),
+            Some((4096, 512)),
+            "CH v53 `pci_segment: 0` balloon must be accepted"
+        );
+
+        // Explicit defaults for every optional flattened PCI common field are
+        // accepted as well.
+        let initial = serde_json::json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+            "memory": { "size": 4096 },
+            "balloon": {
+                "size": 512,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+                "pci_segment": 0,
+                "iommu": false,
+                "id": null,
+                "pci_device_id": null
+            },
+            "net": []
+        });
+        assert_eq!(
+            super::persisted_balloon_settings_from_payload(&initial, &config_path).unwrap(),
+            Some((4096, 512))
+        );
+        std::fs::write(&config_path, initial.to_string()).unwrap();
+
+        assert!(super::update_persisted_balloon_config(&vm_dir, 1024).unwrap());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["balloon"],
+            serde_json::json!({
+                "size": 1024,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+                "pci_segment": 0,
+                "iommu": false,
+                "id": null,
+                "pci_device_id": null
+            }),
+            "only size changes; default PCI common fields are preserved"
+        );
+        assert_eq!(
+            super::persisted_balloon_settings_from_payload(&persisted, &config_path).unwrap(),
+            Some((4096, 1024)),
+            "readback with preserved PCI defaults must succeed"
+        );
+    }
+
+    /// #1254 / ADR-054: persisted balloon validation must fail closed for any
+    /// unknown key, missing required key, malformed optional PCI field, or
+    /// non-default PCI field rather than silently dropping fields.
+    #[test]
+    fn persisted_balloon_rejects_unknown_missing_malformed_and_non_default_pci_fields() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-persisted-balloon-invalid-pci");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let path_text = config_path.display().to_string();
+
+        let cases = [
+            (
+                "unknown key",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "bogus": 0
+                }),
+                "unknown key",
+                "bogus",
+            ),
+            (
+                "missing required key",
+                serde_json::json!({ "size": 512, "deflate_on_oom": true }),
+                "missing required key",
+                "free_page_reporting",
+            ),
+            (
+                "malformed id type",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "id": 7
+                }),
+                "balloon.id must be a string or null",
+                "balloon.id",
+            ),
+            (
+                "malformed iommu type",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "iommu": "false"
+                }),
+                "balloon.iommu must be a boolean",
+                "balloon.iommu",
+            ),
+            (
+                "malformed pci_segment type",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_segment": "0"
+                }),
+                "balloon.pci_segment must be an unsigned integer",
+                "balloon.pci_segment",
+            ),
+            (
+                "negative pci_segment",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_segment": -1
+                }),
+                "balloon.pci_segment must be an unsigned integer",
+                "balloon.pci_segment",
+            ),
+            (
+                "out of range pci_segment",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_segment": 65_536
+                }),
+                "balloon.pci_segment must fit in an unsigned 16-bit integer",
+                "balloon.pci_segment",
+            ),
+            (
+                "malformed pci_device_id type",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_device_id": "5"
+                }),
+                "balloon.pci_device_id must be an unsigned integer or null",
+                "balloon.pci_device_id",
+            ),
+            (
+                "negative pci_device_id",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_device_id": -1
+                }),
+                "balloon.pci_device_id must be an unsigned integer or null",
+                "balloon.pci_device_id",
+            ),
+            (
+                "out of range pci_device_id",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_device_id": 256
+                }),
+                "balloon.pci_device_id must fit in an unsigned 8-bit integer",
+                "balloon.pci_device_id",
+            ),
+            (
+                "non-default id",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "id": "balloon0"
+                }),
+                "balloon.id is a non-default PCI field",
+                "balloon.id",
+            ),
+            (
+                "non-default iommu",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "iommu": true
+                }),
+                "balloon.iommu must be false",
+                "balloon.iommu",
+            ),
+            (
+                "non-default pci_segment",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_segment": 1
+                }),
+                "balloon.pci_segment must be 0",
+                "balloon.pci_segment",
+            ),
+            (
+                "non-default pci_device_id",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_device_id": 5
+                }),
+                "balloon.pci_device_id (5) is a non-default PCI field",
+                "balloon.pci_device_id",
+            ),
+            (
+                "zero pci_device_id is still non-default",
+                serde_json::json!({
+                    "size": 512,
+                    "deflate_on_oom": true,
+                    "free_page_reporting": true,
+                    "pci_device_id": 0
+                }),
+                "balloon.pci_device_id (0) is a non-default PCI field",
+                "balloon.pci_device_id",
+            ),
+        ];
+
+        for (label, balloon, expected_reason, expected_key) in cases {
+            let payload = serde_json::json!({
+                "memory": { "size": 4096 },
+                "balloon": balloon
+            });
+            let parser_error =
+                super::persisted_balloon_settings_from_payload(&payload, &config_path)
+                    .expect_err("malformed/non-default balloon must fail closed");
+            let ChvError::Internal { reason } = &parser_error else {
+                panic!("{label}: expected Internal, got {parser_error:?}");
+            };
+            assert!(
+                reason.contains(expected_reason),
+                "{label}: reason {reason:?} must contain {expected_reason:?}"
+            );
+            assert!(
+                reason.contains(expected_key),
+                "{label}: reason {reason:?} must mention {expected_key:?}"
+            );
+            assert!(
+                reason.contains(&path_text),
+                "{label}: reason {reason:?} must mention persisted path {path_text:?}"
+            );
+
+            std::fs::write(&config_path, payload.to_string()).unwrap();
+            let before = std::fs::read(&config_path).unwrap();
+            let update_error = super::update_persisted_balloon_config(&vm_dir, 1024)
+                .expect_err("mutation must refuse malformed/non-default balloon");
+            let ChvError::Internal { reason } = &update_error else {
+                panic!("{label}: expected Internal from update, got {update_error:?}");
+            };
+            assert!(
+                reason.contains(expected_reason),
+                "{label}: update reason {reason:?} must contain {expected_reason:?}"
+            );
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                before,
+                "{label}: refusal must leave persisted config unchanged"
+            );
+        }
+    }
+
+    /// #1254 / ADR-054: compute update validation must accept an adopted CH
+    /// v53 persisted balloon carrying default PCI common fields and preserve
+    /// those fields when rewriting memory.
+    #[test]
+    fn persisted_compute_update_accepts_ch_v53_default_balloon_pci_fields() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms/vm-compute-balloon-v53");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let mut fixture = compute_update_payload(2, 4096);
+        fixture["balloon"] = serde_json::json!({
+            "size": 1024,
+            "deflate_on_oom": true,
+            "free_page_reporting": true,
+            "pci_segment": 0
+        });
+        std::fs::write(&config_path, fixture.to_string()).unwrap();
+
+        super::update_persisted_compute_config(&vm_dir, 2, 8192, None)
+            .expect("compute update must accept CH v53 default PCI balloon fields");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(8192));
+        assert_eq!(
+            persisted["balloon"],
+            serde_json::json!({
+                "size": 1024,
+                "deflate_on_oom": true,
+                "free_page_reporting": true,
+                "pci_segment": 0
+            }),
+            "compute update preserves the adopted balloon shape"
+        );
+    }
+
     /// #1254 / ADR-054: persisted compute update must refuse memory at or below
     /// a persisted balloon target without touching vm-config.json, while growth
     /// above the target (and shrinking with no balloon) succeeds.
@@ -52419,7 +52856,7 @@ while True:
         let error = super::update_persisted_compute_config(&vm_dir, 2, 8192, None)
             .expect_err("malformed persisted balloon must fail closed");
         assert!(
-            matches!(error, ChvError::Internal { ref reason } if reason.contains("balloon object must carry exactly")),
+            matches!(error, ChvError::Internal { ref reason } if reason.contains("balloon object is missing required key")),
             "got {error:?}"
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), before);

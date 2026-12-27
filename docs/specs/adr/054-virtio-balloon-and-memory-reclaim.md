@@ -1,7 +1,8 @@
 # ADR-054 — Virtio-Balloon and Memory Reclaim
 
-- **Status:** Proposed (implementation in progress; guest qualification open)
-- **Date:** 2026-12-26
+- **Status:** Accepted (implemented; scoped live qualification recorded in
+  [`docs/evidence/virtio-balloon-live-1254.md`](../../evidence/virtio-balloon-live-1254.md))
+- **Date:** 2026-12-26 (qualified 2026-12-27)
 - **Issue:** #1254 (Wave 4 lane L1)
 - **Related:** [ADR-052](052-live-vm-cpu-memory-hotplug-reservations.md),
   [ADR-031](031-shared-storage-migration-substrate.md) (storage formats), [ADR-050](050-retire-legacy-authority.md)
@@ -72,12 +73,25 @@ is a per-VM reclaim/cooperation feature only.
 
 ### Runtime behavior
 
-- Create emits the CH `balloon` object **only when configured**.
-- The payload is persisted in `vm-config.json`; a VM respawn replays it.
-- Restore/snapshot config normalization accepts and strictly validates the
-  canonical `balloon` object (`size`, `deflate_on_oom`,
-  `free_page_reporting`; no unknown keys), preserves it, and refuses a
-  snapshot/persisted mismatch fail-closed.
+- Create emits the CH `balloon` object **only when configured**, as the
+  canonical three-key object (`size`, `deflate_on_oom`,
+  `free_page_reporting`); a VM respawn replays it.
+- Migrated/adopted `vm-config.json` payloads persisted from Cloud Hypervisor
+  v53 `vm.info` can additionally carry v53's flattened PCI common fields
+  (`id`, `iommu`, `pci_segment`, `pci_device_id`), typically default-valued
+  such as `pci_segment: 0`. Persisted balloon validation and mutation require
+  the three canonical keys, accept only strict default-valued PCI common
+  fields, preserve them when rewriting only `size`, and refuse unknown keys,
+  missing required keys, malformed types/ranges, and non-default PCI fields
+  fail-closed.
+- Restore/snapshot config normalization accepts that canonical `balloon`
+  object plus Cloud Hypervisor v53's optional flattened PCI common fields
+  (`id`, `iommu`, `pci_segment`, `pci_device_id`; no unknown keys). PCI
+  defaults (`iommu: false`, `pci_segment: 0`, null optional ids) are stripped
+  so a v53 snapshot matches the persisted three-key config, while non-default
+  PCI fields are retained and validated; snapshot/persisted drift, invalid PCI
+  placement, malformed types, and reserved/duplicate device ids are refused
+  fail-closed.
 - Live target mutation runs under the per-VM lifecycle lock, reads
   `vm.info`, requires a Running VMM and configured balloon, checks bounds
   against live configured memory, and issues
@@ -107,20 +121,32 @@ is a per-VM reclaim/cooperation feature only.
   opt-in; a balloon target below RAM is validated. Reclaim behavior on
   hugepage-backed memory is guest-dependent and **not qualified** here.
 - Snapshot/restore: the `balloon` config object must be present identically in
-  snapshot and persisted config; mismatch is refused.
+  snapshot and persisted config after strict normalization (including stripping
+  Cloud Hypervisor v53 PCI common defaults); non-default PCI drift or mismatch
+  is refused.
 - Migration: the desired definition carries the full balloon config; the
   runtime's restore/migration config comparison preserves it and refuses a
-  source/destination mismatch. Live balloon state during migration is not
+  source/destination mismatch. The scoped live evidence covers same-host
+  `unix:` migration with `memory.shared=true` and serial `Off` preserving the
+  balloon target/config and allowing post-migration target mutation; other
+  migration modes, serial-console migration, and hugepage reclaim are not
   claimed.
 - Overcommit policy: reclaim only. No host accounting, cgroup, or
   overcommit-controller behavior.
 
 ## Qualification
 
-Guest-level reclaim, free-page reporting, `deflate_on_oom`, hugepage/shared
-memory behavior, snapshot and migration qualification are **open**. No live
-nested-KVM run has been performed for this change, and no evidence document is
-claimed.
+Scoped live nested-KVM qualification is recorded in
+[`docs/evidence/virtio-balloon-live-1254.md`](../../evidence/virtio-balloon-live-1254.md)
+for: free-page-reporting host RSS drop after guest free, live inflate
+reduction (observed to 581 MiB at a 512 MiB target when polling stopped) and
+deflate recovery to configured RAM, same-host snapshot/restore/resume with a
+non-zero balloon target and post-restore deflate, and same-host `unix:`
+migration with `memory.shared=true` preserving the target/config and
+post-migration deflate. Hugepage/shared-memory reclaim behavior, other
+migration transports/contexts, full-stack API/UI/CLI metrics qualification, and
+automatic overcommit remain **not claimed**; the evidence document lists the
+explicit non-claims.
 
 ## Consequences
 
