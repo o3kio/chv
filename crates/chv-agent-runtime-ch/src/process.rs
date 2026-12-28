@@ -6399,9 +6399,11 @@ fn validate_iso9660_primary_volume_descriptor(
             "ISO9660 PVD root directory record does not carry the directory flag",
         ));
     }
-    if root[32] != 0 || root[33] != 0 {
+    // ECMA-119 9.1: the root directory record's file identifier is the
+    // single byte 0x00 (identifier length 1), not a zero-length identifier.
+    if root[32] != 1 || root[33] != 0 {
         return Err(iso_invalid(
-            "ISO9660 PVD root directory record carries a non-empty file identifier",
+            "ISO9660 PVD root directory record must carry the one-byte root file identifier 0x00",
         ));
     }
     Ok(())
@@ -6933,17 +6935,32 @@ fn validate_persisted_media_boot_state_with_payload(
             state_path.display()
         ))
     })?;
-    let mut seen_order_ids = HashSet::new();
-    for id in state.boot_order.iter().chain(state.base_disk_order.iter()) {
+    let mut seen_boot_order_ids = HashSet::new();
+    for id in &state.boot_order {
         cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
             media_state_invalid(format!(
                 "persisted media state {} carries invalid attachment id: {error}",
                 state_path.display()
             ))
         })?;
-        if !seen_order_ids.insert(id.as_str()) {
+        if !seen_boot_order_ids.insert(id.as_str()) {
             return Err(media_state_invalid(format!(
-                "persisted media state {} carries duplicate order attachment id {id}",
+                "persisted media state {} carries duplicate boot_order attachment id {id}",
+                state_path.display()
+            )));
+        }
+    }
+    let mut seen_base_disk_order_ids = HashSet::new();
+    for id in &state.base_disk_order {
+        cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} carries invalid attachment id: {error}",
+                state_path.display()
+            ))
+        })?;
+        if !seen_base_disk_order_ids.insert(id.as_str()) {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} carries duplicate base_disk_order attachment id {id}",
                 state_path.display()
             )));
         }
@@ -7013,11 +7030,27 @@ fn validate_persisted_media_boot_state_with_payload(
         }
         last_index = Some(index);
     }
+    // `base_disk_order` records the complete baseline disk order including
+    // IDs later promoted by `boot_order`, so overlap with `boot_order` is
+    // expected. Boot-promoted IDs are intentionally moved ahead of the base
+    // order; their relative order is validated by `boot_order` above. The
+    // remaining (non-promoted) base IDs must still be emitted in baseline
+    // order, and every base ID must reference an emitted disk.
+    let boot_promoted: HashSet<&str> = state.boot_order.iter().map(String::as_str).collect();
     let mut last_base_index: Option<usize> = None;
     for id in &state.base_disk_order {
-        let Some(index) = disk_ids.iter().position(|disk_id| disk_id == id) else {
+        let index = disk_ids
+            .iter()
+            .position(|disk_id| disk_id == id)
+            .ok_or_else(|| {
+                media_state_invalid(format!(
+                    "persisted base_disk_order attachment {} does not reference an emitted disk",
+                    id
+                ))
+            })?;
+        if boot_promoted.contains(id.as_str()) {
             continue;
-        };
+        }
         if let Some(previous) = last_base_index {
             if index <= previous {
                 return Err(media_state_invalid(format!(
@@ -56806,8 +56839,8 @@ while True:
         root[10..14].copy_from_slice(&2048u32.to_le_bytes());
         root[14..18].copy_from_slice(&2048u32.to_be_bytes());
         root[25] = 0x02;
-        root[32] = 0;
-        root[33] = 0;
+        root[32] = 1;
+        root[33] = 0x00;
         let term = &mut bytes[17 * 2048..18 * 2048];
         term[0] = 255;
         term[1..6].copy_from_slice(b"CD001");
@@ -57023,6 +57056,20 @@ while True:
         bad_pvd[16 * 2048 + 130..16 * 2048 + 132].copy_from_slice(&0u16.to_be_bytes());
         assert!(check("bad-pvd.iso", &bad_pvd).is_err());
 
+        // The root directory record must carry the standard one-byte 0x00
+        // file identifier, not a zero-length or non-empty identifier.
+        for (label, id_len, id_byte) in [
+            ("zero-length-root-id.iso", 0u8, 0u8),
+            ("nonzero-root-id.iso", 1u8, 0x41u8),
+            ("two-byte-root-id.iso", 2u8, 0u8),
+        ] {
+            let mut bad_root = media_iso9660_bytes();
+            let root_offset = 16 * 2048 + 156;
+            bad_root[root_offset + 32] = id_len;
+            bad_root[root_offset + 33] = id_byte;
+            assert!(check(label, &bad_root).is_err(), "{label} must be rejected");
+        }
+
         // A PVD whose volume extends beyond the file fails.
         let mut truncated_iso = media_iso9660_bytes();
         truncated_iso.truncate(20 * 2048);
@@ -57055,6 +57102,82 @@ while True:
         }
         bad_extent[256 * 2048 + 4] = (checksum & 0xff) as u8;
         assert!(check("bad-extent.iso", &bad_extent).is_err());
+    }
+
+    fn generate_real_iso_fixtures(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        let tool = [
+            "genisoimage",
+            "/usr/bin/genisoimage",
+            "mkisofs",
+            "/usr/bin/mkisofs",
+        ]
+        .into_iter()
+        .find(|candidate| {
+            std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })?;
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("README.TXT"), b"real ISO9660 fixture\n").unwrap();
+        let plain = dir.join("real-plain.iso");
+        let hybrid = dir.join("real-hybrid.iso");
+        let generate = |output: &Path, udf: bool| {
+            let mut command = std::process::Command::new(tool);
+            command
+                .arg("-quiet")
+                .arg("-o")
+                .arg(output)
+                .arg("-volid")
+                .arg("CHVTEST")
+                .arg("-J")
+                .arg("-R");
+            if udf {
+                command.arg("-udf");
+            }
+            command.arg(&tree);
+            let result = command.output().expect("run ISO generator");
+            assert!(
+                result.status.success(),
+                "ISO generator {tool} failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        generate(&plain, false);
+        generate(&hybrid, true);
+        Some((plain, hybrid))
+    }
+
+    #[test]
+    fn iso_media_signature_accepts_real_generated_iso9660_and_iso_udf_hybrid() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let Some((plain, hybrid)) = generate_real_iso_fixtures(&media_root) else {
+            eprintln!(
+                "skipping real generated ISO positive test: no genisoimage/mkisofs binary available"
+            );
+            return;
+        };
+        // Sanity-check that real tools emit the standard root file identifier
+        // this validator requires (length 1, value 0x00).
+        for image in [&plain, &hybrid] {
+            let bytes = std::fs::read(image).unwrap();
+            let root_offset = 16 * 2048 + 156;
+            assert_eq!(bytes[root_offset + 32], 1, "{}", image.display());
+            assert_eq!(bytes[root_offset + 33], 0, "{}", image.display());
+        }
+        let roots = vec![media_root.clone()];
+        for (index, image) in [&plain, &hybrid].iter().enumerate() {
+            let attachment = media_test_attachment(&format!("real-{index}"), image);
+            let canonical =
+                super::validate_iso_media_source(&roots, &attachment).unwrap_or_else(|error| {
+                    panic!("real image {} must validate: {error:?}", image.display())
+                });
+            assert_eq!(canonical, image.canonicalize().unwrap().to_string_lossy());
+        }
     }
 
     #[test]
@@ -57628,6 +57751,94 @@ while True:
         std::fs::write(super::vm_config_file(vm_dir), config.to_string()).unwrap();
     }
 
+    fn write_firmware_media_lifecycle_vm_config(vm_dir: &Path) {
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"firmware": "/usr/share/OVMF/OVMF.fd"},
+            "disks": [
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(vm_dir), config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn persisted_media_validation_accepts_boot_order_overlap_and_rejects_order_duplicates_or_unknown_refs(
+    ) {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()]).unwrap();
+        let validated =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect("valid persisted boot order must validate")
+                .expect("sidecar must exist");
+        assert_eq!(validated.boot_order, vec!["media-a", "disk-b"]);
+        assert_eq!(
+            validated.base_disk_order,
+            vec!["disk-a", "disk-b", "media-a"]
+        );
+
+        let sidecar_path = media_state_sidecar_path(&vm_dir);
+        let valid_sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
+        let valid_state: serde_json::Value = serde_json::from_str(&valid_sidecar).unwrap();
+        let mut bad_states = Vec::new();
+        let mut duplicate_boot = valid_state.clone();
+        duplicate_boot["boot_order"] = serde_json::json!(["media-a", "media-a"]);
+        bad_states.push(("duplicate boot_order", duplicate_boot));
+        let mut duplicate_base = valid_state.clone();
+        duplicate_base["base_disk_order"] =
+            serde_json::json!(["disk-a", "disk-a", "disk-b", "media-a"]);
+        bad_states.push(("duplicate base_disk_order", duplicate_base));
+        let mut unknown_boot = valid_state.clone();
+        unknown_boot["boot_order"] = serde_json::json!(["media-a", "missing"]);
+        bad_states.push(("unknown boot_order ref", unknown_boot));
+        let mut unknown_base = valid_state.clone();
+        unknown_base["base_disk_order"] =
+            serde_json::json!(["disk-a", "disk-b", "media-a", "missing"]);
+        bad_states.push(("unknown base_disk_order ref", unknown_base));
+        for (label, bad_state) in bad_states {
+            std::fs::write(&sidecar_path, bad_state.to_string()).unwrap();
+            let error = super::validate_persisted_media_boot_state(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+            )
+            .expect_err(label);
+            assert!(
+                matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {error:?}"
+            );
+        }
+        std::fs::write(&sidecar_path, &valid_sidecar).unwrap();
+
+        // Non-promoted baseline disks must still remain in their relative
+        // baseline order even when boot_order promotes another attachment.
+        super::persist_boot_order(&vm_dir, &["media-a".to_string()]).unwrap();
+        let config_path = super::vm_config_file(&vm_dir);
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let disks = config["disks"].as_array_mut().unwrap();
+        let disk_a_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "disk-a")
+            .unwrap();
+        let disk_b_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "disk-b")
+            .unwrap();
+        disks.swap(disk_a_index, disk_b_index);
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let error =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("reordered non-promoted baseline disks must fail closed");
+        assert!(
+            matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{error:?}"
+        );
+    }
+
     async fn assert_respawn_rejects_tampered_persisted_media(
         label: &str,
         tamper: impl FnOnce(&Path, &Path),
@@ -57798,5 +58009,210 @@ while True:
         let _ = child.start_kill();
         let _ = child.wait().await;
         adapter.vms.write().await.remove(vm_id);
+    }
+
+    async fn start_fake_shutdown_vmm(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_dir: &Path,
+        bin: &Path,
+        vm_id: &str,
+    ) -> tokio::process::Child {
+        write_fake_mode(vm_dir, serde_json::json!({"initial_state": "Shutdown"}));
+        let socket = super::vm_api_socket(vm_dir);
+        let mut attempts = 0u32;
+        let child = loop {
+            match tokio::process::Command::new(bin)
+                .arg("--no-shutdown")
+                .arg("--api-socket")
+                .arg(&socket)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(error) if error.raw_os_error() == Some(26) && attempts < 50 => {
+                    // Parallel tests in this process may briefly race spawning
+                    // a just-written script (ETXTBSY); retry briefly.
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("spawn fake cloud-hypervisor: {error}"),
+            }
+        };
+        wait_for_fake_socket(&socket).await;
+        let pid = child.id().unwrap();
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            super::vm_console_log(vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: socket,
+                child: VmmChild::Adopted(pid),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        child
+    }
+
+    fn prepare_positive_boot_order_fixture(
+        vm_id: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        cellhv_core_types::IsoMediaAttachmentRef,
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_firmware_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()]).unwrap();
+        (dir, media_root, vm_dir, runtime_root, attachment)
+    }
+
+    #[tokio::test]
+    async fn start_vm_accepts_persisted_non_empty_boot_order_after_update() {
+        let (_dir, media_root, vm_dir, _runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-start-boot-order");
+        let base = super::vm_config_file(&vm_dir)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin.clone()).with_media_roots(vec![media_root]);
+        let mut child =
+            start_fake_shutdown_vmm(&adapter, &vm_dir, &bin, "vm-start-boot-order").await;
+        let observation = adapter
+            .start_vm("vm-start-boot-order", Some("op-start-boot-order"))
+            .await
+            .expect("valid persisted non-empty boot order must start");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "start must reach vm.boot after validation: {requests:?}"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove("vm-start-boot-order");
+    }
+
+    #[tokio::test]
+    async fn respawn_accepts_persisted_non_empty_boot_order_after_update() {
+        let (_dir, media_root, vm_dir, runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-respawn-boot-order");
+        let base = runtime_root.parent().unwrap().to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, "vm-respawn-boot-order", &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm("vm-respawn-boot-order", Some("op-respawn-boot-order"))
+            .await
+            .expect("valid persisted non-empty boot order must respawn");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "expected one vm.create: {requests:?}");
+        let create_body: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        let ids: Vec<&str> = create_body["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-a", "disk-b", "disk-a"]);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "respawn must reach vm.boot after validation: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_accepts_persisted_initial_media_state_with_non_empty_boot_order() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_id = "vm-respawn-create-boot-order";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"firmware": "/usr/share/OVMF/OVMF.fd"},
+            "disks": [
+                {
+                    "id": "media-a",
+                    "path": attachment.source_path,
+                    "readonly": true,
+                    "image_type": "Raw",
+                },
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(&vm_dir), config.to_string()).unwrap();
+        super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &["media-a".to_string(), "disk-b".to_string()],
+        )
+        .expect("initial create-time media state must persist");
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .expect("create-time media state must validate")
+        .is_some());
+
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-create-boot-order"))
+            .await
+            .expect("create-time valid non-empty boot order must respawn");
+        assert_eq!(observation, BootObservation::Unobservable);
     }
 }

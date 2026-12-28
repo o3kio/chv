@@ -1272,6 +1272,7 @@ impl CloudHypervisorCoreRuntime {
                     .or_else(|| Self::migration_failure_for_code(&code))
                     .or_else(|| Self::inject_nmi_failure_for_code(&code))
                     .or_else(|| Self::boot_artifact_failure_for_code(&code))
+                    .or_else(|| Self::media_boot_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::Conflict)
             }
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
@@ -1384,6 +1385,21 @@ impl CloudHypervisorCoreRuntime {
             "BOOT_IDENTITY_MISMATCH" => Some(RuntimeFailure::BootIdentityMismatch),
             "BOOT_PAYLOAD_MISMATCH" => Some(RuntimeFailure::BootPayloadMismatch),
             "BOOT_SNAPSHOT_MISMATCH" => Some(RuntimeFailure::BootSnapshotMismatch),
+            _ => None,
+        }
+    }
+
+    /// Map #1213 persisted ISO-media/boot-order refusal codes only for their
+    /// exact matching causes.
+    fn media_boot_failure_for_code(code: &str) -> Option<RuntimeFailure> {
+        match code {
+            "ISO_MEDIA_STATE_INVALID" => Some(RuntimeFailure::IsoMediaInvalid),
+            "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER" => {
+                Some(RuntimeFailure::IsoMediaDetachReferencedByBootOrder)
+            }
+            "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED" => {
+                Some(RuntimeFailure::BootOrderDirectKernelUnsupported)
+            }
             _ => None,
         }
     }
@@ -4572,32 +4588,28 @@ impl CloudHypervisorCoreRuntime {
         warn!(error = %error, "ISO media/boot-order persisted-config mutation failed");
         match error {
             ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => RuntimeFailure::Ambiguous,
-            ChvError::Precondition { code, .. } => match code.as_str() {
-                "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER" => {
-                    RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+            ChvError::Precondition { code, reason } => {
+                if let Some(failure) = Self::media_boot_failure_for_code(&code) {
+                    return failure;
                 }
-                "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED" => {
-                    RuntimeFailure::BootOrderDirectKernelUnsupported
-                }
-                _ => match action {
-                    StoppedMediaMutationAction::UpdateBootOrder { .. } => {
-                        RuntimeFailure::BootOrderDirectKernelUnsupported
-                    }
-                    _ => RuntimeFailure::IsoMediaInvalid,
-                },
-            },
+                // Unknown preconditions are not evidence of a direct-kernel
+                // refusal or an ISO-media defect; use the generic mapping.
+                Self::map_err(ChvError::Precondition { code, reason })
+            }
             ChvError::InvalidArgument { .. } => match action {
+                // Persisted boot-order duplicate/unknown references are
+                // request-invalid, not direct-kernel refusals.
                 StoppedMediaMutationAction::UpdateBootOrder { .. } => {
-                    RuntimeFailure::BootOrderDirectKernelUnsupported
+                    RuntimeFailure::InvalidRequest
                 }
                 _ => RuntimeFailure::IsoMediaInvalid,
             },
-            ChvError::Conflict { .. } => match action {
-                StoppedMediaMutationAction::Detach { .. } => {
-                    RuntimeFailure::IsoMediaDetachReferencedByBootOrder
-                }
-                _ => RuntimeFailure::Conflict,
-            },
+            ChvError::Conflict { .. } => {
+                // Detach conflicts include storage-disk id collisions; only
+                // the exact boot-order reference precondition above maps to
+                // IsoMediaDetachReferencedByBootOrder.
+                RuntimeFailure::Conflict
+            }
             other => Self::map_err(other),
         }
     }
@@ -14947,5 +14959,116 @@ mod tests {
             },
         );
         assert!(matches!(failure, RuntimeFailure::Ambiguous), "{failure:?}");
+    }
+
+    #[test]
+    fn media_boot_error_codes_map_only_to_matching_typed_failures() {
+        let attach = StoppedMediaMutationAction::Attach {
+            attachment: cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: "media-a".into(),
+                source_path: "/srv/media/install.iso".into(),
+            },
+        };
+        let detach = StoppedMediaMutationAction::Detach {
+            attachment_id: "media-a".into(),
+        };
+        let update = StoppedMediaMutationAction::UpdateBootOrder {
+            ordered_attachment_ids: vec!["disk-a".into()],
+        };
+
+        let invalid_state = || ChvError::Precondition {
+            code: "ISO_MEDIA_STATE_INVALID".into(),
+            reason: "tampered persisted sidecar".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(invalid_state()),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(invalid_state(), &attach),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(invalid_state(), &update),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+
+        let unrelated_precondition = || ChvError::Precondition {
+            code: "UNRELATED_PRECONDITION".into(),
+            reason: "not a boot-order direct-kernel refusal".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &update),
+            RuntimeFailure::Conflict
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &attach),
+            RuntimeFailure::Conflict
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &detach),
+            RuntimeFailure::Conflict
+        ));
+
+        let duplicate_ref = ChvError::InvalidArgument {
+            field: "boot_order".into(),
+            reason: "duplicate boot_order attachment_id disk-a".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(duplicate_ref, &update),
+            RuntimeFailure::InvalidRequest
+        ));
+        let unknown_ref = ChvError::InvalidArgument {
+            field: "boot_order".into(),
+            reason: "boot_order attachment_id missing does not reference an existing storage or media attachment".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unknown_ref, &update),
+            RuntimeFailure::InvalidRequest
+        ));
+
+        let direct_kernel = || ChvError::Precondition {
+            code: "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED".into(),
+            reason: "non-empty boot-order updates require firmware boot".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(direct_kernel(), &update),
+            RuntimeFailure::BootOrderDirectKernelUnsupported
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(direct_kernel()),
+            RuntimeFailure::BootOrderDirectKernelUnsupported
+        ));
+
+        let detach_storage_collision = ChvError::Conflict {
+            resource: "iso_media".into(),
+            id: "disk-a".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(detach_storage_collision, &detach),
+            RuntimeFailure::Conflict
+        ));
+
+        let detach_referenced = || ChvError::Precondition {
+            code: "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER".into(),
+            reason: "detached ISO media is still referenced by boot_order".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(detach_referenced(), &detach),
+            RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(detach_referenced()),
+            RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+        ));
+
+        let attach_invalid_path = ChvError::InvalidArgument {
+            field: "media.source_path".into(),
+            reason: "outside allowlist".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(attach_invalid_path, &attach),
+            RuntimeFailure::IsoMediaInvalid
+        ));
     }
 }

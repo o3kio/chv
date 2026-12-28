@@ -454,9 +454,12 @@ unadvertised). Deep-review findings were closed with regression coverage:
   sidecar write/readback failure maps to `Ambiguous`/inspect-required rather
   than terminal `Internal`.
 - **ISO/UDF validation:** validation checks ISO9660 Primary Volume Descriptor
-  fields at sector 16 and a coherent UDF VRS/AVDP contract when present; the
-  old offset-`524288` fallback was removed and fake-signature fixtures are
-  rejected.
+  fields at sector 16 (including the standard ECMA-119 one-byte `0x00` root
+  directory file identifier, not a zero-length identifier) and a coherent UDF
+  VRS/AVDP contract when present; the old offset-`524288` fallback was removed
+  and fake-signature fixtures are rejected. Negative malformed-root tests and
+  positive full-validator tests against generated ISO9660 and ISO+UDF hybrid
+  images cover both synthetic and real-tool output.
 - **Explicit online storage attachment identity:** CP and BFF boot-order
   eligibility and media attachment-id collision checks resolve the explicit
   online storage `attachment_id` from the durable attach operation correlation;
@@ -466,12 +469,30 @@ unadvertised). Deep-review findings were closed with regression coverage:
   orphan-artifact cleanup remove the media sidecar (confined/symlink-safe), and
   initial sidecar creation uses `symlink_metadata`, refuses stale/symlink/
   non-regular sidecars, and atomically writes and verifies the initial state.
+- **Persisted boot-order validation:** persisted-state revalidation now checks
+  duplicate/safe ids independently within `boot_order` and `base_disk_order`
+  (allowing their expected overlap), requires every id in both lists to
+  reference an emitted disk (unknown/missing ids fail closed), validates
+  strict `boot_order` positions, and validates relative baseline positions
+  only for disk ids not promoted by `boot_order`. Positive validation plus
+  actual `start_vm`/respawn succeed after non-empty boot-order updates and
+  create-time boot orders; tamper/wrong-order tests still fail closed.
+- **Typed error mapping:** `ISO_MEDIA_STATE_INVALID` maps explicitly through
+  the generic runtime error mapping to typed `IsoMediaInvalid`; persisted
+  boot-order duplicate/unknown `InvalidArgument` maps to `InvalidRequest`
+  rather than `BootOrderDirectKernelUnsupported`, only the exact
+  `BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED` precondition maps to the direct-kernel
+  code, detach storage-disk collision `Conflict` stays `Conflict`, and only
+  the exact `ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER` precondition maps to
+  `IsoMediaDetachReferencedByBootOrder`.
 - **Shared detach contract:** Core, CP, and BFF reject a fresh detach of a
   non-existent ISO media attachment typed-invalid before journaling/version
   advancement while preserving exact idempotency replay; detach never deletes
   the operator-owned host media file.
 
-Qualification evidence remains the isolated nested-KVM run (371 PASS / 0 FAIL
-/ 1 root-DAC warning) with clean teardown; firmware boot-order behavioral
-proof and root-DAC bypass remain documented gaps. No capability enablement or
-qualification claim is added.
+Qualification evidence remains the earlier isolated nested-KVM run (371 PASS /
+0 FAIL / 1 root-DAC warning) with clean teardown; that evidence predates
+these deep-review hardening changes and must be rerun on the fixed branch
+before any capability enablement or qualification claim. Firmware boot-order
+behavioral proof and root-DAC bypass remain documented gaps. No capability
+enablement or qualification claim is added by these fixes.

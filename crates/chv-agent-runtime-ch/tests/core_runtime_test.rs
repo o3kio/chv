@@ -18628,6 +18628,8 @@ fn media_iso_fixture_bytes() -> Vec<u8> {
     root[10..14].copy_from_slice(&2048u32.to_le_bytes());
     root[14..18].copy_from_slice(&2048u32.to_be_bytes());
     root[25] = 0x02;
+    root[32] = 1;
+    root[33] = 0x00;
     let term = &mut bytes[17 * 2048..18 * 2048];
     term[0] = 255;
     term[1..6].copy_from_slice(b"CD001");
@@ -18804,6 +18806,49 @@ async fn iso_media_and_boot_order_runtime_persist_next_boot_across_restart_witho
     assert_eq!(media_disk["readonly"], serde_json::json!(true));
     assert_eq!(media_disk["image_type"], serde_json::json!("Raw"));
 
+    // Detaching an ordinary storage disk is a generic storage/media id
+    // collision, not a boot-order reference refusal.
+    let error = runtime
+        .execute(entry(
+            OperationKind::DetachIsoMedia,
+            "vm-media",
+            "op-media-storage-disk-collision",
+            envelope(MutationCommand::DetachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment_id: "disk-a".into(),
+            }),
+        ))
+        .await
+        .expect_err("storage disk id must not detach as ISO media");
+    assert!(matches!(error, RuntimeFailure::Conflict), "{error:?}");
+
+    // Unknown/duplicate boot-order references are invalid requests, never
+    // direct-kernel refusals (this VM is firmware-booted).
+    for (op_id, order) in [
+        ("op-media-unknown-order-ref", vec!["missing".to_string()]),
+        (
+            "op-media-duplicate-order-ref",
+            vec!["disk-a".to_string(), "disk-a".to_string()],
+        ),
+    ] {
+        let error = runtime
+            .execute(entry(
+                OperationKind::UpdateBootOrder,
+                "vm-media",
+                op_id,
+                envelope(MutationCommand::UpdateBootOrder {
+                    vm_id: VmId::new("vm-media").unwrap(),
+                    ordered_attachment_ids: order,
+                }),
+            ))
+            .await
+            .expect_err("invalid boot-order references must be refused");
+        assert!(
+            matches!(error, RuntimeFailure::InvalidRequest),
+            "{op_id}: {error:?}"
+        );
+    }
+
     // A fresh runtime instance (simulating agent restart) converges the boot
     // order and detach from the durable persisted sidecar only.
     let restarted = Arc::new(
@@ -18975,4 +19020,58 @@ async fn create_media_initial_sidecar_failure_returns_ambiguous_with_retained_si
         !vm_dir.join("vm-media-state.json").exists(),
         "injected failure must not create a durable sidecar"
     );
+}
+
+#[tokio::test]
+async fn create_media_with_non_empty_boot_order_persists_and_starts() {
+    install_fake_genisoimage();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let media_root = dir.path().join("media");
+    std::fs::create_dir_all(&media_root).unwrap();
+    let iso = media_iso_fixture(&media_root);
+    let runtime_dir = dir.path().join("runtime");
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_media_roots(vec![media_root.clone()])
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    let vm_id = "vm-media-create-boot-order";
+    let mut def = definition(vm_id, 0, 0);
+    def.boot.firmware = Some("/usr/share/OVMF/OVMF.fd".into());
+    def.media = vec![cellhv_core_types::IsoMediaAttachmentRef {
+        attachment_id: "media-a".into(),
+        source_path: iso.canonicalize().unwrap().to_string_lossy().into_owned(),
+    }];
+    def.boot_order = vec!["media-a".into()];
+    runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-media-boot-order",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect("create with non-empty boot order must succeed");
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-media-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["boot_order"], serde_json::json!(["media-a"]));
+    assert_eq!(sidecar["base_disk_order"], serde_json::json!(["media-a"]));
+    assert_eq!(sidecar["media"].as_array().unwrap().len(), 1);
+    runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-start-media-boot-order",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new(vm_id).unwrap(),
+            }),
+        ))
+        .await
+        .expect("start after create with non-empty boot order must succeed");
 }
