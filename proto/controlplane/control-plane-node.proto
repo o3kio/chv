@@ -1697,9 +1697,9 @@ message ResolveInspectRequiredOperationRequest {
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
 // `CreateVolume`/`ResizeVolume`/`RestoreVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/
-// `SnapshotVm`/`RestoreSnapshot`, or a legacy desired-state VM update (`ResizeVm`)
-// operation non-terminal indefinitely. `GetOperationStatus` closes that
-// observation gap for exactly these operation kinds.
+// `SnapshotVm`/`RestoreSnapshot`/`StartVm`, or a legacy desired-state VM update
+// (`ResizeVm`) operation non-terminal indefinitely. `GetOperationStatus`
+// closes that observation gap for exactly these operation kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1759,6 +1759,10 @@ enum CoreOperationKind {
   // (`MutationCommand::InjectNmiVm`). Not a desired-state mutation: no
   // desired power-state intent, VM write, or resource version bump.
   CORE_OPERATION_KIND_INJECT_NMI_VM = 14;
+  // Core-managed VM start (`MutationCommand::StartVm`), submitted by the
+  // legacy `StartVm` shim. Execution-acked and journal-observed: the
+  // subject is the VM, and the derived id binds the legacy generation.
+  CORE_OPERATION_KIND_START_VM = 15;
 }
 
 // Journal-derived state of one Core operation.

@@ -575,3 +575,114 @@ async fn vm_list_renders_failed_over_desired_state() {
     );
     assert_eq!(find("vm-healthy")["power_state"], "Running");
 }
+
+/// #1256 Wave 8 L3: node hosted-VM rows apply the fail-closed final fallback:
+/// desired Running cannot hide a present runtime Stopped (or literal unknown),
+/// explicit observed Stopped and authority Failed/Pending retain precedence,
+/// and no fallback row fabricates `observed_power_state`.
+#[tokio::test]
+async fn node_detail_hosted_vms_use_fail_closed_power_fallback() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    seed_vm_on_node(&state, "vm-runtime-stopped", "Running").await;
+    seed_observed_state(&state, "vm-runtime-stopped", "Stopped", None).await;
+    seed_vm_on_node(&state, "vm-runtime-stopped-null-health", "Running").await;
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status) \
+         VALUES ('vm-runtime-stopped-null-health', 0, 'Stopped', 'n-1', NULL, NULL)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed null-health stopped observation");
+    seed_vm_on_node(&state, "vm-runtime-unknown", "Running").await;
+    seed_observed_state(&state, "vm-runtime-unknown", "unknown", None).await;
+    seed_vm_on_node(&state, "vm-runtime-equals-desired", "Stopped").await;
+    seed_observed_state(&state, "vm-runtime-equals-desired", "Stopped", None).await;
+    seed_vm_on_node(&state, "vm-explicit-stopped", "Running").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-explicit-stopped",
+        "Running",
+        "unknown",
+        "Stopped",
+    )
+    .await;
+    seed_vm_on_node(&state, "vm-authority-failed", "Running").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-authority-failed",
+        "Failed",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm_on_node(&state, "vm-authority-pending", "Running").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-authority-pending",
+        "Pending",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm_on_node(&state, "vm-unobserved-running", "Running").await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes/get",
+        &token,
+        r#"{"node_id":"n-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "node detail body: {body}");
+    let hosted = body["hostedVms"].as_array().expect("hostedVms array");
+    let find = |vm_id: &str| {
+        hosted
+            .iter()
+            .find(|vm| vm["vm_id"].as_str() == Some(vm_id))
+            .unwrap_or_else(|| panic!("hosted VM {vm_id} missing: {hosted:?}"))
+    };
+
+    for (vm_id, expected_power, expected_desired, expected_source) in [
+        ("vm-runtime-stopped", "Stopped", "Running", "unknown"),
+        (
+            "vm-runtime-stopped-null-health",
+            "Stopped",
+            "Running",
+            "unknown",
+        ),
+        ("vm-runtime-unknown", "Unknown", "Running", "unknown"),
+        ("vm-runtime-equals-desired", "Stopped", "Stopped", "desired"),
+        ("vm-unobserved-running", "Running", "Running", "desired"),
+    ] {
+        let vm = find(vm_id);
+        assert_eq!(vm["power_state"], expected_power, "{vm_id}: {vm:?}");
+        assert_eq!(
+            vm["desired_power_state"], expected_desired,
+            "{vm_id}: {vm:?}"
+        );
+        assert!(
+            vm["observed_power_state"].is_null(),
+            "{vm_id}: fallback must not fabricate an observation: {vm:?}"
+        );
+        assert_eq!(vm["power_state_source"], expected_source, "{vm_id}: {vm:?}");
+    }
+
+    let explicit = find("vm-explicit-stopped");
+    assert_eq!(explicit["power_state"], "Stopped", "{explicit:?}");
+    assert_eq!(explicit["observed_power_state"], "Stopped", "{explicit:?}");
+    assert_eq!(explicit["power_state_source"], "observed", "{explicit:?}");
+
+    let failed = find("vm-authority-failed");
+    assert_eq!(failed["power_state"], "Failed", "{failed:?}");
+    assert_eq!(failed["observed_power_state"], "Failed", "{failed:?}");
+    assert_eq!(failed["power_state_source"], "authority", "{failed:?}");
+
+    let pending = find("vm-authority-pending");
+    assert_eq!(pending["power_state"], "Pending", "{pending:?}");
+    assert_eq!(pending["observed_power_state"], "Pending", "{pending:?}");
+    assert_eq!(pending["power_state_source"], "authority", "{pending:?}");
+}

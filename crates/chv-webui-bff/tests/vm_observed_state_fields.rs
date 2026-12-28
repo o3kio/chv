@@ -441,6 +441,31 @@ async fn seed_fixture(state: &AppState) {
 
     // no observed row at all: desired-only.
     seed_vm(state, "vm-desired-only", "Stopped").await;
+    seed_vm(state, "vm-desired-running-only", "Running").await;
+
+    // #1256 Wave 8 L3: the final desired fallback is fail-closed. A present
+    // runtime_* truth that differs from desired (or is literally unknown)
+    // must surface truthfully instead of the desired projection, with source
+    // `unknown` and no fabricated observation.
+    seed_vm(state, "vm-runtime-stopped", "Running").await;
+    seed_observed_state(state, "vm-runtime-stopped", "Stopped", "unknown", None).await;
+    seed_vm(state, "vm-runtime-stopped-null-health", "Running").await;
+    seed_observed_state_null_health(state, "vm-runtime-stopped-null-health", "Stopped").await;
+    seed_vm(state, "vm-runtime-unknown", "Running").await;
+    seed_observed_state(state, "vm-runtime-unknown", "unknown", "unknown", None).await;
+    seed_vm(state, "vm-runtime-paused", "Running").await;
+    seed_observed_state(state, "vm-runtime-paused", "Paused", "unknown", None).await;
+
+    // Control: desired and runtime agree, so the projection remains desired.
+    seed_vm(state, "vm-runtime-equals-desired", "Stopped").await;
+    seed_observed_state(
+        state,
+        "vm-runtime-equals-desired",
+        "Stopped",
+        "unknown",
+        None,
+    )
+    .await;
 
     // legacy agents report `Healthy` (capital H): still a real observation.
     seed_vm(state, "vm-uppercase", "Running").await;
@@ -527,6 +552,13 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
             );
         }
         "vm-desired-only" => assert_fields(vm, "Stopped", "Stopped", None, "desired"),
+        "vm-desired-running-only" => assert_fields(vm, "Running", "Running", None, "desired"),
+        "vm-runtime-stopped" | "vm-runtime-stopped-null-health" => {
+            assert_fields(vm, "Stopped", "Running", None, "unknown")
+        }
+        "vm-runtime-unknown" => assert_fields(vm, "Unknown", "Running", None, "unknown"),
+        "vm-runtime-paused" => assert_fields(vm, "Paused", "Running", None, "unknown"),
+        "vm-runtime-equals-desired" => assert_fields(vm, "Stopped", "Stopped", None, "desired"),
         "vm-uppercase" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
         "vm-null-health" => assert_fields(vm, "Running", "Running", None, "desired"),
         "vm-bare" => assert_fields(vm, "Unknown", "Unknown", None, "unknown"),
@@ -549,7 +581,11 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
         other => panic!("unexpected VM fixture {other}: {vm:?}"),
     }
     let (expected_runtime, expected_explicit) = match vm_id {
-        "vm-desired-only" | "vm-bare" => (None, None),
+        "vm-desired-only" | "vm-bare" | "vm-desired-running-only" => (None, None),
+        "vm-runtime-stopped" | "vm-runtime-stopped-null-health" => (Some("Stopped"), None),
+        "vm-runtime-unknown" => (Some("unknown"), None),
+        "vm-runtime-paused" => (Some("Paused"), None),
+        "vm-runtime-equals-desired" => (Some("Stopped"), None),
         "vm-healthy" | "vm-unknown" | "vm-uppercase" | "vm-null-health" => (Some("Running"), None),
         "vm-failed" => (Some("Failed"), None),
         "vm-explicit-running" => (Some("Running"), Some("Running")),
@@ -582,6 +618,28 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
     }
 }
 
+const VM_FIXTURE_IDS: &[&str] = &[
+    "vm-healthy",
+    "vm-unknown",
+    "vm-failed",
+    "vm-desired-only",
+    "vm-desired-running-only",
+    "vm-runtime-stopped",
+    "vm-runtime-stopped-null-health",
+    "vm-runtime-unknown",
+    "vm-runtime-paused",
+    "vm-runtime-equals-desired",
+    "vm-uppercase",
+    "vm-null-health",
+    "vm-bare",
+    "vm-explicit-running",
+    "vm-explicit-stopped",
+    "vm-explicit-unknown",
+    "vm-explicit-empty-healthy",
+    "vm-failed-stale-observed",
+    "vm-pending-stale-observed",
+];
+
 #[tokio::test]
 async fn vm_list_qualifies_desired_and_observed_power_state() {
     let state = build_state().await;
@@ -598,21 +656,8 @@ async fn vm_list_qualifies_desired_and_observed_power_state() {
     assert_eq!(status, StatusCode::OK, "vm list body: {body}");
 
     let items = body["items"].as_array().expect("items array");
-    for vm_id in [
-        "vm-healthy",
-        "vm-unknown",
-        "vm-failed",
-        "vm-desired-only",
-        "vm-uppercase",
-        "vm-null-health",
-        "vm-bare",
-        "vm-explicit-running",
-        "vm-explicit-stopped",
-        "vm-explicit-unknown",
-        "vm-explicit-empty-healthy",
-        "vm-failed-stale-observed",
-        "vm-pending-stale-observed",
-    ] {
+    for vm_id in VM_FIXTURE_IDS {
+        let vm_id = *vm_id;
         let vm = items
             .iter()
             .find(|vm| vm["vm_id"] == vm_id)
@@ -627,21 +672,8 @@ async fn vm_detail_qualifies_desired_and_observed_power_state() {
     let token = seed_jwt(&state).await;
     seed_fixture(&state).await;
 
-    for vm_id in [
-        "vm-healthy",
-        "vm-unknown",
-        "vm-failed",
-        "vm-desired-only",
-        "vm-uppercase",
-        "vm-null-health",
-        "vm-bare",
-        "vm-explicit-running",
-        "vm-explicit-stopped",
-        "vm-explicit-unknown",
-        "vm-explicit-empty-healthy",
-        "vm-failed-stale-observed",
-        "vm-pending-stale-observed",
-    ] {
+    for vm_id in VM_FIXTURE_IDS {
+        let vm_id = *vm_id;
         let (status, body) = post_with_token(
             state.clone(),
             "/v1/vms/get",
@@ -772,5 +804,166 @@ async fn vm_generation_exposure_is_authorized_redacted_and_zero_when_missing() {
                 );
             }
         }
+    }
+}
+
+/// #1256 Wave 8 L3: `sort=power_state` uses the same fail-closed expression as
+/// the displayed field, so a VM desired Running but runtime Stopped sorts as
+/// Stopped rather than as the old desired Running projection.
+#[tokio::test]
+async fn vm_sort_power_state_uses_fail_closed_fallback() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    // Alphabetical ids invert the old desired-projection tie order:
+    // old: a-stopped and z-running both rendered Running -> a-stopped first.
+    // new: z-running Running < a-stopped Stopped -> z-running first.
+    seed_vm(&state, "vm-sort-a-stopped", "Running").await;
+    seed_observed_state(&state, "vm-sort-a-stopped", "Stopped", "unknown", None).await;
+    seed_vm(&state, "vm-sort-z-running", "Running").await;
+    seed_observed_state(&state, "vm-sort-z-running", "Running", "unknown", None).await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms",
+        &token,
+        r#"{"page":1,"page_size":50,"sort":{"field":"power_state","direction":"asc"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm sort body: {body}");
+    let ids: Vec<&str> = body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|vm| vm["vm_id"].as_str().expect("vm_id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["vm-sort-z-running", "vm-sort-a-stopped"],
+        "sort must use the corrected power_state: {body}"
+    );
+    let stopped = &body["items"][1];
+    assert_fields(stopped, "Stopped", "Running", None, "unknown");
+}
+
+async fn seed_network_with_nic_row(state: &AppState, network_id: &str) {
+    sqlx::query(
+        "INSERT INTO networks \
+         (network_id, node_id, display_name, network_class, owner_id, created_at, updated_at) \
+         VALUES (?, NULL, 'Attached Net', 'bridge', 'u-viewer', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(network_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed network");
+    sqlx::query(
+        "INSERT INTO network_desired_state \
+         (network_id, desired_generation, desired_status, cidr, gateway, dhcp_enabled, \
+          ipam_mode, is_default, requested_at, updated_at) \
+         VALUES (?, 1, 'Active', '10.90.0.0/24', '10.90.0.1', 1, 'internal', 0, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(network_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed network_desired_state");
+}
+
+async fn seed_vm_nic(state: &AppState, vm_id: &str, network_id: &str) {
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+         VALUES (?, ?, ?, '02:00:00:00:00:01', '10.90.0.10', 'virtio')",
+    )
+    .bind(format!("nic-{vm_id}"))
+    .bind(vm_id)
+    .bind(network_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_nic_desired_state");
+}
+
+/// #1256 Wave 8 L3: the network detail attached-VM copy uses the same
+/// fail-closed fallback and precedence as list/detail/node hosted rows.
+#[tokio::test]
+async fn network_attached_vms_use_fail_closed_power_fallback() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let network_id = "net-attached";
+    seed_network_with_nic_row(&state, network_id).await;
+
+    seed_vm(&state, "vm-net-stopped", "Running").await;
+    seed_observed_state(&state, "vm-net-stopped", "Stopped", "unknown", None).await;
+    seed_vm(&state, "vm-net-null-health-stopped", "Running").await;
+    seed_observed_state_null_health(&state, "vm-net-null-health-stopped", "Stopped").await;
+    seed_vm(&state, "vm-net-unknown-runtime", "Running").await;
+    seed_observed_state(&state, "vm-net-unknown-runtime", "unknown", "unknown", None).await;
+    seed_vm(&state, "vm-net-equal", "Running").await;
+    seed_observed_state(&state, "vm-net-equal", "Running", "unknown", None).await;
+    seed_vm(&state, "vm-net-explicit-stopped", "Running").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-net-explicit-stopped",
+        "Running",
+        "unknown",
+        "Stopped",
+    )
+    .await;
+    seed_vm(&state, "vm-net-authority-failed", "Running").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-net-authority-failed",
+        "Failed",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm(&state, "vm-net-unobserved", "Running").await;
+
+    for vm_id in [
+        "vm-net-stopped",
+        "vm-net-null-health-stopped",
+        "vm-net-unknown-runtime",
+        "vm-net-equal",
+        "vm-net-explicit-stopped",
+        "vm-net-authority-failed",
+        "vm-net-unobserved",
+    ] {
+        seed_vm_nic(&state, vm_id, network_id).await;
+    }
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/get",
+        &token,
+        &format!(r#"{{"network_id":"{network_id}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "network detail body: {body}");
+    let attached = body["detail"]["attached_vms"]
+        .as_array()
+        .expect("attached_vms array");
+    let find = |vm_id: &str| {
+        attached
+            .iter()
+            .find(|vm| vm["vm_id"].as_str() == Some(vm_id))
+            .unwrap_or_else(|| panic!("attached VM {vm_id} missing: {attached:?}"))
+    };
+    for (vm_id, expected) in [
+        ("vm-net-stopped", "Stopped"),
+        ("vm-net-null-health-stopped", "Stopped"),
+        ("vm-net-unknown-runtime", "Unknown"),
+        ("vm-net-equal", "Running"),
+        ("vm-net-explicit-stopped", "Stopped"),
+        ("vm-net-authority-failed", "Failed"),
+        ("vm-net-unobserved", "Running"),
+    ] {
+        assert_eq!(
+            find(vm_id)["runtime_status"].as_str(),
+            Some(expected),
+            "{vm_id}: attached runtime_status must match the fail-closed projection: {attached:?}"
+        );
     }
 }

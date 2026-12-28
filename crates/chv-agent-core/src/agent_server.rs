@@ -3583,7 +3583,8 @@ async fn core_accept_ack_result(
 
 /// Translate a Core acceptance for the executor-backed handlers whose ack
 /// reports the execution outcome: `snapshot_volume`, `clone_volume`,
-/// `snapshot_vm`, explicit `stop_vm` (#1079), `pause_vm`, and `resume_vm`.
+/// `snapshot_vm`, `start_vm`, explicit `stop_vm` (#1079), `pause_vm`, and
+/// `resume_vm`.
 ///
 /// `authority.submit` only journals the command; the Core executor applies it
 /// asynchronously. Acking `"ok"` for a merely `Accepted`/`Running` row would
@@ -6581,7 +6582,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }
             };
             let (status, error_code, human_summary) =
-                core_accept_ack_result(authority, &accepted).await;
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -11344,6 +11345,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
+            proto::CoreOperationKind::StartVm => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::StartVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
             proto::CoreOperationKind::UpdateVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -11413,7 +11422,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
                  DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, RESTORE_VOLUME, \
-                 RESTORE_SNAPSHOT, SNAPSHOT_VM, INJECT_NMI_VM, UPDATE_VM, \
+                 RESTORE_SNAPSHOT, SNAPSHOT_VM, INJECT_NMI_VM, START_VM, UPDATE_VM, \
                  MIGRATE_VM_SOURCE, MIGRATE_VM_DESTINATION, or CANCEL_MIGRATION)",
                 ))
             }
