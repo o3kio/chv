@@ -380,17 +380,14 @@ pub(crate) async fn load_bootable_attachment_ids(
     pool: &StorePool,
     vm_id: &str,
 ) -> Result<std::collections::BTreeSet<String>, ControlPlaneServiceError> {
-    let volume_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = ? ORDER BY volume_id",
-    )
-    .bind(vm_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| {
-        ControlPlaneServiceError::Internal(format!(
-            "failed to read attached volumes for boot order on vm {vm_id}: {e}"
-        ))
-    })?;
+    let mut eligible =
+        chv_controlplane_store::resolve_attached_storage_attachment_ids(pool, vm_id)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to resolve attached storage attachment ids for boot order on vm {vm_id}: {e}"
+                ))
+            })?;
     let media_ids: Vec<String> = sqlx::query_scalar(
         "SELECT attachment_id FROM vm_media_desired_state \
          WHERE vm_id = ? AND desired_status = 'Attached' ORDER BY attachment_id",
@@ -403,7 +400,8 @@ pub(crate) async fn load_bootable_attachment_ids(
             "failed to read media attachments for boot order on vm {vm_id}: {e}"
         ))
     })?;
-    Ok(volume_ids.into_iter().chain(media_ids).collect())
+    eligible.extend(media_ids);
+    Ok(eligible)
 }
 
 pub(crate) async fn ensure_boot_order_references_exist(
@@ -481,15 +479,16 @@ pub(crate) async fn ensure_media_attachment_id_unique(
     if existing_media.is_some() {
         return Ok(());
     }
-    let volume_collision: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM volume_desired_state WHERE attached_vm_id = ? AND volume_id = ?",
-    )
-    .bind(vm_id)
-    .bind(attachment_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| ControlPlaneServiceError::Internal(format!("failed to check volume id: {e}")))?;
-    if volume_collision > 0 {
+    let storage_attachment_ids =
+        chv_controlplane_store::resolve_attached_storage_attachment_ids(pool, vm_id)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to resolve storage attachment ids for media collision check on vm \
+                     {vm_id}: {e}"
+                ))
+            })?;
+    if storage_attachment_ids.contains(attachment_id) {
         return Err(ControlPlaneServiceError::Conflict(format!(
             "attachment_id '{attachment_id}' is already used by a storage attachment on vm {vm_id}"
         )));

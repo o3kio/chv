@@ -939,6 +939,168 @@ async fn iso_media_attach_detach_and_boot_order_enforce_auth_capability_and_stop
     let detach_call = mutations.calls().pop().unwrap();
     assert!(detach_call.starts_with("detach_iso_media:vm-media-1:media-a:"));
     assert!(detach_call.contains("by=u-admin"));
+    mutations.calls.lock().unwrap().clear();
+
+    // Fresh detach of a non-existent media attachment refuses typed
+    // BadRequest before dispatch, matching Core/CP contract.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/detach",
+        Some(&admin_token),
+        json!({"vm_id": "vm-media-1", "attachment_id": "media-missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(response["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("not attached"));
+    assert!(mutations.calls().is_empty());
+
+    // Explicit replay of an already-journaled detach still reaches the
+    // mutation adapter even though the attachment is absent.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by) \
+         VALUES ('op-detach-replay', 'request:op-detach-replay', 'vm', 'vm-media-1', \
+                 'DetachIsoMedia', 'Accepted', 'u-admin')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/detach",
+        Some(&admin_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "media-missing",
+            "operation_id": "op-detach-replay"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let replay_call = mutations.calls().pop().unwrap();
+    assert!(replay_call.contains("op=Some(\"op-detach-replay\")"));
+}
+
+async fn seed_attached_online_volume(state: &AppState, volume_id: &str, attachment_id: &str) {
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, updated_at) \
+         VALUES (?, 'n-1', ?, 'u-operator', 1073741824, datetime('now'))",
+    )
+    .bind(volume_id)
+    .bind(volume_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed online volume");
+    let operation_id = format!("op-attach-{attachment_id}");
+    let correlation = format!(
+        "vm=vm-media-1:attach-online=true;attachment_id={attachment_id};attach-authority=core-managed:prev="
+    );
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, correlation_id) \
+         VALUES (?, ?, 'volume', ?, 'AttachVolume', 'Accepted', ?)",
+    )
+    .bind(&operation_id)
+    .bind(format!("key-{operation_id}"))
+    .bind(volume_id)
+    .bind(correlation)
+    .execute(&state.pool)
+    .await
+    .expect("seed online attach operation");
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, \
+          attachment_operation_id) \
+         VALUES (?, 1, 'Active', 'u-operator', 'vm-media-1', ?)",
+    )
+    .bind(volume_id)
+    .bind(operation_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed attached online volume");
+}
+
+#[tokio::test]
+async fn boot_order_and_media_collision_use_explicit_online_storage_attachment_id() {
+    let mutations = Arc::new(RecordingMutations::new());
+    let state = build_state(mutations.clone()).await;
+    let (owner_token, _admin_token) = seed_environment(&state).await;
+    approve_media(&state, MEDIA_PATH, None).await;
+    seed_attached_online_volume(&state, "vol-online", "disk-online").await;
+
+    // Explicit online attachment id is eligible for boot order.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": ["disk-online"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["boot_order"], json!(["disk-online"]));
+    assert_eq!(mutations.calls().len(), 1);
+    mutations.calls.lock().unwrap().clear();
+
+    // Backing volume id is not eligible when an explicit online attachment
+    // id is recorded.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": ["vol-online"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(mutations.calls().is_empty());
+
+    // ISO media collision rejection checks the explicit attachment id.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/attach",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "disk-online",
+            "source_path": MEDIA_PATH
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(response["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("storage attachment"));
+    assert!(mutations.calls().is_empty());
+
+    // Malformed/dangling storage attachment operation pointers fail closed.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-missing-online' \
+         WHERE volume_id = 'vol-online'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": ["disk-online"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    assert!(mutations.calls().is_empty());
 }
 
 #[tokio::test]

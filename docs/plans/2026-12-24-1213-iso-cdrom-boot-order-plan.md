@@ -1,7 +1,9 @@
 # Issue #1213 plan: stopped-VM ISO media and boot-order editing
 
 **Status:** maintainer decisions recorded 2026-12-27; Wave 8 Lane L7
-implementation starting 2026-12-28.
+implemented 2026-12-28 with deep-review hardening; capability tokens remain
+default-off/unadvertised and firmware boot-order behavioral proof remains a
+qualification gap.
 **Issue:** #1213 (ISO/CD-ROM attach/detach and boot-order editing; cloud-init
 editing is context from the same day-2 gap).
 
@@ -434,3 +436,42 @@ Before enabling/advertising either capability token:
    with its own seed rebuild/rollback plan (not part of #1213’s ISO/boot slice).
 7. **Migration slots:** after P7-5/P7-6 merge, approve the exact next Core/CP
    migration numbers and update the reservation table before opening the PR.
+
+
+## 12. Implementation and deep-review hardening (2026-12-28)
+
+The L7 slice is implemented on the pinned migration slots Core `0020` and CP
+`0116` (`iso-media-attach` and `boot-order-ordering` remain default-off and
+unadvertised). Deep-review findings were closed with regression coverage:
+
+- **Start/respawn revalidation:** start and dead-VMM respawn re-read and
+  revalidate `vm-config.json` and `vm-media-state.json` under the VM lifecycle
+  lock immediately before `/vm.create` or `/vm.boot`; canonical media-root,
+  symlink-component, regular-file, ISO9660/UDF, attachment-id/order, and
+  read-only raw disk mismatches fail closed.
+- **Create-time sidecar ambiguity:** the materialized side-effect handle is
+  retained before initial sidecar persistence, and any post-materialization
+  sidecar write/readback failure maps to `Ambiguous`/inspect-required rather
+  than terminal `Internal`.
+- **ISO/UDF validation:** validation checks ISO9660 Primary Volume Descriptor
+  fields at sector 16 and a coherent UDF VRS/AVDP contract when present; the
+  old offset-`524288` fallback was removed and fake-signature fixtures are
+  rejected.
+- **Explicit online storage attachment identity:** CP and BFF boot-order
+  eligibility and media attachment-id collision checks resolve the explicit
+  online storage `attachment_id` from the durable attach operation correlation;
+  legacy/offline attachments use `volume_id`, while malformed/dangling
+  correlation pointers fail closed.
+- **Sidecar lifecycle hygiene:** `delete_vm`, `delete_untracked_vm`, and
+  orphan-artifact cleanup remove the media sidecar (confined/symlink-safe), and
+  initial sidecar creation uses `symlink_metadata`, refuses stale/symlink/
+  non-regular sidecars, and atomically writes and verifies the initial state.
+- **Shared detach contract:** Core, CP, and BFF reject a fresh detach of a
+  non-existent ISO media attachment typed-invalid before journaling/version
+  advancement while preserving exact idempotency replay; detach never deletes
+  the operator-owned host media file.
+
+Qualification evidence remains the isolated nested-KVM run (371 PASS / 0 FAIL
+/ 1 root-DAC warning) with clean teardown; firmware boot-order behavioral
+proof and root-DAC bypass remain documented gaps. No capability enablement or
+qualification claim is added.

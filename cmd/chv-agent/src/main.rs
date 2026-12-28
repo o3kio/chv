@@ -727,6 +727,9 @@ async fn start_core_native(
         chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
             // #1064: operator-configured bounded boot-liveness window.
             .with_boot_liveness_timeout(Duration::from_secs(config.boot_liveness_timeout_secs))
+            // #1213: revalidate persisted ISO media/boot-order state against
+            // the same node-local media roots before create/boot replay.
+            .with_media_roots(config.media_roots.clone())
             // G5: wire the vsock monitoring relay BEFORE adoption so live vsock
             // VMs get their endpoint back at startup.
             .with_vsock_relay(maybe_vsock_relay(config));
@@ -3646,6 +3649,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
             // #1064: operator-configured bounded boot-liveness window.
             .with_boot_liveness_timeout(Duration::from_secs(config.boot_liveness_timeout_secs))
+            // #1213: revalidate persisted ISO media/boot-order state against
+            // the same node-local media roots before create/boot replay.
+            .with_media_roots(config.media_roots.clone())
             // G5: wire the vsock monitoring relay BEFORE adoption so
             // live vsock VMs get their endpoint back at startup.
             .with_vsock_relay(maybe_vsock_relay(&config)),

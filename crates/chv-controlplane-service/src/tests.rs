@@ -40856,6 +40856,132 @@ async fn core_managed_iso_media_boot_order_acceptance_replay_audit_and_persisten
 }
 
 #[tokio::test]
+async fn iso_media_boot_order_and_collision_use_explicit_online_storage_attachment_id() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-online-storage", MEDIA_BOOT_NODE).await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-online",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    // Online storage attach: the durable attachment id is disk-online, not
+    // the backing volume id vol-online. The operation correlation is the
+    // authoritative source for that explicit identity.
+    seed_volume_on_node(&pool, "vol-online", MEDIA_BOOT_NODE).await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, correlation_id) \
+         VALUES ('op-online-attach', 'key-online-attach', 'volume', 'vol-online', 'AttachVolume', \
+                 'Accepted', 'vm=vm-online-storage:attach-online=true;attachment_id=disk-online;attach-authority=core-managed:prev=')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state \
+         SET attached_vm_id = 'vm-online-storage', attachment_operation_id = 'op-online-attach' \
+         WHERE volume_id = 'vol-online'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Boot order accepts the explicit online attachment id.
+    service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-online-storage",
+                "op-online-order-explicit",
+                &["disk-online"],
+            ),
+            None,
+        )
+        .await
+        .expect("boot order must accept explicit online storage attachment_id");
+
+    // The backing volume id is not the attachment id and remains ineligible.
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-online-storage",
+                "op-online-order-volume-id",
+                &["vol-online"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("volume_id must not be accepted as an online storage attachment id");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+
+    // Media attach collision checks use the explicit attachment id too.
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-online-storage",
+                "op-online-media-collision",
+                "disk-online",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err(
+            "media attachment id matching explicit online storage attachment must conflict",
+        );
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+
+    // A malformed dangling attachment-operation pointer fails closed before
+    // boot-order or collision admission rather than guessing volume_id.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-missing-attach' \
+         WHERE volume_id = 'vol-online'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-online-storage",
+                "op-online-order-dangling",
+                &["disk-online"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("dangling storage attachment operation pointer must fail closed");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Internal(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
     let (service, pool) = snapshot_family_test_service().await;
     seed_media_boot_node(

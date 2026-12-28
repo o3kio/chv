@@ -63,6 +63,7 @@ use chv_hypervisor_api::resources::{
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -747,6 +748,9 @@ pub struct CloudHypervisorCoreRuntime {
     /// #1213: node-local ISO media-root allowlist. Empty fails closed: no
     /// ISO media source can be attached until an operator configures a root.
     media_roots: Vec<PathBuf>,
+    /// Doc-hidden integration-test one-shot writer-failure injection for the
+    /// initial create-time media/boot-order sidecar. `false` in production.
+    debug_fail_initial_media_persist: AtomicBool,
 }
 
 /// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
@@ -822,6 +826,7 @@ impl CloudHypervisorCoreRuntime {
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
             media_roots: Vec::new(),
+            debug_fail_initial_media_persist: AtomicBool::new(false),
         }
     }
 
@@ -893,6 +898,14 @@ impl CloudHypervisorCoreRuntime {
     pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.media_roots = roots;
         self
+    }
+
+    /// Doc-hidden integration-test seam: make the next create-time initial
+    /// media/boot-order sidecar write fail through the writer-injection path.
+    #[doc(hidden)]
+    pub fn debug_fail_next_initial_media_persist(&self) {
+        self.debug_fail_initial_media_persist
+            .store(true, Ordering::SeqCst);
     }
 
     /// Override the node-local managed boot artifact root.
@@ -2065,28 +2078,15 @@ impl CloudHypervisorCoreRuntime {
                 .await;
             return Err(Self::map_err(e));
         }
-        if !canonical_media.is_empty() || !definition.boot_order.is_empty() {
-            crate::process::persist_initial_media_state(
-                &vm_dir,
-                &canonical_media,
-                &definition.boot_order,
-            )
-            .map_err(|error| {
-                warn!(vm_id, operation_id = op_id, error = %error, "failed to persist initial ISO media state");
-                if error.to_string().contains("ambiguous") {
-                    RuntimeFailure::Ambiguous
-                } else {
-                    RuntimeFailure::Internal
-                }
-            })?;
-        }
         // The adapter accepted the create: the VMM shell is materialised
         // (CH state `Created`). A requested Running create boots below and
         // updates this to Running on success.
         self.persist_observed_power_state(vm_id, ObservedPowerState::Created)
             .await;
 
-        // Record the in-memory handle map so a later delete can drain it.
+        // Record the in-memory handle map BEFORE any post-materialisation
+        // create-time failure (notably initial media-sidecar persistence) so a
+        // later delete can still drain the volumes/NICs the created VMM owns.
         //
         // #1036/#1015 review: the VMM and its attached storage are already
         // materialised here. A poisoned mutex is an internal bug, but returning
@@ -2126,6 +2126,45 @@ impl CloudHypervisorCoreRuntime {
                     },
                 },
             );
+        }
+
+        if !canonical_media.is_empty() || !definition.boot_order.is_empty() {
+            let persist_result = if self
+                .debug_fail_initial_media_persist
+                .swap(false, Ordering::SeqCst)
+            {
+                crate::process::persist_initial_media_state_with_writer(
+                    &vm_dir,
+                    &canonical_media,
+                    &definition.boot_order,
+                    |_, _| {
+                        Err(crate::process::AtomicWriteError::AfterRename(
+                            std::io::Error::other("injected initial media sidecar writer failure"),
+                        ))
+                    },
+                )
+            } else {
+                crate::process::persist_initial_media_state(
+                    &vm_dir,
+                    &canonical_media,
+                    &definition.boot_order,
+                )
+            };
+            if let Err(error) = persist_result {
+                // The VMM and storage are already materialised; sidecar
+                // persistence can be partially durable and the side-effect
+                // handles have been retained above. Never report a releasable
+                // terminal `Internal` failure here: inspect-required/ambiguous
+                // is the truthful class for an uncertain post-materialisation
+                // create outcome.
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "initial ISO media state persistence failed after VMM materialization; returning Ambiguous with side-effect handles retained"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
         }
 
         // #1036: a create whose definition requests `Running` must actually
@@ -4531,35 +4570,22 @@ impl CloudHypervisorCoreRuntime {
         action: &StoppedMediaMutationAction,
     ) -> RuntimeFailure {
         warn!(error = %error, "ISO media/boot-order persisted-config mutation failed");
-        if matches!(
-            &error,
-            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }
-        ) {
-            return RuntimeFailure::Ambiguous;
-        }
-        let text = error.to_string();
-        if text.contains("ambiguous") {
-            return RuntimeFailure::Ambiguous;
-        }
-        if text.contains("symlink")
-            || text.contains("media-root allowlist")
-            || text.contains("ISO9660")
-            || text.contains("regular file")
-            || text.contains("boot-order updates require firmware boot")
-            || text.contains("boot_order attachment_id")
-            || text.contains("duplicate boot_order")
-        {
-            return match action {
-                StoppedMediaMutationAction::UpdateBootOrder { .. } => {
+        match error {
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => RuntimeFailure::Ambiguous,
+            ChvError::Precondition { code, .. } => match code.as_str() {
+                "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER" => {
+                    RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+                }
+                "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED" => {
                     RuntimeFailure::BootOrderDirectKernelUnsupported
                 }
-                _ => RuntimeFailure::IsoMediaInvalid,
-            };
-        }
-        if text.contains("still referenced by boot_order") {
-            return RuntimeFailure::IsoMediaDetachReferencedByBootOrder;
-        }
-        match error {
+                _ => match action {
+                    StoppedMediaMutationAction::UpdateBootOrder { .. } => {
+                        RuntimeFailure::BootOrderDirectKernelUnsupported
+                    }
+                    _ => RuntimeFailure::IsoMediaInvalid,
+                },
+            },
             ChvError::InvalidArgument { .. } => match action {
                 StoppedMediaMutationAction::UpdateBootOrder { .. } => {
                     RuntimeFailure::BootOrderDirectKernelUnsupported
@@ -5831,6 +5857,12 @@ impl CloudHypervisorCoreRuntime {
             crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
             vm_id,
             "orphaned vm boot identity sidecar",
+        );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::process::VM_MEDIA_STATE_FILE_NAME,
+            vm_id,
+            "orphaned vm media state sidecar",
         );
     }
 }

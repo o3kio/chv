@@ -2431,6 +2431,12 @@ async fn delete_after_force_stop_is_idempotent() {
     std::fs::write(vm_config_file(&vm_dir), "{}").expect("persisted config");
     let boot_identity = vm_dir.join("vm-boot-identity.json");
     std::fs::write(&boot_identity, "{}").expect("boot identity sidecar");
+    let media_state = vm_dir.join("vm-media-state.json");
+    std::fs::write(
+        &media_state,
+        r#"{"media":[],"boot_order":[],"base_disk_order":[]}"#,
+    )
+    .expect("media state sidecar");
     drop(std::os::unix::net::UnixListener::bind(vm_api_socket(&vm_dir)).expect("api socket"));
     std::fs::write(vm_dir.join("vol-0.img"), b"disk").expect("volume backing");
 
@@ -2463,6 +2469,10 @@ async fn delete_after_force_stop_is_idempotent() {
         !boot_identity.exists(),
         "boot identity sidecar must be removed by orphan cleanup"
     );
+    assert!(
+        !media_state.exists(),
+        "media state sidecar must be removed by orphan cleanup"
+    );
     // #792 retain-and-detach contract: the runtime delete removes only the
     // adapter-owned artifacts (pid/config/api socket). The volume backing file
     // is storage/authority-owned and MUST survive — the control plane detaches
@@ -2487,6 +2497,10 @@ async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
     std::fs::write(&config_target, "config-untouched").expect("config target");
     let identity_target = outside.join("identity-target");
     std::fs::write(&identity_target, "identity-untouched").expect("identity target");
+    let media_target = outside.join("media-target");
+    std::fs::write(&media_target, "media-untouched").expect("media target");
+    let media_state = vm_dir.join("vm-media-state.json");
+    std::os::unix::fs::symlink(&media_target, &media_state).expect("media state symlink");
     std::os::unix::fs::symlink(&pid_target, vm_pid_file(&vm_dir)).expect("pid symlink");
     std::os::unix::fs::symlink(&config_target, vm_config_file(&vm_dir)).expect("config symlink");
     let boot_identity = vm_dir.join("vm-boot-identity.json");
@@ -2547,6 +2561,17 @@ async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
     assert_eq!(
         std::fs::read_to_string(&identity_target).unwrap(),
         "identity-untouched"
+    );
+    assert!(
+        std::fs::symlink_metadata(&media_state)
+            .expect("media state symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "orphan cleanup must not follow or replace a symlinked media state sidecar"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&media_target).unwrap(),
+        "media-untouched"
     );
 }
 
@@ -18584,11 +18609,35 @@ async fn inject_nmi_interrupted_operation_is_inspect_required_and_never_replayed
 
 // ── #1213 stopped-VM ISO media / firmware boot order runtime tests ──────
 
+fn media_iso_fixture_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 24 * 2048];
+    let pvd = &mut bytes[16 * 2048..17 * 2048];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
+    pvd[84..88].copy_from_slice(&24u32.to_be_bytes());
+    pvd[120..122].copy_from_slice(&1u16.to_le_bytes());
+    pvd[122..124].copy_from_slice(&1u16.to_be_bytes());
+    pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+    pvd[130..132].copy_from_slice(&2048u16.to_be_bytes());
+    let root = &mut pvd[156..190];
+    root[0] = 34;
+    root[2..6].copy_from_slice(&18u32.to_le_bytes());
+    root[6..10].copy_from_slice(&18u32.to_be_bytes());
+    root[10..14].copy_from_slice(&2048u32.to_le_bytes());
+    root[14..18].copy_from_slice(&2048u32.to_be_bytes());
+    root[25] = 0x02;
+    let term = &mut bytes[17 * 2048..18 * 2048];
+    term[0] = 255;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 1;
+    bytes
+}
+
 fn media_iso_fixture(dir: &Path) -> PathBuf {
     let path = dir.join("install.iso");
-    let mut bytes = vec![0u8; 32768 + 2048];
-    bytes[32769..32774].copy_from_slice(b"CD001");
-    std::fs::write(&path, bytes).expect("write ISO fixture");
+    std::fs::write(&path, media_iso_fixture_bytes()).expect("write ISO fixture");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     path
 }
@@ -18872,4 +18921,58 @@ async fn boot_order_runtime_refuses_non_empty_direct_kernel_but_allows_clear() {
         .await
         .expect("direct-kernel empty boot order clear is allowed");
     assert!(runtime_dir.join("vms/vm-media/vm-config.json").exists());
+}
+
+#[tokio::test]
+async fn create_media_initial_sidecar_failure_returns_ambiguous_with_retained_side_effects() {
+    install_fake_genisoimage();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let media_root = dir.path().join("media");
+    std::fs::create_dir_all(&media_root).unwrap();
+    let iso = media_iso_fixture(&media_root);
+    let runtime_dir = dir.path().join("runtime");
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_media_roots(vec![media_root.clone()])
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    let vm_id = "vm-media-create-sidecar-fail";
+    let mut def = definition(vm_id, 0, 0);
+    def.media = vec![cellhv_core_types::IsoMediaAttachmentRef {
+        attachment_id: "media-a".into(),
+        source_path: iso.canonicalize().unwrap().to_string_lossy().into_owned(),
+    }];
+    runtime.debug_fail_next_initial_media_persist();
+    let error = runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-media-sidecar-fail",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await
+        .expect_err("initial media sidecar writer failure must be ambiguous");
+    assert!(
+        matches!(error, RuntimeFailure::Ambiguous),
+        "post-materialization sidecar failure must map to Ambiguous, got {error:?}"
+    );
+    assert_eq!(
+        runtime.debug_side_effects_len(),
+        1,
+        "the materialized VMM side-effect handle must be retained for teardown"
+    );
+    assert!(
+        adapter.vms.lock().unwrap().contains_key(vm_id),
+        "the VMM was materialized before sidecar persistence"
+    );
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    assert!(vm_config_file(&vm_dir).is_file());
+    assert!(
+        !vm_dir.join("vm-media-state.json").exists(),
+        "injected failure must not create a durable sidecar"
+    );
 }

@@ -2422,6 +2422,15 @@ impl OperationService {
                         ),
                     });
                 }
+                if !current
+                    .media
+                    .iter()
+                    .any(|item| item.attachment_id == *attachment_id)
+                {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "ISO media attachment {attachment_id} is not attached to vm {vm_id}"
+                    )));
+                }
                 current
                     .media
                     .retain(|item| item.attachment_id != *attachment_id);
@@ -12664,6 +12673,52 @@ mod tests {
         let after = service.store.get_vm(&vm_id).unwrap();
         assert!(after.media.is_empty());
         assert!(after.boot_order.is_empty());
+        assert_eq!(after.resource_version.get(), 5);
+
+        // Shared Core/CP/BFF contract for detaching a non-existent ISO media
+        // attachment: a fresh operation is rejected typed Invalid before
+        // journaling and does not advance the desired version.
+        let missing = service
+            .submit(submission(
+                MutationCommand::DetachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "media-missing".to_string(),
+                },
+                "op-detach-missing",
+                "key-detach-missing",
+                5,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(missing, OperationServiceError::Invalid(ref message) if message.contains("not attached")),
+            "{missing:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-detach-missing").unwrap())
+            .is_err());
+        let refused = service.store.get_vm(&vm_id).unwrap();
+        assert_eq!(refused.resource_version.get(), 5);
+        assert!(refused.media.is_empty());
+
+        // Exact idempotency replay of the earlier successful detach remains
+        // accepted even though the desired attachment is already gone.
+        let replay = service
+            .submit(submission(
+                MutationCommand::DetachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "media-a".to_string(),
+                },
+                "op-detach-accept-replay",
+                "key-detach-accept",
+                4,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-detach-accept");
+        assert_eq!(
+            service.store.get_vm(&vm_id).unwrap().resource_version.get(),
+            5
+        );
     }
 
     #[test]

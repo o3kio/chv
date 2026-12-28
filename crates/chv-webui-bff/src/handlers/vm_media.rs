@@ -411,15 +411,16 @@ async fn ensure_attachment_id_unique(
     vm_id: &str,
     attachment_id: &str,
 ) -> Result<(), BffError> {
-    let volume_collision: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM volume_desired_state WHERE attached_vm_id = ? AND volume_id = ?",
-    )
-    .bind(vm_id)
-    .bind(attachment_id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to check volume attachment ids: {e}")))?;
-    if volume_collision > 0 {
+    let storage_attachment_ids =
+        chv_controlplane_store::resolve_attached_storage_attachment_ids(&state.pool, vm_id)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!(
+                    "failed to resolve storage attachment ids for media collision check on vm \
+                     {vm_id}: {e}"
+                ))
+            })?;
+    if storage_attachment_ids.contains(attachment_id) {
         return Err(BffError::Conflict(format!(
             "attachment_id '{attachment_id}' is already used by a storage attachment on vm {vm_id}"
         )));
@@ -463,13 +464,15 @@ async fn ensure_boot_order_eligible(
     if ordered_attachment_ids.is_empty() {
         return Ok(());
     }
-    let volume_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = ? ORDER BY volume_id",
-    )
-    .bind(vm_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to read attached volumes: {e}")))?;
+    let mut eligible =
+        chv_controlplane_store::resolve_attached_storage_attachment_ids(&state.pool, vm_id)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!(
+                    "failed to resolve attached storage attachment ids for boot order on vm \
+                     {vm_id}: {e}"
+                ))
+            })?;
     let media_ids: Vec<String> = sqlx::query_scalar(
         "SELECT attachment_id FROM vm_media_desired_state \
          WHERE vm_id = ? AND desired_status = 'Attached' ORDER BY attachment_id",
@@ -478,7 +481,7 @@ async fn ensure_boot_order_eligible(
     .fetch_all(&state.pool)
     .await
     .map_err(|e| BffError::Internal(format!("failed to read media attachments: {e}")))?;
-    let eligible: HashSet<String> = volume_ids.into_iter().chain(media_ids).collect();
+    eligible.extend(media_ids);
     for id in ordered_attachment_ids {
         if !eligible.contains(id) {
             return Err(BffError::BadRequest(format!(

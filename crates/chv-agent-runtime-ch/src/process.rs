@@ -1300,6 +1300,10 @@ pub(crate) const VM_PID_FILE_NAME: &str = "ch.pid";
 /// Persisted creation payload leaf name under a VM runtime directory.
 pub(crate) const VM_CONFIG_FILE_NAME: &str = "vm-config.json";
 
+/// #1213: persisted ISO media/boot-order sidecar leaf name under a VM runtime
+/// directory.
+pub(crate) const VM_MEDIA_STATE_FILE_NAME: &str = "vm-media-state.json";
+
 /// Read the VMM pidfile through a pinned no-follow VM directory fd with a
 /// bounded read. Rejects symlink ancestors/leaf and oversized or non-regular
 /// files.
@@ -3069,6 +3073,10 @@ pub struct ProcessCloudHypervisorAdapter {
     /// lifecycle lock. `None` fails such cross-boundary updates closed
     /// before any nwd or config side effect.
     host_resources: std::sync::RwLock<Option<Arc<dyn HostResourceController>>>,
+    /// #1213: node-local ISO media-root allowlist used to revalidate persisted
+    /// media state immediately before VMM respawn/boot. Empty fails closed when
+    /// a persisted media sidecar exists (legacy VMs with no sidecar unaffected).
+    media_roots: Vec<PathBuf>,
     /// Test-only pause after an explicit stop removes its runtime-map
     /// entry (see `stop_vm_cancellation_after_map_removal_does_not_orphan_vmm`).
     #[cfg(test)]
@@ -3350,6 +3358,7 @@ impl ProcessCloudHypervisorAdapter {
             unobservable_liveness_warned: std::sync::Mutex::new(HashSet::new()),
             vsock_relay: None,
             host_resources: std::sync::RwLock::new(None),
+            media_roots: Vec::new(),
             #[cfg(test)]
             stop_teardown_gate: Arc::new(StopTeardownGate::default()),
             #[cfg(test)]
@@ -3368,6 +3377,14 @@ impl ProcessCloudHypervisorAdapter {
     /// wiring; production callers wire the configured value (default 60 s).
     pub fn with_boot_liveness_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.boot_liveness_timeout = timeout;
+        self
+    }
+
+    /// #1213: wire the node-local ISO media-root allowlist used to revalidate
+    /// persisted media/boot-order state immediately before `/vm.create` and
+    /// `/vm.boot`.
+    pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.media_roots = roots;
         self
     }
 
@@ -6210,7 +6227,7 @@ pub(crate) struct PersistedMediaState {
 }
 
 fn media_state_file(vm_dir: &Path) -> PathBuf {
-    vm_dir.join("vm-media-state.json")
+    vm_dir.join(VM_MEDIA_STATE_FILE_NAME)
 }
 
 fn reject_symlink_path_components(path: &Path) -> Result<(), ChvError> {
@@ -6265,6 +6282,299 @@ fn reject_symlink_path_components(path: &Path) -> Result<(), ChvError> {
     Ok(())
 }
 
+const ISO_SECTOR_SIZE: usize = 2048;
+const ISO_VOLUME_DESCRIPTOR_START_SECTOR: u64 = 16;
+const UDF_ANCHOR_SECTOR: u64 = 256;
+
+fn iso_invalid(reason: impl Into<String>) -> ChvError {
+    ChvError::InvalidArgument {
+        field: "media.source_path".to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn read_iso_sector(
+    file: &mut std::fs::File,
+    sector: u64,
+) -> Result<[u8; ISO_SECTOR_SIZE], ChvError> {
+    let offset = sector
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid("ISO media sector offset overflow"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| iso_invalid(format!("cannot seek ISO media sector {sector}: {error}")))?;
+    let mut sector_buf = [0u8; ISO_SECTOR_SIZE];
+    file.read_exact(&mut sector_buf)
+        .map_err(|error| iso_invalid(format!("cannot read ISO media sector {sector}: {error}")))?;
+    Ok(sector_buf)
+}
+
+fn iso_both_endian_u16_agree(buf: &[u8]) -> Option<u16> {
+    let le = u16::from_le_bytes([buf[0], buf[1]]);
+    let be = u16::from_be_bytes([buf[2], buf[3]]);
+    (le == be && le != 0).then_some(le)
+}
+
+fn iso_both_endian_u32_agree(buf: &[u8]) -> Option<u32> {
+    let le = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let be = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    (le == be).then_some(le)
+}
+
+fn validate_iso9660_primary_volume_descriptor(
+    file_len: u64,
+    descriptor: &[u8; ISO_SECTOR_SIZE],
+) -> Result<(), ChvError> {
+    if descriptor[0] != 1 || &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
+        return Err(iso_invalid(
+            "file is not an ISO9660 image (sector 16 is not a valid Primary Volume Descriptor)",
+        ));
+    }
+    let volume_space_size = iso_both_endian_u32_agree(&descriptor[80..88])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume space size is not coherent both-endian"))?
+        as u64;
+    if volume_space_size < 17 {
+        return Err(iso_invalid(
+            "ISO9660 PVD volume space size is smaller than the minimum volume",
+        ));
+    }
+    let volume_bytes = volume_space_size
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid("ISO9660 volume size overflows"))?;
+    if volume_bytes > file_len {
+        return Err(iso_invalid(format!(
+            "ISO9660 volume declares {volume_space_size} sectors ({volume_bytes} bytes) beyond the {file_len}-byte file"
+        )));
+    }
+    let volume_set_size = iso_both_endian_u16_agree(&descriptor[120..124])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume set size is not coherent both-endian"))?;
+    if volume_set_size != 1 {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD volume set size must be 1, found {volume_set_size}"
+        )));
+    }
+    let logical_block_size = iso_both_endian_u16_agree(&descriptor[128..132])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD logical block size is not coherent both-endian"))?
+        as u64;
+    if logical_block_size != ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD logical block size must be 2048, found {logical_block_size}"
+        )));
+    }
+    // Root directory record at offset 156. Validate the documented extent and
+    // length fields plus the root-directory identity bits.
+    let root = &descriptor[156..190];
+    let record_len = root[0] as usize;
+    if !(34..=255).contains(&record_len) {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record has an invalid length",
+        ));
+    }
+    let extent = iso_both_endian_u32_agree(&root[2..10]).ok_or_else(|| {
+        iso_invalid("ISO9660 PVD root directory extent is not coherent both-endian")
+    })? as u64;
+    let data_len = iso_both_endian_u32_agree(&root[10..18]).ok_or_else(|| {
+        iso_invalid("ISO9660 PVD root directory length is not coherent both-endian")
+    })? as u64;
+    if data_len == 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory extent has zero length",
+        ));
+    }
+    if extent >= volume_space_size {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD root directory extent sector {extent} is outside the {volume_space_size}-sector volume"
+        )));
+    }
+    let root_end = extent
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .and_then(|start| start.checked_add(data_len))
+        .ok_or_else(|| iso_invalid("ISO9660 PVD root directory extent overflows"))?;
+    if root_end > file_len || root_end > volume_bytes {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD root directory extent [{extent}, {root_end}) is outside the volume/file bounds"
+        )));
+    }
+    if root[25] & 0x02 == 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record does not carry the directory flag",
+        ));
+    }
+    if root[32] != 0 || root[33] != 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record carries a non-empty file identifier",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the ISO9660 volume descriptor set starting at sector 16. Returns
+/// the next sector after the terminating descriptor so an optional hybrid UDF
+/// volume recognition sequence can be validated at its standard position.
+fn validate_iso9660_descriptor_set(
+    file: &mut std::fs::File,
+    file_len: u64,
+    first_sector: &[u8; ISO_SECTOR_SIZE],
+) -> Result<u64, ChvError> {
+    validate_iso9660_primary_volume_descriptor(file_len, first_sector)?;
+    let volume_space_size = iso_both_endian_u32_agree(&first_sector[80..88])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume space size is not coherent both-endian"))?
+        as u64;
+    let mut sector = ISO_VOLUME_DESCRIPTOR_START_SECTOR + 1;
+    let last_sector = volume_space_size.min(ISO_VOLUME_DESCRIPTOR_START_SECTOR + 64);
+    while sector < last_sector {
+        let descriptor = read_iso_sector(file, sector)?;
+        if &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
+            return Err(iso_invalid(format!(
+                "ISO9660 volume descriptor at sector {sector} is malformed or missing its terminator"
+            )));
+        }
+        match descriptor[0] {
+            0..=3 => {}
+            255 => return Ok(sector + 1),
+            other => {
+                return Err(iso_invalid(format!(
+                    "ISO9660 volume descriptor at sector {sector} has unsupported type {other}"
+                )));
+            }
+        }
+        sector += 1;
+    }
+    Err(iso_invalid(
+        "ISO9660 volume descriptor set has no terminating descriptor",
+    ))
+}
+
+/// Parse the standard ECMA-167/UDF Volume Recognition Sequence. Returns the
+/// NSR revision (`2` for NSR02, `3` for NSR03). The sequence must start with
+/// BEA01 at `start_sector`, contain exactly one NSR02/NSR03 descriptor, and end
+/// with TEA01; every descriptor byte after the identifier is version 1.
+fn parse_udf_volume_recognition_sequence(
+    file: &mut std::fs::File,
+    start_sector: u64,
+) -> Result<u8, ChvError> {
+    let bea = read_iso_sector(file, start_sector)?;
+    if bea[0] != 0 || &bea[1..6] != b"BEA01" || bea[6] != 1 {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {start_sector} does not start with BEA01 version 1"
+        )));
+    }
+    let nsr = read_iso_sector(file, start_sector + 1)?;
+    let nsr_version = if nsr[0] == 0 && &nsr[1..6] == b"NSR02" && nsr[6] == 1 {
+        2u8
+    } else if nsr[0] == 0 && &nsr[1..6] == b"NSR03" && nsr[6] == 1 {
+        3u8
+    } else {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {} does not carry a valid NSR02/NSR03 version 1 descriptor",
+            start_sector + 1
+        )));
+    };
+    let tea = read_iso_sector(file, start_sector + 2)?;
+    if tea[0] != 0 || &tea[1..6] != b"TEA01" || tea[6] != 1 {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {} does not terminate with TEA01 version 1",
+            start_sector + 2
+        )));
+    }
+    Ok(nsr_version)
+}
+
+fn validate_udf_extent(
+    label: &str,
+    length: u32,
+    location: u32,
+    file_len: u64,
+) -> Result<(), ChvError> {
+    let length = length as u64;
+    let location = location as u64;
+    if length == 0 || !length.is_multiple_of(ISO_SECTOR_SIZE as u64) {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent length {length} is zero or not block aligned"
+        )));
+    }
+    if location == 0 {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent location must be non-zero"
+        )));
+    }
+    let start = location
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid(format!("UDF AVDP {label} extent start overflows")))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| iso_invalid(format!("UDF AVDP {label} extent end overflows")))?;
+    if end > file_len {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent [{location}, +{length}) is outside the {file_len}-byte file"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the Anchor Volume Descriptor Pointer at its fixed sector 256.
+/// Enforces the ECMA-167 descriptor tag identifier (2), tag version matching
+/// the VRS revision, tag checksum, tag location (256), and both advertised
+/// volume descriptor sequence extents within the file bounds.
+fn validate_udf_anchor(
+    file: &mut std::fs::File,
+    file_len: u64,
+    nsr_version: u8,
+) -> Result<(), ChvError> {
+    if file_len < (UDF_ANCHOR_SECTOR + 1) * ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(
+            "UDF image is too small to carry the standard sector-256 Anchor Volume Descriptor Pointer",
+        ));
+    }
+    let anchor = read_iso_sector(file, UDF_ANCHOR_SECTOR)?;
+    let tag_id = u16::from_le_bytes([anchor[0], anchor[1]]);
+    if tag_id != 2 {
+        return Err(iso_invalid(format!(
+            "UDF AVDP at sector 256 has descriptor tag identifier {tag_id}, expected 2"
+        )));
+    }
+    let tag_version = anchor[2];
+    if tag_version != nsr_version {
+        return Err(iso_invalid(format!(
+            "UDF AVDP tag version {tag_version} is incoherent with VRS NSR0{nsr_version}"
+        )));
+    }
+    let expected_checksum = anchor[4];
+    let mut checksum = 0u16;
+    for (index, byte) in anchor[..16].iter().enumerate() {
+        if index != 4 {
+            checksum += *byte as u16;
+        }
+    }
+    if (checksum & 0xff) as u8 != expected_checksum {
+        return Err(iso_invalid(
+            "UDF AVDP at sector 256 has an invalid descriptor tag checksum",
+        ));
+    }
+    let tag_location = u32::from_le_bytes([anchor[12], anchor[13], anchor[14], anchor[15]]);
+    if tag_location as u64 != UDF_ANCHOR_SECTOR {
+        return Err(iso_invalid(format!(
+            "UDF AVDP tag location {tag_location} does not match sector {UDF_ANCHOR_SECTOR}"
+        )));
+    }
+    let main_len = u32::from_le_bytes([anchor[16], anchor[17], anchor[18], anchor[19]]);
+    let main_loc = u32::from_le_bytes([anchor[20], anchor[21], anchor[22], anchor[23]]);
+    let reserve_len = u32::from_le_bytes([anchor[24], anchor[25], anchor[26], anchor[27]]);
+    let reserve_loc = u32::from_le_bytes([anchor[28], anchor[29], anchor[30], anchor[31]]);
+    validate_udf_extent(
+        "main volume descriptor sequence",
+        main_len,
+        main_loc,
+        file_len,
+    )?;
+    validate_udf_extent(
+        "reserve volume descriptor sequence",
+        reserve_len,
+        reserve_loc,
+        file_len,
+    )?;
+    Ok(())
+}
+
 fn verify_iso_media_signature(path: &Path) -> Result<(), ChvError> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -6284,45 +6594,39 @@ fn verify_iso_media_signature(path: &Path) -> Result<(), ChvError> {
             reason: "ISO media source must be a regular file".to_string(),
         });
     }
-    if metadata.len() < 32768 + 2048 {
-        return Err(ChvError::InvalidArgument {
-            field: "media.source_path".to_string(),
-            reason: "ISO media file is too small to carry an ISO9660/UDF volume descriptor"
-                .to_string(),
-        });
+    let file_len = metadata.len();
+    if file_len < (ISO_VOLUME_DESCRIPTOR_START_SECTOR + 1) * ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(
+            "ISO media file is too small to carry an ISO9660/UDF volume descriptor",
+        ));
     }
-    let mut descriptor = [0u8; 2048];
-    file.seek(SeekFrom::Start(32768))
-        .map_err(|error| ChvError::InvalidArgument {
-            field: "media.source_path".to_string(),
-            reason: format!("cannot read ISO media volume descriptor: {error}"),
-        })?;
-    file.read_exact(&mut descriptor)
-        .map_err(|error| ChvError::InvalidArgument {
-            field: "media.source_path".to_string(),
-            reason: format!("cannot read ISO media volume descriptor: {error}"),
-        })?;
-    let id = &descriptor[1..6];
-    let primary_iso = id == b"CD001";
-    let udf = matches!(id, b"BEA01" | b"NSR02" | b"NSR03");
-    if primary_iso || udf {
+    let first = read_iso_sector(&mut file, ISO_VOLUME_DESCRIPTOR_START_SECTOR)?;
+    if &first[1..6] == b"CD001" {
+        let next_sector = validate_iso9660_descriptor_set(&mut file, file_len, &first)?;
+        // A hybrid ISO+UDF image places its UDF Volume Recognition Sequence
+        // immediately after the ISO9660 volume descriptor terminator. Validate
+        // the full UDF contract when that sequence is present.
+        let next_offset = next_sector
+            .checked_mul(ISO_SECTOR_SIZE as u64)
+            .ok_or_else(|| iso_invalid("ISO/UDF sector offset overflow"))?;
+        if next_offset + ISO_SECTOR_SIZE as u64 <= file_len {
+            let probe = read_iso_sector(&mut file, next_sector)?;
+            if probe[0] == 0 && &probe[1..6] == b"BEA01" {
+                let nsr_version = parse_udf_volume_recognition_sequence(&mut file, next_sector)?;
+                validate_udf_anchor(&mut file, file_len, nsr_version)?;
+            }
+        }
         return Ok(());
     }
-    // Hybrid/UDF volume recognition sequences may start at sector 16 with a
-    // BEA01/NSR descriptor after an ISO9660 primary volume descriptor; accept
-    // an explicit UDF anchor at the standard 256-sector VRS too.
-    let mut later = [0u8; 2048];
-    if file.seek(SeekFrom::Start(524288)).is_ok() && file.read_exact(&mut later).is_ok() {
-        let later_id = &later[1..6];
-        if matches!(later_id, b"BEA01" | b"NSR02" | b"NSR03") {
-            return Ok(());
-        }
+    if first[0] == 0 && &first[1..6] == b"BEA01" {
+        let nsr_version =
+            parse_udf_volume_recognition_sequence(&mut file, ISO_VOLUME_DESCRIPTOR_START_SECTOR)?;
+        validate_udf_anchor(&mut file, file_len, nsr_version)?;
+        return Ok(());
     }
-    Err(ChvError::InvalidArgument {
-        field: "media.source_path".to_string(),
-        reason: "file is not an ISO9660/UDF ISO image (missing CD001/UDF volume descriptor)"
-            .to_string(),
-    })
+    Err(iso_invalid(
+        "file is not a valid ISO9660/UDF ISO image (no ISO9660 Primary Volume Descriptor or UDF BEA01 volume recognition sequence at sector 16)",
+    ))
 }
 
 /// Validate and canonicalize an ISO media source under the configured node
@@ -6514,6 +6818,266 @@ fn read_persisted_vm_config_object(vm_dir: &Path) -> Result<(String, serde_json:
         });
     }
     Ok((body, payload))
+}
+
+fn read_persisted_vm_config_object_strict(
+    vm_dir: &Path,
+) -> Result<(String, serde_json::Value), ChvError> {
+    let path = vm_config_file(vm_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_STATE_INVALID".to_string(),
+                reason: format!(
+                    "persisted vm-config {} must not be a symlink",
+                    path.display()
+                ),
+            });
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_STATE_INVALID".to_string(),
+                reason: format!(
+                    "persisted vm-config {} must be a regular file",
+                    path.display()
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted vm-config {} for ISO media validation: {error}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(false)
+        .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot open persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    let mut body = String::new();
+    file.read_to_string(&mut body)
+        .map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot read persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    if !payload.is_object() {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} is not a JSON object",
+                path.display()
+            ),
+        });
+    }
+    Ok((body, payload))
+}
+
+fn media_state_invalid(reason: impl Into<String>) -> ChvError {
+    ChvError::Precondition {
+        code: "ISO_MEDIA_STATE_INVALID".to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn validate_persisted_media_boot_state_with_payload(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+    payload: &serde_json::Value,
+) -> Result<Option<PersistedMediaState>, ChvError> {
+    let state_path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must not be a symlink",
+                state_path.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must be a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted media state {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
+    }
+    let state = read_persisted_media_state(vm_dir).map_err(|error| {
+        media_state_invalid(format!(
+            "persisted media state {} failed validation: {error}",
+            state_path.display()
+        ))
+    })?;
+    let mut seen_order_ids = HashSet::new();
+    for id in state.boot_order.iter().chain(state.base_disk_order.iter()) {
+        cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} carries invalid attachment id: {error}",
+                state_path.display()
+            ))
+        })?;
+        if !seen_order_ids.insert(id.as_str()) {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} carries duplicate order attachment id {id}",
+                state_path.display()
+            )));
+        }
+    }
+    for media in &state.media {
+        let canonical = validate_iso_media_source(media_roots, media)?;
+        if canonical != media.source_path {
+            return Err(media_state_invalid(format!(
+                "persisted media attachment {} source {} is not canonical (resolved {})",
+                media.attachment_id, media.source_path, canonical
+            )));
+        }
+    }
+    let disks = payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config for {} has no disks array",
+                vm_dir.display()
+            ))
+        })?;
+    for media in &state.media {
+        let matches: Vec<&serde_json::Value> = disks
+            .iter()
+            .filter(|disk| disk_entry_id_matches(disk, &media.attachment_id))
+            .collect();
+        let [entry] = matches.as_slice() else {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config must carry exactly one disk entry for persisted ISO media attachment {} (found {})",
+                media.attachment_id,
+                matches.len()
+            )));
+        };
+        let entry_path = entry.get("path").and_then(serde_json::Value::as_str);
+        let readonly = entry.get("readonly").and_then(serde_json::Value::as_bool);
+        let image_type = entry.get("image_type").and_then(serde_json::Value::as_str);
+        if entry_path != Some(media.source_path.as_str())
+            || readonly != Some(true)
+            || image_type != Some("Raw")
+        {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config disk entry for persisted ISO media attachment {} does not match its canonical read-only Raw media source",
+                media.attachment_id
+            )));
+        }
+    }
+    let disk_ids = disk_ids_in_order(disks);
+    let mut last_index: Option<usize> = None;
+    for id in &state.boot_order {
+        let index = disk_ids
+            .iter()
+            .position(|disk_id| disk_id == id)
+            .ok_or_else(|| {
+                media_state_invalid(format!(
+                    "persisted boot_order attachment {} does not reference an emitted disk",
+                    id
+                ))
+            })?;
+        if let Some(previous) = last_index {
+            if index <= previous {
+                return Err(media_state_invalid(format!(
+                    "persisted vm-config disk order does not honor boot_order at attachment {}",
+                    id
+                )));
+            }
+        }
+        last_index = Some(index);
+    }
+    let mut last_base_index: Option<usize> = None;
+    for id in &state.base_disk_order {
+        let Some(index) = disk_ids.iter().position(|disk_id| disk_id == id) else {
+            continue;
+        };
+        if let Some(previous) = last_base_index {
+            if index <= previous {
+                return Err(media_state_invalid(format!(
+                    "persisted vm-config disk order does not honor base disk order at attachment {}",
+                    id
+                )));
+            }
+        }
+        last_base_index = Some(index);
+    }
+    Ok(Some(state))
+}
+
+pub(crate) fn validate_persisted_media_boot_state(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+) -> Result<Option<PersistedMediaState>, ChvError> {
+    // Legacy VMs have no media sidecar and must retain their existing
+    // start/boot behavior even when they have no persisted vm-config (for
+    // example adopted or test fixtures). Inspect the sidecar first; when it
+    // exists, re-read and validate the strict config + sidecar pair.
+    let state_path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must not be a symlink",
+                state_path.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must be a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted media state {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
+    }
+    let (_, payload) = read_persisted_vm_config_object_strict(vm_dir)?;
+    validate_persisted_media_boot_state_with_payload(vm_dir, media_roots, &payload)
+}
+
+/// Re-read fresh persisted vm-config and media sidecar under the VM lifecycle
+/// lock, validate both, and return the freshly read config body for replay on
+/// `/vm.create`.
+pub(crate) fn load_validated_persisted_boot_config(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+) -> Result<String, ChvError> {
+    let (body, payload) = read_persisted_vm_config_object_strict(vm_dir)?;
+    validate_persisted_media_boot_state_with_payload(vm_dir, media_roots, &payload)?;
+    Ok(body)
 }
 
 fn disk_entry_id_matches(disk: &serde_json::Value, attachment_id: &str) -> bool {
@@ -7074,17 +7638,60 @@ pub(crate) fn persist_boot_order(
 
 /// #1213: initialize the media/boot-order sidecar after a create that carried
 /// media or boot order. Empty media and boot order leave no sidecar.
+///
+/// The initial sidecar is created exactly once for a fresh VM runtime
+/// directory: existing symlink, non-regular, or stale regular sidecar files
+/// are rejected rather than reused or overwritten. The write is atomic and
+/// verified by reading both the config and the sidecar back; any write or
+/// readback failure is reported as `OutcomeUnknown` because the VMM has
+/// already been materialised by the caller.
 pub(crate) fn persist_initial_media_state(
     vm_dir: &Path,
     media: &[cellhv_core_types::IsoMediaAttachmentRef],
     boot_order: &[String],
 ) -> Result<(), ChvError> {
+    persist_initial_media_state_with_writer(vm_dir, media, boot_order, write_vm_config_atomically)
+}
+
+pub(crate) fn persist_initial_media_state_with_writer<W>(
+    vm_dir: &Path,
+    media: &[cellhv_core_types::IsoMediaAttachmentRef],
+    boot_order: &[String],
+    mut write: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
     if media.is_empty() && boot_order.is_empty() {
         return Ok(());
     }
     let state_path = media_state_file(vm_dir);
-    if state_path.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) => {
+            let kind = if metadata.file_type().is_symlink() {
+                "symlink"
+            } else if !metadata.file_type().is_file() {
+                "non-regular file"
+            } else {
+                "stale pre-existing regular file"
+            };
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_INITIAL_STATE_EXISTS".to_string(),
+                reason: format!(
+                    "refusing to reuse initial persisted media state {}: existing entry is a {kind}",
+                    state_path.display()
+                ),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect initial media state path {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
     }
     let (_, payload) = read_persisted_vm_config_object(vm_dir)?;
     let disks = payload
@@ -7098,15 +7705,55 @@ pub(crate) fn persist_initial_media_state(
         boot_order: boot_order.to_vec(),
         base_disk_order: disk_ids_in_order(disks),
     };
+    // Verify the freshly persisted config agrees with the initial sidecar
+    // before writing: every media attachment is exactly one read-only Raw
+    // disk with the canonical path, and a non-empty boot order is honored.
+    verify_persisted_media_mutation(
+        &payload,
+        &PersistedMediaState::default(),
+        media,
+        (!boot_order.is_empty()).then_some(boot_order),
+    )?;
     let body = serde_json::to_string(&state).map_err(|error| ChvError::Internal {
         reason: format!("cannot serialize initial media state: {error}"),
     })?;
-    write_vm_config_atomically(&state_path, &body).map_err(|error| ChvError::Internal {
-        reason: format!(
-            "cannot persist initial media state {}: {error}",
-            state_path.display()
-        ),
-    })?;
+    if let Err(error) = write(&state_path, &body) {
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.create.media-state".to_string(),
+            reason: format!(
+                "cannot persist initial media state {}: {error}",
+                state_path.display()
+            ),
+        });
+    }
+    let readback = (|| -> Result<(), ChvError> {
+        let persisted_state = read_persisted_media_state(vm_dir)?;
+        if persisted_state != state {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "initial persisted media state {} readback did not converge",
+                    state_path.display()
+                ),
+            });
+        }
+        let (_, persisted_config) = read_persisted_vm_config_object(vm_dir)?;
+        verify_persisted_media_mutation(
+            &persisted_config,
+            &PersistedMediaState::default(),
+            media,
+            (!boot_order.is_empty()).then_some(boot_order),
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.create.media-state".to_string(),
+            reason: format!(
+                "initial persisted media state {} readback failed: {error}",
+                state_path.display()
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -8616,7 +9263,7 @@ fn verify_persisted_disk(
 /// destination but its directory entry may not be durable; the caller must
 /// treat the persisted state as uncertain and compensate if it can.
 #[derive(Debug)]
-enum AtomicWriteError {
+pub(crate) enum AtomicWriteError {
     BeforeRename(std::io::Error),
     AfterRename(std::io::Error),
 }
@@ -15002,9 +15649,51 @@ impl ProcessCloudHypervisorAdapter {
             });
         }
 
-        let create_response =
-            Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.create", Some(&body))
-                .await;
+        // #1213 finding 1: re-read and revalidate the persisted vm-config and
+        // vm-media-state sidecar under the held VM lifecycle lock immediately
+        // before replaying `/vm.create`. The freshly read config body is the
+        // exact payload sent, so a tampered/swapped media path, symlink
+        // component, replaced file, malformed sidecar, or attachment/order
+        // mismatch fails closed with no create request.
+        let fresh_body = {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                load_validated_persisted_boot_config(&vm_dir_for_media, &media_roots)
+            })
+            .await;
+            match validated {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    if let Some(old) = retired {
+                        self.restore_retired_console_generation(vm_id, old).await;
+                    }
+                    return Err(error);
+                }
+                Err(join_error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    if let Some(old) = retired {
+                        self.restore_retired_console_generation(vm_id, old).await;
+                    }
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} re-spawn: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        };
+        let create_response = Self::ch_api_request_with_body(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.create",
+            Some(&fresh_body),
+        )
+        .await;
         let (create_status, create_body) = match create_response {
             Ok(response) => response,
             Err(e) => {
@@ -15113,6 +15802,29 @@ impl ProcessCloudHypervisorAdapter {
             current_generation,
         );
 
+        // #1213 finding 1: revalidate fresh persisted config/sidecar
+        // immediately before `/vm.boot` (the re-spawn captured a fresh VMM
+        // generation; a tamper between create and boot still fails closed).
+        {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            match tokio::task::spawn_blocking(move || {
+                validate_persisted_media_boot_state(&vm_dir_for_media, &media_roots)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(join_error) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} re-spawn boot: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        }
         let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
@@ -17724,6 +18436,30 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let boot_generation =
             self.require_capture_generation(vm_id, capture_enabled, boot_generation)?;
 
+        // #1213 finding 1: re-read and revalidate persisted vm-config and the
+        // media/boot-order sidecar immediately before `/vm.boot` under the VM
+        // lifecycle lock. Legacy VMs with no media sidecar are unchanged;
+        // tampered/swapped/replaced media fails closed with no boot request.
+        if let Some(vm_dir) = vm_dir.as_ref() {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            match tokio::task::spawn_blocking(move || {
+                validate_persisted_media_boot_state(&vm_dir_for_media, &media_roots)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(join_error) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} boot: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        }
         let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
@@ -18114,6 +18850,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
                 vm_id,
                 "deleted vm boot identity sidecar",
+            );
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                VM_MEDIA_STATE_FILE_NAME,
+                vm_id,
+                "deleted vm media state sidecar",
             );
         }
         // G5: the VM (and with it the vsock device and its host-side
@@ -22498,6 +23240,12 @@ impl ProcessCloudHypervisorAdapter {
             crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
             vm_id,
             "deleted untracked vm boot identity sidecar",
+        );
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            VM_MEDIA_STATE_FILE_NAME,
+            vm_id,
+            "deleted untracked vm media state sidecar",
         );
         info!(
             vm_id = %vm_id,
@@ -36595,6 +37343,11 @@ done
             "{}",
         )
         .unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME),
+            r#"{"media":[],"boot_order":[],"base_disk_order":[]}"#,
+        )
+        .unwrap();
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
@@ -36631,7 +37384,38 @@ done
                 .exists(),
             "boot identity sidecar must be removed"
         );
+        assert!(
+            !vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME).exists(),
+            "media state sidecar must be removed"
+        );
         assert!(!adapter.vms.read().await.contains_key("vm-del"));
+    }
+
+    #[tokio::test]
+    async fn delete_untracked_vm_removes_media_state_sidecar() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        let vm_id = "vm-untracked-media-sidecar";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(super::vm_config_file(&vm_dir), "{}").unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME),
+            r#"{"media":[],"boot_order":[],"base_disk_order":[]}"#,
+        )
+        .unwrap();
+
+        adapter
+            .delete_vm(vm_id, Some("op-delete-untracked"))
+            .await
+            .unwrap();
+        assert!(
+            !vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME).exists(),
+            "untracked delete must remove the media state sidecar"
+        );
+        assert!(!super::vm_config_file(&vm_dir).exists());
     }
 
     #[tokio::test]
@@ -56003,14 +56787,95 @@ while True:
 
     // ── #1213 stopped-VM ISO media (read-only disk) / boot order ───────────
 
-    fn media_test_iso_file(dir: &Path, name: &str) -> PathBuf {
+    fn media_iso9660_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 24 * 2048];
+        let pvd = &mut bytes[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
+        pvd[84..88].copy_from_slice(&24u32.to_be_bytes());
+        pvd[120..122].copy_from_slice(&1u16.to_le_bytes());
+        pvd[122..124].copy_from_slice(&1u16.to_be_bytes());
+        pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+        pvd[130..132].copy_from_slice(&2048u16.to_be_bytes());
+        let root = &mut pvd[156..190];
+        root[0] = 34;
+        root[2..6].copy_from_slice(&18u32.to_le_bytes());
+        root[6..10].copy_from_slice(&18u32.to_be_bytes());
+        root[10..14].copy_from_slice(&2048u32.to_le_bytes());
+        root[14..18].copy_from_slice(&2048u32.to_be_bytes());
+        root[25] = 0x02;
+        root[32] = 0;
+        root[33] = 0;
+        let term = &mut bytes[17 * 2048..18 * 2048];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+        bytes
+    }
+
+    fn media_udf_anchor_sector(nsr_version: u8) -> [u8; 2048] {
+        let mut anchor = [0u8; 2048];
+        anchor[0..2].copy_from_slice(&2u16.to_le_bytes());
+        anchor[2] = nsr_version;
+        anchor[6..8].copy_from_slice(&1u16.to_le_bytes());
+        anchor[8..10].copy_from_slice(&0u16.to_le_bytes());
+        anchor[10..12].copy_from_slice(&496u16.to_le_bytes());
+        anchor[12..16].copy_from_slice(&256u32.to_le_bytes());
+        anchor[16..20].copy_from_slice(&2048u32.to_le_bytes());
+        anchor[20..24].copy_from_slice(&32u32.to_le_bytes());
+        anchor[24..28].copy_from_slice(&2048u32.to_le_bytes());
+        anchor[28..32].copy_from_slice(&33u32.to_le_bytes());
+        let mut checksum = 0u16;
+        for (index, byte) in anchor[..16].iter().enumerate() {
+            if index != 4 {
+                checksum += *byte as u16;
+            }
+        }
+        anchor[4] = (checksum & 0xff) as u8;
+        anchor
+    }
+
+    fn media_vrs_sector(id: &[u8; 5]) -> [u8; 2048] {
+        let mut sector = [0u8; 2048];
+        sector[1..6].copy_from_slice(id);
+        sector[6] = 1;
+        sector
+    }
+
+    fn media_udf_bytes(nsr_version: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 258 * 2048];
+        let nsr_id = if nsr_version == 3 { b"NSR03" } else { b"NSR02" };
+        bytes[16 * 2048..17 * 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        bytes[17 * 2048..18 * 2048].copy_from_slice(&media_vrs_sector(nsr_id));
+        bytes[18 * 2048..19 * 2048].copy_from_slice(&media_vrs_sector(b"TEA01"));
+        bytes[256 * 2048..257 * 2048].copy_from_slice(&media_udf_anchor_sector(nsr_version));
+        bytes
+    }
+
+    fn media_hybrid_bytes(nsr_version: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 258 * 2048];
+        let iso = media_iso9660_bytes();
+        bytes[..iso.len()].copy_from_slice(&iso);
+        let nsr_id = if nsr_version == 3 { b"NSR03" } else { b"NSR02" };
+        bytes[18 * 2048..19 * 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        bytes[19 * 2048..20 * 2048].copy_from_slice(&media_vrs_sector(nsr_id));
+        bytes[20 * 2048..21 * 2048].copy_from_slice(&media_vrs_sector(b"TEA01"));
+        bytes[256 * 2048..257 * 2048].copy_from_slice(&media_udf_anchor_sector(nsr_version));
+        bytes
+    }
+
+    fn media_write_fixture(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
         let path = dir.join(name);
-        let mut bytes = vec![0u8; 32768 + 2048];
-        bytes[32769..32774].copy_from_slice(b"CD001");
         std::fs::write(&path, bytes).expect("write ISO fixture");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("chmod ISO fixture");
         path
+    }
+
+    fn media_test_iso_file(dir: &Path, name: &str) -> PathBuf {
+        media_write_fixture(dir, name, &media_iso9660_bytes())
     }
 
     fn media_test_vm_dir(root: &Path, direct_kernel: bool) -> PathBuf {
@@ -56130,6 +56995,69 @@ while True:
     }
 
     #[test]
+    fn iso_media_signature_accepts_valid_iso_udf_hybrid_and_rejects_fakes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let roots = vec![media_root.clone()];
+        let check = |name: &str, bytes: &[u8]| {
+            let path = media_write_fixture(&media_root, name, bytes);
+            let attachment = media_test_attachment(&format!("id-{name}"), &path);
+            super::validate_iso_media_source(&roots, &attachment)
+        };
+
+        assert!(check("iso.iso", &media_iso9660_bytes()).is_ok());
+        assert!(check("udf2.iso", &media_udf_bytes(2)).is_ok());
+        assert!(check("udf3.iso", &media_udf_bytes(3)).is_ok());
+        assert!(check("hybrid2.iso", &media_hybrid_bytes(2)).is_ok());
+        assert!(check("hybrid3.iso", &media_hybrid_bytes(3)).is_ok());
+
+        // Random bytes carrying a bare CD001 at sector 16 (no valid PVD
+        // fields/extents) must be rejected.
+        let mut random_cd001 = vec![0x5au8; 24 * 2048];
+        random_cd001[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        assert!(check("random-cd001.iso", &random_cd001).is_err());
+
+        // A PVD with incoherent both-endian logical block size fails.
+        let mut bad_pvd = media_iso9660_bytes();
+        bad_pvd[16 * 2048 + 130..16 * 2048 + 132].copy_from_slice(&0u16.to_be_bytes());
+        assert!(check("bad-pvd.iso", &bad_pvd).is_err());
+
+        // A PVD whose volume extends beyond the file fails.
+        let mut truncated_iso = media_iso9660_bytes();
+        truncated_iso.truncate(20 * 2048);
+        assert!(check("truncated.iso", &truncated_iso).is_err());
+
+        // Old bogus fallback: a BEA01/NSR signature at offset 524288 with no
+        // valid sector-16 descriptor must not be accepted.
+        let mut old_fallback = vec![0u8; 258 * 2048];
+        old_fallback[524288..524288 + 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        assert!(check("old-fallback.iso", &old_fallback).is_err());
+
+        // UDF VRS with out-of-order descriptors is rejected.
+        let mut bad_order = media_udf_bytes(2);
+        bad_order[16 * 2048..17 * 2048].copy_from_slice(&media_vrs_sector(b"NSR02"));
+        assert!(check("bad-vrs-order.iso", &bad_order).is_err());
+
+        // UDF VRS without a valid AVDP checksum/tag at sector 256 is rejected.
+        let mut bad_anchor = media_udf_bytes(2);
+        bad_anchor[256 * 2048 + 4] ^= 0xff;
+        assert!(check("bad-anchor-checksum.iso", &bad_anchor).is_err());
+
+        // UDF anchor with an extent beyond EOF is rejected.
+        let mut bad_extent = media_udf_bytes(2);
+        bad_extent[256 * 2048 + 20..256 * 2048 + 24].copy_from_slice(&300u32.to_le_bytes());
+        let mut checksum = 0u16;
+        for (index, byte) in bad_extent[256 * 2048..256 * 2048 + 16].iter().enumerate() {
+            if index != 4 {
+                checksum += *byte as u16;
+            }
+        }
+        bad_extent[256 * 2048 + 4] = (checksum & 0xff) as u8;
+        assert!(check("bad-extent.iso", &bad_extent).is_err());
+    }
+
+    #[test]
     fn iso_media_attach_is_read_only_raw_next_boot_and_detach_preserves_host_file() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let media_root = dir.path().join("media");
@@ -56186,7 +57114,7 @@ while True:
             .media
             .is_empty());
         assert!(iso.exists(), "detach must never delete the host ISO file");
-        assert_eq!(std::fs::read(&iso).unwrap().len(), 32768 + 2048);
+        assert_eq!(std::fs::read(&iso).unwrap().len(), 24 * 2048);
 
         // Ordinary storage disk ids are not detachable as ISO media.
         let error = super::persist_iso_media_detach(&vm_dir, "disk-a")
@@ -56348,5 +57276,527 @@ while True:
             matches!(&error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.iso-media.attach"),
             "{error:?}"
         );
+    }
+
+    fn media_state_sidecar_path(vm_dir: &Path) -> PathBuf {
+        vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME)
+    }
+
+    fn media_vm_with_media_disk_without_sidecar(
+        _root: &Path,
+        media_root: &Path,
+    ) -> (PathBuf, cellhv_core_types::IsoMediaAttachmentRef, Vec<u8>) {
+        std::fs::create_dir_all(media_root).unwrap();
+        let iso = media_test_iso_file(media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(media_root, false);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        let media_roots = [media_root.to_path_buf()];
+        super::persist_iso_media_attach(&vm_dir, &media_roots, &attachment).unwrap();
+        let sidecar = std::fs::read(media_state_sidecar_path(&vm_dir)).unwrap();
+        std::fs::remove_file(media_state_sidecar_path(&vm_dir)).unwrap();
+        (vm_dir, attachment, sidecar)
+    }
+
+    #[test]
+    fn persist_initial_media_state_rejects_stale_symlink_non_regular_and_verifies_atomic_readback()
+    {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+
+        // Success: config already carries the media disk, sidecar is created
+        // atomically and read back to equal the requested state.
+        let media_root = base.join("media-success");
+        let (vm_dir, attachment, _sidecar_bytes) =
+            media_vm_with_media_disk_without_sidecar(&base, &media_root);
+        super::persist_initial_media_state(&vm_dir, std::slice::from_ref(&attachment), &[])
+            .unwrap();
+        let persisted = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(persisted.media, vec![attachment.clone()]);
+        assert!(persisted.boot_order.is_empty());
+
+        // Stale pre-existing regular sidecar is refused rather than reused.
+        let stale =
+            super::persist_initial_media_state(&vm_dir, std::slice::from_ref(&attachment), &[])
+                .expect_err("stale sidecar must be rejected");
+        assert!(
+            matches!(&stale, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{stale:?}"
+        );
+
+        // Symlink sidecar is rejected and its target is untouched.
+        let symlink_root = base.join("media-symlink");
+        let (symlink_vm_dir, symlink_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &symlink_root);
+        let symlink_target = base.join("sidecar-target.json");
+        std::fs::write(&symlink_target, b"untouched-target").unwrap();
+        std::os::unix::fs::symlink(&symlink_target, media_state_sidecar_path(&symlink_vm_dir))
+            .unwrap();
+        let symlink_error = super::persist_initial_media_state(
+            &symlink_vm_dir,
+            std::slice::from_ref(&symlink_attachment),
+            &[],
+        )
+        .expect_err("symlink sidecar must be rejected");
+        assert!(
+            matches!(&symlink_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{symlink_error:?}"
+        );
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"untouched-target");
+
+        // Directory/non-regular sidecar is rejected.
+        let non_regular_root = base.join("media-non-regular");
+        let (non_regular_vm_dir, non_regular_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &non_regular_root);
+        std::fs::create_dir(media_state_sidecar_path(&non_regular_vm_dir)).unwrap();
+        let non_regular_error = super::persist_initial_media_state(
+            &non_regular_vm_dir,
+            std::slice::from_ref(&non_regular_attachment),
+            &[],
+        )
+        .expect_err("non-regular sidecar must be rejected");
+        assert!(
+            matches!(&non_regular_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{non_regular_error:?}"
+        );
+
+        // Writer failure after VMM materialization maps to OutcomeUnknown.
+        let writer_root = base.join("media-writer-fail");
+        let (writer_vm_dir, writer_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &writer_root);
+        let writer_error = super::persist_initial_media_state_with_writer(
+            &writer_vm_dir,
+            std::slice::from_ref(&writer_attachment),
+            &[],
+            |_path, _body| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected initial sidecar write failure"),
+                ))
+            },
+        )
+        .expect_err("writer failure must be ambiguous");
+        assert!(
+            matches!(&writer_error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.create.media-state"),
+            "{writer_error:?}"
+        );
+        assert!(!media_state_sidecar_path(&writer_vm_dir).exists());
+
+        // A non-converging readback also maps to OutcomeUnknown.
+        let readback_root = base.join("media-readback-fail");
+        let (readback_vm_dir, readback_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &readback_root);
+        let readback_error = super::persist_initial_media_state_with_writer(
+            &readback_vm_dir,
+            std::slice::from_ref(&readback_attachment),
+            &[],
+            |path, _body| super::write_vm_config_atomically(path, "{}"),
+        )
+        .expect_err("non-converging readback must be ambiguous");
+        assert!(
+            matches!(&readback_error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.create.media-state"),
+            "{readback_error:?}"
+        );
+
+        // Config that does not carry the media disk fails before any sidecar
+        // is written.
+        let mismatch_root = base.join("media-config-mismatch");
+        let mismatch_media_root = mismatch_root.join("media");
+        std::fs::create_dir_all(&mismatch_media_root).unwrap();
+        let mismatch_iso = media_test_iso_file(&mismatch_media_root, "install.iso");
+        let mismatch_vm_dir = media_test_vm_dir(&mismatch_root, false);
+        let mismatch_attachment =
+            media_test_attachment("media-a", &mismatch_iso.canonicalize().unwrap());
+        assert!(super::persist_initial_media_state(
+            &mismatch_vm_dir,
+            std::slice::from_ref(&mismatch_attachment),
+            &[],
+        )
+        .is_err());
+        assert!(!media_state_sidecar_path(&mismatch_vm_dir).exists());
+    }
+
+    fn persisted_media_validation_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        cellhv_core_types::IsoMediaAttachmentRef,
+    ) {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(&base, false);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        (dir, media_root, vm_dir, iso, attachment)
+    }
+
+    #[test]
+    fn persisted_media_validation_rejects_swapped_paths_symlinked_parents_replaced_files_malformed_sidecars_and_mismatches(
+    ) {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // Swapped paths between two persisted media attachments: config and
+        // sidecar disagree even though both target valid in-root ISOs.
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let other = media_test_iso_file(&media_root, "other.iso");
+        let other_attachment = media_test_attachment("media-b", &other.canonicalize().unwrap());
+        super::persist_iso_media_attach(
+            &vm_dir,
+            std::slice::from_ref(&media_root),
+            &other_attachment,
+        )
+        .unwrap();
+        let config_path = super::vm_config_file(&vm_dir);
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let disks = config["disks"].as_array_mut().unwrap();
+        let a_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "media-a")
+            .unwrap();
+        let b_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "media-b")
+            .unwrap();
+        let a_path = disks[a_index]["path"].clone();
+        let b_path = disks[b_index]["path"].clone();
+        disks[a_index]["path"] = b_path;
+        disks[b_index]["path"] = a_path;
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let swapped =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("swapped persisted media paths must fail closed");
+        assert!(
+            matches!(&swapped, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{swapped:?}"
+        );
+
+        // Symlinked parent directory after attach: the persisted path still
+        // traverses a symlink component and must be refused.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let symlink_media_root = base.join("media");
+        let images = symlink_media_root.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let nested_iso = media_test_iso_file(&images, "install.iso");
+        let nested_vm_dir = media_test_vm_dir(&base, false);
+        let nested_attachment =
+            media_test_attachment("media-a", &nested_iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(
+            &nested_vm_dir,
+            std::slice::from_ref(&symlink_media_root),
+            &nested_attachment,
+        )
+        .unwrap();
+        let real_images = symlink_media_root.join("images-real");
+        std::fs::rename(&images, &real_images).unwrap();
+        std::os::unix::fs::symlink(&real_images, &images).unwrap();
+        let symlinked_parent = super::validate_persisted_media_boot_state(
+            &nested_vm_dir,
+            std::slice::from_ref(&symlink_media_root),
+        )
+        .expect_err("symlinked media parent must fail closed");
+        assert!(
+            matches!(
+                &symlinked_parent,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{symlinked_parent:?}"
+        );
+
+        // Replaced host ISO file content (no longer valid ISO/UDF) fails.
+        let (_dir, media_root, vm_dir, iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::write(&iso, vec![0x3cu8; 24 * 2048]).unwrap();
+        let replaced =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("replaced media file must fail closed");
+        assert!(
+            matches!(&replaced, ChvError::InvalidArgument { .. }),
+            "{replaced:?}"
+        );
+
+        // Malformed sidecar JSON and a symlinked sidecar both fail closed.
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::write(media_state_sidecar_path(&vm_dir), b"{not-json").unwrap();
+        let malformed =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("malformed sidecar must fail closed");
+        assert!(
+            matches!(&malformed, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{malformed:?}"
+        );
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let target = vm_dir.join("sidecar-copy.json");
+        std::fs::rename(media_state_sidecar_path(&vm_dir), &target).unwrap();
+        std::os::unix::fs::symlink(&target, media_state_sidecar_path(&vm_dir)).unwrap();
+        let symlink_sidecar =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("symlink sidecar must fail closed");
+        assert!(
+            matches!(&symlink_sidecar, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{symlink_sidecar:?}"
+        );
+
+        // Read-only/raw disk and attachment-id/order mismatches fail closed.
+        for tamper in ["not-readonly", "not-raw", "missing-disk", "wrong-order"] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let media_root = base.join("media");
+            std::fs::create_dir_all(&media_root).unwrap();
+            let iso = media_test_iso_file(&media_root, "install.iso");
+            let vm_dir = media_test_vm_dir(&base, false);
+            let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+            super::persist_iso_media_attach(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+                &attachment,
+            )
+            .unwrap();
+            if tamper == "wrong-order" {
+                super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()])
+                    .unwrap();
+            }
+            let config_path = super::vm_config_file(&vm_dir);
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            match tamper {
+                "not-readonly" | "not-raw" | "missing-disk" => {
+                    let disk = config["disks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|disk| disk["id"] == "media-a")
+                        .unwrap();
+                    match tamper {
+                        "not-readonly" => disk["readonly"] = serde_json::json!(false),
+                        "not-raw" => disk["image_type"] = serde_json::json!("Vfat"),
+                        "missing-disk" => disk["id"] = serde_json::json!("media-renamed"),
+                        _ => unreachable!(),
+                    }
+                }
+                "wrong-order" => {
+                    let disks = config["disks"].as_array_mut().unwrap();
+                    let media_index = disks
+                        .iter()
+                        .position(|disk| disk["id"] == "media-a")
+                        .unwrap();
+                    let media_disk = disks.remove(media_index);
+                    disks.insert(0, media_disk);
+                    let disk_b_index = disks
+                        .iter()
+                        .position(|disk| disk["id"] == "disk-b")
+                        .unwrap();
+                    let disk_b = disks.remove(disk_b_index);
+                    disks.insert(0, disk_b);
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&config_path, config.to_string()).unwrap();
+            let error = super::validate_persisted_media_boot_state(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+            )
+            .expect_err("persisted media mismatch must fail closed");
+            assert!(
+                matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{tamper}: {error:?}"
+            );
+        }
+    }
+
+    fn write_media_lifecycle_vm_config(vm_dir: &Path) {
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"kernel": "/boot/vmlinux"},
+            "disks": [
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(vm_dir), config.to_string()).unwrap();
+    }
+
+    async fn assert_respawn_rejects_tampered_persisted_media(
+        label: &str,
+        tamper: impl FnOnce(&Path, &Path),
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-respawn-tamper";
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        tamper(&vm_dir, &media_root);
+
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root.clone()]);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let error = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-media-tamper"))
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{label}: expected media validation refusal, got {error:?}"
+        );
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create"),
+            "{label}: tampered persisted media must block vm.create: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_revalidates_persisted_media_before_vm_create_for_all_tamper_cases() {
+        assert_respawn_rejects_tampered_persisted_media("swapped paths", |vm_dir, media_root| {
+            let other = media_test_iso_file(media_root, "other.iso");
+            let config_path = super::vm_config_file(vm_dir);
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            let disk = config["disks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|disk| disk["id"] == "media-a")
+                .unwrap();
+            disk["path"] = serde_json::json!(other.canonicalize().unwrap().to_string_lossy());
+            std::fs::write(&config_path, config.to_string()).unwrap();
+        })
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media(
+            "symlinked parent",
+            |_vm_dir, media_root| {
+                let real_root = media_root.with_file_name("media-real");
+                std::fs::rename(media_root, &real_root).unwrap();
+                std::os::unix::fs::symlink(&real_root, media_root).unwrap();
+            },
+        )
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media("replaced file", |_vm_dir, media_root| {
+            std::fs::write(media_root.join("install.iso"), vec![0x5au8; 24 * 2048]).unwrap();
+        })
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media(
+            "malformed sidecar",
+            |vm_dir, _media_root| {
+                std::fs::write(media_state_sidecar_path(vm_dir), b"{malformed-sidecar").unwrap();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_revalidates_persisted_media_before_vm_boot() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-start-tamper";
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        std::fs::write(&iso, vec![0x5au8; 24 * 2048]).unwrap();
+
+        let bin = write_fake_ch_binary(&base);
+        write_fake_mode(&vm_dir, serde_json::json!({"initial_state": "Shutdown"}));
+        let adapter = ProcessCloudHypervisorAdapter::new(bin.clone())
+            .with_media_roots(vec![media_root.clone()]);
+        let socket = super::vm_api_socket(&vm_dir);
+        let mut child = tokio::process::Command::new(&bin)
+            .arg("--no-shutdown")
+            .arg("--api-socket")
+            .arg(&socket)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_for_fake_socket(&socket).await;
+        let pid = child.id().unwrap();
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            super::vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: socket.clone(),
+                child: VmmChild::Adopted(pid),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        let error = adapter
+            .start_vm(vm_id, Some("op-start-media-tamper"))
+            .await
+            .expect_err("replaced persisted media must block vm.boot");
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{error:?}"
+        );
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "GET" && path == "/api/v1/vm.info"),
+            "validation must happen after the VMM is inspected: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "tampered persisted media must block vm.boot: {requests:?}"
+        );
+
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove(vm_id);
     }
 }

@@ -50,6 +50,7 @@ macro_rules! effective_operation_node_sql {
 mod alert_rules;
 mod alerts;
 mod architectures;
+mod attach_payload;
 mod audit_log;
 pub mod audit_outbox;
 mod backups;
@@ -107,6 +108,9 @@ pub use architectures::{
     NetboxProjectionRunRepository, PlanCreateInput, PlanRepository, PlanStatusUpdateInput,
     TopologyCreateInput, TopologyListFilter, TopologyRepository, TopologyUpdateInput,
     VersionCreateInput, VersionRepository, ACTIVE_RUN_CONFLICT_MARKER, MAX_ATTEMPTS,
+};
+pub use attach_payload::{
+    attach_dispatch_payload, resolve_attached_storage_attachment_ids, AttachDispatchPayload,
 };
 pub use audit_log::{
     AuditLogFilter, AuditLogInsert, AuditLogRepository, AuditLogRow, AUDIT_ANONYMOUS_ACTOR_ID,
