@@ -1703,6 +1703,49 @@ fn validate_restore_snapshot_replay_node(
     Ok(())
 }
 
+fn validate_media_boot_input(
+    operation_type: &str,
+    resource_kind: ResourceKind,
+    resource_id: Option<&ResourceId>,
+    vm_id: &ResourceId,
+    node_id: &str,
+) -> Result<(), StoreError> {
+    let fail = |reason: String| -> Result<(), StoreError> {
+        Err(StoreError::Conflict {
+            entity: "vm_media",
+            id: vm_id.to_string(),
+            reason,
+        })
+    };
+    if !matches!(
+        operation_type,
+        "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+    ) {
+        return fail(format!(
+            "media/boot-order store helper requires AttachIsoMedia, DetachIsoMedia, or \
+             UpdateBootOrder, got '{operation_type}'"
+        ));
+    }
+    if resource_kind != ResourceKind::Vm {
+        return fail(format!(
+            "media/boot-order store helper requires resource_kind 'vm', got '{}'",
+            resource_kind.as_str()
+        ));
+    }
+    if resource_id != Some(vm_id) {
+        return fail(format!(
+            "media/boot-order store helper requires VM subject {vm_id}, got {}",
+            resource_id.map(ResourceId::as_str).unwrap_or("<none>")
+        ));
+    }
+    if node_id.trim().is_empty() {
+        return fail(
+            "media/boot-order store helper requires a non-empty dispatch node".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_restore_snapshot_input(
     operation_type: &str,
     resource_kind: ResourceKind,
@@ -3484,6 +3527,184 @@ impl OperationRepository {
                     expected_generation,
                     vm_id,
                     "vm_restore",
+                )?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
+                created: true,
+            },
+            generation,
+        ))
+    }
+
+    /// #1213: generation-fenced media/boot-order accept with an auto-reserved
+    /// dispatch generation.
+    ///
+    /// The caller-observed `expected_generation` is the durable VM
+    /// `vm_desired_state.desired_generation` precondition; it is validated
+    /// inside the same `BEGIN IMMEDIATE` transaction that reserves and
+    /// journals the dispatch generation. The two generations are independent:
+    /// the auto-reserved generation is the operation/dispatch identity, while
+    /// the expected generation only fences the caller's observation. When the
+    /// additive wire field is absent (`None`), the same transaction still
+    /// validates live VM desired-state presence, a positive current generation,
+    /// and durable stopped state before journaling, binding NULL in
+    /// `operations.expected_generation`.
+    ///
+    /// A replay of the same fixed key returns the original operation/generation
+    /// only when its recorded `expected_generation` matches this request; a
+    /// changed or missing observation is a conflict and never journals a
+    /// duplicate operation. Legacy parent-shaped rows whose
+    /// `operations.expected_generation` is NULL fall back to the positive
+    /// `expected_generation` embedded in their media/boot-order correlation
+    /// JSON (malformed legacy correlation fails closed).
+    pub async fn create_or_get_auto_generation_for_media_boot(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        vm_id: &ResourceId,
+        expected_generation: Option<Generation>,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        if expected_generation.is_some_and(|generation| generation.get() == 0) {
+            return Err(StoreError::Conflict {
+                entity: "vm_media",
+                id: vm_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        validate_media_boot_input(
+            &input.operation_type,
+            input.resource_kind,
+            input.resource_id.as_ref(),
+            vm_id,
+            node_id,
+        )?;
+        if let AutoOperationKey::Fixed(key) = &key {
+            if key.trim().is_empty() {
+                return Err(StoreError::Conflict {
+                    entity: "vm_media",
+                    id: vm_id.to_string(),
+                    reason: "media/boot-order store helper requires a non-empty \
+                             idempotency_key"
+                        .to_string(),
+                });
+            }
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_media_boot_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation, recorded, correlation_id) =
+                        auto_media_boot_replay_receipt_with_expected(row)?;
+                    ensure_replay_identity(
+                        &receipt,
+                        &input.operation_type,
+                        input.resource_id.as_ref(),
+                    )?;
+                    let recorded = media_boot_replay_expected_generation(
+                        &receipt,
+                        recorded,
+                        correlation_id.as_deref(),
+                        vm_id,
+                    )?;
+                    ensure_media_boot_replay_expected_generation(
+                        &receipt,
+                        recorded,
+                        expected_generation,
+                        vm_id,
+                    )?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+        if idempotency_key.trim().is_empty() {
+            return Err(StoreError::Conflict {
+                entity: "vm_media",
+                id: vm_id.to_string(),
+                reason: "media/boot-order store helper requires a non-empty idempotency_key"
+                    .to_string(),
+            });
+        }
+
+        // The expected-generation and stopped-state checks share one write
+        // transaction with the operation INSERT: a concurrent mutation cannot
+        // advance the VM generation or start the VM between the caller's
+        // preflight and this journal write. A race or mismatch fails closed
+        // with no operation journaled.
+        validate_media_boot_expected_generation(&mut tx, vm_id, expected_generation).await?;
+
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(expected_generation.map(generation_to_i64).transpose()?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            // A racing replay is impossible under BEGIN IMMEDIATE, but keep
+            // the same defensive re-select as the other generation-fenced
+            // auto paths: a suppressed INSERT here means the node admission
+            // guard failed.
+            if let Some(row) = select_media_boot_operation_by_key(&mut tx, &idempotency_key).await?
+            {
+                let (receipt, generation, recorded, correlation_id) =
+                    auto_media_boot_replay_receipt_with_expected(row)?;
+                ensure_replay_identity(
+                    &receipt,
+                    &input.operation_type,
+                    input.resource_id.as_ref(),
+                )?;
+                let recorded = media_boot_replay_expected_generation(
+                    &receipt,
+                    recorded,
+                    correlation_id.as_deref(),
+                    vm_id,
+                )?;
+                ensure_media_boot_replay_expected_generation(
+                    &receipt,
+                    recorded,
+                    expected_generation,
+                    vm_id,
                 )?;
                 tx.rollback().await?;
                 return Ok((receipt, generation));
@@ -6976,6 +7197,56 @@ pub struct MediaBootRevert {
     pub boot_order: Option<BootOrderDesiredRevert>,
 }
 
+/// Extract the legacy caller-observed `expected_generation` embedded in the
+/// media/boot-order correlation JSON. Pre-#1213 rows overloaded
+/// `meta.desired_state_version` instead of populating
+/// `operations.expected_generation`, leaving the column NULL while the JSON
+/// recorded the positive observation. This helper only parses that field:
+/// callers must restrict fallback to media/boot-order operation types whose
+/// expected_generation column is NULL. Missing/null/blank correlation or JSON
+/// without the field means no recorded observation (`None`); malformed JSON,
+/// non-object payloads, and non-positive/non-integer/overflowing values fail
+/// closed.
+pub fn media_boot_expected_generation_from_correlation(
+    correlation_id: Option<&str>,
+) -> Result<Option<i64>, StoreError> {
+    let Some(raw) = correlation_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let malformed = |reason: String| StoreError::InvalidConfiguration { reason };
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+        malformed(format!(
+            "media/boot-order correlation JSON is malformed: {error}"
+        ))
+    })?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(malformed(
+            "media/boot-order correlation JSON must be an object".to_string(),
+        ));
+    };
+    match map.get("expected_generation") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let Some(generation) = value.as_u64() else {
+                return Err(malformed(format!(
+                    "legacy media/boot-order correlation expected_generation {value} must be a \
+                     positive integer"
+                )));
+            };
+            if generation == 0 || i64::try_from(generation).is_err() {
+                return Err(malformed(format!(
+                    "legacy media/boot-order correlation expected_generation {generation} must \
+                     be a positive signed 64-bit integer"
+                )));
+            }
+            Ok(Some(generation as i64))
+        }
+    }
+}
+
 /// Extract the media/boot-order failure-revert payload from an operation's
 /// `correlation_id` JSON envelope. Fail-closed like network reverts.
 pub fn media_boot_revert_from_correlation(
@@ -8697,6 +8968,34 @@ async fn select_operation_by_key(
     .await?)
 }
 
+/// Media/boot-order replay row including the `correlation_id` payload.
+type MediaBootReplayRow = (
+    String,
+    String,
+    Option<i64>,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// Media/boot-order variant of [`select_operation_by_key`] that also reads
+/// `correlation_id` so legacy rows can recover their recorded expected
+/// generation fallback (only when `expected_generation` is NULL).
+async fn select_media_boot_operation_by_key(
+    conn: &mut SqliteConnection,
+    idempotency_key: &str,
+) -> Result<Option<MediaBootReplayRow>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT operation_id, status, desired_generation, operation_type, resource_id, \
+                expected_generation, correlation_id \
+         FROM operations WHERE idempotency_key = $1",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Validate a replay of a Core-managed migration admission against the
 /// persisted operation identity, request metadata, and immutable Core fences.
 /// Writes nothing; a mismatch is a typed conflict.
@@ -9052,6 +9351,72 @@ fn auto_replay_receipt_with_expected(
     let recorded_expected = row.5;
     let (receipt, generation) = auto_replay_receipt(row)?;
     Ok((receipt, generation, recorded_expected))
+}
+
+/// Auto-generation media/boot-order replay plus the recorded caller-observed
+/// generation and correlation payload.
+fn auto_media_boot_replay_receipt_with_expected(
+    row: MediaBootReplayRow,
+) -> Result<(OperationReceipt, Generation, Option<i64>, Option<String>), StoreError> {
+    let correlation_id = row.6;
+    let (receipt, generation, recorded_expected) =
+        auto_replay_receipt_with_expected((row.0, row.1, row.2, row.3, row.4, row.5))?;
+    Ok((receipt, generation, recorded_expected, correlation_id))
+}
+
+/// Resolve the effective recorded expected generation for a media/boot-order
+/// replay. New rows use the populated column exactly. Parent-shaped legacy
+/// rows (column NULL) fall back to the positive generation in their
+/// correlation JSON; malformed legacy payloads fail closed as a conflict.
+fn media_boot_replay_expected_generation(
+    receipt: &OperationReceipt,
+    recorded: Option<i64>,
+    correlation_id: Option<&str>,
+    vm_id: &ResourceId,
+) -> Result<Option<i64>, StoreError> {
+    if recorded.is_some() {
+        return Ok(recorded);
+    }
+    // Fallback is strictly limited to media/boot-order operation types. The
+    // helper only admits these types, but keep the guard local so non-media
+    // rows can never inherit correlation fallback semantics.
+    if !matches!(
+        receipt.operation_type.as_str(),
+        "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+    ) {
+        return Ok(None);
+    }
+    media_boot_expected_generation_from_correlation(correlation_id).map_err(|error| {
+        StoreError::Conflict {
+            entity: "vm_media",
+            id: vm_id.to_string(),
+            reason: format!(
+                "operation {} has malformed legacy media/boot-order correlation: {error}",
+                receipt.operation_id
+            ),
+        }
+    })
+}
+
+fn ensure_media_boot_replay_expected_generation(
+    receipt: &OperationReceipt,
+    recorded: Option<i64>,
+    expected: Option<Generation>,
+    vm_id: &ResourceId,
+) -> Result<(), StoreError> {
+    let expected_i64 = expected.map(generation_to_i64).transpose()?;
+    if recorded == expected_i64 {
+        return Ok(());
+    }
+    Err(StoreError::Conflict {
+        entity: "vm_media",
+        id: vm_id.to_string(),
+        reason: format!(
+            "operation {} was journaled with expected_generation {:?}, not {:?}; \
+             a replay must repeat the original observed generation",
+            receipt.operation_id, recorded, expected_i64
+        ),
+    })
 }
 
 /// A caller-supplied `meta.operation_id` is a type-agnostic idempotency key,
@@ -9584,6 +9949,130 @@ async fn find_restore_snapshot_natural_replay_tx(
             ),
         }),
     }
+}
+
+async fn validate_media_boot_expected_generation(
+    conn: &mut SqliteConnection,
+    vm_id: &ResourceId,
+    expected: Option<Generation>,
+) -> Result<(), StoreError> {
+    let expected_i64 = match expected {
+        Some(generation) if generation.get() == 0 => {
+            return Err(StoreError::Conflict {
+                entity: "vm_media",
+                id: vm_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            })
+        }
+        Some(generation) => Some(generation_to_i64(generation)?),
+        None => None,
+    };
+    // Recheck the live VM's desired generation and stopped state inside the
+    // same `BEGIN IMMEDIATE` transaction as the fresh insert. The lifecycle
+    // admission check runs outside this transaction, so a concurrent state
+    // or generation change between that read and this write must not let a
+    // stale or non-stopped media/boot-order mutation be journaled. Replay
+    // branches return before this validation, so replaying an already-
+    // journaled operation still succeeds after state changes. The legacy
+    // absent/zero expected_generation path still enforces live desired-state
+    // presence, a positive current generation, and durable stopped state in
+    // this transaction, skipping only the exact generation equality check.
+    type MediaBootAcceptRow = (i64, Option<String>, Option<String>, Option<String>);
+    let current: Option<MediaBootAcceptRow> = sqlx::query_as(
+        r#"
+        SELECT vds.desired_generation,
+               vds.desired_power_state,
+               vos.runtime_status,
+               vos.observed_power_state
+        FROM live_vms v
+        JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+        LEFT JOIN vm_observed_state vos ON vos.vm_id = v.vm_id
+        WHERE v.vm_id = $1
+        "#,
+    )
+    .bind(vm_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    let (current_generation, desired_power_state, runtime_status, observed_power_state) =
+        match current {
+            Some(row) => row,
+            None => {
+                return Err(StoreError::Conflict {
+                    entity: "vm_media",
+                    id: vm_id.to_string(),
+                    reason: match expected_i64 {
+                        Some(expected_i64) => format!(
+                            "vm has no durable desired state row for expected_generation \
+                             {expected_i64}"
+                        ),
+                        None => "vm has no durable desired state row for media/boot-order \
+                                 admission"
+                            .to_string(),
+                    },
+                })
+            }
+        };
+    if let Some(expected_i64) = expected_i64 {
+        if current_generation <= 0 || current_generation != expected_i64 {
+            return Err(StoreError::Conflict {
+                entity: "vm_media",
+                id: vm_id.to_string(),
+                reason: format!(
+                    "expected_generation {} does not match the current vm generation {}",
+                    expected_i64, current_generation
+                ),
+            });
+        }
+    } else if current_generation <= 0 {
+        return Err(StoreError::Conflict {
+            entity: "vm_media",
+            id: vm_id.to_string(),
+            reason: format!(
+                "vm has no positive durable desired_generation ({current_generation}) for \
+                 media/boot-order admission"
+            ),
+        });
+    }
+    // Same stopped-state precedence as the lifecycle media/boot admission:
+    // a missing observed row fails closed, authority runtime
+    // `Failed`/`Pending` fails closed, otherwise explicit observed power
+    // overrides legacy runtime_status.
+    let durably_stopped = (|| {
+        let runtime_status = runtime_status.as_deref()?;
+        let runtime = runtime_status.trim();
+        if matches!(runtime, "Failed" | "Pending") {
+            return None;
+        }
+        let explicit_observed = observed_power_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|state| !state.is_empty() && !state.eq_ignore_ascii_case("unknown"));
+        let observed = match explicit_observed {
+            Some(state) => Some(state),
+            None => (!runtime.is_empty()).then_some(runtime),
+        };
+        let desired_stopped = desired_power_state
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|state| matches!(state, "Stopped" | "Created"));
+        let observed_stopped =
+            observed.is_some_and(|state| matches!(state, "Stopped" | "Created" | "Shutdown"));
+        Some(desired_stopped && observed_stopped)
+    })()
+    .unwrap_or(false);
+    if !durably_stopped {
+        return Err(StoreError::Conflict {
+            entity: "vm_media",
+            id: vm_id.to_string(),
+            reason: format!(
+                "vm must be durably stopped before media/boot-order admission \
+                 (desired_power_state={desired_power_state:?}, \
+                 runtime_status={runtime_status:?}, \
+                 observed_power_state={observed_power_state:?})"
+            ),
+        });
+    }
+    Ok(())
 }
 
 async fn validate_restore_snapshot_expected_generation(
@@ -13208,5 +13697,756 @@ mod tests {
             (generation, bytes, owner.as_deref()),
             (4, Some(8192), Some("op-patch-owner"))
         );
+    }
+
+    async fn seed_media_boot_store_case(
+        pool: &StorePool,
+        vm_id: &str,
+        node_id: &str,
+        desired_generation: i64,
+        desired_power_state: &str,
+        runtime_status: &str,
+        observed_power_state: &str,
+    ) {
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, $1, 'node')")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed node");
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES ($1, $2, 'vm')")
+            .bind(vm_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed vm");
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(vm_id)
+        .bind(desired_generation)
+        .bind(desired_power_state)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed desired vm state");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES ($1, $2, $3, 'healthy', $4, $5)",
+        )
+        .bind(vm_id)
+        .bind(desired_generation)
+        .bind(runtime_status)
+        .bind(node_id)
+        .bind(observed_power_state)
+        .execute(pool)
+        .await
+        .expect("seed observed vm state");
+    }
+
+    fn auto_media_boot_input(
+        operation_id: &str,
+        operation_type: &str,
+        vm_id: &str,
+        correlation_id: Option<&str>,
+    ) -> AutoOperationCreateInput {
+        AutoOperationCreateInput {
+            operation_id: OperationId::new(operation_id).expect("operation id"),
+            resource_kind: ResourceKind::Vm,
+            resource_id: Some(ResourceId::new(vm_id).expect("vm id")),
+            operation_type: operation_type.to_string(),
+            status: OperationStatus::Pending,
+            requested_by: Some("tester".into()),
+            updated_by: None,
+            observed_generation: None,
+            correlation_id: correlation_id.map(str::to_string),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn media_boot_auto_generation_accept_fences_expected_generation_and_replays() {
+        let pool = create_test_pool().await;
+        seed_media_boot_store_case(
+            &pool,
+            "vm-media-store",
+            "node-media-store",
+            1,
+            "Stopped",
+            "Stopped",
+            "Stopped",
+        )
+        .await;
+        let repo = OperationRepository::new(pool.clone());
+        let vm_id = ResourceId::new("vm-media-store").unwrap();
+        let key = "request:op-media-store-attach";
+
+        let (receipt, generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-attach",
+                    "AttachIsoMedia",
+                    "vm-media-store",
+                    Some("attachment_id=media-a"),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(1)),
+            )
+            .await
+            .expect("generation-fenced media attach accepts");
+        assert!(receipt.created);
+        assert!(generation.get() > 1);
+
+        let row: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT operation_id, desired_generation, expected_generation, status \
+             FROM operations WHERE idempotency_key = ?",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .expect("read media operation");
+        assert_eq!(
+            row,
+            (
+                "op-media-store-attach".to_string(),
+                Some(generation.get() as i64),
+                Some(1),
+                "Pending".to_string()
+            )
+        );
+
+        // Exact fixed-key replay returns the same operation/generation.
+        let (replay, replay_generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-attach-second",
+                    "AttachIsoMedia",
+                    "vm-media-store",
+                    Some("attachment_id=media-a"),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(1)),
+            )
+            .await
+            .expect("exact replay succeeds");
+        assert!(!replay.created);
+        assert_eq!(replay.operation_id.as_str(), "op-media-store-attach");
+        assert_eq!(replay_generation, generation);
+
+        // Changed expected_generation on the same explicit key conflicts
+        // without journaling a duplicate operation.
+        let changed = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-attach-changed",
+                    "AttachIsoMedia",
+                    "vm-media-store",
+                    Some("attachment_id=media-a"),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(2)),
+            )
+            .await;
+        let error = match changed {
+            Ok(_) => panic!("changed expected_generation replay must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StoreError::Conflict { ref reason, .. }
+                if reason.contains("expected_generation")),
+            "unexpected changed replay error: {error:?}"
+        );
+
+        // A fresh key with a stale expected_generation conflicts inside the
+        // write transaction and journals nothing.
+        let stale = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-stale",
+                    "AttachIsoMedia",
+                    "vm-media-store",
+                    Some("attachment_id=media-b"),
+                ),
+                AutoOperationKey::Fixed("request:op-media-store-stale".into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(2)),
+            )
+            .await;
+        let error = match stale {
+            Ok(_) => panic!("stale expected_generation must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StoreError::Conflict { ref reason, .. }
+                if reason.contains("expected_generation")),
+            "unexpected stale error: {error:?}"
+        );
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
+
+        // Zero expected_generation and non-stopped VM both fail closed.
+        let zero = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-zero",
+                    "AttachIsoMedia",
+                    "vm-media-store",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-media-store-zero".into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(0)),
+            )
+            .await;
+        assert!(matches!(zero, Err(StoreError::Conflict { .. })));
+
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Running', \
+             observed_power_state = 'Running' WHERE vm_id = 'vm-media-store'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark vm running");
+        let running = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-store-running",
+                    "UpdateBootOrder",
+                    "vm-media-store",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-media-store-running".into()),
+                "node-media-store",
+                &vm_id,
+                Some(Generation::new(1)),
+            )
+            .await;
+        assert!(matches!(
+            running,
+            Err(StoreError::Conflict { ref reason, .. }) if reason.contains("stopped")
+        ));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn media_boot_auto_key_allocates_distinct_generations_and_journals_expected() {
+        let pool = create_test_pool().await;
+        seed_media_boot_store_case(
+            &pool,
+            "vm-media-auto-store",
+            "node-media-auto-store",
+            1,
+            "Stopped",
+            "Stopped",
+            "Stopped",
+        )
+        .await;
+        let repo = OperationRepository::new(pool.clone());
+        let vm_id = ResourceId::new("vm-media-auto-store").unwrap();
+        let key = || {
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!("UpdateBootOrder:node-media-auto-store:vm-media-auto-store:{generation}")
+            }))
+        };
+
+        let (first, first_generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-auto-first",
+                    "UpdateBootOrder",
+                    "vm-media-auto-store",
+                    None,
+                ),
+                key(),
+                "node-media-auto-store",
+                &vm_id,
+                Some(Generation::new(1)),
+            )
+            .await
+            .expect("first auto-key media operation");
+        assert!(first.created);
+        let (second, second_generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-auto-second",
+                    "UpdateBootOrder",
+                    "vm-media-auto-store",
+                    None,
+                ),
+                key(),
+                "node-media-auto-store",
+                &vm_id,
+                Some(Generation::new(1)),
+            )
+            .await
+            .expect("second auto-key media operation");
+        assert!(second.created);
+        assert_ne!(first.operation_id, second.operation_id);
+        assert!(second_generation.get() > first_generation.get());
+
+        let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT operation_id, desired_generation, expected_generation \
+             FROM operations ORDER BY desired_generation",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read journaled operations");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "op-media-auto-first".to_string(),
+                    Some(first_generation.get() as i64),
+                    Some(1)
+                ),
+                (
+                    "op-media-auto-second".to_string(),
+                    Some(second_generation.get() as i64),
+                    Some(1)
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn media_boot_legacy_rows_fall_back_to_correlation_expected_generation() {
+        let pool = create_test_pool().await;
+        seed_media_boot_store_case(
+            &pool,
+            "vm-media-legacy",
+            "node-media-legacy",
+            7,
+            "Stopped",
+            "Stopped",
+            "Stopped",
+        )
+        .await;
+        let repo = OperationRepository::new(pool.clone());
+        let vm_id = ResourceId::new("vm-media-legacy").unwrap();
+
+        for (index, operation_type) in ["AttachIsoMedia", "DetachIsoMedia", "UpdateBootOrder"]
+            .into_iter()
+            .enumerate()
+        {
+            let operation_id = format!("op-legacy-media-{index}");
+            let key = format!("request:{operation_id}");
+            let correlation = r#"{"attachment_id":"media-a","revert":{"media":{"vm_id":"vm-media-legacy","attachment_id":"media-a","prior":null,"expected":null}},"expected_generation":7}"#.to_string();
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, desired_generation, correlation_id, dispatch_node_id, requested_by) \
+                 VALUES (?, ?, 'vm', 'vm-media-legacy', ?, 'Pending', 100, ?, \
+                         'node-media-legacy', 'tester')",
+            )
+            .bind(&operation_id)
+            .bind(&key)
+            .bind(operation_type)
+            .bind(&correlation)
+            .execute(&pool)
+            .await
+            .expect("seed legacy parent-shaped media operation");
+
+            let (receipt, generation) = repo
+                .create_or_get_auto_generation_for_media_boot(
+                    &auto_media_boot_input(
+                        &format!("{operation_id}-replay"),
+                        operation_type,
+                        "vm-media-legacy",
+                        Some("attachment_id=media-a"),
+                    ),
+                    AutoOperationKey::Fixed(key.clone()),
+                    "node-media-legacy",
+                    &vm_id,
+                    Some(Generation::new(7)),
+                )
+                .await
+                .expect("legacy replay with correlation expected_generation 7 succeeds");
+            assert!(!receipt.created);
+            assert_eq!(receipt.operation_id.as_str(), operation_id);
+            assert_eq!(generation, Generation::new(100));
+
+            for expected in [Some(Generation::new(8)), None] {
+                let conflict = repo
+                    .create_or_get_auto_generation_for_media_boot(
+                        &auto_media_boot_input(
+                            &format!("{operation_id}-changed"),
+                            operation_type,
+                            "vm-media-legacy",
+                            Some("attachment_id=media-a"),
+                        ),
+                        AutoOperationKey::Fixed(key.clone()),
+                        "node-media-legacy",
+                        &vm_id,
+                        expected,
+                    )
+                    .await;
+                let error = match conflict {
+                    Ok(_) => panic!("changed/absent replay must conflict"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(error, StoreError::Conflict { ref reason, .. }
+                        if reason.contains("expected_generation")),
+                    "unexpected replay conflict for {operation_type}: {error:?}"
+                );
+            }
+
+            let row: (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT expected_generation, correlation_id FROM operations \
+                 WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read legacy row");
+            assert_eq!(
+                row,
+                (None, Some(correlation)),
+                "legacy replay must not backfill or mutate the row"
+            );
+        }
+
+        // Malformed legacy correlation fails closed as a conflict, never an
+        // internal error or silent fallback.
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_node_id, requested_by) \
+             VALUES ('op-legacy-malformed', 'request:op-legacy-malformed', 'vm', \
+                     'vm-media-legacy', 'AttachIsoMedia', 'Pending', 101, '{not-json', \
+                     'node-media-legacy', 'tester')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed malformed legacy row");
+        let malformed = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-legacy-malformed-replay",
+                    "AttachIsoMedia",
+                    "vm-media-legacy",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-legacy-malformed".into()),
+                "node-media-legacy",
+                &vm_id,
+                Some(Generation::new(7)),
+            )
+            .await;
+        let error = match malformed {
+            Ok(_) => panic!("malformed legacy correlation must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StoreError::Conflict { ref reason, .. }
+                if reason.contains("malformed legacy")),
+            "unexpected malformed correlation error: {error:?}"
+        );
+
+        // Legacy rows whose correlation recorded no expected_generation remain
+        // compatible with absent/None requests.
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_node_id, requested_by) \
+             VALUES ('op-legacy-none', 'request:op-legacy-none', 'vm', 'vm-media-legacy', \
+                     'UpdateBootOrder', 'Pending', 102, \
+                     '{\"attachment_id\":\"media-a\",\"revert\":{\"boot_order\":{\"vm_id\":\"vm-media-legacy\",\"prior\":null,\"expected\":null}}}', \
+                     'node-media-legacy', 'tester')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy no-generation row");
+        let (receipt, generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-legacy-none-replay",
+                    "UpdateBootOrder",
+                    "vm-media-legacy",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-legacy-none".into()),
+                "node-media-legacy",
+                &vm_id,
+                None,
+            )
+            .await
+            .expect("legacy row without recorded expected_generation matches None");
+        assert!(!receipt.created);
+        assert_eq!(receipt.operation_id.as_str(), "op-legacy-none");
+        assert_eq!(generation, Generation::new(102));
+    }
+
+    #[test]
+    fn media_boot_legacy_correlation_parser_is_strict_and_non_media_skips_fallback() {
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(None).unwrap(),
+            None
+        );
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(Some("")).unwrap(),
+            None
+        );
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(Some("  ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(Some(r#"{"attachment_id":"media-a"}"#))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(Some(
+                r#"{"expected_generation":null}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            media_boot_expected_generation_from_correlation(Some(r#"{"expected_generation":7}"#))
+                .unwrap(),
+            Some(7)
+        );
+        for malformed in [
+            "not-json",
+            "[]",
+            "\"text\"",
+            r#"{"expected_generation":0}"#,
+            r#"{"expected_generation":-1}"#,
+            r#"{"expected_generation":1.5}"#,
+            r#"{"expected_generation":"7"}"#,
+            r#"{"expected_generation":18446744073709551616}"#,
+        ] {
+            assert!(
+                matches!(
+                    media_boot_expected_generation_from_correlation(Some(malformed)),
+                    Err(StoreError::InvalidConfiguration { .. })
+                ),
+                "malformed legacy correlation must fail closed: {malformed}"
+            );
+        }
+
+        let vm_id = ResourceId::new("vm-media-legacy").unwrap();
+        let receipt = OperationReceipt {
+            operation_id: OperationId::new("op-non-media").unwrap(),
+            status: OperationStatus::Pending,
+            operation_type: "AttachVolume".to_string(),
+            resource_id: Some(vm_id.clone()),
+            created: false,
+        };
+        assert_eq!(
+            media_boot_replay_expected_generation(
+                &receipt,
+                None,
+                Some(r#"{"expected_generation":7}"#),
+                &vm_id,
+            )
+            .unwrap(),
+            None,
+            "non-media replay must never use correlation fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_boot_absent_expected_generation_enforces_transactional_stopped_fence_and_replay()
+    {
+        let pool = create_test_pool().await;
+        seed_media_boot_store_case(
+            &pool,
+            "vm-media-none",
+            "node-media-none",
+            5,
+            "Stopped",
+            "Stopped",
+            "Stopped",
+        )
+        .await;
+        let repo = OperationRepository::new(pool.clone());
+        let vm_id = ResourceId::new("vm-media-none").unwrap();
+        let key = "request:op-media-none";
+
+        let (receipt, generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-none",
+                    "AttachIsoMedia",
+                    "vm-media-none",
+                    Some(r#"{"attachment_id":"media-a"}"#),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-none",
+                &vm_id,
+                None,
+            )
+            .await
+            .expect("absent expected_generation accepts on a stopped VM");
+        assert!(receipt.created);
+        assert_eq!(receipt.operation_id.as_str(), "op-media-none");
+        assert!(generation.get() > 5);
+        let row: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, expected_generation FROM operations \
+             WHERE operation_id = 'op-media-none'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read absent-generation operation");
+        assert_eq!(
+            row,
+            (Some(generation.get() as i64), None,),
+            "None must bind NULL in operations.expected_generation"
+        );
+
+        // Replay branches return before stopped/generation validation, so the
+        // exact replay still succeeds after the VM starts running.
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Running', \
+             observed_power_state = 'Running' WHERE vm_id = 'vm-media-none'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark vm running");
+        let (replay, replay_generation) = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-none-replay",
+                    "AttachIsoMedia",
+                    "vm-media-none",
+                    Some(r#"{"attachment_id":"media-a"}"#),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-none",
+                &vm_id,
+                None,
+            )
+            .await
+            .expect("exact None replay succeeds after state change");
+        assert!(!replay.created);
+        assert_eq!(replay.operation_id.as_str(), "op-media-none");
+        assert_eq!(replay_generation, generation);
+
+        // Replaying the same key with a different observation still conflicts
+        // before validation because the recorded value is NULL.
+        let changed = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-none-changed",
+                    "AttachIsoMedia",
+                    "vm-media-none",
+                    Some(r#"{"attachment_id":"media-a"}"#),
+                ),
+                AutoOperationKey::Fixed(key.into()),
+                "node-media-none",
+                &vm_id,
+                Some(Generation::new(5)),
+            )
+            .await;
+        assert!(
+            matches!(changed, Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("expected_generation")),
+            "changed expected_generation must conflict: {changed:?}"
+        );
+
+        // A fresh None accept on the running VM must be rejected by the
+        // transactional stopped fence rather than journaling.
+        let running = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-none-running",
+                    "UpdateBootOrder",
+                    "vm-media-none",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-media-none-running".into()),
+                "node-media-none",
+                &vm_id,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(running, Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("stopped")),
+            "fresh None accept on running VM must fail stopped fence: {running:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
+
+        // Some(0) retains the explicit positive-generation refusal.
+        let zero = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input("op-media-zero", "AttachIsoMedia", "vm-media-none", None),
+                AutoOperationKey::Fixed("request:op-media-zero".into()),
+                "node-media-none",
+                &vm_id,
+                Some(Generation::new(0)),
+            )
+            .await;
+        assert!(
+            matches!(zero, Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("greater than zero")),
+            "Some(0) must conflict: {zero:?}"
+        );
+
+        // None still requires a positive durable desired_generation even when
+        // the VM is durably stopped.
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Stopped', \
+             observed_power_state = 'Stopped' WHERE vm_id = 'vm-media-none'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark vm stopped");
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 0 WHERE vm_id = 'vm-media-none'",
+        )
+        .execute(&pool)
+        .await
+        .expect("zero desired generation");
+        let nonpositive = repo
+            .create_or_get_auto_generation_for_media_boot(
+                &auto_media_boot_input(
+                    "op-media-nonpositive",
+                    "UpdateBootOrder",
+                    "vm-media-none",
+                    None,
+                ),
+                AutoOperationKey::Fixed("request:op-media-nonpositive".into()),
+                "node-media-none",
+                &vm_id,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(nonpositive, Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("positive durable desired_generation")),
+            "None must require positive durable desired_generation: {nonpositive:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
     }
 }

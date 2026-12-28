@@ -680,6 +680,13 @@ message AttachIsoMediaRequest {
   string node_id = 2;
   string vm_id = 3;
   IsoMediaAttachmentSpec attachment = 4;
+  // #1213: caller-observed `vm_desired_state.desired_generation` this media
+  // mutation is fenced on. Additive: absent/zero is the legacy/auto shape and
+  // skips the explicit comparison. Intentionally distinct from
+  // `meta.desired_state_version`, which carries the auto-reserved dispatch
+  // generation; the control plane never journals this caller observation as
+  // the operation's dispatch generation.
+  uint64 expected_generation = 5;
 }
 
 message DetachIsoMediaRequest {
@@ -687,6 +694,10 @@ message DetachIsoMediaRequest {
   string node_id = 2;
   string vm_id = 3;
   string attachment_id = 4;
+  // #1213: caller-observed `vm_desired_state.desired_generation` fence.
+  // Additive/zero is the legacy/auto shape and is independent of
+  // `meta.desired_state_version` (the auto-reserved dispatch generation).
+  uint64 expected_generation = 5;
 }
 
 message UpdateBootOrderRequest {
@@ -694,6 +705,10 @@ message UpdateBootOrderRequest {
   string node_id = 2;
   string vm_id = 3;
   repeated string ordered_attachment_ids = 4;
+  // #1213: caller-observed `vm_desired_state.desired_generation` fence.
+  // Additive/zero is the legacy/auto shape and is independent of
+  // `meta.desired_state_version` (the auto-reserved dispatch generation).
+  uint64 expected_generation = 5;
 }
 
 message ResizeDiskRequest {

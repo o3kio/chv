@@ -2117,6 +2117,9 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             attachment: Some(attachment),
+            // #1213: CP-only caller observation fence; the dispatch authority
+            // generation stays in `meta.desired_state_version`.
+            expected_generation: 0,
         };
         let method = "attach_iso_media";
         let span = tracing::info_span!("attach_iso_media", operation_id);
@@ -2158,6 +2161,9 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             attachment_id: attachment_id.to_string(),
+            // #1213: CP-only caller observation fence; the dispatch authority
+            // generation stays in `meta.desired_state_version`.
+            expected_generation: 0,
         };
         let method = "detach_iso_media";
         let span = tracing::info_span!("detach_iso_media", operation_id);
@@ -2199,6 +2205,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             ordered_attachment_ids,
+            expected_generation: 0,
         };
         let method = "update_boot_order";
         let span = tracing::info_span!("update_boot_order", operation_id);
