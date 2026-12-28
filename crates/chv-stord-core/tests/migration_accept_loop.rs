@@ -196,7 +196,11 @@ fn raw_client_connector(
         .collect::<Result<_, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(client_key).unwrap();
-    let config = tokio_rustls::rustls::ClientConfig::builder()
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .unwrap();
