@@ -9484,6 +9484,143 @@ mod tests {
         );
     }
 
+    /// Wave 8 L2: opening a volume with an explicit durable attachment id,
+    /// attaching it to a VM, and then running online resize with that same id
+    /// must succeed while preserving the protocol-vs-backend handle
+    /// separation; a different resize attachment identity still fails closed
+    /// without mutating the carrier or writing a claim.
+    #[tokio::test]
+    async fn explicit_open_attach_chain_matches_online_resize_without_backend_handle_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let volume_id = "vol-explicit-chain";
+        let handle = "disk-explicit-chain";
+        let locator = format!("{volume_id}.img");
+        let carrier = dir.path().join(&locator);
+        std::fs::write(&carrier, vec![0u8; 4096]).unwrap();
+
+        let mut open_options = std::collections::HashMap::new();
+        open_options.insert("image_type".to_string(), "raw".to_string());
+        let opened = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-explicit-chain-open".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: locator.clone(),
+                    options: open_options,
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+                attachment_id: handle.to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            opened.result.as_ref().unwrap().status,
+            "OK",
+            "{}",
+            opened.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(opened.attachment_handle, handle);
+
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        let backend_handle = sessions[0].backend_handle.clone();
+        assert_eq!(sessions[0].attachment_handle, handle);
+        assert!(
+            backend_handle.starts_with(&format!("local-{volume_id}-")),
+            "backend keeps its own derived handle: {backend_handle}"
+        );
+        assert_ne!(backend_handle, handle);
+        assert_eq!(sessions[0].export_path, carrier.to_string_lossy());
+        let persisted = store.list().await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].attachment_handle, handle);
+        assert_eq!(persisted[0].backend_handle, backend_handle);
+
+        let attached = proto::storage_service_server::StorageService::attach_volume_to_vm(
+            &svc,
+            Request::new(proto::AttachVolumeToVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-explicit-chain-attach".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                vm_id: "vm-1".to_string(),
+                attachment_handle: handle.to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            attached.result.as_ref().unwrap().status,
+            "OK",
+            "{}",
+            attached.result.as_ref().unwrap().human_summary
+        );
+        assert!(attached.export_path.ends_with(&locator));
+        assert_eq!(svc.sessions().list()[0].runtime_status, "attached");
+
+        let result = call_online_resize(
+            &svc,
+            core_online_resize_request("op-explicit-chain-resize", volume_id, handle, 4096, 8192),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&result);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "online resize must match the explicit offline attachment identity: {status} {code} {summary}"
+        );
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 8192);
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].attachment_handle, handle);
+        assert_eq!(sessions[0].backend_handle, backend_handle);
+        assert_eq!(sessions[0].runtime_status, "attached");
+
+        let wrong = call_online_resize(
+            &svc,
+            core_online_resize_request(
+                "op-explicit-chain-wrong",
+                volume_id,
+                "disk-other",
+                8192,
+                12288,
+            ),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&wrong);
+        assert!(!status.eq_ignore_ascii_case("ok"));
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(
+            std::fs::metadata(&carrier).unwrap().len(),
+            8192,
+            "mismatched identity must not mutate the carrier"
+        );
+        assert_eq!(
+            store
+                .probe_volume_mutation(
+                    "op-explicit-chain-wrong",
+                    volume_id,
+                    crate::store::VOLUME_MUTATION_RESIZE,
+                    "unused-digest",
+                )
+                .await
+                .unwrap(),
+            None,
+            "mismatched identity must not write a claim"
+        );
+    }
+
     /// ADR-053 O2b P2 compatibility: a pre-upgrade session row auto-migrated
     /// with empty replay-identity columns must still support legacy
     /// empty/absent-attachment_id OpenVolume replay for both relative and

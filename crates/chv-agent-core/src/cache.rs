@@ -1684,6 +1684,60 @@ impl NodeCache {
         true
     }
 
+    /// Converge a successful volume resize's capacity onto an existing
+    /// projected VM disk. The durable `attached_vm_id` bounds the update to
+    /// the one VM that owns the attachment (detached resizes have no VM
+    /// projection); only an already-projected matching disk is updated —
+    /// this never invents a VM fragment, disk, or attachment entry. Returns
+    /// true when a cached disk capacity changed.
+    pub fn project_resize_volume_capacity(
+        &mut self,
+        volume_id: &str,
+        attached_vm_id: Option<&str>,
+        capacity_bytes: u64,
+    ) -> bool {
+        let Some(vm_id) = attached_vm_id else {
+            return false;
+        };
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(disks) = spec.get_mut("disks").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        let mut changed = false;
+        for disk in disks.iter_mut() {
+            if disk.get("volume_id").and_then(|value| value.as_str()) != Some(volume_id) {
+                continue;
+            }
+            if disk.get("size_bytes").and_then(|value| value.as_u64()) == Some(capacity_bytes) {
+                continue;
+            }
+            if let Some(object) = disk.as_object_mut() {
+                object.insert(
+                    "size_bytes".to_string(),
+                    serde_json::Value::from(capacity_bytes),
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        true
+    }
+
     /// Re-project one successful dynamic detach into the VM's cached desired
     /// spec and attachment axis (E07). Returns false when the VM has no
     /// fragment or did not carry the volume.
@@ -2524,6 +2578,16 @@ fn storage_disk_json(storage: &cellhv_core_types::StorageAttachmentRef) -> serde
             "migratable": migratable,
         });
     }
+    // Preserve an explicit non-NFS image format (including a known raw local
+    // disk) across projection/rebuild so the resolved spec and any later
+    // attach/open payload do not fall back to path autodetection. Absent
+    // stays absent — never invent a type from the path. NFS carries its format
+    // in the export block above, matching the CP carrier shape.
+    if storage.nfs_mount_path.is_none() && storage.nfs_fsid.is_none() {
+        if let Some(image_type) = &storage.image_type {
+            disk["image_type"] = serde_json::Value::String(image_type.clone());
+        }
+    }
     if let Some(direct) = storage.direct {
         disk["direct"] = serde_json::Value::Bool(direct);
     }
@@ -2902,6 +2966,127 @@ mod tests {
         assert_eq!(attachment.nics.len(), 1);
         assert_eq!(attachment.nics[0].nic_id, "nic-0::net-0");
         assert_eq!(attachment.nics[0].network_id, "net-0");
+    }
+
+    #[test]
+    fn local_image_type_projects_top_level_while_nfs_keeps_format_in_block() {
+        use cellhv_core_types::StorageAttachmentRef;
+        let mut definition = projected_definition("vm-image-type");
+        definition.storage = vec![
+            StorageAttachmentRef {
+                attachment_id: "vol-local-raw".to_string(),
+                storage_ref: "vol-local-raw".to_string(),
+                read_only: false,
+                size_bytes: Some(4096),
+                seed_from: None,
+                backend_class: Some("local".to_string()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("raw".to_string()),
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: None,
+            },
+            StorageAttachmentRef {
+                attachment_id: "vol-local-unknown".to_string(),
+                storage_ref: "vol-local-unknown".to_string(),
+                read_only: false,
+                size_bytes: Some(4096),
+                seed_from: None,
+                backend_class: Some("local".to_string()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: None,
+            },
+            StorageAttachmentRef {
+                attachment_id: "vol-nfs-qcow2".to_string(),
+                storage_ref: "vol-nfs-qcow2".to_string(),
+                read_only: false,
+                size_bytes: Some(4096),
+                seed_from: None,
+                backend_class: Some("nfs".to_string()),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: Some("fs-1".to_string()),
+                image_type: Some("qcow2".to_string()),
+                migratable: Some(false),
+                direct: Some(true),
+                locator: None,
+                qos: None,
+            },
+        ];
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(
+            &definition,
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        let fragment = cache.get_fragment("vm", "vm-image-type").unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&fragment.spec_json).unwrap();
+        let disks = spec["disks"].as_array().unwrap();
+        assert_eq!(disks[0]["image_type"], "raw");
+        assert!(
+            disks[1].get("image_type").is_none(),
+            "an undeclared local format must stay absent: {}",
+            disks[1]
+        );
+        assert!(
+            disks[2].get("image_type").is_none(),
+            "NFS carries its format only inside the nfs block: {}",
+            disks[2]
+        );
+        assert_eq!(disks[2]["nfs"]["image_type"], "qcow2");
+
+        // Incremental attach projection preserves the same shape.
+        let mut incremental = NodeCache::new("node-1");
+        incremental.project_vm(
+            &projected_definition("vm-incremental"),
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        let raw_attach = StorageAttachmentRef {
+            attachment_id: "vol-attach-raw".to_string(),
+            storage_ref: "vol-attach-raw".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: Some("local".to_string()),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: Some("raw".to_string()),
+            migratable: None,
+            direct: Some(true),
+            locator: None,
+            qos: None,
+        };
+        assert!(incremental.project_attach_disk("vm-incremental", &raw_attach));
+        let bare_attach = StorageAttachmentRef {
+            attachment_id: "vol-attach-bare".to_string(),
+            storage_ref: "vol-attach-bare".to_string(),
+            image_type: None,
+            ..raw_attach
+        };
+        assert!(incremental.project_attach_disk("vm-incremental", &bare_attach));
+        let fragment = incremental.get_fragment("vm", "vm-incremental").unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&fragment.spec_json).unwrap();
+        let disks = spec["disks"].as_array().unwrap();
+        let raw_disk = disks
+            .iter()
+            .find(|disk| disk["volume_id"] == "vol-attach-raw")
+            .expect("projected raw disk");
+        assert_eq!(raw_disk["image_type"], "raw");
+        let bare_disk = disks
+            .iter()
+            .find(|disk| disk["volume_id"] == "vol-attach-bare")
+            .expect("projected bare disk");
+        assert!(
+            bare_disk.get("image_type").is_none(),
+            "an absent declaration must never be invented by projection: {bare_disk}"
+        );
     }
 
     #[test]

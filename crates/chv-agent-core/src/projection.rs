@@ -80,7 +80,12 @@ impl ProjectingCoreRuntime {
     /// Detach), a power-op on a VM with no projected fragment, or an envelope
     /// whose VM id disagrees with the durable operation id — in which case no
     /// save happens and the returned `Result` is still unchanged.
-    async fn project(&self, entry: &OperationJournalEntry, request: &CanonicalRequest) -> bool {
+    async fn project(
+        &self,
+        entry: &OperationJournalEntry,
+        request: &CanonicalRequest,
+        result: Option<&serde_json::Value>,
+    ) -> bool {
         // Row 1: standalone data-volume create is volume-subject and must
         // never project onto the VM axis. Record the observed volume
         // generation in the compatibility cache without inventing an open
@@ -152,6 +157,8 @@ impl ProjectingCoreRuntime {
         if let MutationCommand::ResizeVolume {
             volume_id,
             source_generation,
+            attached_vm_id,
+            size_bytes,
             ..
         } = &request.command
         {
@@ -177,8 +184,17 @@ impl ProjectingCoreRuntime {
                 .and_then(|metadata| metadata.legacy_generation)
                 .map(|generation| generation.to_string())
                 .unwrap_or_else(|| source_generation.get().to_string());
+            let capacity_bytes = result
+                .and_then(|payload| payload.get("capacity_bytes"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(*size_bytes);
             let mut cache = self.cache.lock().await;
             cache.observe_generation("volume", volume_id.as_str(), generation);
+            cache.project_resize_volume_capacity(
+                volume_id.as_str(),
+                attached_vm_id.as_ref().map(|vm_id| vm_id.as_str()),
+                capacity_bytes,
+            );
             return true;
         }
         // Only VM-subject operations project onto the VM axis. A volume-subject
@@ -392,16 +408,24 @@ impl CoreVmRuntime for ProjectingCoreRuntime {
     ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
         let request = Self::surface_request(&entry);
         let outcome = self.inner.execute(entry.clone()).await?;
-        // Projection runs ONLY on the executor's Succeeded path (`Ok(None)`).
-        // An `Ok(Some(_))` result has no desired-state projection here, and an
-        // `Err(_)` returns early above; neither is ever rewritten.
-        if outcome.is_none() {
+        // Projection runs on the Succeeded path (`Ok(None)`) for every
+        // command, and additionally on `Ok(Some(_))` for the explicit
+        // commands whose successful execution carries a non-null result but
+        // still changes projected desired state (online attach/resize). An
+        // `Err(_)` returns early above; no outcome is ever rewritten.
+        let should_project = match &outcome {
+            None => true,
+            Some(_) => request
+                .as_ref()
+                .is_some_and(|request| command_projects_non_none_result(&request.command)),
+        };
+        if should_project {
             if let Some(request) = request {
                 // Persist only when the projection actually mutated the cache
                 // (no-op arms and malformed/skipped projections leave no trace;
                 // saving them would just write a redundant snapshot). A save
                 // failure must not change the already-validated outcome.
-                if self.project(&entry, &request).await {
+                if self.project(&entry, &request, outcome.as_ref()).await {
                     let cache = self.cache.lock().await;
                     if let Err(error) = cache.save(&self.cache_path).await {
                         warn!(
@@ -415,6 +439,20 @@ impl CoreVmRuntime for ProjectingCoreRuntime {
         }
         Ok(outcome)
     }
+}
+
+/// Explicit per-command policy for projecting a non-null (`Ok(Some)`) Core
+/// result. Online attach/resize return an evidence payload while still
+/// changing durable desired state that the compatibility cache (and online
+/// resize's attachment evidence lookup) must observe immediately. Every
+/// other command keeps the historical rule: only `Ok(None)` projects.
+fn command_projects_non_none_result(command: &MutationCommand) -> bool {
+    matches!(
+        command,
+        MutationCommand::AttachVolume { .. }
+            | MutationCommand::AttachNetwork { .. }
+            | MutationCommand::ResizeVolume { .. }
+    )
 }
 
 #[cfg(test)]
@@ -598,8 +636,9 @@ mod tests {
         assert!(matches!(outcome, Err(RuntimeFailure::RuntimeUnavailable)));
         assert!(!f.cache.lock().await.get_fragment("vm", "vm-a").is_some());
 
-        // An Ok(Some(_)) result (a non-projection terminal result) must also
-        // pass through untouched — no projection, no save.
+        // An Ok(Some(_)) result for a command outside the explicit
+        // non-null-result projection allowlist must also pass through
+        // untouched — no projection, no save.
         let result = serde_json::json!({"observed": "state"});
         let stub = Arc::new(StubRuntime::new(vec![Ok(Some(result.clone()))]));
         let wrapper = ProjectingCoreRuntime::new(stub, f.cache.clone(), f.cache_path.clone());
@@ -616,6 +655,315 @@ mod tests {
         assert_eq!(outcome, Some(result));
         assert!(!f.cache.lock().await.get_fragment("vm", "vm-a").is_some());
         assert!(!f.cache_path.exists());
+    }
+
+    fn online_attach_attachment() -> cellhv_core_types::StorageAttachmentRef {
+        cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-qual-1203-a".to_owned(),
+            storage_ref: "vol-1".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: Some("raw".to_owned()),
+            migratable: None,
+            direct: None,
+            locator: Some("vol-1.img".to_owned()),
+            qos: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn online_attach_non_none_result_projects_into_cache_and_persists() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm(&definition("vm-a"), "1".to_string(), "core".to_string());
+        }
+        let payload = serde_json::json!({
+            "volume_id": "vol-1",
+            "vm_id": "vm-a",
+            "attachment_id": "disk-qual-1203-a",
+            "observed_device_present": true,
+            "guest_visibility": false,
+        });
+        let stub = Arc::new(StubRuntime::new(vec![Ok(Some(payload.clone()))]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(entry(
+                OperationKind::AttachVolume,
+                "vm-a",
+                envelope(MutationCommand::AttachVolume {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment: online_attach_attachment(),
+                    online: true,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stub.calls(), 1);
+        assert_eq!(
+            outcome,
+            Some(payload),
+            "projection must never rewrite the non-null executor result"
+        );
+        {
+            let cache = f.cache.lock().await;
+            let frag = cache.get_fragment("vm", "vm-a").expect("fragment");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!(spec.disks.len(), 1);
+            assert_eq!(spec.disks[0].volume_id, "vol-1");
+            assert_eq!(
+                spec.disks[0].attachment_id.as_deref(),
+                Some("disk-qual-1203-a")
+            );
+            assert_eq!(
+                cache
+                    .vm_attachment_state("vm-a")
+                    .expect("attachment state")
+                    .volume_ids,
+                vec!["vol-1".to_owned()]
+            );
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        let frag = persisted.get_fragment("vm", "vm-a").expect("persisted");
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks.len(), 1);
+        assert_eq!(spec.disks[0].volume_id, "vol-1");
+    }
+
+    #[tokio::test]
+    async fn online_resize_non_none_result_converges_generation_and_capacity() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            let mut def = definition("vm-a");
+            def.storage = vec![online_attach_attachment()];
+            cache.project_vm(&def, "1".to_string(), "core".to_string());
+        }
+        let resize_command = MutationCommand::ResizeVolume {
+            volume_id: cellhv_core_types::VolumeId::new("vol-1").unwrap(),
+            source_generation: ResourceVersion::new(4).unwrap(),
+            expected_generation: ResourceVersion::new(4).unwrap(),
+            backend_class: "local".to_string(),
+            size_bytes: 8192,
+            current_size_bytes: 4096,
+            image_type: Some("raw".to_string()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+            attached_vm_id: Some(VmId::new("vm-a").unwrap()),
+            online: true,
+            attachment_id: Some("disk-qual-1203-a".to_string()),
+        };
+        let payload = serde_json::json!({
+            "capacity_bytes": 16384,
+            "capacity_exposed": true,
+            "guest_grown": false,
+            "volume_id": "vol-1",
+            "attached_vm_id": "vm-a",
+            "attachment_id": "disk-qual-1203-a",
+        });
+        let stub = Arc::new(StubRuntime::new(vec![Ok(Some(payload.clone())), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let mut journal = volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-1",
+            volume_envelope(resize_command.clone()),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = Some(7);
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert_eq!(
+            outcome,
+            Some(payload),
+            "projection must never rewrite the non-null executor result"
+        );
+        {
+            let cache = f.cache.lock().await;
+            assert_eq!(
+                cache.get_generation("volume", "vol-1").map(String::as_str),
+                Some("7")
+            );
+            let frag = cache.get_fragment("vm", "vm-a").unwrap();
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!(
+                spec.disks[0].size_bytes,
+                Some(16384),
+                "result capacity_bytes wins over the command size"
+            );
+            assert_eq!(spec.disks[0].volume_id, "vol-1");
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted
+                .get_generation("volume", "vol-1")
+                .map(String::as_str),
+            Some("7")
+        );
+        let frag = persisted.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(16384));
+
+        // An offline attached resize (`Ok(None)`) falls back to the command
+        // size and still converges the existing projected disk capacity.
+        let offline_command = MutationCommand::ResizeVolume {
+            volume_id: cellhv_core_types::VolumeId::new("vol-1").unwrap(),
+            source_generation: ResourceVersion::new(5).unwrap(),
+            expected_generation: ResourceVersion::new(5).unwrap(),
+            backend_class: "local".to_string(),
+            size_bytes: 32768,
+            current_size_bytes: 16384,
+            image_type: Some("raw".to_string()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+            attached_vm_id: Some(VmId::new("vm-a").unwrap()),
+            online: false,
+            attachment_id: None,
+        };
+        let mut offline_journal = volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-1",
+            volume_envelope(offline_command),
+        );
+        offline_journal
+            .request_metadata
+            .as_mut()
+            .unwrap()
+            .legacy_generation = Some(8);
+        let outcome = wrapper.execute(offline_journal).await.unwrap();
+        assert!(outcome.is_none());
+        let cache = f.cache.lock().await;
+        assert_eq!(
+            cache.get_generation("volume", "vol-1").map(String::as_str),
+            Some("8")
+        );
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(32768));
+    }
+
+    #[tokio::test]
+    async fn non_none_projection_save_failure_never_changes_the_outcome() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm(&definition("vm-a"), "1".to_string(), "core".to_string());
+        }
+        let bad_path = f._dir.path().join("missing").join("cache.json");
+        let payload = serde_json::json!({
+            "volume_id": "vol-1",
+            "vm_id": "vm-a",
+            "attachment_id": "disk-qual-1203-a",
+            "observed_device_present": true,
+            "guest_visibility": false,
+        });
+        let stub = Arc::new(StubRuntime::new(vec![Ok(Some(payload.clone()))]));
+        let wrapper = ProjectingCoreRuntime::new(stub, f.cache.clone(), bad_path);
+        let outcome = wrapper
+            .execute(entry(
+                OperationKind::AttachVolume,
+                "vm-a",
+                envelope(MutationCommand::AttachVolume {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                    attachment: online_attach_attachment(),
+                    online: true,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(payload));
+        let cache = f.cache.lock().await;
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resize_projection_does_not_invent_disk_for_other_vm_or_detached() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            let mut def = definition("vm-a");
+            def.storage = vec![online_attach_attachment()];
+            cache.project_vm(&def, "1".to_string(), "core".to_string());
+            cache.project_vm(&definition("vm-b"), "1".to_string(), "core".to_string());
+        }
+        let command = |attached_vm_id: Option<VmId>| MutationCommand::ResizeVolume {
+            volume_id: cellhv_core_types::VolumeId::new("vol-1").unwrap(),
+            source_generation: ResourceVersion::new(4).unwrap(),
+            expected_generation: ResourceVersion::new(4).unwrap(),
+            backend_class: "local".to_string(),
+            size_bytes: 8192,
+            current_size_bytes: 4096,
+            image_type: Some("raw".to_string()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+            attached_vm_id,
+            online: false,
+            attachment_id: None,
+        };
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(volume_entry(
+                OperationKind::ResizeVolume,
+                "vol-1",
+                volume_envelope(command(Some(VmId::new("vm-b").unwrap()))),
+            ))
+            .await
+            .unwrap();
+        wrapper
+            .execute(volume_entry(
+                OperationKind::ResizeVolume,
+                "vol-1",
+                volume_envelope(command(None)),
+            ))
+            .await
+            .unwrap();
+        let cache = f.cache.lock().await;
+        let spec_a = crate::spec::VmSpec::from_json(
+            std::str::from_utf8(&cache.get_fragment("vm", "vm-a").unwrap().spec_json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            spec_a.disks[0].size_bytes, None,
+            "a resize bound to another VM or no VM must not mutate vm-a's disk"
+        );
+        let spec_b = crate::spec::VmSpec::from_json(
+            std::str::from_utf8(&cache.get_fragment("vm", "vm-b").unwrap().spec_json).unwrap(),
+        )
+        .unwrap();
+        assert!(spec_b.disks.is_empty(), "must not invent a disk on vm-b");
     }
 
     #[tokio::test]
