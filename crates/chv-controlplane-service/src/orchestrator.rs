@@ -232,6 +232,10 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// Core-managed accept journals positive E. Ack handling may treat only the
 /// latter as a Core executor result.
 ///
+/// #1256: `StartVm` reports the Core executor outcome rather than mere
+/// submission acceptance, so an `Accepted`/`Running` start is `in_progress`
+/// and only a terminal Core success/failure may terminalise the CP row.
+///
 /// Row 1 `CreateVolume` likewise spans two contracts: only a create accepted
 /// with the durable `volume-create-authority=core-managed` marker is executed
 /// by the Core journal. Legacy and pre-marker create rows keep the historical
@@ -257,6 +261,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     }
     if row.operation_type == "RestoreSnapshot" {
         return is_core_managed_restore_snapshot_row(row);
+    }
+    if row.operation_type == "StartVm" {
+        return is_core_managed_start_vm_row(row);
     }
     matches!(
         row.operation_type.as_str(),
@@ -332,7 +339,9 @@ fn has_unrecognized_inject_nmi_marker(row: &AcceptedOperationRow) -> bool {
 /// the agent's durable Core execution journal instead of consuming the
 /// lifecycle family's bounded retry budget. `StopVm`, `PauseVm`, and `ResumeVm`
 /// are deliberately absent: their ambiguous sends retain bounded
-/// retry/node-removal semantics.
+/// retry/node-removal semantics. #1256: `StartVm` must observe its Core
+/// journal on ambiguous/lost-reply/timeout/transport outcomes so a start is
+/// never falsely terminalised.
 fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     if is_copy_authority_operation(&row.operation_type) {
         return is_core_managed_copy_row(row);
@@ -354,6 +363,9 @@ fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     }
     if row.operation_type == "RestoreSnapshot" {
         return is_core_managed_restore_snapshot_row(row);
+    }
+    if row.operation_type == "StartVm" {
+        return is_core_managed_start_vm_row(row);
     }
     matches!(
         row.operation_type.as_str(),
@@ -444,9 +456,9 @@ enum CoreOperationObservation {
 /// for `SnapshotVolume`, the TARGET volume for `CloneVolume` (the target is
 /// `resource_id`; the source rides `correlation_id` and must never be the
 /// read subject), the created volume for `CreateVolume`, the deleted volume
-/// for `DeleteVolume` and `DeleteVolumeSnapshot`, and the VM for `SnapshotVm`
-/// and `ResizeVm` (Core `UpdateVm`). The agent derives the Core operation id
-/// from this identity — the CP never sends it.
+/// for `DeleteVolume` and `DeleteVolumeSnapshot`, and the VM for `SnapshotVm`,
+/// `StartVm`, and `ResizeVm` (Core `UpdateVm`). The agent derives the Core
+/// operation id from this identity — the CP never sends it.
 fn core_operation_status_identity(
     row: &AcceptedOperationRow,
 ) -> Option<(
@@ -465,6 +477,7 @@ fn core_operation_status_identity(
         "RestoreVolume" => CoreOperationKind::RestoreVolume,
         "RestoreSnapshot" => CoreOperationKind::RestoreSnapshot,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
+        "StartVm" if is_core_managed_start_vm_row(row) => CoreOperationKind::StartVm,
         "InjectNmiVm" if is_core_managed_inject_nmi_row(row) => CoreOperationKind::InjectNmiVm,
         "ResizeVm" | "UpdateVmMetadata" => CoreOperationKind::UpdateVm,
         _ => return None,
@@ -801,6 +814,16 @@ fn is_core_managed_restore_row(row: &AcceptedOperationRow) -> bool {
 /// legacy rows keep the historical synchronous VM RPC contract.
 fn is_core_managed_restore_snapshot_row(row: &AcceptedOperationRow) -> bool {
     row.operation_type == "RestoreSnapshot" && row.expected_generation.is_some()
+}
+
+/// #1256 Wave 8 L3: only a `StartVm` row whose dispatch node has explicit
+/// durable `core-managed` authority joins the Core execution-ack,
+/// observation, refusal, and status-identity contract. Legacy, unset,
+/// `core-native`, and unknown authority rows have no Core journal entry and
+/// keep the historical bounded-retry lifecycle semantics.
+fn is_core_managed_start_vm_row(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "StartVm"
+        && row.node_authority_mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED)
 }
 
 /// #935: `RebootVm` dispatches `force` from `operations.correlation_id`
@@ -1674,6 +1697,35 @@ fn deterministic_resize_pre_execution_refusal(error: &ChvError) -> Option<(Strin
     }
 }
 
+/// #1256 Wave 8 L3: typed deterministic pre-execution refusals for a
+/// Core-managed `StartVm`.
+///
+/// These error classes mean the request was rejected by validation or conflict
+/// admission before the Core executor could create a journal row. They are
+/// deterministic for the offered operation; retrying the identical request can
+/// never succeed. Ambiguous transport/timeout/lost-reply classes, and every
+/// journal observation state, are deliberately excluded so they stay
+/// non-terminal and fail closed.
+fn deterministic_start_vm_pre_execution_refusal(error: &ChvError) -> Option<(String, String)> {
+    match error {
+        ChvError::InvalidArgument { .. }
+        | ChvError::BadRequest { .. }
+        | ChvError::Conflict { .. }
+        | ChvError::AlreadyExists { .. } => {
+            Some((error.error_code().to_string(), error.to_string()))
+        }
+        // The local start guard's `VOLUME_MIGRATION_IN_PROGRESS` refusal is
+        // temporary (the migration can complete later), so it keeps the
+        // ordinary bounded retry instead of becoming a terminal start failure.
+        ChvError::Precondition { code, .. }
+            if code != crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS =>
+        {
+            Some((code.clone(), error.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -1768,6 +1820,7 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = concat!(
         "#,
     chv_controlplane_store::effective_operation_node_sql!("operations"),
     r#" AS node_id,
+        NULL AS node_authority_mode,
         (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
@@ -1819,6 +1872,7 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = concat!(
         "#,
     chv_controlplane_store::effective_operation_node_sql!("operations"),
     r#" AS node_id,
+        NULL AS node_authority_mode,
         (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
@@ -1972,6 +2026,46 @@ impl Orchestrator {
             }
             if let Err(e) = self.tick().await {
                 warn!(error = %e, "orchestrator tick failed");
+            }
+        }
+    }
+
+    /// #1256 Wave 8 L3 P1: populate `node_authority_mode` for claimed `StartVm`
+    /// rows from the durable node inventory. Only an exact `core-managed`
+    /// value enables the StartVm Core ack/observation/refusal/identity
+    /// contract; missing rows, NULL, legacy, `core-native`, unknown values,
+    /// and unreadable inventory all fail closed to the historical bounded
+    /// retry arm.
+    async fn populate_start_vm_node_authority(&self, rows: &mut [AcceptedOperationRow]) {
+        if !rows.iter().any(|row| row.operation_type == "StartVm") {
+            return;
+        }
+        let node_repo = NodeRepository::new(self.pool.clone());
+        for row in rows
+            .iter_mut()
+            .filter(|row| row.operation_type == "StartVm")
+        {
+            let Some(node_id) = row.node_id.as_deref() else {
+                continue;
+            };
+            let Ok(node_id) = NodeId::new(node_id.to_string()) else {
+                warn!(
+                    operation_id = %row.operation_id,
+                    node_id = %node_id,
+                    "invalid StartVm dispatch node id; keeping legacy bounded-retry classification"
+                );
+                continue;
+            };
+            match node_repo.get_authority_mode(&node_id).await {
+                Ok(mode) => row.node_authority_mode = mode,
+                Err(error) => {
+                    warn!(
+                        operation_id = %row.operation_id,
+                        node_id = %node_id.as_str(),
+                        error = %error,
+                        "failed to read StartVm dispatch authority; keeping legacy bounded-retry classification"
+                    );
+                }
             }
         }
     }
@@ -2177,6 +2271,15 @@ impl Orchestrator {
         let mut claimed = Vec::with_capacity(claimed_rows.len() + retryable_rows.len());
         claimed.extend(claimed_rows);
         claimed.extend(retryable_rows);
+
+        // #1256 Wave 8 L3 P1: resolve the exact durable node authority only
+        // for claimed StartVm rows. This is intentionally separate from the
+        // claim SQL so a node_inventory read failure on another operation
+        // family is still handled by that family's own pre-send authority
+        // gate instead of failing the whole claim. An unreadable/invalid
+        // authority cannot prove `core-managed`, so the row stays on the
+        // legacy bounded-retry arm and never enters Core-journal observation.
+        self.populate_start_vm_node_authority(&mut claimed).await;
 
         // #798: never dispatch (or replay) a lifecycle intent that a newer
         // accepted mutation for the same VM has overtaken.
@@ -3059,6 +3162,61 @@ impl Orchestrator {
             }
         }
 
+        // #1256 Wave 8 L3: a typed validation/conflict refusal on a
+        // Core-managed StartVm is deterministic. On the operation's first
+        // dispatch (no recorded attempt) it provably never reached the agent
+        // or created a Core journal row, so terminalise Failed with the
+        // truthful typed code/message. If an earlier dispatch attempt exists,
+        // require a positive journal `NotFound` before terminalising;
+        // otherwise keep the fail-closed Core observation path so an
+        // unreadable/live prior execution is never overwritten or blindly
+        // retried.
+        if is_core_managed_start_vm_row(row) {
+            if let Some((code, message)) = deterministic_start_vm_pre_execution_refusal(e) {
+                let had_prior_dispatch_attempt = match sqlx::query_scalar::<_, i64>(
+                    "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
+                )
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                {
+                    // Errors reaching this handler failed before this
+                    // dispatch recorded its RPC attempt, so any positive count
+                    // is an earlier attempt. Fail closed on a missing row or
+                    // read error.
+                    Ok(Some(attempts)) => attempts > 0,
+                    Ok(None) | Err(_) => true,
+                };
+                let provably_unobserved = if had_prior_dispatch_attempt {
+                    matches!(
+                        self.observe_core_operation_status(row).await,
+                        Some(CoreOperationObservation::NotFound)
+                    )
+                } else {
+                    true
+                };
+                if provably_unobserved {
+                    self.terminalise_start_vm_pre_execution_refusal(row, code, message)
+                        .await?;
+                    return Ok(());
+                }
+                let observation_message = "core-managed start refusal follows an earlier \
+                                           dispatch; keeping its execution state observed";
+                if let Err(poll_err) = self
+                    .poll_core_operation_execution(row, observation_message)
+                    .await
+                {
+                    error!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        error = %poll_err,
+                        "failed to keep observing a core-managed start after a prior dispatch refusal"
+                    );
+                }
+                return Ok(());
+            }
+        }
+
         // MigrateVm has its own durable retry classification. A
         // post-send row must not re-enter the retry arm (the generic
         // arm has no status guard and would resurrect the Failed
@@ -3295,10 +3453,21 @@ impl Orchestrator {
         let copy_pre_send_refusal = is_core_managed_copy_row(row)
             && !copy_had_prior_attempt
             && (!copy_send_started || copy_deterministic_refusal);
+        // #1256: only an explicitly Core-managed StartVm enters Core-journal
+        // observation; legacy/unset-authority rows keep bounded retry. The
+        // temporary local volume-migration start guard also keeps its
+        // historical bounded retry instead of entering Core observation.
+        let start_vm_pre_send_refusal = is_core_managed_start_vm_row(row)
+            && matches!(
+                e,
+                ChvError::Precondition { code, .. }
+                    if code == crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS
+            );
         // #1249: a dispatched NMI may have been journaled by the Core before
         // its ack/connection was lost, so ambiguous errors observe the Core
         // journal; deterministic typed refusals terminalised above.
         let existing_core_observation_family = row.operation_type == "SnapshotVm"
+            || (is_core_managed_start_vm_row(row) && !start_vm_pre_send_refusal)
             || (is_core_managed_inject_nmi_row(row) && !nmi_pre_send_failure)
             || (is_core_managed_copy_row(row) && !copy_pre_send_refusal);
         let delete_volume_observation =
@@ -9989,6 +10158,26 @@ impl Orchestrator {
                         }
                     }
                 }
+                // #1256 Wave 8 L3: a typed validation/conflict refusal
+                // returned by the agent for a Core-managed StartVm is a
+                // deterministic pre-execution refusal: prove that no Core
+                // journal row exists (positive NotFound) before terminalising
+                // Failed with the typed code/message. Unreadable journals and
+                // every non-NotFound observation fall through to the
+                // fail-closed observation path below.
+                if is_core_managed_start_vm_row(row) {
+                    if let Some((code, message)) = deterministic_start_vm_pre_execution_refusal(e) {
+                        if matches!(
+                            self.observe_core_operation_status(row).await,
+                            Some(CoreOperationObservation::NotFound)
+                        ) {
+                            self.terminalise_start_vm_pre_execution_refusal(row, code, message)
+                                .await
+                                .map_err(DispatchAckError::Store)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
                 // — the agent may have journaled and started the copy before
@@ -10554,6 +10743,44 @@ impl Orchestrator {
         Ok(applied)
     }
 
+    /// #1256 Wave 8 L3: terminalise a deterministic pre-execution refusal on
+    /// a Core-managed StartVm through the same guarded terminal outcome used
+    /// for agent acks and observed terminal journal rows. The write is guarded
+    /// `ActiveOnly`, so a concurrent terminal writer wins once and no side
+    /// effect repeats, while the typed code/message are preserved.
+    async fn terminalise_start_vm_pre_execution_refusal(
+        &self,
+        row: &AcceptedOperationRow,
+        code: String,
+        message: String,
+    ) -> Result<bool, ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(code.clone()),
+            error_message: Some(message),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self.apply_terminal_ack_outcome(row, &status_update).await?;
+        metrics::counter!("orchestrator_core_start_vm_pre_execution_refusal_terminal_total")
+            .increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            vm_id = %row.resource_id,
+            error_code = %code,
+            applied,
+            "deterministic pre-execution start refusal terminalised Failed without retry"
+        );
+        Ok(applied)
+    }
+
     /// #947: terminalise a CP operation from a positively identified terminal
     /// Core journal observation.
     ///
@@ -11093,6 +11320,14 @@ impl Orchestrator {
         row: &AcceptedOperationRow,
         observation_message: &str,
     ) -> Result<(), ChvError> {
+        if row.operation_type == "StartVm" && !is_core_managed_start_vm_row(row) {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "legacy StartVm operation {} must not enter Core journal observation",
+                    row.operation_id
+                ),
+            });
+        }
         let operation_id =
             OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
                 reason: format!("invalid operation_id: {e}"),
@@ -12931,6 +13166,14 @@ struct AcceptedOperationRow {
     /// DeleteVolume caller expected at accept (NULL for other operations).
     expected_generation: Option<i64>,
     node_id: Option<String>,
+    /// #1256 Wave 8 L3 P1: the dispatch node's durable authority mode,
+    /// resolved for claimed `StartVm` rows immediately after the claim so
+    /// unrelated operation families keep their own pre-send authority-store
+    /// error handling. StartVm joins the Core execution-ack/observation
+    /// contract only under explicit `core-managed` authority; legacy, unset,
+    /// `core-native`, and unknown authority keep the historical bounded-retry
+    /// lifecycle semantics.
+    node_authority_mode: Option<String>,
     correlation_id: Option<String>,
     /// #379 PR 2 (A8): the volume's storage class, resolved in the same
     /// claim statement for Volume-kind rows (NULL for other kinds and for
@@ -13030,6 +13273,7 @@ impl StaleRunningInjectNmiRow {
             expected_generation: self.expected_generation,
             node_id: self.dispatch_node_id.or(self.node_id),
             correlation_id: self.correlation_id,
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -13852,6 +14096,7 @@ mod tests {
             expected_generation: None,
             node_id: Some(node_id.to_string()),
             correlation_id: Some(correlation_id.to_string()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -13988,6 +14233,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-a".to_string()),
             correlation_id: None,
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -14253,6 +14499,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-m2".into()),
             correlation_id: Some("vm=vm-target".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_capacity_bytes: None,
             volume_image_type: None,
@@ -14327,6 +14574,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-m2".into()),
             correlation_id: Some("vm=vm-still-attached:force=false".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -14387,6 +14635,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-m2".into()),
             correlation_id: Some("vm=vm-old".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -14465,6 +14714,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-m4".into()),
             correlation_id: Some("vm=vm-b:prev=vm-a".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -14673,6 +14923,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-topo-detach".into()),
             correlation_id: Some("vm=vm-still-attached:force=false".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -14770,6 +15021,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-m4-rm".into()),
             correlation_id: Some("vm=vm-b:prev=vm-a".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -16617,6 +16869,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-937-terminal".into()),
             correlation_id: Some("vm=vm-target:prev=vm-prior".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -19527,6 +19780,7 @@ mod tests {
             expected_generation: Some(1),
             node_id: Some("node-payload-terminal".into()),
             correlation_id: None,
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -24313,6 +24567,14 @@ mod tests {
         coredump_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::CoredumpVmRequest>>>,
         /// #1249: every `InjectNmiVm` request, so tests can pin dispatch.
         inject_nmi_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::InjectNmiVmRequest>>>,
+        /// #1256: every `StartVm` request, so tests can pin dispatch, replay,
+        /// and the no-second-effect property.
+        start_vm_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::StartVmRequest>>>,
+        /// #1256: per-operation `StartVm` acks for parallel-start tests where
+        /// two operations dispatch in the same tick and must receive distinct
+        /// Core outcomes (winner vs typed refusal).
+        start_vm_acks_by_operation:
+            std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, MockAck>>>,
         /// #1249: every `GetOperationStatus` request, so tests can pin the
         /// Core operation identity the orchestrator derives for NMI.
         operation_status_requests:
@@ -24383,6 +24645,8 @@ mod tests {
                 resize_calls: Default::default(),
                 coredump_calls: Default::default(),
                 inject_nmi_calls: Default::default(),
+                start_vm_calls: Default::default(),
+                start_vm_acks_by_operation: Default::default(),
                 operation_status_requests: Default::default(),
                 operation_status: Default::default(),
                 migrate_vm_calls: Default::default(),
@@ -24428,6 +24692,10 @@ mod tests {
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             inject_nmi_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            start_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            start_vm_acks_by_operation: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             operation_status_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             operation_status: Default::default(),
             migrate_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -24464,6 +24732,25 @@ mod tests {
 
         fn ack_override(&self, method: &str) -> Option<MockAck> {
             self.ack_overrides.lock().unwrap().get(method).cloned()
+        }
+
+        /// #1256: program a `StartVm` ack for one control-plane operation id.
+        fn set_start_vm_ack_for_operation(
+            &self,
+            operation_id: &str,
+            status: &str,
+            error_code: &str,
+            human_summary: &str,
+        ) {
+            self.start_vm_acks_by_operation.lock().unwrap().insert(
+                operation_id.to_string(),
+                MockAck {
+                    status: status.to_string(),
+                    error_code: error_code.to_string(),
+                    human_summary: human_summary.to_string(),
+                    omit_result: false,
+                },
+            );
         }
 
         /// #947: configure the `GetOperationStatus` answer (absent = the
@@ -24676,8 +24963,75 @@ mod tests {
 
         async fn start_vm(
             &self,
-            _request: tonic::Request<proto::StartVmRequest>,
+            request: tonic::Request<proto::StartVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.start_vm_calls.lock().unwrap().push(inner);
+            let ack = self
+                .start_vm_acks_by_operation
+                .lock()
+                .unwrap()
+                .get(&op_id)
+                .cloned()
+                .or_else(|| self.ack_override("start_vm"));
+            if let Some(ack) = ack {
+                if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
+                    return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+                match ack.status.as_str() {
+                    "__transport_error__" => {
+                        return Err(tonic::Status::unavailable(ack.human_summary));
+                    }
+                    "__unimplemented__" => {
+                        return Err(tonic::Status::unimplemented(ack.human_summary));
+                    }
+                    "__failed_precondition__" => {
+                        let mut status = tonic::Status::failed_precondition(format!(
+                            "{}: {}",
+                            ack.error_code, ack.human_summary
+                        ));
+                        if let Ok(value) =
+                            tonic::metadata::MetadataValue::try_from(ack.error_code.as_str())
+                        {
+                            status
+                                .metadata_mut()
+                                .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+                        }
+                        return Err(status);
+                    }
+                    "__invalid_argument__" => {
+                        return Err(tonic::Status::invalid_argument(format!(
+                            "{}: {}",
+                            ack.error_code, ack.human_summary
+                        )));
+                    }
+                    "__already_exists__" => {
+                        return Err(tonic::Status::already_exists(format!(
+                            "{}: {}",
+                            ack.error_code, ack.human_summary
+                        )));
+                    }
+                    _ => {}
+                }
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
             Err(tonic::Status::unimplemented(""))
         }
 
@@ -32378,6 +32732,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-988-restore-removed".into()),
             correlation_id: Some("snap-family".into()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,
@@ -33881,6 +34236,1065 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #1256 Wave 8 L3: `StartVm` is both execution-acked (the agent's ack
+    /// reports the Core executor outcome, not mere submission acceptance) and
+    /// Core-execution-observed (ambiguous/lost-reply outcomes must read the
+    /// durable journal instead of being terminalised). Its status identity is
+    /// the VM subject at the operation's positive desired generation.
+    #[test]
+    fn start_vm_is_execution_acked_core_observed_with_vm_identity() {
+        let mut row = claimed_lifecycle_row("StartVm-id", "StartVm", "vm-start-id", 9);
+        row.node_authority_mode = Some(AUTHORITY_MODE_CORE_MANAGED.to_string());
+        assert!(
+            is_execution_acked_operation(&row),
+            "Core-managed StartVm ack reports the Core executor outcome"
+        );
+        assert!(
+            is_core_execution_observed_operation(&row),
+            "Core-managed StartVm ambiguous outcomes must observe the Core journal"
+        );
+        let (kind, subject, generation) =
+            core_operation_status_identity(&row).expect("StartVm identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::StartVm);
+        assert_eq!(subject, "vm-start-id");
+        assert_eq!(generation, 9);
+
+        let mut no_generation = row.clone();
+        no_generation.desired_generation = None;
+        assert!(
+            core_operation_status_identity(&no_generation).is_none(),
+            "a StartVm without a generation has no Core journal identity"
+        );
+        let mut zero_generation = row;
+        zero_generation.desired_generation = Some(0);
+        assert!(
+            core_operation_status_identity(&zero_generation).is_none(),
+            "a StartVm at generation 0 has no Core journal identity"
+        );
+    }
+
+    /// #1256 Wave 8 L3 P1: only an explicit durable `core-managed` node
+    /// authority joins the StartVm Core ack/observation/refusal/identity
+    /// contract. Legacy, unset, `core-native`, and unknown authority rows
+    /// have no Core journal and must remain on the bounded-retry arm.
+    #[test]
+    fn start_vm_core_contract_requires_exact_core_managed_authority() {
+        for (label, authority, expected) in [
+            ("core-managed", Some(AUTHORITY_MODE_CORE_MANAGED), true),
+            ("legacy", Some(AUTHORITY_MODE_LEGACY), false),
+            ("unset", None, false),
+            ("core-native", Some("core-native"), false),
+            ("unknown", Some("future-mode"), false),
+        ] {
+            let mut row = claimed_lifecycle_row("StartVm-authority", "StartVm", "vm-start", 3);
+            row.node_authority_mode = authority.map(str::to_string);
+            assert_eq!(
+                is_core_managed_start_vm_row(&row),
+                expected,
+                "{label}: exact authority classification"
+            );
+            assert_eq!(
+                is_execution_acked_operation(&row),
+                expected,
+                "{label}: StartVm ack classification is authority-gated"
+            );
+            assert_eq!(
+                is_core_execution_observed_operation(&row),
+                expected,
+                "{label}: StartVm observation classification is authority-gated"
+            );
+            assert_eq!(
+                core_operation_status_identity(&row).is_some(),
+                expected,
+                "{label}: StartVm journal identity is authority-gated"
+            );
+        }
+    }
+
+    /// #1256 Wave 8 L3: a Core-managed `StartVm` ack that reports
+    /// `in_progress` polls the node journal and terminalises on the truthful
+    /// Core outcome: Succeeded stays success, Failed/Unsupported carry the
+    /// journaled typed code and reason. A later tick never re-dispatches the
+    /// terminal row.
+    #[tokio::test]
+    async fn core_managed_start_in_progress_ack_polls_core_journal_to_terminal_truth() {
+        struct Case {
+            label: &'static str,
+            status: MockOperationStatus,
+            expected_status: &'static str,
+            expected_code: Option<&'static str>,
+            expected_reason: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                label: "succeeded",
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    ..Default::default()
+                },
+                expected_status: "Succeeded",
+                expected_code: None,
+                expected_reason: None,
+            },
+            Case {
+                label: "failed",
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::Failed,
+                    error_code: "HUGE_PAGE_CAPACITY_EXHAUSTED".to_string(),
+                    error_message: "host hugepage pool has no free 2 MiB pages".to_string(),
+                    ..Default::default()
+                },
+                expected_status: "Failed",
+                expected_code: Some("HUGE_PAGE_CAPACITY_EXHAUSTED"),
+                expected_reason: Some("host hugepage pool has no free 2 MiB pages"),
+            },
+            Case {
+                label: "unsupported",
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::Unsupported,
+                    error_code: "START_VM_UNSUPPORTED".to_string(),
+                    error_message: "hypervisor cannot start this VM configuration".to_string(),
+                    ..Default::default()
+                },
+                expected_status: "Failed",
+                expected_code: Some("START_VM_UNSUPPORTED"),
+                expected_reason: Some("hypervisor cannot start this VM configuration"),
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-start-{}", case.label);
+            let vm = format!("vm-start-{}", case.label);
+            let op = format!("op-start-{}", case.label);
+            seed_node(&pool, &node).await;
+            set_node_authority(&pool, &node, AUTHORITY_MODE_CORE_MANAGED).await;
+            seed_vm(&pool, &vm, &node).await;
+            seed_lifecycle_op(&pool, &op, "StartVm", &vm, 1, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "start_vm",
+                chv_common::ACK_STATUS_IN_PROGRESS,
+                "",
+                "core operation start is Running",
+            );
+            agent.set_operation_status(case.status);
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch and poll tick");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(status, case.expected_status, "{}", case.label);
+            assert_eq!(
+                error_code.as_deref(),
+                case.expected_code,
+                "{}: typed Core code must be preserved",
+                case.label
+            );
+            match case.expected_reason {
+                Some(reason) => assert!(
+                    error_message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(reason),
+                    "{}: journaled reason must be preserved: {error_message:?}",
+                    case.label
+                ),
+                None => assert_eq!(error_message, None, "{}", case.label),
+            }
+            assert_eq!(retry_count, 0, "{}", case.label);
+            assert_eq!(next_retry_at, None, "{}", case.label);
+            assert!(completed_at.is_some(), "{}", case.label);
+            assert_eq!(agent.start_vm_calls.lock().unwrap().len(), 1);
+            assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+            let request = agent.operation_status_requests.lock().unwrap()[0].clone();
+            assert_eq!(request.kind, proto::CoreOperationKind::StartVm as i32);
+            assert_eq!(request.subject_id, vm);
+            assert_eq!(request.generation, 1);
+
+            // Terminal replay truth: a later tick never re-dispatches the
+            // terminal start and leaves the recorded cause unchanged.
+            backdate_next_retry_at(&pool, &op).await;
+            orchestrator.tick().await.expect("terminal replay tick");
+            assert_eq!(
+                agent.start_vm_calls.lock().unwrap().len(),
+                1,
+                "{}: terminal StartVm must not be re-dispatched",
+                case.label
+            );
+            let (status_after, code_after, message_after, retry_after, next_after, _) =
+                op_row(&pool, &op).await;
+            assert_eq!(status_after, case.expected_status, "{}", case.label);
+            assert_eq!(code_after, error_code, "{}", case.label);
+            assert_eq!(message_after, error_message, "{}", case.label);
+            assert_eq!(retry_after, 0, "{}", case.label);
+            let _ = next_after;
+        }
+    }
+
+    /// #1256 Wave 8 L3: every non-terminal or ambiguous Core journal
+    /// observation on a StartVm poll stays fail-closed: no terminal write,
+    /// no typed failure code, no retry budget consumed, and the same
+    /// operation id is rescheduled for observation.
+    #[tokio::test]
+    async fn core_managed_start_in_progress_ack_nonterminal_observations_stay_fail_closed() {
+        struct Case {
+            label: &'static str,
+            status: Option<MockOperationStatus>,
+            expected_message: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "accepted",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Accepted,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "running",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "inspect required",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "revision=1 classification=AmbiguousPreserve".into(),
+                    ..Default::default()
+                }),
+                expected_message: CORE_OPERATION_INSPECT_REQUIRED_MESSAGE,
+            },
+            Case {
+                label: "not found",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "identity mismatch state",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::IdentityMismatch,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "observation unsupported",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::ObservationUnsupported,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "unspecified",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Unspecified,
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "unavailable journal",
+                status: Some(MockOperationStatus {
+                    error: Some(tonic::Status::unavailable("journal store is down")),
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "pre-#947 agent",
+                status: None,
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "echoed external id mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    external_operation_id: Some("op-different".into()),
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+            Case {
+                label: "echoed generation mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    generation: Some(99),
+                    ..Default::default()
+                }),
+                expected_message: "core-managed operation is still executing on the node",
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = "node-start-nonterminal";
+            let vm = "vm-start-nonterminal";
+            let op = "op-start-nonterminal";
+            seed_node(&pool, node).await;
+            set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+            seed_vm(&pool, vm, node).await;
+            seed_lifecycle_op(&pool, op, "StartVm", vm, 1, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "start_vm",
+                chv_common::ACK_STATUS_IN_PROGRESS,
+                "",
+                "core operation start is Running",
+            );
+            let expect_status_request = case
+                .status
+                .as_ref()
+                .is_some_and(|status| status.error.is_none());
+            if let Some(status) = case.status.clone() {
+                agent.set_operation_status(status);
+            }
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch and poll tick");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: a non-terminal StartVm observation must not terminalise",
+                case.label
+            );
+            assert_eq!(error_code, None, "{}", case.label);
+            assert_eq!(retry_count, 0, "{}", case.label);
+            assert!(next_retry_at.is_some(), "{}", case.label);
+            assert_eq!(completed_at, None, "{}", case.label);
+            assert_eq!(
+                error_message.as_deref(),
+                Some(case.expected_message),
+                "{}",
+                case.label
+            );
+            assert_eq!(agent.start_vm_calls.lock().unwrap().len(), 1);
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                usize::from(expect_status_request),
+                "{}",
+                case.label
+            );
+            assert_eq!(dispatch_attempts(&pool, op).await, 1, "{}", case.label);
+        }
+    }
+
+    /// #1256 Wave 8 L3: ambiguous StartVm dispatch outcomes (lost reply /
+    /// transport failure / empty ack) observe the Core journal and stay
+    /// non-terminal across every non-terminal or unreadable observation.
+    #[tokio::test]
+    async fn core_managed_start_ambiguous_dispatch_observes_journal_without_terminalising() {
+        struct Case {
+            label: &'static str,
+            empty_ack: bool,
+            status: Option<MockOperationStatus>,
+            expected_message: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "transport-lost-reply-journal-running",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "transport-lost-reply-journal-not-found",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "transport-inspect-required",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "restart interrupted start".into(),
+                    ..Default::default()
+                }),
+                expected_message: CORE_OPERATION_INSPECT_REQUIRED_MESSAGE,
+            },
+            Case {
+                label: "transport-identity-mismatch",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::IdentityMismatch,
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "transport-observation-unsupported",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::ObservationUnsupported,
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "transport-unavailable-journal",
+                empty_ack: false,
+                status: Some(MockOperationStatus {
+                    error: Some(tonic::Status::unavailable("journal store unavailable")),
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "transport-pre-947-agent",
+                empty_ack: false,
+                status: None,
+                expected_message:
+                    "core-managed operation execution state is unknown after a dispatch error",
+            },
+            Case {
+                label: "empty-ack-lost-reply-journal-running",
+                empty_ack: true,
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                }),
+                expected_message:
+                    "core-managed operation dispatch failed; execution state is unknown",
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-{}", case.label);
+            let vm = format!("vm-{}", case.label);
+            let op = format!("op-{}", case.label);
+            seed_node(&pool, &node).await;
+            set_node_authority(&pool, &node, AUTHORITY_MODE_CORE_MANAGED).await;
+            seed_vm(&pool, &vm, &node).await;
+            seed_lifecycle_op(&pool, &op, "StartVm", &vm, 1, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            if case.empty_ack {
+                agent.set_empty_ack("start_vm");
+            } else {
+                agent.set_ack(
+                    "start_vm",
+                    "__transport_error__",
+                    "",
+                    "reply lost after start_vm",
+                );
+            }
+            let expect_status_request = case
+                .status
+                .as_ref()
+                .is_some_and(|status| status.error.is_none());
+            if let Some(status) = case.status {
+                agent.set_operation_status(status);
+            }
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("ambiguous dispatch tick");
+
+            assert_eq!(
+                agent.start_vm_calls.lock().unwrap().len(),
+                1,
+                "{}",
+                case.label
+            );
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                usize::from(expect_status_request),
+                "{}: ambiguity must be observed through the Core journal",
+                case.label
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(status, "RetryPending", "{}", case.label);
+            assert_eq!(error_code, None, "{}: no terminal failure code", case.label);
+            assert_eq!(
+                retry_count, 0,
+                "{}: observation burns no retries",
+                case.label
+            );
+            assert!(next_retry_at.is_some(), "{}", case.label);
+            assert_eq!(
+                completed_at, None,
+                "{}: never false success/failure",
+                case.label
+            );
+            assert_eq!(
+                error_message.as_deref(),
+                Some(case.expected_message),
+                "{}",
+                case.label
+            );
+            assert_eq!(dispatch_attempts(&pool, &op).await, 1, "{}", case.label);
+        }
+    }
+
+    /// #1256 Wave 8 L3: a deterministic typed refusal returned by the agent
+    /// for a Core-managed StartVm terminalises Failed with its typed code and
+    /// message only when a positive journal `NotFound` proves no Core row
+    /// exists. An unreadable or non-terminal journal keeps the fail-closed
+    /// observation path and can terminalise on a later proven-absence poll.
+    #[tokio::test]
+    async fn core_managed_start_deterministic_agent_refusal_requires_positive_journal_not_found() {
+        let pool = create_test_pool().await;
+        let node = "node-start-refusal";
+        let vm = "vm-start-refusal";
+        let op = "op-start-refusal";
+        seed_node(&pool, node).await;
+        set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+        seed_vm(&pool, vm, node).await;
+        seed_lifecycle_op(&pool, op, "StartVm", vm, 1, "Accepted").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "start_vm",
+            "__failed_precondition__",
+            "START_VM_INVALID_CONFIGURATION",
+            "start request rejected before execution",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            error: Some(tonic::Status::unavailable("journal store unavailable")),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("unreadable journal tick");
+        assert_eq!(agent.start_vm_calls.lock().unwrap().len(), 1);
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 0);
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "RetryPending",
+            "unreadable journal cannot prove absence of a Core row"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0, "observation must not consume retry budget");
+        assert!(next_retry_at.is_some(), "observation retry is scheduled");
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution state is unknown"),
+            "unexpected observation message: {error_message:?}"
+        );
+
+        // Once the journal read is positively NotFound, the same typed
+        // refusal can terminalise truthfully with no retry loop.
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        backdate_next_retry_at(&pool, op).await;
+        orchestrator.tick().await.expect("proven absence tick");
+        assert_eq!(
+            agent.start_vm_calls.lock().unwrap().len(),
+            2,
+            "observed operation replays the same operation id"
+        );
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("START_VM_INVALID_CONFIGURATION")
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("start request rejected before execution"),
+            "typed refusal message must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        let _ = next_retry_at;
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, op).await, 2);
+
+        // Terminal replay truth: a later tick never sends a third start.
+        backdate_next_retry_at(&pool, op).await;
+        orchestrator.tick().await.expect("terminal replay tick");
+        assert_eq!(agent.start_vm_calls.lock().unwrap().len(), 2);
+    }
+
+    /// #1256 Wave 8 L3: a local pre-send deterministic StartVm refusal
+    /// terminalises on the first dispatch (zero recorded attempts), while a
+    /// refusal after an earlier dispatch attempt requires positive journal
+    /// `NotFound`; an unreadable/live journal stays observed and non-terminal.
+    #[tokio::test]
+    async fn core_managed_start_pre_send_refusal_terminalises_only_without_prior_core_row() {
+        let pool = create_test_pool().await;
+        let node = "node-start-pre-send";
+        seed_node(&pool, node).await;
+        set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Running,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let refusal = ChvError::InvalidArgument {
+            field: "start_vm".to_string(),
+            reason: "invalid start request".to_string(),
+        };
+
+        // First dispatch / no recorded attempt: provably never reached the
+        // agent, so terminalise Failed with the typed code and no journal read.
+        let vm_first = "vm-start-pre-send-first";
+        let op_first = "op-start-pre-send-first";
+        seed_vm(&pool, vm_first, node).await;
+        seed_lifecycle_op(&pool, op_first, "StartVm", vm_first, 1, "Accepted").await;
+        let mut row_first = claimed_lifecycle_row(op_first, "StartVm", vm_first, 1);
+        row_first.node_id = Some(node.to_string());
+        row_first.node_authority_mode = Some(AUTHORITY_MODE_CORE_MANAGED.to_string());
+        orchestrator
+            .handle_dispatch_error(&row_first, &refusal, DispatchLane::Inline, false, false)
+            .await
+            .expect("first-dispatch pre-send refusal handled");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_first).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("invalid start request"),
+            "typed refusal message must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, op_first).await, 0);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            0,
+            "first dispatch needs no journal read to prove absence"
+        );
+        assert!(agent.start_vm_calls.lock().unwrap().is_empty());
+
+        // Prior dispatch attempt + unreadable/live journal: keep observing
+        // fail-closed, then terminalise only once NotFound is proven.
+        let vm_prior = "vm-start-pre-send-prior";
+        let op_prior = "op-start-pre-send-prior";
+        seed_vm(&pool, vm_prior, node).await;
+        seed_lifecycle_op(&pool, op_prior, "StartVm", vm_prior, 1, "Accepted").await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_attempts = 1, status = 'RetryPending' \
+             WHERE operation_id = ?",
+        )
+        .bind(op_prior)
+        .execute(&pool)
+        .await
+        .expect("record a prior dispatch attempt");
+        let mut row_prior = claimed_lifecycle_row(op_prior, "StartVm", vm_prior, 1);
+        row_prior.node_id = Some(node.to_string());
+        row_prior.node_authority_mode = Some(AUTHORITY_MODE_CORE_MANAGED.to_string());
+        orchestrator
+            .handle_dispatch_error(&row_prior, &refusal, DispatchLane::Inline, false, false)
+            .await
+            .expect("prior-dispatch refusal observed");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_prior).await;
+        assert_eq!(
+            status, "RetryPending",
+            "a live prior journal row must not be terminalised"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("keeping its execution state observed"),
+            "unexpected observation message: {error_message:?}"
+        );
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            2,
+            "the observation check and the fail-closed poll each read the journal"
+        );
+
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        orchestrator
+            .handle_dispatch_error(&row_prior, &refusal, DispatchLane::Inline, false, false)
+            .await
+            .expect("proven-absence refusal terminalised");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_prior).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("invalid start request"));
+        assert_eq!(retry_count, 0);
+        let _ = next_retry_at;
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            3,
+            "proven absence is read once before terminalising"
+        );
+        assert!(agent.start_vm_calls.lock().unwrap().is_empty());
+    }
+
+    /// #1256 Wave 8 L3: the local `VOLUME_MIGRATION_IN_PROGRESS` guard is a
+    /// temporary pre-send refusal, not a terminal Core start outcome; it keeps
+    /// the historical bounded retry and never starts a Core journal poll.
+    #[tokio::test]
+    async fn core_managed_start_volume_migration_guard_remains_retryable() {
+        let pool = create_test_pool().await;
+        let node = "node-start-migrating-volume";
+        let vm = "vm-start-migrating-volume";
+        let op = "op-start-migrating-volume";
+        seed_node(&pool, node).await;
+        set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+        seed_vm(&pool, vm, node).await;
+        seed_lifecycle_op(&pool, op, "StartVm", vm, 1, "Accepted").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        let mut row = claimed_lifecycle_row(op, "StartVm", vm, 1);
+        row.node_id = Some(node.to_string());
+        row.node_authority_mode = Some(AUTHORITY_MODE_CORE_MANAGED.to_string());
+        let refusal = ChvError::Precondition {
+            code: crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS.to_string(),
+            reason: "attached volume migration is still running".to_string(),
+        };
+        orchestrator
+            .handle_dispatch_error(&row, &refusal, DispatchLane::Inline, false, false)
+            .await
+            .expect("temporary volume-migration guard handled as a retry");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains(crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS),
+            "the guard's typed refusal must stay visible: {error_message:?}"
+        );
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert_eq!(dispatch_attempts(&pool, op).await, 0);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            0,
+            "a temporary pre-send guard must not enter Core-journal observation"
+        );
+        assert!(agent.start_vm_calls.lock().unwrap().is_empty());
+    }
+
+    /// #1256 Wave 8 L3 P1: a legacy/unset-authority StartVm has no Core
+    /// journal. Its `start_vm` RPC failure (transport error/timeout-equivalent
+    /// and a typed refusal) must remain on the historical bounded-retry arm:
+    /// `retry_count` increments on every retry, exhaustion terminalises
+    /// Failed/DISPATCH_FAILED, and no Core-journal `GetOperationStatus` poll
+    /// is ever attempted.
+    #[tokio::test]
+    async fn legacy_start_vm_dispatch_error_retries_bounded_without_core_journal_poll() {
+        struct Case {
+            label: &'static str,
+            authority: Option<&'static str>,
+            ack_status: &'static str,
+            ack_code: &'static str,
+            ack_summary: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "legacy-transport-error",
+                authority: Some(AUTHORITY_MODE_LEGACY),
+                ack_status: "__transport_error__",
+                ack_code: "",
+                ack_summary: "start_vm RPC timed out",
+            },
+            Case {
+                label: "unset-transport-error",
+                authority: None,
+                ack_status: "__transport_error__",
+                ack_code: "",
+                ack_summary: "start_vm RPC unavailable",
+            },
+            Case {
+                label: "legacy-typed-refusal",
+                authority: Some(AUTHORITY_MODE_LEGACY),
+                ack_status: "__invalid_argument__",
+                ack_code: "START_VM_INVALID_CONFIGURATION",
+                ack_summary: "start request rejected before execution",
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-start-legacy-{}", case.label);
+            let vm = format!("vm-start-legacy-{}", case.label);
+            let op = format!("op-start-legacy-{}", case.label);
+            seed_node(&pool, &node).await;
+            if let Some(authority) = case.authority {
+                set_node_authority(&pool, &node, authority).await;
+            }
+            seed_vm(&pool, &vm, &node).await;
+            seed_lifecycle_op(&pool, &op, "StartVm", &vm, 1, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack("start_vm", case.ack_status, case.ack_code, case.ack_summary);
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            let orchestrator = test_orchestrator(&pool, &pattern);
+
+            orchestrator.tick().await.expect("first legacy start tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(status, "RetryPending", "{}: first attempt", case.label);
+            assert_eq!(
+                error_code.as_deref(),
+                Some("AGENT_REJECTED"),
+                "{}: first attempt",
+                case.label
+            );
+            assert_eq!(retry_count, 1, "{}: first attempt", case.label);
+            assert!(next_retry_at.is_some(), "{}: first attempt", case.label);
+            assert_eq!(completed_at, None, "{}: first attempt", case.label);
+            assert_eq!(agent.start_vm_calls.lock().unwrap().len(), 1);
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "{}: a legacy StartVm must never poll the Core journal",
+                case.label
+            );
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, &op).await;
+                orchestrator.tick().await.expect("legacy start retry tick");
+                let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, &op).await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{}: attempt {attempt}", case.label);
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some("AGENT_REJECTED"),
+                        "{}: attempt {attempt}",
+                        case.label
+                    );
+                    assert_eq!(retry_count, attempt, "{}: attempt {attempt}", case.label);
+                    assert!(next_retry_at.is_some(), "{}: attempt {attempt}", case.label);
+                    assert_eq!(completed_at, None, "{}: attempt {attempt}", case.label);
+                } else {
+                    assert_eq!(status, "Failed", "{}: exhaustion", case.label);
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some("DISPATCH_FAILED"),
+                        "{}: exhaustion",
+                        case.label
+                    );
+                    assert_eq!(retry_count, 3, "{}: exhaustion", case.label);
+                    let _ = next_retry_at;
+                    assert!(completed_at.is_some(), "{}: exhaustion", case.label);
+                }
+                assert_eq!(
+                    agent.start_vm_calls.lock().unwrap().len(),
+                    attempt as usize,
+                    "{}: one dispatch per bounded attempt",
+                    case.label
+                );
+                assert!(
+                    agent.operation_status_requests.lock().unwrap().is_empty(),
+                    "{}: attempt {attempt} must not enter Core journal polling",
+                    case.label
+                );
+            }
+        }
+    }
+
+    /// #1256 Wave 8 L3: two accepted StartVm operations for the same VM
+    /// dispatch in parallel; the winner's terminal success and the refused
+    /// operation's typed Core failure must both be recorded truthfully, with
+    /// the refused row exposing the journaled code/reason and no later tick
+    /// re-dispatching either terminal row.
+    #[tokio::test]
+    async fn core_managed_parallel_starts_record_winner_and_typed_refusal_truth() {
+        let pool = create_test_pool().await;
+        let node = "node-start-parallel";
+        let vm = "vm-start-parallel";
+        let winner = "op-start-parallel-winner";
+        let refused = "op-start-parallel-refused";
+        seed_node(&pool, node).await;
+        set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+        seed_vm(&pool, vm, node).await;
+        seed_lifecycle_op(&pool, winner, "StartVm", vm, 1, "Accepted").await;
+        seed_lifecycle_op(&pool, refused, "StartVm", vm, 1, "Accepted").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_start_vm_ack_for_operation(
+            winner,
+            chv_common::ACK_STATUS_OK,
+            "",
+            "core operation start succeeded",
+        );
+        agent.set_start_vm_ack_for_operation(
+            refused,
+            chv_common::ACK_STATUS_FAILED,
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "core operation start is terminally Failed: host hugepage pool has no free 2 MiB pages",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("parallel start tick");
+
+        {
+            let calls = agent.start_vm_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "both parallel starts dispatch exactly once");
+            let mut called_ids: Vec<String> = calls
+                .iter()
+                .filter_map(|request| request.meta.as_ref().map(|meta| meta.operation_id.clone()))
+                .collect();
+            called_ids.sort();
+            assert_eq!(called_ids, vec![refused.to_string(), winner.to_string()]);
+        }
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            0,
+            "terminal acks need no journal poll"
+        );
+
+        let (winner_status, winner_code, winner_message, winner_retries, _, winner_completed) =
+            op_row(&pool, winner).await;
+        assert_eq!(winner_status, "Succeeded");
+        assert_eq!(winner_code, None);
+        assert_eq!(winner_message, None);
+        assert_eq!(winner_retries, 0);
+        assert!(winner_completed.is_some());
+
+        let (
+            refused_status,
+            refused_code,
+            refused_message,
+            refused_retries,
+            refused_next,
+            refused_completed,
+        ) = op_row(&pool, refused).await;
+        assert_eq!(refused_status, "Failed");
+        assert_eq!(
+            refused_code.as_deref(),
+            Some("HUGE_PAGE_CAPACITY_EXHAUSTED"),
+            "the journaled typed failure code must survive"
+        );
+        let refused_message = refused_message.unwrap_or_default();
+        assert!(
+            refused_message.contains("host hugepage pool has no free 2 MiB pages"),
+            "the journaled failure reason must survive: {refused_message:?}"
+        );
+        assert_eq!(refused_retries, 0);
+        assert_eq!(refused_next, None);
+        assert!(refused_completed.is_some());
+
+        backdate_next_retry_at(&pool, winner).await;
+        backdate_next_retry_at(&pool, refused).await;
+        orchestrator.tick().await.expect("terminal replay tick");
+        assert_eq!(
+            agent.start_vm_calls.lock().unwrap().len(),
+            2,
+            "terminal StartVm rows must never be re-dispatched"
+        );
     }
 
     /// #947: the guarded terminal transition is exactly-once. If a racing
@@ -45559,6 +46973,7 @@ mod tests {
             expected_generation: None,
             node_id: Some("node-a".to_string()),
             correlation_id: Some(correlation_id.to_string()),
+            node_authority_mode: None,
             volume_storage_class: None,
             volume_max_bytes_per_sec: None,
             volume_max_iops: None,

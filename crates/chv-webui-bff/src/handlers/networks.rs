@@ -222,7 +222,16 @@ pub async fn get_network(
                                    AND TRIM(vos.health_status) != ''
                                    AND LOWER(TRIM(vos.health_status)) != 'unknown'
                                   THEN vos.runtime_status
-                              ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
+                              ELSE CASE
+                                  WHEN vos.runtime_status IS NULL
+                                       OR TRIM(vos.runtime_status) = ''
+                                      THEN COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
+                                  WHEN LOWER(TRIM(vos.runtime_status)) = 'unknown' THEN 'Unknown'
+                                  WHEN vds.desired_power_state IS NOT NULL
+                                       AND LOWER(TRIM(vds.desired_power_state)) = LOWER(TRIM(vos.runtime_status))
+                                      THEN vds.desired_power_state
+                                  ELSE vos.runtime_status
+                              END
                           END AS runtime_status,
                           nv.ip_address, nv.mac_address
                    FROM vm_nic_desired_state nv

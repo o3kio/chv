@@ -4,6 +4,13 @@
 //! authority `Failed`/`Pending` > explicit observed power > legacy health
 //! observation > desired projection. Explicit observed power is absent when
 //! the report carried no observation (`NULL`, empty, or `unknown`).
+//!
+//! The final projection is fail-closed: desired power is only used when the
+//! runtime status is absent/empty or already agrees with it. A present
+//! runtime status that differs from desired (or is literally `unknown`) is
+//! surfaced as that runtime truth (or `Unknown`) with
+//! `power_state_source = 'unknown'`, and is never fabricated as an
+//! observation (`observed_power_state` stays `NULL`).
 
 /// Explicit observed power reported by the node runtime, or `None` when the
 /// report carried no observation (`NULL`, empty, or `unknown`).

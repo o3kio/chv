@@ -128,7 +128,16 @@ pub async fn list_vms(
              AND TRIM(vos.health_status) != '' \
              AND LOWER(vos.health_status) != 'unknown' \
             THEN vos.runtime_status \
-        ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+        ELSE CASE \
+            WHEN vos.runtime_status IS NULL \
+                 OR TRIM(vos.runtime_status) = '' \
+                THEN COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') \
+            WHEN LOWER(TRIM(vos.runtime_status)) = 'unknown' THEN 'Unknown' \
+            WHEN vds.desired_power_state IS NOT NULL \
+                 AND LOWER(TRIM(vds.desired_power_state)) = LOWER(TRIM(vos.runtime_status)) \
+                THEN vds.desired_power_state \
+            ELSE vos.runtime_status \
+        END END";
     let mut where_sql = String::from(" WHERE 1=1");
     let mut bindings: Vec<String> = Vec::new();
     let mut applied: BTreeMap<String, String> = BTreeMap::new();
@@ -329,7 +338,12 @@ pub async fn list_vms(
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN 'observed'
-                WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
+                WHEN vds.desired_power_state IS NOT NULL
+                     AND (vos.runtime_status IS NULL
+                          OR TRIM(vos.runtime_status) = ''
+                          OR (LOWER(TRIM(vos.runtime_status)) != 'unknown'
+                              AND LOWER(TRIM(vos.runtime_status)) = LOWER(TRIM(vds.desired_power_state))))
+                    THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
             -- CP stopped-admission inputs: raw runtime fallback and explicit
@@ -511,7 +525,16 @@ fn vm_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
              AND TRIM(vos.health_status) != '' \
              AND LOWER(vos.health_status) != 'unknown' \
             THEN vos.runtime_status \
-        ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+        ELSE CASE \
+            WHEN vos.runtime_status IS NULL \
+                 OR TRIM(vos.runtime_status) = '' \
+                THEN COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') \
+            WHEN LOWER(TRIM(vos.runtime_status)) = 'unknown' THEN 'Unknown' \
+            WHEN vds.desired_power_state IS NOT NULL \
+                 AND LOWER(TRIM(vds.desired_power_state)) = LOWER(TRIM(vos.runtime_status)) \
+                THEN vds.desired_power_state \
+            ELSE vos.runtime_status \
+        END END";
     let (canonical, expression, nullable) = match key.as_str() {
         "vm_id" | "vmid" | "id" => ("vm_id", "v.vm_id", false),
         "name" | "display_name" | "displayname" => ("name", "LOWER(v.display_name)", false),
@@ -579,7 +602,16 @@ pub async fn get_vm(
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN vos.runtime_status
-                ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
+                ELSE CASE
+                    WHEN vos.runtime_status IS NULL
+                         OR TRIM(vos.runtime_status) = ''
+                        THEN COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
+                    WHEN LOWER(TRIM(vos.runtime_status)) = 'unknown' THEN 'Unknown'
+                    WHEN vds.desired_power_state IS NOT NULL
+                         AND LOWER(TRIM(vds.desired_power_state)) = LOWER(TRIM(vos.runtime_status))
+                        THEN vds.desired_power_state
+                    ELSE vos.runtime_status
+                END
             END AS power_state,
             -- #799: same qualified desired/observed/authority fields as the
             -- list view.
@@ -608,7 +640,12 @@ pub async fn get_vm(
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN 'observed'
-                WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
+                WHEN vds.desired_power_state IS NOT NULL
+                     AND (vos.runtime_status IS NULL
+                          OR TRIM(vos.runtime_status) = ''
+                          OR (LOWER(TRIM(vos.runtime_status)) != 'unknown'
+                              AND LOWER(TRIM(vos.runtime_status)) = LOWER(TRIM(vds.desired_power_state))))
+                    THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
             -- Same raw admission inputs as the list view.

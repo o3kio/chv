@@ -1256,3 +1256,124 @@ async fn tasks_stream_resource_kinds_filter_is_normalized_and_case_insensitive()
         "uppercase/whitespace/duplicate resource_kinds tokens must filter vm+node only: {frame}"
     );
 }
+
+/// #1256 Wave 8 L3: a failed Core-managed `StartVm` task exposes its typed
+/// journaled failure code/reason, and an ambiguous still-observed start task
+/// exposes the recorded observation error_message with no fabricated
+/// error_code — on list, detail, and the VM recent-task panel.
+#[tokio::test]
+async fn failed_and_ambiguous_start_tasks_surface_recorded_cause() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-1', 'h-1', 'Node 1')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) VALUES ('vm-start', 'n-1', 'VM start', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    const FAILED_START_MESSAGE: &str =
+        "core operation start is terminally Failed: host hugepage pool has no free 2 MiB pages";
+    const AMBIGUOUS_START_MESSAGE: &str =
+        "core-managed operation execution state is unknown after a dispatch error";
+    seed_operation(
+        &state,
+        "op-start-failed",
+        "vm",
+        "vm-start",
+        "StartVm",
+        "Failed",
+        Some(("HUGE_PAGE_CAPACITY_EXHAUSTED", FAILED_START_MESSAGE)),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, error_code, error_message, requested_at, created_at, updated_at) \
+         VALUES ('op-start-ambiguous', 'terminal-cause-op-start-ambiguous', 'vm', 'vm-start', \
+                 'StartVm', 'RetryPending', 'u-ops', NULL, ?, \
+                 '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')",
+    )
+    .bind(AMBIGUOUS_START_MESSAGE)
+    .execute(&state.pool)
+    .await
+    .expect("seed ambiguous start operation");
+
+    let find = |items: &serde_json::Value, id: &str| {
+        items
+            .as_array()
+            .expect("items array")
+            .iter()
+            .find(|item| item["task_id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("task {id} missing: {items}"))
+            .clone()
+    };
+
+    let (status, body) = post_json(state.clone(), "/v1/tasks", Some(&token), "{}").await;
+    assert_eq!(status, StatusCode::OK, "tasks list body: {body}");
+    let failed = find(&body["items"], "op-start-failed");
+    assert_eq!(failed["operation"].as_str(), Some("StartVm"));
+    assert_eq!(
+        failed["error_code"].as_str(),
+        Some("HUGE_PAGE_CAPACITY_EXHAUSTED")
+    );
+    assert_eq!(failed["error_message"].as_str(), Some(FAILED_START_MESSAGE));
+    let ambiguous = find(&body["items"], "op-start-ambiguous");
+    assert_eq!(ambiguous["status"].as_str(), Some("RetryPending"));
+    assert!(
+        ambiguous["error_code"].is_null(),
+        "no typed failure code is fabricated for an observed operation: {ambiguous}"
+    );
+    assert_eq!(
+        ambiguous["error_message"].as_str(),
+        Some(AMBIGUOUS_START_MESSAGE)
+    );
+
+    for (task_id, code, message) in [
+        (
+            "op-start-failed",
+            Some("HUGE_PAGE_CAPACITY_EXHAUSTED"),
+            FAILED_START_MESSAGE,
+        ),
+        ("op-start-ambiguous", None, AMBIGUOUS_START_MESSAGE),
+    ] {
+        let (status, body) = post_json(
+            state.clone(),
+            "/v1/tasks/get",
+            Some(&token),
+            &format!(r#"{{"task_id":"{task_id}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "task detail body: {body}");
+        assert_eq!(body["detail"]["error_code"].as_str(), code);
+        assert_eq!(body["detail"]["error_message"].as_str(), Some(message));
+    }
+
+    let (status, body) = post_json(
+        state,
+        "/v1/vms/get",
+        Some(&token),
+        r#"{"vm_id":"vm-start"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm detail body: {body}");
+    let recent = &body["summary"]["recent_tasks"];
+    let failed = find(recent, "op-start-failed");
+    assert_eq!(
+        failed["error_code"].as_str(),
+        Some("HUGE_PAGE_CAPACITY_EXHAUSTED")
+    );
+    assert_eq!(failed["error_message"].as_str(), Some(FAILED_START_MESSAGE));
+    let ambiguous = find(recent, "op-start-ambiguous");
+    assert!(ambiguous["error_code"].is_null(), "{ambiguous}");
+    assert_eq!(
+        ambiguous["error_message"].as_str(),
+        Some(AMBIGUOUS_START_MESSAGE)
+    );
+}

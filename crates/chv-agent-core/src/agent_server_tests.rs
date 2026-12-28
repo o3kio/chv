@@ -16285,6 +16285,19 @@ async fn submit_status_row(
                 cellhv_core_operations::MutationCommand::InjectNmiVm { vm_id },
             )
         }
+        proto::CoreOperationKind::StartVm => {
+            let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+            expected_vm_version = Some(ensure_status_vm(authority, subject_id, false).await);
+            (
+                crate::legacy_core_adapter::legacy_operation_id(
+                    node_id,
+                    &vm_id,
+                    external_operation_id,
+                )
+                .unwrap(),
+                cellhv_core_operations::MutationCommand::StartVm { vm_id },
+            )
+        }
         proto::CoreOperationKind::UpdateVm => {
             let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
             (
@@ -17420,6 +17433,225 @@ async fn core_managed_pause_and_resume_ack_wait_for_terminal_outcome() {
     join.join().await.unwrap();
 }
 
+/// #1256: a core-managed start ack must report the executor's actual outcome.
+/// `authority.submit` only journals the start, so the first ack is
+/// `in_progress`; replaying the same operation id after the journal reaches a
+/// terminal state returns the terminal success or the journaled typed failure
+/// without re-executing or creating a second row.
+#[tokio::test]
+async fn core_managed_start_ack_waits_for_terminal_outcome() {
+    let (server, authority, _dir, join) = shim_server().await;
+
+    async fn seed_stopped_vm(server: &AgentServer, vm_id: &str) {
+        let spec = format!(
+            r#"{{"name":"{vm_id}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            server,
+            Request::new(desired_state_request(submit_meta("1"), vm_id, vm_id, &spec)),
+        )
+        .await
+        .expect("create must be accepted");
+    }
+
+    let start_request = |operation_id: &str, vm_id: &str| proto::StartVmRequest {
+        meta: Some(lifecycle_meta(operation_id, "2")),
+        node_id: "node-1".to_string(),
+        vm_id: vm_id.to_string(),
+    };
+
+    // In-progress acknowledgement, replay, then terminal success replay.
+    let ok_vm = "vm-start-ack-ok";
+    seed_stopped_vm(&server, ok_vm).await;
+    let accepted = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-ok", ok_vm)),
+    )
+    .await
+    .expect("start accepted")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(
+        accepted.status,
+        chv_common::ACK_STATUS_IN_PROGRESS,
+        "a merely journaled start is not a successful start"
+    );
+    let vm = cellhv_core_types::VmId::new(ok_vm).unwrap();
+    let start_id =
+        crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-start-ok").unwrap();
+    let entry = authority.operation(start_id.clone()).await.unwrap();
+    assert_eq!(
+        entry.operation.kind,
+        cellhv_core_types::OperationKind::StartVm
+    );
+    assert_eq!(
+        authority
+            .vm(vm.clone())
+            .await
+            .unwrap()
+            .requested_power_state,
+        cellhv_core_types::RequestedPowerState::Running
+    );
+    let operations_after_accept = authority.operations().await.unwrap().len();
+
+    let replay = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-ok", ok_vm)),
+    )
+    .await
+    .expect("in-progress replay accepted")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(replay.status, chv_common::ACK_STATUS_IN_PROGRESS);
+    assert_eq!(
+        authority.operations().await.unwrap().len(),
+        operations_after_accept,
+        "replay must not journal a second start operation"
+    );
+
+    let token = claim_status_row(&authority, &start_id, "attempt-start-ok").await;
+    finish_status_row(
+        &authority,
+        &start_id,
+        token,
+        cellhv_core_operations::TerminalOutcome::Succeeded(None),
+    )
+    .await;
+    let succeeded = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-ok", ok_vm)),
+    )
+    .await
+    .expect("terminal start replay")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+    assert_eq!(succeeded.error_code, "");
+    assert_eq!(
+        authority.operations().await.unwrap().len(),
+        operations_after_accept,
+        "terminal replay must not journal a second start operation"
+    );
+
+    // Terminal failure: the journaled typed code and reason reach the ack
+    // unchanged and the replay never reports success.
+    let failed_vm = "vm-start-ack-failed";
+    seed_stopped_vm(&server, failed_vm).await;
+    let accepted = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-failed", failed_vm)),
+    )
+    .await
+    .expect("start accepted")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(accepted.status, chv_common::ACK_STATUS_IN_PROGRESS);
+    let vm = cellhv_core_types::VmId::new(failed_vm).unwrap();
+    let failed_id =
+        crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-start-failed").unwrap();
+    let token = claim_status_row(&authority, &failed_id, "attempt-start-failed").await;
+    finish_status_row(
+        &authority,
+        &failed_id,
+        token,
+        cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+            "code": "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "reason": "host hugepage pool has no free 2 MiB pages",
+        })),
+    )
+    .await;
+    let failed = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-failed", failed_vm)),
+    )
+    .await
+    .expect("terminal failure replay")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(failed.status, chv_common::ACK_STATUS_FAILED);
+    assert_eq!(failed.error_code, "HUGE_PAGE_CAPACITY_EXHAUSTED");
+    assert!(
+        failed
+            .human_summary
+            .contains("host hugepage pool has no free"),
+        "the journaled failure reason must survive: {}",
+        failed.human_summary
+    );
+    let failed_entry = authority.operation(failed_id.clone()).await.unwrap();
+    assert_eq!(
+        failed_entry.operation.kind,
+        cellhv_core_types::OperationKind::StartVm
+    );
+    assert_eq!(
+        failed_entry.operation.status,
+        cellhv_core_types::OperationStatus::Failed
+    );
+
+    // Unsupported terminal outcome is also a truthful failure, not success.
+    let unsupported_vm = "vm-start-ack-unsupported";
+    seed_stopped_vm(&server, unsupported_vm).await;
+    let accepted = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-unsupported", unsupported_vm)),
+    )
+    .await
+    .expect("start accepted")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(accepted.status, chv_common::ACK_STATUS_IN_PROGRESS);
+    let vm = cellhv_core_types::VmId::new(unsupported_vm).unwrap();
+    let unsupported_id =
+        crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-start-unsupported")
+            .unwrap();
+    let token = claim_status_row(&authority, &unsupported_id, "attempt-start-unsupported").await;
+    finish_status_row(
+        &authority,
+        &unsupported_id,
+        token,
+        cellhv_core_operations::TerminalOutcome::Unsupported(serde_json::json!({
+            "code": "START_VM_UNSUPPORTED",
+            "reason": "hypervisor cannot start this VM configuration",
+        })),
+    )
+    .await;
+    let unsupported = proto::lifecycle_service_server::LifecycleService::start_vm(
+        &server,
+        Request::new(start_request("op-start-unsupported", unsupported_vm)),
+    )
+    .await
+    .expect("terminal unsupported replay")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(unsupported.status, chv_common::ACK_STATUS_FAILED);
+    assert_eq!(unsupported.error_code, "START_VM_UNSUPPORTED");
+    assert!(
+        unsupported
+            .human_summary
+            .contains("hypervisor cannot start this VM configuration"),
+        "the journaled unsupported reason must survive: {}",
+        unsupported.human_summary
+    );
+    let unsupported_entry = authority.operation(unsupported_id).await.unwrap();
+    assert_eq!(
+        unsupported_entry.operation.kind,
+        cellhv_core_types::OperationKind::StartVm
+    );
+    assert_eq!(
+        unsupported_entry.operation.status,
+        cellhv_core_types::OperationStatus::Unsupported
+    );
+
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
 /// Core-managed NMI routes through the Core journal (`InjectNmiVm`),
 /// waits for the terminal outcome, preserves journaled typed failure
 /// codes, and never mutates the VM definition/version.
@@ -17629,6 +17861,136 @@ async fn core_operation_status_observes_inject_nmi_vm_kind_and_subject() {
     assert_eq!(observation.generation, 3);
     assert_eq!(observation.core_operation_id, operation_id.as_str());
     assert_eq!(observation.external_operation_id, "op-nmi-status");
+
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
+/// `GetOperationStatus` binds `CORE_OPERATION_KIND_START_VM` to the
+/// VM-subject `StartVm` journal row and its derived operation id, including
+/// terminal failure details and identity-mismatch fail-closed behavior.
+#[tokio::test]
+async fn core_operation_status_observes_start_vm_kind_and_subject() {
+    let (server, authority, _dir, join) = shim_server().await;
+    let operation_id = submit_status_row(
+        &authority,
+        "node-1",
+        proto::CoreOperationKind::StartVm,
+        "vm-start-status",
+        "op-start-status",
+        3,
+    )
+    .await;
+    let observation = observed_operation(
+        observe_core_status(
+            &server,
+            core_status_request(
+                "op-start-status",
+                proto::CoreOperationKind::StartVm,
+                "vm-start-status",
+                3,
+            ),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        observation.state,
+        proto::CoreOperationState::Accepted as i32
+    );
+    assert_eq!(observation.kind, proto::CoreOperationKind::StartVm as i32);
+    assert_eq!(observation.subject_id, "vm-start-status");
+    assert_eq!(observation.generation, 3);
+    assert_eq!(observation.core_operation_id, operation_id.as_str());
+    assert_eq!(observation.external_operation_id, "op-start-status");
+
+    let token = claim_status_row(&authority, &operation_id, "attempt-start-status").await;
+    finish_status_row(
+        &authority,
+        &operation_id,
+        token,
+        cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+            "code": "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "reason": "host hugepage pool exhausted",
+        })),
+    )
+    .await;
+    let failed = observed_operation(
+        observe_core_status(
+            &server,
+            core_status_request(
+                "op-start-status",
+                proto::CoreOperationKind::StartVm,
+                "vm-start-status",
+                3,
+            ),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(failed.state, proto::CoreOperationState::Failed as i32);
+    assert_eq!(failed.kind, proto::CoreOperationKind::StartVm as i32);
+    assert_eq!(failed.error_code, "HUGE_PAGE_CAPACITY_EXHAUSTED");
+    assert!(
+        failed
+            .error_message
+            .contains("host hugepage pool exhausted"),
+        "the journaled failure reason must survive: {}",
+        failed.error_message
+    );
+
+    // A different subject derives a different Core id: no row exists under
+    // the requested identity, so the read must stay fail-closed NotFound.
+    let not_found = observed_operation(
+        observe_core_status(
+            &server,
+            core_status_request(
+                "op-start-status",
+                proto::CoreOperationKind::StartVm,
+                "vm-other-subject",
+                3,
+            ),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        not_found.state,
+        proto::CoreOperationState::NotFound as i32,
+        "a different subject must not resolve another VM's row"
+    );
+    assert!(not_found.error_code.is_empty());
+
+    // The same derived id (node + VM + external id) with a disagreeing kind
+    // or generation must not report the terminal StartVm row.
+    for (label, request) in [
+        (
+            "kind",
+            core_status_request(
+                "op-start-status",
+                proto::CoreOperationKind::SnapshotVm,
+                "vm-start-status",
+                3,
+            ),
+        ),
+        (
+            "generation",
+            core_status_request(
+                "op-start-status",
+                proto::CoreOperationKind::StartVm,
+                "vm-start-status",
+                4,
+            ),
+        ),
+    ] {
+        let mismatch = observed_operation(observe_core_status(&server, request).await.unwrap());
+        assert_eq!(
+            mismatch.state,
+            proto::CoreOperationState::IdentityMismatch as i32,
+            "{label} disagreement must not terminalise the request"
+        );
+        assert!(mismatch.error_code.is_empty(), "{label}");
+    }
 
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();
@@ -18574,7 +18936,11 @@ async fn core_managed_fenced_start_authorizes_derived_core_operation_id() {
             .into_inner()
             .result
             .expect("ack result");
-    assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+    assert_eq!(
+        ack.status,
+        chv_common::ACK_STATUS_IN_PROGRESS,
+        "a merely journaled start is not a successful start"
+    );
     let vm = cellhv_core_types::VmId::new("vm-1").unwrap();
     let core_id =
         crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-start-fenced").unwrap();
@@ -18611,6 +18977,204 @@ async fn core_managed_fenced_start_authorizes_derived_core_operation_id() {
 
     core_authority.shutdown().await.unwrap();
     join.join().await.unwrap();
+}
+
+/// #1256 Wave 8 L3: a terminal Failed/Unsupported Core-managed start keeps
+/// the lease fence (and never replays an adapter effect). The replay returns
+/// the journaled truthful failure with no second Core operation row, and the
+/// durable fence survives both the failed execution and the terminal replay.
+#[tokio::test]
+async fn core_managed_failed_or_unsupported_start_keeps_fence_and_no_second_effect() {
+    struct Case {
+        label: &'static str,
+        outcome: fn() -> cellhv_core_operations::TerminalOutcome,
+        expected_code: &'static str,
+        expected_reason: &'static str,
+        expected_core_status: cellhv_core_types::OperationStatus,
+    }
+    let cases = [
+        Case {
+            label: "failed",
+            outcome: || {
+                cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                    "code": "HUGE_PAGE_CAPACITY_EXHAUSTED",
+                    "reason": "host hugepage pool has no free pages",
+                }))
+            },
+            expected_code: "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            expected_reason: "host hugepage pool has no free pages",
+            expected_core_status: cellhv_core_types::OperationStatus::Failed,
+        },
+        Case {
+            label: "unsupported",
+            outcome: || {
+                cellhv_core_operations::TerminalOutcome::Unsupported(serde_json::json!({
+                    "code": "START_VM_UNSUPPORTED",
+                    "reason": "hypervisor cannot start this configuration",
+                }))
+            },
+            expected_code: "START_VM_UNSUPPORTED",
+            expected_reason: "hypervisor cannot start this configuration",
+            expected_core_status: cellhv_core_types::OperationStatus::Unsupported,
+        },
+    ];
+
+    for case in cases {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let core_dir = tempfile::tempdir().unwrap();
+        let lease_authority = MockLeaseAuthority::granting(7);
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, core_authority, cache, adapter, cache_path, join) =
+            core_fenced_lifecycle_server(
+                agent_dir.path(),
+                core_dir.path(),
+                lease_authority.clone(),
+                |cache| insert_start_hint(cache, "vol-1", 7),
+            )
+            .await;
+        let request = || proto::StartVmRequest {
+            meta: Some(lifecycle_meta("op-start-terminal-failure", "2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let accepted = proto::lifecycle_service_server::LifecycleService::start_vm(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("current epoch start accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "{}: merely journaled start is not success",
+            case.label
+        );
+        let vm = cellhv_core_types::VmId::new("vm-1").unwrap();
+        let core_id = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &vm,
+            "op-start-terminal-failure",
+        )
+        .unwrap();
+        let operations_after_accept = core_authority.operations().await.unwrap().len();
+        let token = claim_status_row(&core_authority, &core_id, "attempt-start-failure").await;
+        finish_status_row(&core_authority, &core_id, token, (case.outcome)()).await;
+
+        let entry = core_authority.operation(core_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.status, case.expected_core_status,
+            "{}",
+            case.label
+        );
+        assert!(
+            adapter.start_calls.lock().unwrap().is_empty(),
+            "{}: a terminal journal outcome must not execute an adapter start",
+            case.label
+        );
+        {
+            let cache = cache.lock().await;
+            let fence = cache
+                .lease_fence("vm-1")
+                .expect("a failed or unsupported start keeps the lease fence");
+            assert_eq!(
+                fence.volume_id, "vol-1",
+                "{}: the fenced volume is preserved",
+                case.label
+            );
+            assert_eq!(
+                fence.epoch, 7,
+                "{}: the fenced epoch is preserved",
+                case.label
+            );
+            assert_eq!(
+                fence.action,
+                crate::cache::LeaseFenceAction::Paused,
+                "{}",
+                case.label
+            );
+            assert_eq!(
+                fence.authorized_operation_id.as_deref(),
+                Some(core_id.as_str()),
+                "{}: the terminal start never clears or rewrites the authorization",
+                case.label
+            );
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "{}: the fence remains durable after the failure",
+            case.label
+        );
+
+        // Re-arm the current-lease row for the replay handler's authority
+        // verification. Replaying the same operation id returns the journaled
+        // terminal failure and must not create a second row or adapter effect.
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let replay = proto::lifecycle_service_server::LifecycleService::start_vm(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal failure replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            replay.status,
+            chv_common::ACK_STATUS_FAILED,
+            "{}",
+            case.label
+        );
+        assert_eq!(replay.error_code, case.expected_code, "{}", case.label);
+        assert!(
+            replay.human_summary.contains(case.expected_reason),
+            "{}: journaled reason must survive: {}",
+            case.label,
+            replay.human_summary
+        );
+        assert_eq!(
+            core_authority.operations().await.unwrap().len(),
+            operations_after_accept,
+            "{}: replay must not journal a second start operation",
+            case.label
+        );
+        assert!(
+            adapter.start_calls.lock().unwrap().is_empty(),
+            "{}: replay of a terminal failure must not execute an adapter start",
+            case.label
+        );
+        assert!(
+            lease_authority.releases.lock().unwrap().is_empty(),
+            "{}: a failed start must not release the volume lease",
+            case.label
+        );
+        {
+            let cache = cache.lock().await;
+            let fence = cache
+                .lease_fence("vm-1")
+                .expect("terminal failure replay keeps the lease fence");
+            assert_eq!(
+                fence.action,
+                crate::cache::LeaseFenceAction::Paused,
+                "{}",
+                case.label
+            );
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded.lease_fence("vm-1").is_some(),
+            "{}: replay must not persist a fence clear",
+            case.label
+        );
+
+        core_authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
 }
 
 /// Row 9: an authorization write must refuse if the fence changed (or first
