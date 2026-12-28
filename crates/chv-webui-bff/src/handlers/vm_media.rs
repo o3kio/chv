@@ -344,27 +344,34 @@ async fn ensure_capability(
     Ok(())
 }
 
+type ExplicitReplayRow = (String, String, Option<String>, Option<i64>, Option<String>);
+
 /// Recognize an explicit caller operation-id replay. Matching replays proceed
 /// to the mutation adapter (which validates the recorded payload and returns
-/// the journaled outcome); a mismatched operation type/resource is a conflict.
+/// the journaled outcome); a mismatched operation type/resource or changed
+/// caller-observed generation is a conflict before dispatch.
 async fn explicit_replay_matches(
     state: &AppState,
     operation_id: Option<&str>,
     operation_type: &str,
     vm_id: &str,
+    expected_generation: Option<u64>,
 ) -> Result<bool, BffError> {
     let Some(operation_id) = operation_id else {
         return Ok(false);
     };
     let key = format!("request:{operation_id}");
-    let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT operation_id, operation_type, resource_id FROM operations WHERE idempotency_key = ?",
+    let existing: Option<ExplicitReplayRow> = sqlx::query_as(
+        "SELECT operation_id, operation_type, resource_id, expected_generation, correlation_id \
+         FROM operations WHERE idempotency_key = ?",
     )
     .bind(&key)
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| BffError::Internal(format!("failed to inspect operation replay: {e}")))?;
-    let Some((_stored_id, stored_type, resource_id)) = existing else {
+    let Some((_stored_id, stored_type, resource_id, recorded_generation, correlation_id)) =
+        existing
+    else {
         return Ok(false);
     };
     if stored_type != operation_type || resource_id.as_deref() != Some(vm_id) {
@@ -372,6 +379,46 @@ async fn explicit_replay_matches(
             "operation_id {operation_id} is already journaled for {stored_type} on resource {}, \
              not this {operation_type} on vm {vm_id}",
             resource_id.as_deref().unwrap_or("<none>")
+        )));
+    }
+    // #1213 post-review P2: pre-upgrade media/boot-order rows overloaded
+    // meta.desired_state_version, so operations.expected_generation is NULL
+    // while the correlation JSON recorded the positive observed generation.
+    // Recover that legacy value only for media/boot-order operation types and
+    // only when the column is NULL; malformed legacy payloads fail closed.
+    // New rows with a populated column retain exact matching, and non-media
+    // operation types never use correlation fallback.
+    let recorded_generation = if recorded_generation.is_none()
+        && matches!(
+            stored_type.as_str(),
+            "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+        ) {
+        chv_controlplane_store::media_boot_expected_generation_from_correlation(
+            correlation_id.as_deref(),
+        )
+        .map_err(|error| {
+            BffError::Conflict(format!(
+                "operation_id {operation_id} has malformed legacy media/boot-order \
+                 correlation payload: {error}"
+            ))
+        })?
+    } else {
+        recorded_generation
+    };
+    let requested_generation = expected_generation
+        .map(|generation| {
+            i64::try_from(generation).map_err(|_| {
+                BffError::BadRequest(format!(
+                    "expected_generation {generation} must be a positive signed 64-bit integer"
+                ))
+            })
+        })
+        .transpose()?;
+    if recorded_generation != requested_generation {
+        return Err(BffError::Conflict(format!(
+            "operation_id {operation_id} was journaled with expected_generation \
+             {recorded_generation:?}, not {requested_generation:?}; a replay must repeat the \
+             original observed generation"
         )));
     }
     Ok(true)
@@ -557,8 +604,14 @@ pub async fn attach_iso_media(
         "ISO media attach",
     )
     .await?;
-    let replay =
-        explicit_replay_matches(&state, operation_id.as_deref(), "AttachIsoMedia", &vm_id).await?;
+    let replay = explicit_replay_matches(
+        &state,
+        operation_id.as_deref(),
+        "AttachIsoMedia",
+        &vm_id,
+        expected_generation,
+    )
+    .await?;
     if !replay {
         preflight.require_stopped(&vm_id)?;
         preflight.require_expected_generation(expected_generation, &vm_id)?;
@@ -633,8 +686,14 @@ pub async fn detach_iso_media(
         "ISO media detach",
     )
     .await?;
-    let replay =
-        explicit_replay_matches(&state, operation_id.as_deref(), "DetachIsoMedia", &vm_id).await?;
+    let replay = explicit_replay_matches(
+        &state,
+        operation_id.as_deref(),
+        "DetachIsoMedia",
+        &vm_id,
+        expected_generation,
+    )
+    .await?;
     if !replay {
         preflight.require_stopped(&vm_id)?;
         preflight.require_expected_generation(expected_generation, &vm_id)?;
@@ -756,8 +815,14 @@ pub async fn update_boot_order(
         "boot-order update",
     )
     .await?;
-    let replay =
-        explicit_replay_matches(&state, operation_id.as_deref(), "UpdateBootOrder", &vm_id).await?;
+    let replay = explicit_replay_matches(
+        &state,
+        operation_id.as_deref(),
+        "UpdateBootOrder",
+        &vm_id,
+        expected_generation,
+    )
+    .await?;
     if !replay {
         preflight.require_stopped(&vm_id)?;
         preflight.require_expected_generation(expected_generation, &vm_id)?;

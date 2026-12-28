@@ -2687,14 +2687,16 @@ impl ControlPlaneMutationService {
         node_id: String,
         requested_by: String,
         operation_id: Option<String>,
-        expected_generation: Option<u64>,
     ) -> Result<proto::RequestMeta, BffError> {
+        // #1213: `meta.desired_state_version` stays `auto` so the control
+        // plane allocates the operation/dispatch generation from the durable
+        // monotonic sequence. The caller-observed VM generation travels in the
+        // additive `expected_generation` request field instead; overloading
+        // the dispatch generation with it made media operations stale after
+        // ordinary storage operations journaled higher generations.
         let mut meta = self.build_meta(node_id, requested_by).await?;
         if let Some(operation_id) = operation_id {
             meta.operation_id = operation_id;
-        }
-        if let Some(expected) = expected_generation {
-            meta.desired_state_version = expected.to_string();
         }
         Ok(meta)
     }
@@ -2721,17 +2723,13 @@ impl ControlPlaneMutationService {
             .map_err(|error| BffError::BadRequest(error.to_string()))?;
         Self::validate_iso_media_expected_generation(request.expected_generation)?;
         Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let expected_generation = request.expected_generation.unwrap_or(0);
         let node_id = self.lookup_live_vm_node(&vm_id).await?;
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let meta = Some(
-            self.build_media_boot_meta(
-                node_id.clone(),
-                requested_by,
-                request.operation_id,
-                request.expected_generation,
-            )
-            .await?,
+            self.build_media_boot_meta(node_id.clone(), requested_by, request.operation_id)
+                .await?,
         );
         let ack = self
             .lifecycle_service
@@ -2744,6 +2742,7 @@ impl ControlPlaneMutationService {
                         attachment_id,
                         source_path: request.source_path,
                     }),
+                    expected_generation,
                 },
                 coupling.as_ref(),
             )
@@ -2771,17 +2770,13 @@ impl ControlPlaneMutationService {
         }
         Self::validate_iso_media_expected_generation(request.expected_generation)?;
         Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let expected_generation = request.expected_generation.unwrap_or(0);
         let node_id = self.lookup_live_vm_node(&vm_id).await?;
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let meta = Some(
-            self.build_media_boot_meta(
-                node_id.clone(),
-                requested_by,
-                request.operation_id,
-                request.expected_generation,
-            )
-            .await?,
+            self.build_media_boot_meta(node_id.clone(), requested_by, request.operation_id)
+                .await?,
         );
         let ack = self
             .lifecycle_service
@@ -2791,6 +2786,7 @@ impl ControlPlaneMutationService {
                     node_id,
                     vm_id: vm_id.clone(),
                     attachment_id,
+                    expected_generation,
                 },
                 coupling.as_ref(),
             )
@@ -2833,17 +2829,13 @@ impl ControlPlaneMutationService {
         }
         Self::validate_iso_media_expected_generation(request.expected_generation)?;
         Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let expected_generation = request.expected_generation.unwrap_or(0);
         let node_id = self.lookup_live_vm_node(&vm_id).await?;
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let meta = Some(
-            self.build_media_boot_meta(
-                node_id.clone(),
-                requested_by,
-                request.operation_id,
-                request.expected_generation,
-            )
-            .await?,
+            self.build_media_boot_meta(node_id.clone(), requested_by, request.operation_id)
+                .await?,
         );
         let ack = self
             .lifecycle_service
@@ -2853,6 +2845,7 @@ impl ControlPlaneMutationService {
                     node_id,
                     vm_id: vm_id.clone(),
                     ordered_attachment_ids: request.ordered_attachment_ids,
+                    expected_generation,
                 },
                 coupling.as_ref(),
             )
@@ -4228,6 +4221,13 @@ mod tests {
         Failure,
     }
 
+    #[derive(Clone, Debug)]
+    enum MediaBootCall {
+        Attach(proto::AttachIsoMediaRequest),
+        Detach(proto::DetachIsoMediaRequest),
+        UpdateBootOrder(proto::UpdateBootOrderRequest),
+    }
+
     struct RecordingLifecycle {
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
@@ -4237,6 +4237,7 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Vec<proto::ReplaceNetworkAttachmentRequest>>>,
         migrate_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::MigrateVmRequest>>>,
         resize_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::ResizeVolumeRequest>>>,
+        media_boot_calls: std::sync::Arc<std::sync::Mutex<Vec<MediaBootCall>>>,
         restore_snapshot_calls:
             std::sync::Arc<std::sync::Mutex<Vec<proto::RestoreSnapshotRequest>>>,
         /// When set, `restore_snapshot` returns this typed lifecycle error
@@ -4491,24 +4492,54 @@ mod tests {
 
         async fn attach_iso_media(
             &self,
-            _request: proto::AttachIsoMediaRequest,
+            request: proto::AttachIsoMediaRequest,
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-            unreachable!("no attach_iso_media in the A9 tests")
+            let operation_id = request
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| "op-attach-iso-media".to_string());
+            self.media_boot_calls
+                .lock()
+                .unwrap()
+                .push(MediaBootCall::Attach(request));
+            Ok(ok_ack(operation_id))
         }
         async fn detach_iso_media(
             &self,
-            _request: proto::DetachIsoMediaRequest,
+            request: proto::DetachIsoMediaRequest,
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-            unreachable!("no detach_iso_media in the A9 tests")
+            let operation_id = request
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| "op-detach-iso-media".to_string());
+            self.media_boot_calls
+                .lock()
+                .unwrap()
+                .push(MediaBootCall::Detach(request));
+            Ok(ok_ack(operation_id))
         }
         async fn update_boot_order(
             &self,
-            _request: proto::UpdateBootOrderRequest,
+            request: proto::UpdateBootOrderRequest,
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-            unreachable!("no update_boot_order in the A9 tests")
+            let operation_id = request
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| "op-update-boot-order".to_string());
+            self.media_boot_calls
+                .lock()
+                .unwrap()
+                .push(MediaBootCall::UpdateBootOrder(request));
+            Ok(ok_ack(operation_id))
         }
         async fn resize_disk(
             &self,
@@ -4680,6 +4711,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_network_calls: attach_calls.clone(),
@@ -4940,6 +4972,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
@@ -5003,6 +5036,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
@@ -5067,6 +5101,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
@@ -5161,6 +5196,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
@@ -5208,6 +5244,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
@@ -5281,6 +5318,7 @@ mod tests {
             ControlPlaneMutationService::new(
                 pool.clone(),
                 std::sync::Arc::new(RecordingLifecycle {
+                    media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     migrate_calls: migrate_calls.clone(),
@@ -5462,6 +5500,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5564,6 +5603,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5694,6 +5734,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5796,6 +5837,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -6341,6 +6383,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -6394,6 +6437,149 @@ mod tests {
             operations, 0,
             "recording lifecycle performs no journal writes"
         );
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
+    /// #1213 regression: BFF media/boot-order mutation adapters keep
+    /// `meta.desired_state_version == "auto"` and forward the caller's
+    /// observed VM generation in the additive request field. Overloading the
+    /// meta generation made media operations stale after ordinary volume
+    /// operations journaled higher sequence generations.
+    #[tokio::test]
+    async fn media_boot_mutations_forward_expected_generation_separately_from_auto_meta() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-media-bff', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) \
+             VALUES ('vm-media-bff', 'vm-media-bff', 'node-media-bff')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let media_boot_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut lifecycle = empty_recording_lifecycle();
+        lifecycle.media_boot_calls = media_boot_calls.clone();
+        let service =
+            ControlPlaneMutationService::new(pool.clone(), std::sync::Arc::new(lifecycle));
+
+        // Zero and overflow are rejected at the BFF adapter before dispatch.
+        for error in [
+            service
+                .attach_iso_media(
+                    VmIsoMediaAttachRequest {
+                        vm_id: "vm-media-bff".into(),
+                        attachment_id: "media-a".into(),
+                        source_path: "/srv/chv-media/install.iso".into(),
+                        expected_generation: Some(0),
+                        operation_id: None,
+                    },
+                    "operator-1".into(),
+                    None,
+                )
+                .await
+                .expect_err("explicit zero expected_generation must be rejected"),
+            service
+                .detach_iso_media(
+                    VmIsoMediaDetachRequest {
+                        vm_id: "vm-media-bff".into(),
+                        attachment_id: "media-a".into(),
+                        expected_generation: Some(u64::MAX),
+                        operation_id: None,
+                    },
+                    "operator-1".into(),
+                    None,
+                )
+                .await
+                .expect_err("overflowing expected_generation must be rejected"),
+        ] {
+            assert!(matches!(error, BffError::BadRequest(_)), "{error:?}");
+        }
+        assert!(media_boot_calls.lock().unwrap().is_empty());
+
+        let attach = service
+            .attach_iso_media(
+                VmIsoMediaAttachRequest {
+                    vm_id: "vm-media-bff".into(),
+                    attachment_id: "media-a".into(),
+                    source_path: "/srv/chv-media/install.iso".into(),
+                    expected_generation: Some(7),
+                    operation_id: Some("op-media-attach".into()),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect("attach adapter forwards to lifecycle");
+        assert_eq!(attach.task_id, "op-media-attach");
+        let detach = service
+            .detach_iso_media(
+                VmIsoMediaDetachRequest {
+                    vm_id: "vm-media-bff".into(),
+                    attachment_id: "media-a".into(),
+                    expected_generation: Some(9),
+                    operation_id: Some("op-media-detach".into()),
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect("detach adapter forwards to lifecycle");
+        assert_eq!(detach.task_id, "op-media-detach");
+        let boot_order = service
+            .update_boot_order(
+                VmBootOrderRequest {
+                    vm_id: "vm-media-bff".into(),
+                    ordered_attachment_ids: vec!["media-a".into()],
+                    expected_generation: None,
+                    operation_id: None,
+                },
+                "operator-1".into(),
+                None,
+            )
+            .await
+            .expect("boot-order adapter forwards to lifecycle");
+        assert_eq!(boot_order.task_id, "op-update-boot-order");
+
+        let calls = media_boot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        match &calls[0] {
+            MediaBootCall::Attach(request) => {
+                assert_eq!(request.node_id, "node-media-bff");
+                assert_eq!(request.vm_id, "vm-media-bff");
+                assert_eq!(request.expected_generation, 7);
+                let meta = request.meta.as_ref().expect("meta");
+                assert_eq!(meta.desired_state_version, "auto");
+                assert_eq!(meta.operation_id, "op-media-attach");
+                assert_eq!(meta.target_node_id, "node-media-bff");
+            }
+            other => panic!("expected attach call, got {other:?}"),
+        }
+        match &calls[1] {
+            MediaBootCall::Detach(request) => {
+                assert_eq!(request.expected_generation, 9);
+                let meta = request.meta.as_ref().expect("meta");
+                assert_eq!(meta.desired_state_version, "auto");
+                assert_eq!(meta.operation_id, "op-media-detach");
+            }
+            other => panic!("expected detach call, got {other:?}"),
+        }
+        match &calls[2] {
+            MediaBootCall::UpdateBootOrder(request) => {
+                assert_eq!(request.expected_generation, 0, "absent wire field is zero");
+                assert_eq!(request.ordered_attachment_ids, vec!["media-a"]);
+                let meta = request.meta.as_ref().expect("meta");
+                assert_eq!(meta.desired_state_version, "auto");
+                assert!(meta.operation_id.is_empty());
+            }
+            other => panic!("expected boot-order call, got {other:?}"),
+        }
         assert_eq!(outbox_rows(&pool).await, 0);
     }
 
@@ -6849,6 +7035,7 @@ mod tests {
         let recording = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7243,6 +7430,7 @@ mod tests {
         let recording = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7813,6 +8001,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7895,6 +8084,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7958,6 +8148,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8025,6 +8216,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8923,6 +9115,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -9150,6 +9343,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -9405,6 +9599,7 @@ mod tests {
         let service = ControlPlaneMutationService::new(
             pool,
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -10015,6 +10210,7 @@ mod tests {
         let recording = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -10553,6 +10749,7 @@ mod tests {
         let recording = ControlPlaneMutationService::new(
             pool.clone(),
             std::sync::Arc::new(RecordingLifecycle {
+                media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 attach_network_calls: attach_network_calls.clone(),
@@ -11808,6 +12005,7 @@ mod tests {
 
     fn empty_recording_lifecycle() -> RecordingLifecycle {
         RecordingLifecycle {
+            media_boot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),

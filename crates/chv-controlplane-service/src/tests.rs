@@ -39622,6 +39622,7 @@ fn attach_iso_media_request(
             attachment_id: attachment_id.into(),
             source_path: source_path.into(),
         }),
+        expected_generation: 0,
     }
 }
 
@@ -39636,6 +39637,7 @@ fn detach_iso_media_request(
         node_id: node_id.into(),
         vm_id: vm_id.into(),
         attachment_id: attachment_id.into(),
+        expected_generation: 0,
     }
 }
 
@@ -39653,6 +39655,7 @@ fn update_boot_order_request(
             .iter()
             .map(|id| (*id).to_string())
             .collect(),
+        expected_generation: 0,
     }
 }
 
@@ -40228,7 +40231,7 @@ async fn core_managed_iso_media_boot_order_admission_refuses_before_journaling()
         "media-a",
         MEDIA_BOOT_ISO,
     );
-    stale.meta.as_mut().unwrap().desired_state_version = "2".into();
+    stale.expected_generation = 2;
     let error = service
         .attach_iso_media(stale, None)
         .await
@@ -41180,17 +41183,17 @@ async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
 
     // ISO media attach is still allowed for direct-kernel VMs (the media is a
     // read-only next-boot disk; only non-empty boot ordering is ineligible).
+    // Positive caller-observed generations use the same fenced accept path.
+    let mut direct_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-direct",
+        "op-direct-attach",
+        "media-direct",
+        MEDIA_BOOT_ISO,
+    );
+    direct_attach.expected_generation = 1;
     service
-        .attach_iso_media(
-            attach_iso_media_request(
-                MEDIA_BOOT_NODE,
-                "vm-direct",
-                "op-direct-attach",
-                "media-direct",
-                MEDIA_BOOT_ISO,
-            ),
-            None,
-        )
+        .attach_iso_media(direct_attach, None)
         .await
         .expect("direct-kernel VM may still attach approved media");
 
@@ -41213,11 +41216,11 @@ async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
     );
     assert_eq!(operation_count(&pool).await, 1);
 
+    let mut direct_clear =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-direct", "op-direct-clear", &[]);
+    direct_clear.expected_generation = 1;
     let ack = service
-        .update_boot_order(
-            update_boot_order_request(MEDIA_BOOT_NODE, "vm-direct", "op-direct-clear", &[]),
-            None,
-        )
+        .update_boot_order(direct_clear, None)
         .await
         .expect("direct-kernel empty boot-order clear must accept");
     assert_eq!(ack.result.unwrap().status, "OK");
@@ -41226,4 +41229,1300 @@ async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
         Some("[]")
     );
     assert_eq!(operation_count(&pool).await, 2);
+}
+
+#[tokio::test]
+async fn media_boot_operations_allocate_auto_generation_after_newer_volume_operations() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media-fence", MEDIA_BOOT_NODE).await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-fence",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+    seed_volume_on_node(&pool, "vol-fence", MEDIA_BOOT_NODE).await;
+
+    // Ordinary AttachVolume/DetachVolume use the auto generation allocator and
+    // journal newer dispatch generations before any media operation.
+    let mut volume_attach = dp4_attach_request(MEDIA_BOOT_NODE, "vol-fence", "vm-media-fence");
+    {
+        let meta = volume_attach.meta.as_mut().expect("volume attach meta");
+        meta.operation_id = "op-fence-volume-attach".into();
+        meta.desired_state_version = "auto".into();
+    }
+    let volume_attach_ack = service
+        .attach_volume(volume_attach, None)
+        .await
+        .expect("ordinary AttachVolume must accept");
+    let volume_attach_id = volume_attach_ack.result.expect("ack result").operation_id;
+
+    let volume_detach = proto::DetachVolumeRequest {
+        meta: Some(media_boot_meta(
+            MEDIA_BOOT_NODE,
+            "op-fence-volume-detach",
+            "auto",
+        )),
+        node_id: MEDIA_BOOT_NODE.into(),
+        vm_id: "vm-media-fence".into(),
+        volume_id: "vol-fence".into(),
+        force: false,
+    };
+    let volume_detach_ack = service
+        .detach_volume(volume_detach, None)
+        .await
+        .expect("ordinary DetachVolume must accept");
+    let volume_detach_id = volume_detach_ack.result.expect("ack result").operation_id;
+
+    let mut volume_generations = Vec::new();
+    for operation_id in [&volume_attach_id, &volume_detach_id] {
+        let value: Option<i64> =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        volume_generations.push(value.expect("journaled dispatch generation"));
+    }
+    assert!(volume_generations[0] > 1);
+    assert!(volume_generations[1] > volume_generations[0]);
+
+    // Media attach with the current VM expected_generation (1) succeeds even
+    // though newer storage-operation generations are journaled. A legacy meta
+    // repeating the same numeric generation is accepted as the same fence,
+    // while the operation dispatch generation is auto-allocated, distinct from
+    // and newer than both the expected generation and the volume ops.
+    let mut media_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-media-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    media_attach.expected_generation = 1;
+    media_attach
+        .meta
+        .as_mut()
+        .expect("attach meta")
+        .desired_state_version = "1".into();
+    let media_attach_id = service
+        .attach_iso_media(media_attach, None)
+        .await
+        .expect("media attach after newer volume operations must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let mut media_order = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-media-order",
+        &["media-a"],
+    );
+    media_order.expected_generation = 1;
+    let media_order_id = service
+        .update_boot_order(media_order, None)
+        .await
+        .expect("media boot-order update after newer volume operations must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let mut media_clear = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-media-clear",
+        &[],
+    );
+    media_clear.expected_generation = 1;
+    let media_clear_id = service
+        .update_boot_order(media_clear, None)
+        .await
+        .expect("empty boot-order clear after newer volume operations must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let mut media_detach = detach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-media-detach",
+        "media-a",
+    );
+    media_detach.expected_generation = 1;
+    let media_detach_id = service
+        .detach_iso_media(media_detach, None)
+        .await
+        .expect("media detach after newer volume operations must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let media_ids = vec![
+        &media_attach_id,
+        &media_order_id,
+        &media_clear_id,
+        &media_detach_id,
+    ];
+    let mut previous = volume_generations[1];
+    for operation_id in &media_ids {
+        let (expected, desired): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT expected_generation, desired_generation FROM operations \
+             WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let desired = desired.expect("media dispatch generation");
+        assert_eq!(expected, Some(1), "{operation_id} expected fence");
+        assert!(
+            desired > previous,
+            "{operation_id} dispatch generation {desired} must exceed prior {previous}"
+        );
+        assert_ne!(
+            desired, 1,
+            "caller expected generation must not be journaled"
+        );
+        previous = desired;
+    }
+    let (vm_generation, vm_power): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_power_state FROM vm_desired_state \
+         WHERE vm_id = 'vm-media-fence'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(vm_generation, 1);
+    assert_eq!(vm_power.as_deref(), Some("Stopped"));
+    assert_eq!(
+        boot_order_json(&pool, "vm-media-fence").await.as_deref(),
+        Some("[]")
+    );
+    assert_eq!(media_count(&pool, "vm-media-fence").await, 0);
+    let operations_after_accept = operation_count(&pool).await;
+    assert_eq!(operations_after_accept, 6);
+
+    // A stale expected_generation fails closed for every media/boot-order
+    // operation before mutation or journaling.
+    let mut stale_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-stale-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    stale_attach.expected_generation = 2;
+    let mut stale_detach = detach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-stale-detach",
+        "media-a",
+    );
+    stale_detach.expected_generation = 2;
+    let mut stale_order = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-stale-order",
+        &["vol-fence"],
+    );
+    stale_order.expected_generation = 2;
+    for (label, result) in [
+        ("attach", service.attach_iso_media(stale_attach, None).await),
+        ("detach", service.detach_iso_media(stale_detach, None).await),
+        (
+            "boot-order",
+            service.update_boot_order(stale_order, None).await,
+        ),
+    ] {
+        let error = match result {
+            Ok(_) => panic!("stale {label} must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, ControlPlaneServiceError::Conflict(_)),
+            "{label}: {error:?}"
+        );
+    }
+    let mut overflow_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-fence",
+        "op-fence-overflow",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    overflow_attach.expected_generation = u64::MAX;
+    let overflow = service
+        .attach_iso_media(overflow_attach, None)
+        .await
+        .expect_err("expected_generation overflow must be refused");
+    assert!(
+        matches!(overflow, ControlPlaneServiceError::InvalidArgument(_)),
+        "{overflow:?}"
+    );
+    assert_eq!(operation_count(&pool).await, operations_after_accept);
+    assert_eq!(media_count(&pool, "vm-media-fence").await, 0);
+    assert_eq!(
+        boot_order_json(&pool, "vm-media-fence").await.as_deref(),
+        Some("[]")
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 0);
+}
+
+#[tokio::test]
+async fn media_boot_explicit_replay_fences_expected_generation_and_auto_ids_stay_fresh() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_media_boot_vm(
+        &pool,
+        "vm-media-replay",
+        MEDIA_BOOT_NODE,
+        7,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-replay",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-replay-other",
+        "/srv/chv-media/other.iso",
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    let mut attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-replay",
+        "op-media-gen-replay",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    attach.expected_generation = 7;
+    let ack = service
+        .attach_iso_media(attach.clone(), None)
+        .await
+        .expect("attach with explicit expected generation must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let initial_row: (Option<i64>, Option<i64>, String) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation, status FROM operations \
+         WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(initial_row.1, Some(7));
+    assert!(initial_row.0.is_some_and(|generation| generation > 7));
+    assert_eq!(initial_row.2, "Accepted");
+    let events_before = operation_event_count(&pool, &operation_id).await;
+    assert!(events_before > 0);
+
+    // Exact explicit replay returns the same operation and generation, with
+    // no duplicate operation or desired-state write. As with other Accepted
+    // replays, re-acceptance re-arms the pre-existing OperationStarted event.
+    let replay = service
+        .attach_iso_media(attach.clone(), None)
+        .await
+        .expect("exact generation-fenced attach replay must accept");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let events_after_replay = operation_event_count(&pool, &operation_id).await;
+    assert_eq!(events_after_replay, events_before + 1);
+    assert_eq!(media_count(&pool, "vm-media-replay").await, 1);
+    let replayed_row: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(replayed_row, (initial_row.0, Some(7)));
+
+    // Changed expected_generation on the same operation id conflicts before
+    // any mutation or duplicate journal row.
+    let mut changed_expected = attach.clone();
+    changed_expected.expected_generation = 8;
+    let error = service
+        .attach_iso_media(changed_expected, None)
+        .await
+        .expect_err("changed expected_generation replay must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("expected_generation")),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        operation_event_count(&pool, &operation_id).await,
+        events_after_replay
+    );
+    assert_eq!(media_count(&pool, "vm-media-replay").await, 1);
+
+    // Changed payload with the original expected generation still conflicts.
+    let mut changed_payload = attach.clone();
+    changed_payload.attachment = Some(proto::IsoMediaAttachmentSpec {
+        attachment_id: "media-a".into(),
+        source_path: "/srv/chv-media/other.iso".into(),
+    });
+    let error = service
+        .attach_iso_media(changed_payload, None)
+        .await
+        .expect_err("changed payload replay must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(media_count(&pool, "vm-media-replay").await, 1);
+
+    // Auto (no caller operation_id) media operations retain fresh-operation
+    // semantics: each accepted request allocates its own operation id and
+    // dispatch generation.
+    let mut order_one =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-media-replay", "", &["media-a"]);
+    order_one.expected_generation = 7;
+    let first = service
+        .update_boot_order(order_one.clone(), None)
+        .await
+        .expect("auto operation-id boot order accepts");
+    let first_id = first.result.expect("ack result").operation_id;
+    let order_two = order_one;
+    let second = service
+        .update_boot_order(order_two, None)
+        .await
+        .expect("second auto operation-id boot order accepts");
+    let second_id = second.result.expect("ack result").operation_id;
+    assert_ne!(first_id, second_id);
+    assert_ne!(first_id, operation_id);
+    assert_ne!(second_id, operation_id);
+    assert_eq!(operation_count(&pool).await, 3);
+    let auto_generations: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT operation_id, desired_generation, expected_generation FROM operations \
+         WHERE operation_type = 'UpdateBootOrder' ORDER BY desired_generation",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(auto_generations
+        .iter()
+        .map(|row| row.1.expect("auto dispatch generation"))
+        .collect::<Vec<_>>()
+        .windows(2)
+        .all(|pair| pair[1] > pair[0]));
+    assert!(auto_generations.iter().all(|row| row.2 == Some(7)));
+
+    // Absent/zero wire expected_generation stays compatible and takes the
+    // legacy/auto path with no expected-generation fence recorded.
+    let mut wire_zero = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-replay",
+        "op-media-wire-zero",
+        &[],
+    );
+    wire_zero.expected_generation = 0;
+    let ack = service
+        .update_boot_order(wire_zero, None)
+        .await
+        .expect("zero wire expected_generation remains legacy-compatible");
+    let wire_zero_id = ack.result.expect("ack result").operation_id;
+    let (desired, expected): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&wire_zero_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(desired.is_some_and(|generation| generation > 0));
+    assert_eq!(expected, None);
+    assert_eq!(operation_count(&pool).await, 4);
+}
+
+#[test]
+fn media_boot_request_expected_generation_defaults_to_zero() {
+    assert_eq!(
+        proto::AttachIsoMediaRequest::default().expected_generation,
+        0
+    );
+    assert_eq!(
+        proto::DetachIsoMediaRequest::default().expected_generation,
+        0
+    );
+    assert_eq!(
+        proto::UpdateBootOrderRequest::default().expected_generation,
+        0
+    );
+}
+
+fn legacy_media_boot_correlation(
+    operation_type: &str,
+    vm_id: &str,
+    attachment_id: &str,
+    ordered_attachment_ids: Option<Vec<String>>,
+    expected_generation: Option<u64>,
+) -> String {
+    let (attachment, revert) = match operation_type {
+        "AttachIsoMedia" => (
+            Some(cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: attachment_id.to_string(),
+                source_path: MEDIA_BOOT_ISO.to_string(),
+            }),
+            chv_controlplane_store::MediaBootRevert {
+                media: Some(chv_controlplane_store::MediaDesiredRevert {
+                    vm_id: vm_id.to_string(),
+                    attachment_id: attachment_id.to_string(),
+                    prior: None,
+                    expected: None,
+                }),
+                boot_order: None,
+            },
+        ),
+        "DetachIsoMedia" => (
+            None,
+            chv_controlplane_store::MediaBootRevert {
+                media: Some(chv_controlplane_store::MediaDesiredRevert {
+                    vm_id: vm_id.to_string(),
+                    attachment_id: attachment_id.to_string(),
+                    prior: None,
+                    expected: None,
+                }),
+                boot_order: None,
+            },
+        ),
+        "UpdateBootOrder" => (
+            None,
+            chv_controlplane_store::MediaBootRevert {
+                media: None,
+                boot_order: Some(chv_controlplane_store::BootOrderDesiredRevert {
+                    vm_id: vm_id.to_string(),
+                    prior: None,
+                    expected: ordered_attachment_ids.clone(),
+                }),
+            },
+        ),
+        other => panic!("unsupported legacy media operation type {other}"),
+    };
+    let correlation = crate::media_boot::MediaBootCorrelation {
+        attachment,
+        attachment_id: if operation_type == "UpdateBootOrder" {
+            String::new()
+        } else {
+            attachment_id.to_string()
+        },
+        ordered_attachment_ids: if operation_type == "UpdateBootOrder" {
+            ordered_attachment_ids
+        } else {
+            None
+        },
+        revert,
+        expected_generation,
+    };
+    serde_json::to_string(&correlation).expect("encode legacy media correlation")
+}
+
+async fn seed_legacy_parent_media_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    vm_id: &str,
+    node_id: &str,
+    desired_generation: i64,
+    correlation_id: Option<&str>,
+) {
+    let key = format!("request:{operation_id}");
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          desired_generation, expected_generation, correlation_id, dispatch_node_id, requested_by) \
+         VALUES (?, ?, 'vm', ?, ?, 'Accepted', ?, NULL, ?, ?, 'test-user')",
+    )
+    .bind(operation_id)
+    .bind(&key)
+    .bind(vm_id)
+    .bind(operation_type)
+    .bind(desired_generation)
+    .bind(correlation_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .expect("seed legacy parent media operation");
+}
+
+#[tokio::test]
+async fn media_boot_old_wire_meta_and_new_wire_expected_generation_contract() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_media_boot_vm(
+        &pool,
+        "vm-media-wire",
+        MEDIA_BOOT_NODE,
+        7,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-wire",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    let read_operation = |operation_id: String| {
+        let pool = pool.clone();
+        async move {
+            let row: (Option<i64>, Option<i64>, Option<String>, String) = sqlx::query_as(
+                "SELECT desired_generation, expected_generation, correlation_id, idempotency_key \
+                 FROM operations WHERE operation_id = ?",
+            )
+            .bind(operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        }
+    };
+
+    // Old-wire meta numeric generation with field 0 is promoted to the same
+    // caller-observation fence for all three operations, while dispatch
+    // generation still comes from the auto allocator.
+    let mut old_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-old-wire-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    old_attach.expected_generation = 0;
+    old_attach.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let old_attach_id = service
+        .attach_iso_media(old_attach, None)
+        .await
+        .expect("old-wire meta=7 field=0 attach must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let mut old_detach = detach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-old-wire-detach",
+        "media-a",
+    );
+    old_detach.expected_generation = 0;
+    old_detach.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let old_detach_id = service
+        .detach_iso_media(old_detach, None)
+        .await
+        .expect("old-wire meta=7 field=0 detach must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    let mut old_order =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-media-wire", "op-old-wire-order", &[]);
+    old_order.expected_generation = 0;
+    old_order.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let old_order_id = service
+        .update_boot_order(old_order, None)
+        .await
+        .expect("old-wire meta=7 field=0 boot-order must accept")
+        .result
+        .expect("ack result")
+        .operation_id;
+
+    for (label, operation_id) in [
+        ("attach", old_attach_id),
+        ("detach", old_detach_id),
+        ("boot-order", old_order_id),
+    ] {
+        let (desired, expected, correlation, key) = read_operation(operation_id).await;
+        let desired = desired.expect("dispatch generation");
+        assert!(desired > 7, "{label} dispatch generation {desired}");
+        assert_eq!(expected, Some(7), "{label} expected fence");
+        assert!(key.starts_with("request:op-old-wire-"), "{label}: {key}");
+        let correlation: serde_json::Value =
+            serde_json::from_str(correlation.as_deref().expect("correlation")).unwrap();
+        assert_eq!(correlation["expected_generation"], 7, "{label}");
+    }
+    assert_eq!(operation_count(&pool).await, 3);
+
+    // CAS is enforced for the old-wire meta generation too: a stale numeric
+    // meta fails closed before journaling, and malformed legacy meta is a
+    // typed InvalidArgument.
+    let mut stale_old_wire = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-old-wire-stale",
+        "media-b",
+        MEDIA_BOOT_ISO,
+    );
+    stale_old_wire.expected_generation = 0;
+    stale_old_wire.meta.as_mut().unwrap().desired_state_version = "8".into();
+    let error = service
+        .attach_iso_media(stale_old_wire, None)
+        .await
+        .expect_err("stale old-wire meta generation must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    let mut malformed_old_wire = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-old-wire-malformed",
+        "media-b",
+        MEDIA_BOOT_ISO,
+    );
+    malformed_old_wire.expected_generation = 0;
+    malformed_old_wire
+        .meta
+        .as_mut()
+        .unwrap()
+        .desired_state_version = "not-a-number".into();
+    let error = service
+        .attach_iso_media(malformed_old_wire, None)
+        .await
+        .expect_err("malformed old-wire meta generation must be invalid");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+
+    // New-wire field > 0 takes precedence with auto/absent meta and matching
+    // numeric meta; conflicting or invalid numeric meta fails closed as
+    // InvalidArgument. Both absent carriers stay compatible with None.
+    let mut new_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-new-wire-attach",
+        "media-b",
+        MEDIA_BOOT_ISO,
+    );
+    new_attach.expected_generation = 7;
+    let new_attach_id = service
+        .attach_iso_media(new_attach, None)
+        .await
+        .expect("new-wire field=7 auto meta accept")
+        .result
+        .unwrap()
+        .operation_id;
+    let (_, expected, correlation, _) = read_operation(new_attach_id).await;
+    assert_eq!(expected, Some(7));
+    let correlation: serde_json::Value =
+        serde_json::from_str(correlation.as_deref().unwrap()).unwrap();
+    assert_eq!(correlation["expected_generation"], 7);
+
+    let mut same_numeric_meta = detach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-new-wire-same-meta-detach",
+        "media-b",
+    );
+    same_numeric_meta.expected_generation = 7;
+    same_numeric_meta
+        .meta
+        .as_mut()
+        .unwrap()
+        .desired_state_version = "7".into();
+    let same_meta_id = service
+        .detach_iso_media(same_numeric_meta, None)
+        .await
+        .expect("new-wire field=7 with matching numeric meta accept")
+        .result
+        .unwrap()
+        .operation_id;
+    let (_, expected, _, _) = read_operation(same_meta_id).await;
+    assert_eq!(expected, Some(7));
+
+    for (label, desired_state_version) in [("conflict", "8"), ("invalid", "bad")] {
+        let mut conflicting = attach_iso_media_request(
+            MEDIA_BOOT_NODE,
+            "vm-media-wire",
+            &format!("op-new-wire-{label}"),
+            "media-c",
+            MEDIA_BOOT_ISO,
+        );
+        conflicting.expected_generation = 7;
+        conflicting.meta.as_mut().unwrap().desired_state_version = desired_state_version.into();
+        let error = service
+            .attach_iso_media(conflicting, None)
+            .await
+            .expect_err("conflicting/invalid numeric meta must fail closed");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "{label}: {error:?}"
+        );
+    }
+
+    let mut absent_meta = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-new-wire-absent-meta",
+        &[],
+    );
+    absent_meta.expected_generation = 7;
+    absent_meta.meta.as_mut().unwrap().desired_state_version = String::new();
+    let absent_meta_id = service
+        .update_boot_order(absent_meta, None)
+        .await
+        .expect("new-wire field=7 with absent meta accept")
+        .result
+        .unwrap()
+        .operation_id;
+    let (_, expected, _, _) = read_operation(absent_meta_id).await;
+    assert_eq!(expected, Some(7));
+
+    let mut both_absent =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-media-wire", "op-both-absent", &[]);
+    both_absent.expected_generation = 0;
+    both_absent.meta.as_mut().unwrap().desired_state_version = String::new();
+    let both_absent_id = service
+        .update_boot_order(both_absent, None)
+        .await
+        .expect("both absent carriers remain compatible with None")
+        .result
+        .unwrap()
+        .operation_id;
+    let (_, expected, _, _) = read_operation(both_absent_id).await;
+    assert_eq!(expected, None);
+
+    let mut old_wire_stale_new = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-wire",
+        "op-old-wire-stale-after",
+        &[],
+    );
+    old_wire_stale_new.expected_generation = 0;
+    old_wire_stale_new
+        .meta
+        .as_mut()
+        .unwrap()
+        .desired_state_version = "8".into();
+    let error = service
+        .update_boot_order(old_wire_stale_new, None)
+        .await
+        .expect_err("stale old-wire meta after accepts must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 7);
+}
+
+#[tokio::test]
+async fn media_boot_legacy_parent_replays_fall_back_to_correlation_generation() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media-parent", MEDIA_BOOT_NODE).await;
+    // Move the VM generation to 7 to match the parent-shaped observations.
+    sqlx::query(
+        "UPDATE vm_desired_state SET desired_generation = 7 WHERE vm_id = 'vm-media-parent'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET observed_generation = 7 WHERE vm_id = 'vm-media-parent'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_iso_media_image(
+        &pool,
+        "img-media-parent",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    let attach_correlation = legacy_media_boot_correlation(
+        "AttachIsoMedia",
+        "vm-media-parent",
+        "media-a",
+        None,
+        Some(7),
+    );
+    let detach_correlation = legacy_media_boot_correlation(
+        "DetachIsoMedia",
+        "vm-media-parent",
+        "media-a",
+        None,
+        Some(7),
+    );
+    let order_correlation = legacy_media_boot_correlation(
+        "UpdateBootOrder",
+        "vm-media-parent",
+        "",
+        Some(Vec::new()),
+        Some(7),
+    );
+    for (operation_id, operation_type, desired_generation, correlation) in [
+        (
+            "op-parent-attach",
+            "AttachIsoMedia",
+            100,
+            attach_correlation.clone(),
+        ),
+        (
+            "op-parent-detach",
+            "DetachIsoMedia",
+            101,
+            detach_correlation.clone(),
+        ),
+        (
+            "op-parent-order",
+            "UpdateBootOrder",
+            102,
+            order_correlation.clone(),
+        ),
+    ] {
+        seed_legacy_parent_media_operation(
+            &pool,
+            operation_id,
+            operation_type,
+            "vm-media-parent",
+            MEDIA_BOOT_NODE,
+            desired_generation,
+            Some(&correlation),
+        )
+        .await;
+    }
+    seed_legacy_parent_media_operation(
+        &pool,
+        "op-parent-malformed",
+        "UpdateBootOrder",
+        "vm-media-parent",
+        MEDIA_BOOT_NODE,
+        103,
+        Some("{not-json"),
+    )
+    .await;
+    let no_generation_correlation = legacy_media_boot_correlation(
+        "UpdateBootOrder",
+        "vm-media-parent",
+        "",
+        Some(Vec::new()),
+        None,
+    );
+    seed_legacy_parent_media_operation(
+        &pool,
+        "op-parent-none",
+        "UpdateBootOrder",
+        "vm-media-parent",
+        MEDIA_BOOT_NODE,
+        104,
+        Some(&no_generation_correlation),
+    )
+    .await;
+    assert_eq!(operation_count(&pool).await, 5);
+
+    let check_row_unchanged = |operation_id: &'static str, expected_correlation: String| {
+        let pool = pool.clone();
+        async move {
+            let row: (Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT desired_generation, expected_generation, correlation_id \
+                 FROM operations WHERE operation_id = ?",
+            )
+            .bind(operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                row.1, None,
+                "{operation_id} must not backfill expected_generation"
+            );
+            assert_eq!(row.2.as_deref(), Some(expected_correlation.as_str()));
+        }
+    };
+
+    // All three parent-shaped operation types replay with the correlation's
+    // expected_generation 7 via both new-wire and old-wire carriers; changed
+    // or absent observations conflict without mutation or backfill, and
+    // malformed legacy correlation fails closed as Conflict.
+    let mut attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-parent",
+        "op-parent-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    attach.expected_generation = 7;
+    let ack = service
+        .attach_iso_media(attach.clone(), None)
+        .await
+        .expect("new-wire parent attach replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-attach");
+    let mut old_attach = attach.clone();
+    old_attach.expected_generation = 0;
+    old_attach.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let ack = service
+        .attach_iso_media(old_attach, None)
+        .await
+        .expect("old-wire parent attach replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-attach");
+    let mut changed_attach = attach.clone();
+    changed_attach.expected_generation = 8;
+    let error = service
+        .attach_iso_media(changed_attach, None)
+        .await
+        .expect_err("changed parent attach replay must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    let mut absent_attach = attach.clone();
+    absent_attach.expected_generation = 0;
+    let error = service
+        .attach_iso_media(absent_attach, None)
+        .await
+        .expect_err("absent parent attach replay must conflict");
+    assert!(matches!(error, ControlPlaneServiceError::Conflict(_)));
+    check_row_unchanged("op-parent-attach", attach_correlation).await;
+
+    let mut detach = detach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-parent",
+        "op-parent-detach",
+        "media-a",
+    );
+    detach.expected_generation = 7;
+    let ack = service
+        .detach_iso_media(detach.clone(), None)
+        .await
+        .expect("new-wire parent detach replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-detach");
+    let mut old_detach = detach.clone();
+    old_detach.expected_generation = 0;
+    old_detach.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let ack = service
+        .detach_iso_media(old_detach, None)
+        .await
+        .expect("old-wire parent detach replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-detach");
+    let mut changed_detach = detach.clone();
+    changed_detach.expected_generation = 8;
+    let error = service
+        .detach_iso_media(changed_detach, None)
+        .await
+        .expect_err("changed parent detach replay must conflict");
+    assert!(matches!(error, ControlPlaneServiceError::Conflict(_)));
+    check_row_unchanged("op-parent-detach", detach_correlation).await;
+
+    let mut order =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-media-parent", "op-parent-order", &[]);
+    order.expected_generation = 7;
+    let ack = service
+        .update_boot_order(order.clone(), None)
+        .await
+        .expect("new-wire parent boot-order replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-order");
+    let mut old_order = order.clone();
+    old_order.expected_generation = 0;
+    old_order.meta.as_mut().unwrap().desired_state_version = "7".into();
+    let ack = service
+        .update_boot_order(old_order, None)
+        .await
+        .expect("old-wire parent boot-order replay must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-order");
+    let mut changed_order = order.clone();
+    changed_order.expected_generation = 8;
+    let error = service
+        .update_boot_order(changed_order, None)
+        .await
+        .expect_err("changed parent boot-order replay must conflict");
+    assert!(matches!(error, ControlPlaneServiceError::Conflict(_)));
+    check_row_unchanged("op-parent-order", order_correlation).await;
+
+    let mut malformed = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-parent",
+        "op-parent-malformed",
+        &[],
+    );
+    malformed.expected_generation = 7;
+    let error = service
+        .update_boot_order(malformed, None)
+        .await
+        .expect_err("malformed legacy correlation must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("malformed legacy")),
+        "{error:?}"
+    );
+
+    // Legacy rows whose correlation has no expected_generation still match
+    // absent/None requests, and reject a positive expectation.
+    let mut no_generation =
+        update_boot_order_request(MEDIA_BOOT_NODE, "vm-media-parent", "op-parent-none", &[]);
+    no_generation.expected_generation = 0;
+    let ack = service
+        .update_boot_order(no_generation.clone(), None)
+        .await
+        .expect("legacy no-generation parent replay with None must succeed");
+    assert_eq!(ack.result.unwrap().operation_id, "op-parent-none");
+    let mut positive = no_generation;
+    positive.expected_generation = 7;
+    let error = service
+        .update_boot_order(positive, None)
+        .await
+        .expect_err("positive expectation against no-generation legacy row must conflict");
+    assert!(matches!(error, ControlPlaneServiceError::Conflict(_)));
+    check_row_unchanged("op-parent-none", no_generation_correlation).await;
+    assert_eq!(operation_count(&pool).await, 5);
+}
+
+#[tokio::test]
+async fn media_boot_absent_expected_generation_routes_to_transactional_media_helper() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media-none-svc", MEDIA_BOOT_NODE).await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-none-svc",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    // A stopped VM with non-positive desired_generation passes the lifecycle
+    // stopped preflight (no exact fence), then is refused by the dedicated
+    // media store helper inside the write transaction. The generic auto path
+    // would have journaled it, proving None is routed to the media helper.
+    seed_media_boot_vm(
+        &pool,
+        "vm-media-zero-gen",
+        MEDIA_BOOT_NODE,
+        0,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let zero_request = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-zero-gen",
+        "op-none-zero-gen",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    assert_eq!(zero_request.expected_generation, 0);
+    let error = service
+        .attach_iso_media(zero_request, None)
+        .await
+        .expect_err("None accept must reject non-positive current generation");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(ref message)
+            if message.contains("positive durable desired_generation")),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 0);
+
+    // Fresh absent/zero expected_generation journals NULL and auto dispatch.
+    let fresh = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-none-svc",
+        "op-none-fresh-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    let fresh_id = service
+        .attach_iso_media(fresh.clone(), None)
+        .await
+        .expect("absent expected_generation fresh accept")
+        .result
+        .unwrap()
+        .operation_id;
+    let (desired, expected): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&fresh_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(desired.is_some_and(|generation| generation > 1));
+    assert_eq!(expected, None);
+
+    // Replay succeeds before transactional validation even after the VM moves
+    // to Running; no duplicate operation is journaled.
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Running', \
+         observed_power_state = 'Running' WHERE vm_id = 'vm-media-none-svc'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay_id = service
+        .attach_iso_media(fresh, None)
+        .await
+        .expect("absent expected_generation replay after state change")
+        .result
+        .unwrap()
+        .operation_id;
+    assert_eq!(replay_id, fresh_id);
+    assert_eq!(operation_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn media_boot_none_accept_rechecks_stopped_state_inside_store_transaction() {
+    use crate::error::ControlPlaneServiceError;
+    use std::str::FromStr as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("test.db").display());
+    let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(opts)
+        .await
+        .unwrap();
+    chv_controlplane_store::run_migrations(&pool, None)
+        .await
+        .unwrap();
+    let service = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media-race-none", MEDIA_BOOT_NODE).await;
+
+    // Hold the write lock with an uncommitted Running transition. In WAL mode
+    // the handler preflight still reads the committed Stopped state and passes;
+    // the store helper then blocks on BEGIN IMMEDIATE and must re-evaluate the
+    // now-committed Running state inside its transaction.
+    let mut gate = pool.begin_with("BEGIN IMMEDIATE;").await.unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Running', \
+         observed_power_state = 'Running' WHERE vm_id = 'vm-media-race-none'",
+    )
+    .execute(&mut *gate)
+    .await
+    .unwrap();
+    let mut request = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media-race-none",
+        "op-media-race-none",
+        &[],
+    );
+    request.expected_generation = 0;
+    let task = {
+        let service = service.clone();
+        tokio::spawn(async move { service.update_boot_order(request, None).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    gate.commit().await.unwrap();
+    let result = task.await.unwrap();
+    match result {
+        Err(ControlPlaneServiceError::Conflict(message)) => {
+            assert!(message.contains("stopped"), "{message}");
+        }
+        other => panic!("None media accept race must fail stopped fence, got {other:?}"),
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'UpdateBootOrder'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "refused race must journal no operation");
 }

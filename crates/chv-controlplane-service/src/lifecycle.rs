@@ -4,8 +4,9 @@ use crate::media_boot::{
     ensure_boot_order_references_exist, ensure_expected_generation_matches,
     ensure_media_attachment_id_unique, ensure_media_not_referenced_by_boot_order,
     ensure_media_registered_for_node, ensure_storage_not_referenced_by_boot_order,
-    iso_media_attachment_from_proto, media_row_from_attachment, replay_correlation_matches,
-    validate_boot_order_ids, MediaBootCorrelation, MediaBootVmState, MEDIA_BOOT_STOPPED_MESSAGE,
+    expected_generation_from_proto, iso_media_attachment_from_proto, media_row_from_attachment,
+    replay_correlation_matches, validate_boot_order_ids, MediaBootCorrelation, MediaBootVmState,
+    MEDIA_BOOT_STOPPED_MESSAGE,
 };
 use crate::network_attachment::{
     apply_durable_network_attachment_fields, core_validation_error, decode_correlation,
@@ -1853,6 +1854,44 @@ impl LifecycleServiceImplementation {
         Generation::from_str(&meta.desired_state_version).map_err(|_| {
             ControlPlaneServiceError::InvalidArgument("generation must be numeric".into())
         })
+    }
+
+    /// Resolve the caller-observed VM generation for a media/boot-order
+    /// request and force the operation/dispatch meta to auto allocation.
+    ///
+    /// New clients send `request.expected_generation > 0` with meta `auto`.
+    /// Pre-upgrade/old-wire clients encoded the observed generation in
+    /// `meta.desired_state_version` with the additive field absent (0); that
+    /// numeric legacy value is promoted to the same expected-generation fence
+    /// for CAS, correlation, and replay matching while dispatch generation
+    /// remains auto-reserved. Contradictory numeric field/meta values and
+    /// malformed legacy meta fail closed as InvalidArgument.
+    fn media_boot_expected_generation(
+        meta: &mut proto::RequestMeta,
+        wire_expected_generation: u64,
+    ) -> Result<Option<u64>, ControlPlaneServiceError> {
+        let wire = expected_generation_from_proto(wire_expected_generation)?;
+        let incoming = meta.desired_state_version.as_str();
+        let expected = if incoming == DESIRED_GENERATION_AUTO || incoming.trim().is_empty() {
+            // Proto3 absence of both carriers is the legacy/auto shape: no
+            // exact-generation fence, while dispatch generation still comes
+            // from the durable auto allocator.
+            wire
+        } else {
+            let legacy = Self::desired_generation_from_meta(meta)?.get();
+            match wire {
+                Some(field) if field != legacy => {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "expected_generation {field} conflicts with legacy \
+                         meta.desired_state_version {legacy}"
+                    )))
+                }
+                Some(field) => Some(field),
+                None => Some(legacy),
+            }
+        };
+        meta.desired_state_version = DESIRED_GENERATION_AUTO.to_string();
+        Ok(expected)
     }
 
     pub(crate) fn ok_ack(operation_id: &OperationId, summary: &str) -> proto::AckResponse {
@@ -5715,7 +5754,30 @@ impl LifecycleServiceImplementation {
             // completed synchronously by the caller and never dispatched.
             // Every other operation is admitted only while the node is
             // live, atomically with the journal INSERT.
-            let result = if let Some(expected_generation) = expected_generation {
+            let result = if matches!(
+                operation_type,
+                "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+            ) {
+                // Every fresh media/boot-order accept goes through the
+                // dedicated generation/stopped-state-fenced helper, including
+                // the legacy absent/zero expected_generation path, so the
+                // durable VM state and stopped gate are revalidated inside
+                // the same BEGIN IMMEDIATE transaction as the operation insert.
+                let subject_id = resource_id.as_ref().ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(
+                        "ISO media/boot-order requires a vm subject".into(),
+                    )
+                })?;
+                self.operation_repo
+                    .create_or_get_auto_generation_for_media_boot(
+                        &input,
+                        key,
+                        admission_node.as_str(),
+                        subject_id,
+                        expected_generation,
+                    )
+                    .await
+            } else if let Some(expected_generation) = expected_generation {
                 let subject_id = resource_id.as_ref().ok_or_else(|| {
                     let (subject, kind) = match operation_type {
                         "DeleteVolumeSnapshot" => ("snapshot delete", "volume"),
@@ -9609,6 +9671,11 @@ impl LifecycleServiceImplementation {
                 )))
             }
         };
+        // #1213: the media caller observation fences the VM desired
+        // generation, but the operation/dispatch generation is always the
+        // durable auto-reserved generation. Never feed the caller's
+        // `expected_generation` into `meta.desired_state_version`.
+        let expected_generation = correlation.expected_generation.map(Generation::new);
         let (operation_id, _, operation_created) = self
             .create_operation_and_emit_with_correlation_and_dispatch(
                 operation_type,
@@ -9620,7 +9687,7 @@ impl LifecycleServiceImplementation {
                 Some(correlation_json),
                 Some(vm_node_id.as_str()),
                 None,
-                None,
+                expected_generation,
                 None,
                 None,
                 None,
@@ -13842,7 +13909,9 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let operation_type = "AttachIsoMedia";
-        let meta = self.meta_from_request(request.meta)?;
+        let mut meta = self.meta_from_request(request.meta)?;
+        let expected_generation =
+            Self::media_boot_expected_generation(&mut meta, request.expected_generation)?;
         let _request_node = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
         let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
@@ -13854,11 +13923,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             "attach ISO media",
         )
         .await?;
-        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
-            None
-        } else {
-            Some(Self::desired_generation_from_meta(&meta)?.get())
-        };
         let proto_attachment = request.attachment.ok_or_else(|| {
             ControlPlaneServiceError::InvalidArgument("missing attachment".into())
         })?;
@@ -13934,7 +13998,9 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let operation_type = "DetachIsoMedia";
-        let meta = self.meta_from_request(request.meta)?;
+        let mut meta = self.meta_from_request(request.meta)?;
+        let expected_generation =
+            Self::media_boot_expected_generation(&mut meta, request.expected_generation)?;
         let _request_node = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
         let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
@@ -13946,11 +14012,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             "detach ISO media",
         )
         .await?;
-        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
-            None
-        } else {
-            Some(Self::desired_generation_from_meta(&meta)?.get())
-        };
         let attachment_id = request.attachment_id.trim().to_string();
         cellhv_core_types::require_safe_network_attachment_id(
             &attachment_id,
@@ -14013,7 +14074,9 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let operation_type = "UpdateBootOrder";
-        let meta = self.meta_from_request(request.meta)?;
+        let mut meta = self.meta_from_request(request.meta)?;
+        let expected_generation =
+            Self::media_boot_expected_generation(&mut meta, request.expected_generation)?;
         let _request_node = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
         let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
@@ -14025,11 +14088,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             "update boot order",
         )
         .await?;
-        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
-            None
-        } else {
-            Some(Self::desired_generation_from_meta(&meta)?.get())
-        };
         let ordered_attachment_ids = request.ordered_attachment_ids;
         validate_boot_order_ids(&ordered_attachment_ids)?;
         let replay = self

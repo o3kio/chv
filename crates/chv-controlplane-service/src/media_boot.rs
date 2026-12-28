@@ -55,6 +55,25 @@ pub(crate) fn core_validation_error(error: chv_errors::ChvError) -> ControlPlane
     ControlPlaneServiceError::InvalidArgument(error.to_string())
 }
 
+/// Decode the additive `expected_generation` wire field for media/boot-order
+/// requests. Proto3 absence is `0`, so zero is the compatible legacy/auto
+/// shape (`None`); positive values must fit the durable signed journal column
+/// and overflow fails closed as an invalid argument. The explicit JSON `0`
+/// rejection is enforced at the BFF route before this wire conversion.
+pub(crate) fn expected_generation_from_proto(
+    expected_generation: u64,
+) -> Result<Option<u64>, ControlPlaneServiceError> {
+    if expected_generation == 0 {
+        return Ok(None);
+    }
+    if i64::try_from(expected_generation).is_err() {
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "expected_generation {expected_generation} must fit in a signed 64-bit integer"
+        )));
+    }
+    Ok(Some(expected_generation))
+}
+
 /// Validate an ordered boot-order list: safe unique ids, bounded, and
 /// storage/media-only references checked separately against durable state.
 pub(crate) fn validate_boot_order_ids(
@@ -184,7 +203,8 @@ pub(crate) fn replay_correlation_matches(
     recorded: &MediaBootCorrelation,
     candidate: &MediaBootCorrelation,
 ) -> bool {
-    recorded.attachment == candidate.attachment
+    recorded.expected_generation == candidate.expected_generation
+        && recorded.attachment == candidate.attachment
         && recorded.attachment_id == candidate.attachment_id
         && recorded.ordered_attachment_ids == candidate.ordered_attachment_ids
         && recorded.revert.media.as_ref().map(|media| &media.vm_id)

@@ -776,6 +776,73 @@ async fn iso_media_attach_detach_and_boot_order_enforce_auth_capability_and_stop
         .contains("stale generation"));
     assert!(mutations.calls().is_empty());
 
+    // Explicit zero, negative, overflowing, or non-integer expected_generation
+    // is a typed BAD_REQUEST on every media/boot-order route before dispatch.
+    for (label, path, body) in [
+        (
+            "attach zero",
+            "/v1/vms/iso-media/attach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "source_path": MEDIA_PATH,
+                "expected_generation": 0
+            }),
+        ),
+        (
+            "attach negative",
+            "/v1/vms/iso-media/attach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "source_path": MEDIA_PATH,
+                "expected_generation": -1
+            }),
+        ),
+        (
+            "attach string",
+            "/v1/vms/iso-media/attach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "source_path": MEDIA_PATH,
+                "expected_generation": "5"
+            }),
+        ),
+        (
+            "attach overflow",
+            "/v1/vms/iso-media/attach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "source_path": MEDIA_PATH,
+                "expected_generation": u64::MAX
+            }),
+        ),
+        (
+            "detach zero",
+            "/v1/vms/iso-media/detach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "expected_generation": 0
+            }),
+        ),
+        (
+            "boot-order zero",
+            "/v1/vms/boot-order",
+            json!({
+                "vm_id": "vm-media-1",
+                "ordered_attachment_ids": [],
+                "expected_generation": 0
+            }),
+        ),
+    ] {
+        let (status, response) = post_json(state.clone(), path, Some(&owner_token), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+        assert!(mutations.calls().is_empty(), "{label}");
+    }
+
     // Attachment id must be unique across storage/network/media namespaces.
     seed_nic_collision(&state, "nic-collision").await;
     let (status, response) = post_json(
@@ -876,6 +943,65 @@ async fn iso_media_attach_detach_and_boot_order_enforce_auth_capability_and_stop
     assert_eq!(mutations.calls().len(), 1);
     assert!(mutations.calls()[0].contains("op=Some(\"op-iso-1\")"));
     mutations.calls.lock().unwrap().clear();
+
+    // Replaying the same explicit operation id with a changed observed
+    // generation is a conflict before dispatch; exact repeated generation is
+    // still accepted. The first replay operation above was journaled with no
+    // recorded expected_generation, so any explicit generation mismatches.
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/attach",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "media-a",
+            "source_path": MEDIA_PATH,
+            "expected_generation": 5,
+            "operation_id": "op-iso-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(mutations.calls().is_empty());
+
+    sqlx::query("UPDATE operations SET expected_generation = 5 WHERE operation_id = 'op-iso-1'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/attach",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "media-a",
+            "source_path": MEDIA_PATH,
+            "expected_generation": 5,
+            "operation_id": "op-iso-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    assert!(mutations.calls()[0].contains("gen=Some(5)"));
+    mutations.calls.lock().unwrap().clear();
+
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/attach",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "media-a",
+            "source_path": MEDIA_PATH,
+            "expected_generation": 6,
+            "operation_id": "op-iso-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(mutations.calls().is_empty());
+
     sqlx::query(
         "UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-media-1'",
     )
@@ -897,6 +1023,49 @@ async fn iso_media_attach_detach_and_boot_order_enforce_auth_capability_and_stop
             "vm_id": "vm-media-1",
             "ordered_attachment_ids": [],
             "operation_id": "op-iso-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(mutations.calls().is_empty());
+
+    // UpdateBootOrder explicit replay also compares the recorded generation:
+    // exact replay succeeds, changed generation conflicts without dispatch.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          expected_generation, requested_by) \
+         VALUES ('op-boot-replay', 'request:op-boot-replay', 'vm', 'vm-media-1', \
+                 'UpdateBootOrder', 'Accepted', 5, 'u-operator')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": [],
+            "expected_generation": 5,
+            "operation_id": "op-boot-replay"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    assert!(mutations.calls()[0].contains("gen=Some(5)"));
+    mutations.calls.lock().unwrap().clear();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": [],
+            "expected_generation": 4,
+            "operation_id": "op-boot-replay"
         }),
     )
     .await;
@@ -982,6 +1151,22 @@ async fn iso_media_attach_detach_and_boot_order_enforce_auth_capability_and_stop
     assert_eq!(status, StatusCode::OK, "{response}");
     let replay_call = mutations.calls().pop().unwrap();
     assert!(replay_call.contains("op=Some(\"op-detach-replay\")"));
+    mutations.calls.lock().unwrap().clear();
+
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/iso-media/detach",
+        Some(&admin_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "attachment_id": "media-missing",
+            "expected_generation": 5,
+            "operation_id": "op-detach-replay"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(mutations.calls().is_empty());
 }
 
 async fn seed_attached_online_volume(state: &AppState, volume_id: &str, attachment_id: &str) {
@@ -1363,4 +1548,207 @@ async fn media_mutation_adapter_errors_pass_through_typed() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{response}");
     assert_eq!(response["code"], "CONFLICT");
+}
+
+#[tokio::test]
+async fn media_boot_explicit_replay_legacy_correlation_fallback_fails_closed() {
+    let mutations = Arc::new(RecordingMutations::new());
+    let state = build_state(mutations.clone()).await;
+    let (owner_token, _admin_token) = seed_environment(&state).await;
+    approve_media(&state, MEDIA_PATH, None).await;
+
+    let legacy_correlation = r#"{"attachment_id":"media-a","revert":{"media":{"vm_id":"vm-media-1","attachment_id":"media-a","prior":null,"expected":null}},"expected_generation":7}"#;
+    let cases = [
+        (
+            "AttachIsoMedia",
+            "/v1/vms/iso-media/attach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a",
+                "source_path": MEDIA_PATH
+            }),
+            "attach_iso_media:",
+        ),
+        (
+            "DetachIsoMedia",
+            "/v1/vms/iso-media/detach",
+            json!({
+                "vm_id": "vm-media-1",
+                "attachment_id": "media-a"
+            }),
+            "detach_iso_media:",
+        ),
+        (
+            "UpdateBootOrder",
+            "/v1/vms/boot-order",
+            json!({
+                "vm_id": "vm-media-1",
+                "ordered_attachment_ids": []
+            }),
+            "update_boot_order:",
+        ),
+    ];
+
+    for (index, (operation_type, path, base_body, call_prefix)) in cases.into_iter().enumerate() {
+        let operation_id = format!("op-legacy-route-{index}");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              expected_generation, correlation_id, requested_by) \
+             VALUES (?, ?, 'vm', 'vm-media-1', ?, 'Accepted', NULL, ?, 'u-operator')",
+        )
+        .bind(&operation_id)
+        .bind(format!("request:{operation_id}"))
+        .bind(operation_type)
+        .bind(legacy_correlation)
+        .execute(&state.pool)
+        .await
+        .expect("seed legacy parent operation");
+
+        // Exact replay of the correlation's expected_generation 7 succeeds.
+        let mut exact = base_body.clone();
+        exact["operation_id"] = json!(operation_id);
+        exact["expected_generation"] = json!(7);
+        let (status, response) =
+            post_json(state.clone(), path, Some(&owner_token), exact.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{operation_type}: {response}");
+        assert_eq!(mutations.calls().len(), 1, "{operation_type}");
+        assert!(mutations.calls()[0].starts_with(call_prefix));
+        assert!(mutations.calls()[0].contains("gen=Some(7)"));
+        mutations.calls.lock().unwrap().clear();
+
+        // Changed generation conflicts before dispatch.
+        let mut changed = exact.clone();
+        changed["expected_generation"] = json!(8);
+        let (status, response) = post_json(state.clone(), path, Some(&owner_token), changed).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{operation_type} changed: {response}"
+        );
+        assert!(mutations.calls().is_empty(), "{operation_type}");
+
+        // Absent request observation conflicts with the legacy 7 as well.
+        let mut absent = base_body.clone();
+        absent["operation_id"] = json!(operation_id);
+        let (status, response) = post_json(state.clone(), path, Some(&owner_token), absent).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{operation_type} absent: {response}"
+        );
+        assert!(mutations.calls().is_empty(), "{operation_type}");
+
+        let row: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT expected_generation, correlation_id FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (None, Some(legacy_correlation.to_string())),
+            "{operation_type} row must not be backfilled or mutated"
+        );
+
+        // Malformed legacy correlation fails closed as Conflict, not Internal.
+        let malformed_id = format!("op-legacy-route-malformed-{index}");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              expected_generation, correlation_id, requested_by) \
+             VALUES (?, ?, 'vm', 'vm-media-1', ?, 'Accepted', NULL, 'not-json', 'u-operator')",
+        )
+        .bind(&malformed_id)
+        .bind(format!("request:{malformed_id}"))
+        .bind(operation_type)
+        .execute(&state.pool)
+        .await
+        .expect("seed malformed legacy operation");
+        let mut malformed = base_body.clone();
+        malformed["operation_id"] = json!(malformed_id);
+        malformed["expected_generation"] = json!(7);
+        let (status, response) =
+            post_json(state.clone(), path, Some(&owner_token), malformed).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{operation_type} malformed: {response}"
+        );
+        assert!(mutations.calls().is_empty(), "{operation_type}");
+
+        // Legacy rows with NULL expected_generation and NULL correlation still
+        // match absent/None requests.
+        let none_id = format!("op-legacy-route-none-{index}");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              expected_generation, correlation_id, requested_by) \
+             VALUES (?, ?, 'vm', 'vm-media-1', ?, 'Accepted', NULL, NULL, 'u-operator')",
+        )
+        .bind(&none_id)
+        .bind(format!("request:{none_id}"))
+        .bind(operation_type)
+        .execute(&state.pool)
+        .await
+        .expect("seed legacy no-correlation operation");
+        let mut none_body = base_body.clone();
+        none_body["operation_id"] = json!(none_id);
+        let (status, response) =
+            post_json(state.clone(), path, Some(&owner_token), none_body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{operation_type} legacy none: {response}"
+        );
+        assert_eq!(mutations.calls().len(), 1, "{operation_type}");
+        assert!(mutations.calls()[0].starts_with(call_prefix));
+        assert!(mutations.calls()[0].contains("gen=None"));
+        mutations.calls.lock().unwrap().clear();
+    }
+
+    // New rows with a populated expected_generation keep exact column
+    // matching even if the correlation JSON carries a different value.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          expected_generation, correlation_id, requested_by) \
+         VALUES ('op-new-column', 'request:op-new-column', 'vm', 'vm-media-1', \
+                 'UpdateBootOrder', 'Accepted', 5, ?, 'u-operator')",
+    )
+    .bind(legacy_correlation)
+    .execute(&state.pool)
+    .await
+    .expect("seed populated-column row");
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": [],
+            "expected_generation": 5,
+            "operation_id": "op-new-column"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(mutations.calls().len(), 1);
+    assert!(mutations.calls()[0].contains("gen=Some(5)"));
+    mutations.calls.lock().unwrap().clear();
+    let (status, response) = post_json(
+        state.clone(),
+        "/v1/vms/boot-order",
+        Some(&owner_token),
+        json!({
+            "vm_id": "vm-media-1",
+            "ordered_attachment_ids": [],
+            "expected_generation": 7,
+            "operation_id": "op-new-column"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(mutations.calls().is_empty());
 }
