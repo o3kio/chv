@@ -2924,6 +2924,80 @@ mod tests {
     }
 
     #[test]
+    fn projection_projects_observed_power_state_verbatim() {
+        let mut cache = NodeCache::new("node-1");
+        let mut running = projected_definition("vm-running");
+        running.observed_power_state = cellhv_core_types::ObservedPowerState::Running;
+        cache.project_vm(
+            &running,
+            "1700000000000".to_string(),
+            "requester".to_string(),
+        );
+        assert_eq!(
+            cache
+                .vm_power_state_evidence("vm-running")
+                .unwrap()
+                .observed_power_state,
+            "running"
+        );
+
+        // An authoritative Unknown is a legitimate fail-closed observation
+        // (for example after an observation refresh fails); direct projection
+        // must clear stale Running evidence rather than preserve it.
+        let mut unknown = projected_definition("vm-running");
+        unknown.observed_power_state = cellhv_core_types::ObservedPowerState::Unknown;
+        cache.project_vm_with_generation(
+            &unknown,
+            "1700000000001".to_string(),
+            "requester".to_string(),
+            "requester".to_string(),
+        );
+        assert_eq!(
+            cache
+                .vm_power_state_evidence("vm-running")
+                .unwrap()
+                .observed_power_state,
+            "unknown"
+        );
+
+        running.observed_power_state = cellhv_core_types::ObservedPowerState::Running;
+        cache.project_vm_update_with_generation(
+            &running,
+            "1700000000002".to_string(),
+            "requester".to_string(),
+            "requester".to_string(),
+        );
+        assert_eq!(
+            cache
+                .vm_power_state_evidence("vm-running")
+                .unwrap()
+                .observed_power_state,
+            "running"
+        );
+        assert!(cache.project_vm_update_with_generation(
+            &unknown,
+            "1700000000003".to_string(),
+            "requester".to_string(),
+            "requester".to_string(),
+        ));
+        assert_eq!(
+            cache
+                .vm_power_state_evidence("vm-running")
+                .unwrap()
+                .observed_power_state,
+            "unknown"
+        );
+
+        // A genuinely unobserved VM still stays Unknown (never inferred from
+        // requested state).
+        let fresh = projected_definition("vm-fresh-unknown");
+        cache.project_vm(&fresh, "1700000000004".to_string(), "requester".to_string());
+        let evidence = cache.vm_power_state_evidence("vm-fresh-unknown").unwrap();
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(evidence.observed_power_state, "unknown");
+    }
+
+    #[test]
     fn project_vm_writes_the_legacy_vm_axis() {
         let mut cache = NodeCache::new("node-1");
         cache.project_vm(

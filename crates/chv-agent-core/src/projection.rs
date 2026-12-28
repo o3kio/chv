@@ -16,7 +16,9 @@
 
 use crate::cache::NodeCache;
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
-use cellhv_core_operations::{CanonicalRequest, MutationCommand, OperationJournalEntry};
+use cellhv_core_operations::{
+    AuthorityHandle, CanonicalRequest, MutationCommand, OperationJournalEntry,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -33,6 +35,11 @@ pub struct ProjectingCoreRuntime {
     inner: Arc<dyn CoreVmRuntime>,
     cache: Arc<Mutex<NodeCache>>,
     cache_path: PathBuf,
+    /// Bound durable Core authority, captured alongside the inner runtime so
+    /// post-execution projection can read the authoritative VM definition
+    /// (including runtime-persisted `observed_power_state`) instead of
+    /// projecting the request's stale/Unknown definition.
+    authority: std::sync::Mutex<Option<AuthorityHandle>>,
 }
 
 impl ProjectingCoreRuntime {
@@ -45,6 +52,47 @@ impl ProjectingCoreRuntime {
             inner,
             cache,
             cache_path,
+            authority: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn bound_authority(&self) -> Option<AuthorityHandle> {
+        match self.authority.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Resolve the post-execution authoritative VM definition for projection.
+    ///
+    /// The request definition is a pre-execution desired-state input: for a
+    /// `CreateVm` it always carries `observed_power_state = Unknown` (the
+    /// authority rejects any other value as client-controlled), while the
+    /// runtime persists the actual observed state (`Created`/`Running`) through
+    /// the bound authority. Projecting that request definition would overwrite
+    /// truthful observed evidence with Unknown. Return `Some` only when a
+    /// durable definition was actually read so callers can distinguish
+    /// authoritative evidence from the best-effort request-definition fallback
+    /// used when no authority is bound or the read fails. Authoritative reads
+    /// are projected verbatim, including a legitimate fail-closed `Unknown`
+    /// persisted by the runtime's observation refresh.
+    async fn authoritative_definition(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        request_definition: &cellhv_core_types::VmDefinition,
+    ) -> Option<cellhv_core_types::VmDefinition> {
+        let authority = self.bound_authority()?;
+        match authority.vm(request_definition.id.clone()).await {
+            Ok(definition) => Some(definition),
+            Err(error) => {
+                warn!(
+                    operation_id = %operation_id,
+                    vm_id = %request_definition.id.as_str(),
+                    error = %error,
+                    "projection: authoritative VM definition could not be read after execution; falling back to request definition"
+                );
+                None
+            }
         }
     }
 
@@ -232,10 +280,19 @@ impl ProjectingCoreRuntime {
             .map(|generation| generation.to_string());
         match &request.command {
             MutationCommand::CreateVm { definition } => {
+                let projected_definition = self
+                    .authoritative_definition(&entry.operation.id, definition)
+                    .await
+                    .unwrap_or_else(|| definition.clone());
                 let mut cache = self.cache.lock().await;
                 let generation = legacy_generation
                     .unwrap_or_else(|| definition.resource_version.get().to_string());
-                cache.project_vm_with_generation(definition, generation, updated_at, updated_by);
+                cache.project_vm_with_generation(
+                    &projected_definition,
+                    generation,
+                    updated_at,
+                    updated_by,
+                );
                 true
             }
             MutationCommand::DeleteVm { .. } => {
@@ -353,11 +410,18 @@ impl ProjectingCoreRuntime {
                 cache.project_replace_network_attachment(vm_id.as_str(), attachment_id, attachment)
             }
             MutationCommand::UpdateVm { definition, .. } => {
+                let projected_definition = self
+                    .authoritative_definition(&entry.operation.id, definition)
+                    .await
+                    .unwrap_or_else(|| definition.clone());
                 let mut cache = self.cache.lock().await;
                 let generation = legacy_generation
                     .unwrap_or_else(|| definition.resource_version.get().to_string());
                 cache.project_vm_update_with_generation(
-                    definition, generation, updated_at, updated_by,
+                    &projected_definition,
+                    generation,
+                    updated_at,
+                    updated_by,
                 );
                 true
             }
@@ -398,7 +462,15 @@ fn attribution(entry: &OperationJournalEntry) -> (String, String) {
 
 #[async_trait::async_trait]
 impl CoreVmRuntime for ProjectingCoreRuntime {
-    async fn bind_migration_authority(&self, authority: cellhv_core_operations::AuthorityHandle) {
+    async fn bind_migration_authority(&self, authority: AuthorityHandle) {
+        match self.authority.lock() {
+            Ok(mut guard) => {
+                *guard = Some(authority.clone());
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = Some(authority.clone());
+            }
+        }
         self.inner.bind_migration_authority(authority).await;
     }
 
@@ -583,6 +655,457 @@ mod tests {
             cache: Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1"))),
             cache_path,
         }
+    }
+
+    /// Test double that models the Core runtime's observed-power-state
+    /// persistence through the bound authority. On success it writes the
+    /// configured observed state before returning `Ok(None)`, matching
+    /// `CloudHypervisorCoreRuntime`'s create/boot/power paths.
+    struct AuthorityObservingRuntime {
+        authority: std::sync::Mutex<Option<AuthorityHandle>>,
+        observed: ObservedPowerState,
+        fail: bool,
+        calls: AtomicUsize,
+    }
+
+    impl AuthorityObservingRuntime {
+        fn succeeding(observed: ObservedPowerState) -> Self {
+            Self {
+                authority: std::sync::Mutex::new(None),
+                observed,
+                fail: false,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                authority: std::sync::Mutex::new(None),
+                observed: ObservedPowerState::Unknown,
+                fail: true,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CoreVmRuntime for AuthorityObservingRuntime {
+        async fn bind_migration_authority(&self, authority: AuthorityHandle) {
+            *self.authority.lock().unwrap() = Some(authority);
+        }
+
+        async fn execute(
+            &self,
+            operation: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(RuntimeFailure::RuntimeUnavailable);
+            }
+            let vm_id = operation.operation.require_vm_id().unwrap().clone();
+            let authority = self.authority.lock().unwrap().clone();
+            if let Some(authority) = authority {
+                authority
+                    .persist_observed_vm_state(vm_id, self.observed)
+                    .await
+                    .unwrap();
+            }
+            Ok(None)
+        }
+    }
+
+    /// Spawn a real authority with one accepted `CreateVm` operation and
+    /// return the journal entry so the wrapper can execute it directly.
+    async fn create_authority_fixture(
+        operation_id: &str,
+        definition: VmDefinition,
+    ) -> (
+        tempfile::TempDir,
+        AuthorityHandle,
+        cellhv_core_operations::AuthorityActorJoin,
+        OperationJournalEntry,
+    ) {
+        use cellhv_core_operations::{AuthorityActor, OperationService, SubmitMutation};
+        use cellhv_core_types::HostIdentity;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let op_id = OperationId::new(operation_id).unwrap();
+        let submission = SubmitMutation {
+            operation_id: op_id.clone(),
+            idempotency_scope: "test".to_string(),
+            idempotency_key: IdempotencyKey::new(operation_id).unwrap(),
+            expected_vm_version: Some(ResourceVersion::ONE),
+            metadata: OperationRequestMetadata {
+                requested_by: "integration-requester".to_string(),
+                external_operation_id: format!("{operation_id}-external"),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::CreateVm { definition },
+        };
+        let mut service = OperationService::create_new(
+            &dir.path().join("core.db"),
+            &HostIdentity {
+                id: cellhv_core_types::HostId::new("node-1").unwrap(),
+                resource_version: ResourceVersion::ONE,
+            },
+        )
+        .unwrap();
+        service.submit(submission).unwrap();
+        let (authority, join) = AuthorityActor::spawn(service, 32).unwrap();
+        let entry = authority.operation(op_id).await.unwrap();
+        (dir, authority, join, entry)
+    }
+
+    /// Spawn a real authority with a VM already created and observed Running,
+    /// plus one accepted `UpdateVm` operation targeting that Running VM.
+    async fn update_authority_fixture(
+        operation_id: &str,
+        create_definition: VmDefinition,
+        update_definition: VmDefinition,
+    ) -> (
+        tempfile::TempDir,
+        AuthorityHandle,
+        cellhv_core_operations::AuthorityActorJoin,
+        OperationJournalEntry,
+    ) {
+        use cellhv_core_operations::{AuthorityActor, OperationService, SubmitMutation};
+        use cellhv_core_types::HostIdentity;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let create_op_id = OperationId::new(format!("{operation_id}-seed")).unwrap();
+        let create_submission = SubmitMutation {
+            operation_id: create_op_id.clone(),
+            idempotency_scope: "test".to_string(),
+            idempotency_key: IdempotencyKey::new(format!("{operation_id}-seed")).unwrap(),
+            expected_vm_version: Some(ResourceVersion::ONE),
+            metadata: OperationRequestMetadata {
+                requested_by: "integration-requester".to_string(),
+                external_operation_id: format!("{create_op_id}-external"),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::CreateVm {
+                definition: create_definition.clone(),
+            },
+        };
+        let mut service = OperationService::create_new(
+            &dir.path().join("core.db"),
+            &HostIdentity {
+                id: cellhv_core_types::HostId::new("node-1").unwrap(),
+                resource_version: ResourceVersion::ONE,
+            },
+        )
+        .unwrap();
+        service.submit(create_submission).unwrap();
+        service
+            .persist_observed_vm_state(&create_definition.id, ObservedPowerState::Running)
+            .unwrap();
+
+        let update_op_id = OperationId::new(operation_id).unwrap();
+        let update_submission = SubmitMutation {
+            operation_id: update_op_id.clone(),
+            idempotency_scope: "test".to_string(),
+            idempotency_key: IdempotencyKey::new(operation_id).unwrap(),
+            expected_vm_version: Some(create_definition.resource_version),
+            metadata: OperationRequestMetadata {
+                requested_by: "integration-requester".to_string(),
+                external_operation_id: format!("{operation_id}-external"),
+                request_unix_ms: 1_700_000_000_001,
+                legacy_generation: None,
+            },
+            command: MutationCommand::UpdateVm {
+                definition: update_definition,
+            },
+        };
+        service.submit(update_submission).unwrap();
+        let (authority, join) = AuthorityActor::spawn(service, 32).unwrap();
+        let entry = authority.operation(update_op_id).await.unwrap();
+        (dir, authority, join, entry)
+    }
+
+    fn observed_storage_attachment() -> cellhv_core_types::StorageAttachmentRef {
+        cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-observed".to_string(),
+            storage_ref: "vol-observed".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+            qos: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_projection_uses_authoritative_running_observation_and_unblocks_online_resize() {
+        let f = fixture();
+        let mut def = definition("vm-observed");
+        def.requested_power_state = RequestedPowerState::Running;
+        def.observed_power_state = ObservedPowerState::Unknown;
+        def.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join, journal_entry) =
+            create_authority_fixture("op-create-observed", def.clone()).await;
+        let runtime = Arc::new(AuthorityObservingRuntime::succeeding(
+            ObservedPowerState::Running,
+        ));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            runtime.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+
+        let outcome = wrapper.execute(journal_entry).await.unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(runtime.calls(), 1);
+        assert_eq!(
+            authority
+                .vm(def.id.clone())
+                .await
+                .unwrap()
+                .observed_power_state,
+            ObservedPowerState::Running,
+            "runtime must persist the truthful observed state in Core"
+        );
+
+        {
+            let cache = f.cache.lock().await;
+            let evidence = cache
+                .vm_power_state_evidence("vm-observed")
+                .expect("projected power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(
+                evidence.observed_power_state, "running",
+                "CreateVm projection must use the authoritative post-execution observation, not the request's Unknown"
+            );
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        let persisted_evidence = persisted
+            .vm_power_state_evidence("vm-observed")
+            .expect("persisted power evidence");
+        assert_eq!(persisted_evidence.observed_power_state, "running");
+
+        // The exact Wave 8 online-resize gate reads its attachment power
+        // evidence from this projection; it must no longer fail as unobserved.
+        use chv_agent_runtime_ch::core_runtime::{ResizeAttachmentEvidence, VolumeInUseOracle};
+        let oracle = crate::resources::NodeCacheVolumeInUse::new(f.cache.clone());
+        let evidence = oracle
+            .resize_online_attachment("vol-observed", "disk-observed")
+            .await;
+        match evidence {
+            ResizeAttachmentEvidence::OnlineAttached {
+                vm_id,
+                attachment_id,
+                desired_power_state,
+                observed_power_state,
+            } => {
+                assert_eq!(vm_id, "vm-observed");
+                assert_eq!(attachment_id, "disk-observed");
+                assert_eq!(desired_power_state.as_deref(), Some("running"));
+                assert_eq!(
+                    observed_power_state.as_deref(),
+                    Some("running"),
+                    "online resize must observe the authoritative Running state"
+                );
+            }
+            other => panic!("expected OnlineAttached evidence, got {other:?}"),
+        }
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_projection_preserves_genuinely_unobserved_state() {
+        let f = fixture();
+        let mut def = definition("vm-unobserved");
+        def.requested_power_state = RequestedPowerState::Running;
+        def.observed_power_state = ObservedPowerState::Unknown;
+        let (_dir, authority, join, journal_entry) =
+            create_authority_fixture("op-create-unobserved", def.clone()).await;
+        let runtime = Arc::new(AuthorityObservingRuntime::succeeding(
+            ObservedPowerState::Unknown,
+        ));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            runtime,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+
+        wrapper.execute(journal_entry).await.unwrap();
+
+        let cache = f.cache.lock().await;
+        let evidence = cache
+            .vm_power_state_evidence("vm-unobserved")
+            .expect("projected power evidence");
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(
+            evidence.observed_power_state, "unknown",
+            "projection must not invent Running from requested state when Core has no observation"
+        );
+        drop(cache);
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_create_projection_does_not_fabricate_running() {
+        let f = fixture();
+        let mut def = definition("vm-failed");
+        def.requested_power_state = RequestedPowerState::Running;
+        def.observed_power_state = ObservedPowerState::Unknown;
+        let (_dir, authority, join, journal_entry) =
+            create_authority_fixture("op-create-failed", def.clone()).await;
+        let runtime = Arc::new(AuthorityObservingRuntime::failing());
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            runtime,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+
+        let outcome = wrapper.execute(journal_entry).await;
+        assert!(matches!(outcome, Err(RuntimeFailure::RuntimeUnavailable)));
+        {
+            let cache = f.cache.lock().await;
+            assert!(cache.get_fragment("vm", "vm-failed").is_none());
+            assert!(cache.vm_power_state_evidence("vm-failed").is_none());
+        }
+        assert!(!f.cache_path.exists());
+        assert_eq!(
+            authority
+                .vm(def.id.clone())
+                .await
+                .unwrap()
+                .observed_power_state,
+            ObservedPowerState::Unknown,
+            "a failed create must leave Core observed state genuinely Unknown, not Running"
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_projection_authoritative_unknown_clears_cached_running() {
+        let f = fixture();
+        let mut create_def = definition("vm-update-unknown");
+        create_def.requested_power_state = RequestedPowerState::Running;
+        create_def.observed_power_state = ObservedPowerState::Unknown;
+        let mut update_def = create_def.clone();
+        update_def.resource_version = ResourceVersion::new(2).unwrap();
+        update_def.observed_power_state = ObservedPowerState::Running;
+        update_def.compute = ComputeSpec::new(4, 4096).unwrap();
+        let (_dir, authority, join, journal_entry) =
+            update_authority_fixture("op-update-unknown", create_def.clone(), update_def.clone())
+                .await;
+
+        let mut cached_running = create_def.clone();
+        cached_running.observed_power_state = ObservedPowerState::Running;
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &cached_running,
+                "1".to_string(),
+                "core".to_string(),
+                "core".to_string(),
+            );
+            assert_eq!(
+                cache
+                    .vm_power_state_evidence("vm-update-unknown")
+                    .unwrap()
+                    .observed_power_state,
+                "running"
+            );
+        }
+
+        // The UpdateVm was accepted while Core observed Running, then a
+        // post-acceptance observation refresh legitimately marked the VM
+        // Unknown before projection. Authoritative projection must carry that
+        // fail-closed Unknown into the cache instead of preserving stale
+        // Running evidence.
+        let runtime = Arc::new(AuthorityObservingRuntime::succeeding(
+            ObservedPowerState::Unknown,
+        ));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            runtime.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+        wrapper.execute(journal_entry).await.unwrap();
+        assert_eq!(runtime.calls(), 1);
+        assert_eq!(
+            authority
+                .vm(create_def.id.clone())
+                .await
+                .unwrap()
+                .observed_power_state,
+            ObservedPowerState::Unknown
+        );
+
+        let cache = f.cache.lock().await;
+        let evidence = cache
+            .vm_power_state_evidence("vm-update-unknown")
+            .expect("projected power evidence");
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(
+            evidence.observed_power_state, "unknown",
+            "authoritative Core Unknown must clear stale cached Running"
+        );
+        let frag = cache.get_fragment("vm", "vm-update-unknown").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!((spec.cpus, spec.memory_bytes), (4, 4096));
+        drop(cache);
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projection_falls_back_to_request_definition_when_authority_read_fails() {
+        let f = fixture();
+        let mut def = definition("vm-fallback");
+        def.requested_power_state = RequestedPowerState::Running;
+        def.observed_power_state = ObservedPowerState::Unknown;
+        let (_dir, authority, join, journal_entry) =
+            create_authority_fixture("op-create-fallback", def.clone()).await;
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority).await;
+        wrapper.execute(journal_entry).await.unwrap();
+
+        let cache = f.cache.lock().await;
+        let evidence = cache
+            .vm_power_state_evidence("vm-fallback")
+            .expect("projected power evidence");
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(
+            evidence.observed_power_state, "unknown",
+            "authority read failure must fall back fail-closed to the request definition, not invent Running"
+        );
     }
 
     #[tokio::test]
