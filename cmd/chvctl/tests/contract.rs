@@ -8923,11 +8923,11 @@ async fn vm_console_relay_ctrl_bracket_detach_row() {
             .expect("client input frame")
             .expect("valid ws frame");
         let input = match first {
-            Message::Binary(bytes) => bytes,
+            Message::Binary(bytes) => bytes.to_vec(),
             other => panic!("expected binary input frame, got {other:?}"),
         };
         input_tx.send(input).expect("signal captured input");
-        ws.send(Message::Binary(b"serial-output\n".to_vec()))
+        ws.send(Message::Binary(b"serial-output\n".to_vec().into()))
             .await
             .expect("send serial output");
         output_tx.send(()).expect("signal output sent");
