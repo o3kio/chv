@@ -864,3 +864,367 @@ The exact request-generation and `curl` invocations are recorded under
   `/var/lib/chv-qual`; they are not committed dependencies.
 - See [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) for
   the O3/O4 acceptance contract and remaining unqualified scope.
+
+## Wave 8 L4 addendum — 2026-12-28 (requalification on `a982b7f4`)
+
+**Date:** 2026-12-28
+**Issue:** #1203 (ADR-053 Phase O3 online disk resize/attach requalification)
+**Candidate:** `a982b7f4654ebf250f69bab9c8a60af463d6ea11` (`origin/main`,
+including merged L2 fixes `65b45c08`; worktree branch
+`evidence/1203-online-resize-requal`)
+**Status:** Live requalification stopped at a new product defect.
+Production-default refusal matrix **PASSED**; diagnostic-enabled positive
+matrix **FAILED** at the first online resize with
+`RESIZE_VM_STATE_UNOBSERVED` after the VM was successfully created, booted,
+and online-attached. `#1203` remains open and ADR-053 O3 is **not** fully
+qualified. No production code, capability token, UI/CLI online verb, or O4
+enablement was changed.
+
+### Candidate, host, and artifact provenance
+
+- Host: `Linux dev 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed
+  Dec 2 12:32:28 UTC 2026 x86_64`, Ubuntu 24.04.5 LTS, x86_64.
+- Worktree: `/tmp/opencode/chv-wave8-1203-qual` at
+  `a982b7f4654ebf250f69bab9c8a60af463d6ea11`, clean source before evidence
+  edit; diagnostic-only source edits were reverted before this commit
+  (`cmd/chv-controlplane/src/bootstrap.rs` sha256
+  `8d0e27789e5e4bdf67d41a32d17b07c7fe7766b78aea6363ecd26cb960a4eb0e`;
+  `crates/chv-agent-core/src/inventory.rs` sha256
+  `fe2f21ed9c37b7bd344c656506665ea99fe345066aa4e1b743f985ab0d9ae8f2`).
+- Release binaries rebuilt from the candidate into
+  `/tmp/opencode/qual-1203-wave8-target` (production build log:
+  `/tmp/opencode/qual-1203-wave8-build-prod.log`; diagnostic incremental
+  build log: `/tmp/opencode/qual-1203-wave8-build-diag.log`):
+  - Production-default (unpatched) hashes
+    (`/tmp/opencode/qual-1203-wave8/artifacts/prod-binaries.sha256`:
+    `1d865e72a98efeb8fac9b2915dfacbd207fe005b1bf7c12bb9e011d45f00e409`):
+    - `chv-controlplane` `5e3af63a4c213e344dc997d9f3930912f638d1bcc9140391d3f28cce7f51c66b`
+    - `chv-agent` `5ad856baca9912eadefad8a87fe29763f968fda34b686a93035c2406c3501be7`
+    - `chv-stord` `83b9cd03e09defb0d723b7d1a0182713686ca6f834887b95d3e359eb0361fb93`
+    - `chv-nwd` `b72b5453163f25340c0c1e1664d92fef9e2065e758183ff86709a40ea951b0c0`
+    - `chvctl` `ac95708f731bf72602612b9a33f79cc1dace2994013381ab0938a50c8b47c325`
+  - Diagnostic-only gate/advertisement build hashes
+    (`/tmp/opencode/qual-1203-wave8/artifacts/diag-binaries.sha256`:
+    `28ce8a21ec014c1583e261000270559bf6e9fdf43e2387fa20841d5ed8a20e77`):
+    - `chv-controlplane` `b0ec8c6ca459cda93b853c6b7685831bb614fa32fae51562d241dd81e70ac1f1`
+    - `chv-agent` `0842a15f24503aece98466408a77a39a3dc3ff99398ff5819ab6b0ddda0103fb`
+    - `chv-stord`, `chv-nwd`, `chvctl` hashes unchanged from production.
+  - Diagnostic-only patch (never committed) archived at
+    `/tmp/opencode/qual-1203-wave8/artifacts/diagnostic-patch.diff`, sha256
+    `1864642a85f4239a3f183145249c4e2ce8fbd14a89773c78720a1725890f27be`
+    (manifest sha256 `918bdf3b10b854b96a16d0fdd900729693f1137dbaea41684ef427a9bd0c8755`).
+    It only enables `with_online_volume_resize_enabled(true)` /
+    `with_online_volume_attach_enabled(true)` on the CP mutation/lifecycle
+    gates and advertises `online-volume-resize`/`online-volume-attach` in the
+    agent capability list. It contains no executor, projection, runtime, or
+    storage behavior change.
+- Hypervisor/artifacts:
+  - `/usr/bin/cloud-hypervisor` sha256
+    `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`
+  - qualification firmware `hypervisor-fw` sha256
+    `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`
+  - direct-kernel guest image
+    `/var/lib/chv-qual/images/ubuntu-noble-direct.raw` sha256
+    `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584`
+    (kernel release `6.8.0-147-generic`, `boot_set_digest`
+    `sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`)
+- Harness/script hashes:
+  - `/tmp/opencode/qual-1203-wave8/harness/prod-gate.sh`
+    `0cccf4314d09bafdd7d0cd6d6ae01b86d6796f5e941e79ac6d226d2633d630c7`
+  - `/tmp/opencode/qual-1203-wave8/run-prod.sh`
+    `0a2f8195bfd3de58120018bfe79e5f5a02a5c43f5ede914c3e2815d44770cf5d`
+  - `/tmp/opencode/qual-1203-wave8/harness/enabled-matrix.sh`
+    `b4c429d3d12384696884a9a28913e757dd9d7c088d966f96ca033503086fc7c1`
+  - `/tmp/opencode/qual-1203-wave8/harness/marker-datadisk-user-data.yaml`
+    `59a67b4a49c92f36f8c401cbecb3baa5ec87eef5c5247dd461a558ae08bd9264`
+  - `/tmp/opencode/qual-1203-wave8/run-diag.sh`
+    `b7a687a0497c71aa0a43d849eb731d5151b6db0aa3cdb718d9a6de59b1e43adc`
+  - namespace launcher `/tmp/opencode/qual-1203-wave8-launch.sh`
+    `77683c747f2b1960fb2630ed1fbe802a015624cc172efee6e503f0fcf80626e8`
+- Isolation: both runs used the Wave 8 L1 pattern
+  `unshare --mount --propagation private --net --pid --fork --mount-proc`
+  with bind-mounted isolated `/var/lib/chv`, `/run`, `/var/lib/chv-qual`
+  and read-only `/var/lib/chv-qual/images`, invoking real
+  `scripts/integration/qual/deploy.sh --binary-dir /var/lib/chv-qual/bin
+  --exec <harness>` and real `chv-nwd`, `chv-stord`, `chv-agent`,
+  `chv-controlplane`, `chvctl`, and Cloud Hypervisor. No inert nwd stub,
+  no diagnostic flags, no host-side workaround, no mocks, and no agent
+  restart were used.
+
+### Production-default refusal matrix — PASS (`prod-20261228T130348Z`)
+
+Command: `bash /tmp/opencode/qual-1203-wave8/run-prod.sh` (rc=0,
+`deploy_rc=0`, `errors=0`, `warnings=0`). Evidence archive:
+`/tmp/opencode/qual-1203-wave8/artifacts/prod-20261228T130348Z/`
+(`prod.latest` symlink; deploy log
+`/tmp/opencode/qual-1203-wave8/artifacts/prod-deploy.log` sha256
+`95d81b9100bde226e50ebdef960cea4d82ba57a0de3a2f582f44223edd08890d`;
+wrapper metadata `.../prod-wrapper-meta.txt` sha256
+`134e6494c4ca2efc965af156695aa4de84acd50abeef7bfd20871c857d631292`;
+scenario rc file `scenario-rc.txt` = `scenario_rc=0`).
+
+Baseline `volume.create` created volume
+`98632ccff228480a7891b6deb9997b19` (64 MiB raw local, op
+`42469c37302e8bd4ccb15e92058dfb09` -> `Succeeded`, observed generation
+`1`). Production-default advertised capabilities were only
+`["live-migration","live-migration.shared-storage","live-migration.memory-stream-tls","hugepage-accounting"]`;
+no `online-volume-*` token was advertised.
+
+All 13 refusal probes returned the expected typed status and code; each
+probe's request/response is under `probes/<name>/`:
+
+- **4× HTTP 501 `FEATURE_UNAVAILABLE` before journaling** (message states
+  capability disabled and not advertised):
+  `online-resize-valid`, `online-attach-valid`,
+  `online-resize-nonexistent-volume`, `online-attach-nonexistent-volume`.
+- **8× HTTP 400 `BAD_REQUEST`** (validation/field-shape refusals):
+  `online-resize-missing-attachment` ("requires a non-empty attachment_id"),
+  `online-resize-unsafe-attachment` ("safe ASCII identifier"),
+  `online-resize-attachment-without-online` ("requires online = true"),
+  `online-attach-derived-attachment` ("must not be derived from volume_id"),
+  `online-attach-missing-vm` ("explicit safe vm_id"),
+  `online-field-on-detach` ("only valid for the volume resize or attach
+  actions"), `missing-generation-core-resize` ("requires
+  expected_generation"), `malformed-type-online` ("online must be a
+  boolean").
+- **1× HTTP 409 `CONFLICT`**:
+  `stale-generation-offline-resize` (`expected_generation 999 does not
+  match ... current generation 1`).
+
+State diff assertions all passed: `operations`,
+`volume_desired_state`, `volume_observed_state`, `audit_outbox`,
+`node_feature_capabilities`, stord `sessions`, backing stat
+(inode `22592177`, size `67108864`, blocks `0`, mtime `1798463030`) and
+backing sha256 (`3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351`)
+were unchanged. The only new `audit_log` rows were 13 request-level
+`volume.mutate` rows with `outcome=failed`, null `operation_id` and status
+counts `{"400":8,"409":1,"501":4}`; no operation journal rows or
+`audit_outbox` rows were added. Teardown passed all residue assertions
+(no cloud-hypervisor processes, new links/netns/nft rules/dnsmasq/journal
+entries; test dir removed). DB snapshot hashes: `controlplane.db`
+`090c882021bdc7b591076887765ee6805ae2651f358ea78a38c3cfa29d376d5c`,
+`agent-core.db` `2dcce51e0975373c809a50a5b4b519ffbae538a856278a3f346ef99cf8499738`,
+`stord-stord.db` `d371bbe7dada61e7680dd191bcef8720598e5c76d7b259f10bd29ca8691b4608`.
+
+### Diagnostic-enabled matrix — FAIL at online resize (`enabled-20261228T131032Z`)
+
+Command: `bash /tmp/opencode/qual-1203-wave8/run-diag.sh` (rc=1,
+`deploy_rc=1`, `errors=1`, `warnings=0`). Evidence archive:
+`/tmp/opencode/qual-1203-wave8/artifacts/enabled-20261228T131032Z/`
+(`enabled.latest` symlink; deploy log
+`/tmp/opencode/qual-1203-wave8/artifacts/diag-deploy.log` sha256
+`8020836814f4d4be51f62fc24606c8fdf1b69fbbd74429f8fccbea8597129464`;
+wrapper metadata `.../diag-wrapper-meta.txt` sha256
+`9e2702a0255839f775c6e608ef57c54b42eaf682666f9dadc5830166ff87679b`;
+`result.txt`: `scenario_rc=1`, `qual_errors=1`, `qual_warnings=0`).
+The failed isolated deployment was preserved for post-mortem under the
+isolated root at
+`/tmp/opencode/qual-1203-wave8/root/deployments/chv-qual-failed-chv-qual-EMkIqi`
+(3.5 GiB; host `/var/lib/chv-qual` was not modified by teardown).
+
+**Stages that passed before the blocking defect:**
+
+- Image import/prepare succeeded for image
+  `6e13595611b3ff244aefa9f645eb21a4` (direct-kernel, kernel release
+  `6.8.0-147-generic`; boot digest above).
+- `volume.create` created data volume
+  `ad4bb01070aabe4d043e8e938607e813` (64 MiB raw local, op
+  `ee88b8ab8c561a0d80f79d8fae62f4b0` Succeeded; observed generation `1`,
+  backing inode `22614055`, size `67108864`, blocks `8488`, sha256
+  `a4fb467aa908c0fd1d34a4a5ee9c3a64500faf0b9d50ee14cf82d2fb8877cc96`).
+- `chvctl vm create` through BFF/CP/agent/CH created VM
+  `37f7f19fe8aaa8994d62cc975d5ec053` with
+  `CreateVm=Succeeded` (op `9277fef1b5922be61aa8c5d5a06b8a97`), guest
+  booted with marker
+  `boot_id=bf6fbd46-2d2a-4c4d-8717-056093ccc88e` (`boot_wait_ms=23094`),
+  CH PID `2095`, agent PID `750`, agent starttime `144516197`.
+- Online attach `POST /v1/volumes/mutate`
+  `{"volume_id":"ad4bb01070aabe4d043e8e938607e813","action":"attach","vm_id":"37f7f19fe8aaa8994d62cc975d5ec053","online":true,"attachment_id":"disk-qual-1203-a"}`
+  returned HTTP 200 task
+  `AttachVolume-2bb02cf9b5d277d2598faeec8ca1ea5e`, terminal
+  `Succeeded` (`elapsed_ms=1055`, `retry_count=0`,
+  `dispatch_attempts=1`); agent PID/starttime remained unchanged across
+  attach (no restart).
+  - NodeCache `agent-cache.json` immediately projected the attached disk
+    without restart: `vm_fragments[VM].spec_json` disk entry contained
+    `volume_id=ad4bb01070aabe4d043e8e938607e813`,
+    `attachment_id=disk-qual-1203-a`, `image_type=raw` (its
+    `size_bytes` was `null` at this point);
+    `vm_attachments[VM].volume_ids` contained the data volume;
+    `volume_generations[VOL]=1` and `observed_volume_generations[VOL]`
+    was `{"node_id":"qual-node-1","generation":"1"}`.
+    `vm_power_states[VM]` was already
+    `{"desired_power_state":"running","observed_power_state":"unknown"}`
+    (the defect below).
+  - stord session row for the data volume was
+    `volume_id=ad4bb01070aabe4d043e8e938607e813`,
+    `attachment_handle=disk-qual-1203-a`, `vm_id=37f7...`, `runtime_status=attached`;
+    pre-resize backing remained 64 MiB and same sha256/inode.
+  - Guest data-disk service observed `/dev/vdc` and emitted
+    `CHV-QUAL-DATADISK phase=detected device=/dev/vdc sectors=131072 size_bytes=67108864`
+    and `phase=ready ... fstype=ext4 ... fs_blocks=16384
+    fs_block_size=4096
+    before_sha256=16ed0e9806881ca605b92814afe6d37c80fcb8f6a2b5a5284a912a584543b2b0`.
+- Pre-resize control-plane desired generation for the attached volume was
+  `1798463503499` (`PRE_RESIZE_GEN`); CP advertised both diagnostic
+  capability tokens. Online resize request used
+  `resize_bytes=134217728`, `expected_generation=1798463503499`,
+  `online=true`, `attachment_id=disk-qual-1203-a`; HTTP 200 accepted task
+  `ResizeVolume-6d4b17d87467895af1e2011b85c9cf27`. Correlation:
+  `size=134217728;volume-resize-authority=core-managed;attached_vm_id=37f7f19fe8aaa8994d62cc975d5ec053;online=true;attachment_id=disk-qual-1203-a`.
+
+**Blocking live defect — `RESIZE_VM_STATE_UNOBSERVED` after normal create:**
+
+- The resize operation reached terminal `Failed` with public error code
+  `RESIZE_VM_STATE_UNOBSERVED`; CP `operations` row:
+  `status=Failed`, `error_code=RESIZE_VM_STATE_UNOBSERVED`,
+  `error_message="core operation legacy:control-plane-node.v1:node:11:qual-node-1:volume:32:ad4bb01070aabe4d043e8e938607e813:operation:45:ResizeVolume-6d4b17d87467895af1e2011b85c9cf27 is terminally Failed: core operation is terminal"`,
+  `expected_generation=1798463503499`,
+  `desired_generation=1798463505806`, `dispatch_attempts=2`,
+  `retry_count=0`,
+  `next_retry_at=2026-12-28T13:11:48.175007122Z`,
+  `started_at=2026-12-28T13:11:46.175007122Z`,
+  `completed_at=2026-12-28T13:11:48Z`.
+  It did not enter `RetryPending`.
+- Agent Core `operations` row for the resize:
+  `kind=resize_volume`, `status=failed`,
+  `error_json={"code":"RESIZE_VM_STATE_UNOBSERVED"}`, `retry_count=1`,
+  `accepted_at=2026-12-28T13:11:46.174Z`,
+  `completed_at=2026-12-28T13:11:46.271Z`,
+  `legacy_generation=1798463505806`. Core `events` for the operation
+  contained only `operation.accepted` (seq 12, empty payload),
+  `operation.running` (seq 13, `{"attempt":1}`), and `operation.failed`
+  (seq 14, `{"status":"failed"}`); no storage/device side-effect events
+  occurred.
+- **Root cause (inspected source; no fix in this evidence commit):**
+  Core DB `vms` row was `requested_power_state=running`,
+  `observed_power_state=running`, `resource_version=2`,
+  `updated_at=2026-12-28T13:11:44.172Z`, and the guest booted normally.
+  However NodeCache `vm_power_states[VM_ID]` remained
+  `{"desired_power_state":"running","observed_power_state":"unknown"}`
+  in both `state/cache-pre-resize.json` (sha256
+  `e4a0398e887c9dce69fc18af1f8eae49cc556727304e451b7aa663538dcdacbe`)
+  and `state/final-agent-cache.json` (sha256
+  `0d045290c88f290ce810140ebc625569fc61580b3724ed70457e92ec2c4b4458`).
+  `CloudHypervisorCoreRuntime::create_vm` boots a requested-Running VM
+  and persists observed `Running` through `persist_observed_power_state`
+  (via `boot_guest_with_fence`), returning `Ok(None)`.
+  `ProjectingCoreRuntime::project` then handles
+  `MutationCommand::CreateVm` by calling
+  `cache.project_vm_with_generation(definition, ...)` with the original
+  operation request definition, whose `observed_power_state` is
+  `Unknown`; `project_vm_with_generation` overwrites NodeCache
+  `vm_power_states` from that definition, leaving compatibility cache
+  observed state `unknown`. No later projection/refresh of the create
+  path converges it. On online resize,
+  `crates/chv-agent-runtime-ch/src/core_runtime.rs` checks NodeCache
+  power-state evidence and returns `RuntimeFailure::ResizeVmStateUnobserved`
+  when observed is `unknown`, before any stord growth, CH device resize,
+  or guest action. The earlier Wave 7 artifact
+  `online-resize-positive-20261227T212026Z/restart/agent-cache.before-restart.json`
+  also showed `observed_power_state: unknown`, consistent with this
+  pre-existing gap.
+- **No side effects from the failed resize:** CP `volume_desired_state`
+  advanced from `1798463503499` to `1798463505806` on acceptance
+  (`attached_vm_id=37f7...`, resize marker fields empty at capture,
+  `attachment_operation_id=AttachVolume-2bb...`); CP
+  `volume_observed_state` stayed `observed_generation=1` (runtime
+  `Attached`, attached VM `37f7...`). Agent NodeCache
+  `observed_volume_generations[VOL]` was seeded to
+  `1798463503499` by the orchestrator's pre-dispatch
+  `ObserveVolumeGeneration` backfill (matching the operation's expected
+  generation), while CP observed generation remained `1`.
+  Backing stat/sha256 remained unchanged (`inode=22614055`,
+  `size=67108864`, `blocks=8488`, sha256
+  `a4fb467aa908c0fd1d34a4a5ee9c3a64500faf0b9d50ee14cf82d2fb8877cc96`),
+  guest markers contain only `agent-start`, `detected`, and `ready`
+  (no `phase=blockdev-grown`/`phase=fs-grown`), and no guest or stord
+  session mutation was observed.
+- Diagnostic DB snapshot hashes: `controlplane.db`
+  `8f8db5dd3c3960152675ec3d45a874425f1b809886d8b7940a6c28c2d55184ff`,
+  `agent-core.db`
+  `0cc7027b6f442de45dbf89153a97982322b5ec8b05727e4a465ab66e140d0632`,
+  `stord-stord.db`
+  `20693d136498bbf327c970231fb413f151d72653c6823b2bd77321ddd4fb51cd`.
+
+### Wave 8 L4 result matrix and gaps
+
+| Requirement | Live result |
+|---|---|
+| Production-default gate refusal typed HTTP 501 `FEATURE_UNAVAILABLE` before journaling | **PASS** (4 probes, no operations/desired/observed/outbox/capability/session/backing changes) |
+| Production-default malformed/stale refusals (400/409) | **PASS** (8×400, 1×409, only 13 failed request audit rows) |
+| Diagnostic gate enablement (qualification-only, never committed) | **Built and archived** (patch hash above; source reverted) |
+| Online attach with matching explicit attachment identity | **PASS live pre-failure** (Succeeded, no restart, stord session, guest `/dev/vdc` ext4 ready, NodeCache disk/attachment projection) |
+| Online attach immediately followed by online resize | **FAIL live** — resize terminal `Failed` with `RESIZE_VM_STATE_UNOBSERVED`; root cause NodeCache observed power state `unknown` after CreateVm |
+| NodeCache post-resize generation/capacity convergence without restart | **Not reached** (failed before storage/device/guest side effects) |
+| stord growth + CH device resize + guest blockdev/ext4 growth | **Not reached** |
+| Same backing/inode/VMM PID/no downtime through resize | **Not reached for resize** (attach kept backing/inode and CH PID `2095`, agent PID `750` unchanged; no resize downtime measured) |
+| Malformed / wrong attachment id diagnostic terminal refusal (no `RetryPending`) | **Not reached live** in this run (production-default validation probes passed; diagnostic wrong-attachment leg was not reached because harness stopped at resize status failure) |
+| Diagnostic stale generation 409 / no guest-backing mutation on refusals | **Not reached live** for diagnostic-enabled path (production-default stale 409 passed) |
+| Lost-reply/ambiguous outcome, storage-grown/device-pending partial retry, agent/stord/CP restart inspection, lifecycle race edges, broader guest/fs/storage combinations | **Not exercised live**; explicit gap / automated-test-only or unqualified |
+| Production enablement/advertisement of online volume resize/attach, UI/CLI online verbs, O4 | **Not changed / unqualified** |
+
+### Teardown and host comparison
+
+- Production-default run teardown completed with all residue checks passing
+  and host test dir removed. Diagnostic run teardown stopped the isolated
+  stack and passed link/netns/nft/journal/dnsmasq/cloud-hypervisor residue
+  checks, preserving only the failed-deployment directory inside the
+  isolated root for post-mortem.
+- Host snapshots before (`/tmp/opencode/qual-1203-wave8-host-before/`,
+  2026-12-28T12:59:32Z) and after
+  (`/tmp/opencode/qual-1203-wave8-host-after/`, 2026-12-28T13:14:20Z)
+  show all four host systemd services `chv-controlplane`, `chv-agent`,
+  `chv-stord`, `chv-nwd` still `active` with identical MainPID/state/start
+  metadata; the three lab Cloud Hypervisor PIDs (`1426518`, `1426521`,
+  `1426525`) remained unchanged; `/run/chv` tree, host listeners, links,
+  netns, and nft tables showed no new qualification residue; no
+  `/tmp/chv-qual-fw.*` residue remained. Host `/var/lib/chv` DB/WAL
+  timestamps/sizes were observed to change while host services continued
+  running; these are host-service writes, not writes from the isolated
+  namespace (which bind-mounted private `/var/lib/chv`, `/run`, and
+  `/var/lib/chv-qual`). Host `/var/lib/chv-qual` still contains only the
+  prior entries; no host degradation was left behind.
+
+### Executed command/archive index
+
+- Production-default: `bash /tmp/opencode/qual-1203-wave8/run-prod.sh` ->
+  archive `/tmp/opencode/qual-1203-wave8/artifacts/prod-20261228T130348Z/`
+  (100 files: `probes/` (52 files across 13 probes), `state/` (32),
+  `db/` (3), `logs/` (4), `harness/` (1), `volume-create/` (4),
+  `deployment.map`, `ids.env`, `scenario-rc.txt`, `backing.img`).
+  Outer deploy invocation:
+  `GUEST_IMAGE=noble-server-cloudimg-amd64.img QUAL_REPO=/tmp/opencode/chv-wave8-1203-qual unshare --mount --propagation private --net --pid --fork --mount-proc /tmp/opencode/qual-1203-wave8-launch.sh bash -c "cd /tmp/opencode/chv-wave8-1203-qual && exec bash scripts/integration/qual/deploy.sh --binary-dir /var/lib/chv-qual/bin --exec /tmp/opencode/qual-1203-wave8/harness/prod-gate.sh"`.
+- Diagnostic-enabled: `bash /tmp/opencode/qual-1203-wave8/run-diag.sh` ->
+  archive `/tmp/opencode/qual-1203-wave8/artifacts/enabled-20261228T131032Z/`
+  (65 files: `import/`, `prepare/`, `vm-create/`,
+  `vms/37f7f19fe8aaa8994d62cc975d5ec053/` (5 evidence files),
+  `volume-create/`, `volume-attach/`, `volume-resize/`, `state/`,
+  `db/`, `logs/`, `harness/`, `deployment.map`, `ids.env`, `result.txt`,
+  plus empty placeholder dirs `malformed-probe/`, `stale-generation/`,
+  and `wrong-attachment/` for the unreached diagnostic legs), plus preserved
+  failed deployment (isolated root). Outer deploy invocation used the same
+  `unshare`/`qual-1203-wave8-launch.sh` wrapper with
+  `deploy.sh --binary-dir /var/lib/chv-qual/bin --exec
+  /tmp/opencode/qual-1203-wave8/harness/enabled-matrix.sh`; exact wrapper
+  metadata is in `.../diag-wrapper-meta.txt`.
+- Refusal/matrix details, probe bodies, DB dumps, hashes, and logs are
+  archived outside the repository under `/tmp/opencode/qual-1203-wave8/`;
+  no harness script, diagnostic binary, SQL trigger, or qualification patch
+  is committed in this evidence branch.
+
+### Non-claims and follow-up
+
+- `#1203` remains open; this addendum does **not** qualify the full
+  full-stack online disk resize/attach matrix and makes no production
+  enablement or capability advertisement claim.
+- The live positive matrix and all remaining O3/fault/lifecycle coverage
+  (lost-reply/ambiguous outcome, storage-grown/device-pending partial
+  same-operation retry, agent/stord/CP restart inspection, lifecycle race
+  edges, broader guest/filesystem/storage combinations, diagnostic
+  wrong-attachment/stale-generation/webui-UI-CLI paths) remain
+  unqualified live.
+- The `RESIZE_VM_STATE_UNOBSERVED` projection/power-state defect is a
+  product issue requiring a separate disclosed implementation/test slice;
+  it was not patched in this evidence branch, and no source or harness
+  workaround was used to bypass it.
