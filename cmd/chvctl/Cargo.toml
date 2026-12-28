@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "connect", "handshake"] }
 futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 dirs = "7"
 # The single shared DP3 storage-class vocabulary (#379) — `vm create
 # --storage-class` validates client-side against the exact list the BFF's
