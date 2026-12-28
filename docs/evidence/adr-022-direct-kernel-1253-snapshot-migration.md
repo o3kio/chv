@@ -915,3 +915,519 @@ unless absolute. SHA-256 values:
   high-risk paths (data-loss, lifecycle authority, isolation). The isolated
   namespace and before/after host guard show the host CHV stack and unrelated
   lab nodes were not stopped, mutated, or restarted.
+
+# Wave 8 Lane L1 addendum (2026-12-28): direct-kernel snapshot/restore re-qualification on current main
+
+**Date:** 2026-12-28 (live run `2026-12-28T10:37:07Z` to
+`2026-12-28T11:20:04Z`)
+**Verdict:** **NOT QUALIFIED / BLOCKED at `RestoreSnapshot` dispatch by the
+same confirmed live product defect.** On current-main candidate
+`d9e2f1cf01d8741a9969621959cf1016a4216917` (merge PR `#1305`), this Wave 8
+Lane L1 run independently reproduced the Wave 7 result. The full-stack
+direct-kernel snapshot path is live-proven again: the primary snapshot and all
+ten refusal snapshots were created through `chvctl -> BFF -> CP -> agent ->
+nwd` with terminal `SnapshotVm` tasks `Succeeded`, BFF `vm_snapshots` rows
+`ready`, exact confined `config.json`/`memory-ranges`/`state.json` artifact
+sets, unchanged persisted boot/config/sidecar/store bundle, and uninterrupted
+same-guest execution. However, all eleven live `RestoreSnapshot` calls (the
+primary restore plus all ten refusal cases) remained `RetryPending` with null
+`error_code` and no typed `Failed` refusal. The same generation-accounting
+mismatch in the agent Core `restore_snapshot` handler and dispatch-error
+swallowing in the CP orchestrator remain present on this candidate: the
+restore RPC is rejected before Core journaling and snapshot/boot validation,
+and CP routes the swallowed error to non-terminal Core-execution observation.
+Consequently the live restore refusal matrix did not produce typed Core
+`BOOT_*` codes and successful restore/resume is **unproven**; the post-timeout
+`chvctl vm start` was a cold respawn with a new CH PID and new guest boot ID,
+not restore-resume. Cross-host migration remains **BLOCKED** on `#1246`
+(production-default CH v53 seccomp TLS defect) and the absence of a second
+node. No production code was changed. Issue `#1253` stays open and
+direct-kernel remains **CODE-SUPPORTED, UNQUALIFIED**.
+
+**Scope disclosure:** This was a docs/evidence-only lane on branch
+`evidence/1253-snapshot-restore-requal-wave8` in worktree
+`/tmp/opencode/chv-wave8-1253`, based on `origin/main`
+`d9e2f1cf01d8741a9969621959cf1016a4216917`.
+**Qualification candidate/baseline:** `d9e2f1cf01d8741a9969621959cf1016a4216917`
+(`origin/main` merge PR `#1305` from `evidence/1253-snapshot-restore-requal`,
+committed `2026-12-28T11:33:17+01:00`). It is a descendant of the Wave 7
+candidate `79e5b8792cd28ed3602a788e1c6c133b895a9d67`; `git log
+79e5b8792cd28ed3602a788e1c6c133b895a9d67..HEAD -- crates proto gen cmd ui
+scripts/integration` produced no production-code changes. The staged release
+binaries and all live run artifacts in this addendum were produced against
+this candidate commit.
+**Evidence commit:** this signed docs/evidence-only commit on the branch above,
+with parent/qualification candidate `d9e2f1cf...`. It changed no production
+code, migrations, proto/generated files, CLI/UI, capability token, or release
+configuration, and committed no harness. The harness, build target, isolated
+roots, and live qualification outputs were external under
+`/tmp/opencode/qual-1253-wave8-*` and are preserved there; the failed
+deployment was preserved for post-mortem at
+`/tmp/opencode/qual-1253-wave8-root/deployments/chv-qual-failed-chv-qual-YgmCO5`.
+The pre-existing host system CHV services, lab Cloud Hypervisor nodes, and host
+network listeners were not stopped, restarted, or mutated by this lane; see
+host isolation and guard evidence below.
+
+**Bounded-timeout disclosure:** The external copied harness
+`/tmp/opencode/qual-1253-wave8-harness/snapshot-migration.sh` differs from the
+Wave 7 harness only in its `SCRIPT_HOME` path, its Wave 8 header label, and two
+timeout constants: `RESTORE_TIMEOUT=180` (was `900`) and `RESUME_TIMEOUT=120`
+(was `180`). No scenario assertion, expected outcome, product binary, or
+product flag was changed. The shorter restore watch only bounded this run to
+about 43 minutes; all eleven restore tasks were already non-terminal
+`RetryPending` with the dispatch-error message immediately after acceptance,
+and prior Wave 7 runs with the 900 s watch established that CP continues
+polling indefinitely rather than reaching a terminal state.
+
+## Environment, run provenance, and host safety
+
+| Item | Value |
+|------|-------|
+| Qualification candidate/baseline commit | `d9e2f1cf01d8741a9969621959cf1016a4216917` (`origin/main` merge `#1305`); branch `evidence/1253-snapshot-restore-requal-wave8`; live binaries and run artifacts produced against this commit |
+| Evidence commit | this signed docs/evidence-only commit on the branch above; no production, proto, migration, generated, UI/CLI, token, or release-status change |
+| Build command | `CARGO_TARGET_DIR=/tmp/opencode/qual-1253-wave8-target cargo build --release --locked -p chv-controlplane -p chv-agent -p chv-stord -p chv-nwd -p chvctl` (rc `0`; `Finished release profile [optimized] target(s) in 1m 54s`; build log sha256 `8d2fa270634eca9c91e6023d6f78922066a0372840d43639e8e977c2c0d7b837`) |
+| Release binaries staged in isolated qualification root | `chv-controlplane` `83659b3f21c06a09b31c0b738cd4d29d4c88a62388b0b6cfc70c64fbb38282e4`; `chv-agent` `b7f11e923f6ddfdc731e34ee5906030371a5dd5e25aaac7c3f396223bfc6be55`; `chv-stord` `e82070b55ea560be9d275eb7b9ac1e7790b4293e493501a793a737eb48a26f17`; `chv-nwd` `2142b69f5d21142009dd63357553dfe8da3f22f42324b918ee8c8ec83ce92ba1`; `chvctl` `01752dc924447ffb0b7ef0dc2b3adafb890e8217182a1cf0a3a00d0aa80b809d` |
+| Host vs guest kernel | Host `6.8.0-155-generic`; nested guest / managed kernel `6.8.0-147-generic` (`x86_64`) |
+| Hypervisor | `/usr/local/bin/cloud-hypervisor`, `cloud-hypervisor v53.0`, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`, real `/dev/kvm` present (`crw-rw---- root:kvm 10:232`) |
+| VM / node | VM `53caac895b254d0975a871acf59f4356` (`qual-direct-1253`), node `qual-node-1`, platform UUID `e23f8e37-6e9f-48dd-9d0a-a51ee74d48fc`, boot-set digest `sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a` |
+| Boot artifacts | Kernel object `41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f` (15,083,912 bytes); initramfs object `bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186` (30,707,872 bytes); firmware object `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`; cmdline `console=ttyS0 root=/dev/vda1 rw` |
+| Initial guest boot | CH PID `2155`; guest boot_id `696975e2-f95b-4f53-b14f-1dca747de4f4`; direct-kernel banner `Linux version 6.8.0-147-generic`; marker and heartbeats present |
+| Isolated execution | `unshare --mount --propagation private --net --pid --fork --mount-proc` namespace with fresh private netns loopback and bind-mounted isolated `/run`, `/var/lib/chv`, `/var/lib/chv-qual`, and read-only images; fixed deploy loopback ports 8080/8443/8444/9100-9103 existed only in the private netns; real `chv-nwd` ran inside it |
+| Wrapper / scenario interval (UTC) | Wrapper `2026-12-28T10:37:07Z` to `2026-12-28T11:20:04Z`; scenario export finished `2026-12-28T11:19:58Z`; deploy rc `1` |
+| Scenario result | `scenario_rc=1`, `qual_errors=54`, `qual_warnings=0` in archived `result.txt`; live log contains 546 `[QUAL][PASS]` and 56 `[QUAL][FAIL]` lines (including wrapper non-zero and preserved-deployment teardown lines) |
+| Live run log / metadata | `/tmp/opencode/qual-1253-wave8-live-run.log` sha256 `d0ff0daf2bfca883cb05b4d72bfd4089a1decd183f050f2aa309a652108986f5`; `/tmp/opencode/qual-1253-wave8-wrapper-meta.txt` sha256 `4400611b47c247d46d4931b67bc079f3a281a6b3ad0a0f727207801c66b50276` |
+| Archived evidence | `/tmp/opencode/qual-1253-wave8-harness/artifacts/run-20261228T103728Z/` (DB snapshots, logs, console captures, snapshot/refusal/restore artifacts, harness copies) |
+| Preserved failed deployment | `/tmp/opencode/qual-1253-wave8-root/deployments/chv-qual-failed-chv-qual-YgmCO5/` (agent `core.db`, CP `controlplane.db`, logs/certs/configs; teardown passed all residue checks except expected preservation of this directory) |
+
+**Host safety.** The host had active systemd services `chv-controlplane`
+(PID `3566934`), `chv-agent` (PID `3567059`), `chv-stord` (PID `3566943`),
+`chv-nwd` (PID `3566941`), and pre-existing unrelated lab Cloud Hypervisor
+nodes PIDs `1426518`, `1426521`, `1426525`. A host guard capture was taken
+before the run (`/tmp/opencode/qual-1253-wave8-host-guard-before.txt`, sha256
+`0c3612af6e05301fb44d2fdc0599987e71fa2056ea53b47f9dbe49f990de226d`,
+`2026-12-28T10:34:56Z`) and after teardown
+(`/tmp/opencode/qual-1253-wave8-host-guard-after.txt`, sha256
+`d517e1cd76fb009c7e5c0c8b1bdf88969afcc869e8a8556621dff47cac07853d`,
+`2026-12-28T11:20:12Z`). Comparing the captures excluding the `captured_utc`
+line shows only three added host-namespace listener lines
+(`127.0.0.1:36393`, `:36711`, `:46579`) owned by PID `467779`, an unrelated
+concurrently running `cargo test -p chv-controlplane-service --lib` test
+process in another worktree `/tmp/opencode/chv-wave8-1208` that started at
+`2026-12-28T11:06:09Z`; this lane did not spawn, stop, or modify it and left it
+untouched. All other 162 lines are identical: the four host CHV systemd
+service PIDs, start times, executable hashes, and active state are unchanged;
+the same three lab PIDs are alive with the same start times/cmdlines; the
+host listeners on 8080/8443/8444/9100-9103 are unchanged; and the hashes/state
+under `/run/chv/nwd` and `/var/lib/chv/nwd` are identical. No qualification
+`cloud-hypervisor`, CP, agent, stord, or nwd process leaked to the host (all
+qualification processes were scoped to the private namespace and torn down).
+Host CHV services and lab nodes remain active/running after the run.
+
+## Qualification command provenance
+
+The archived wrapper script is `/tmp/opencode/qual-1253-wave8-run.sh` (sha256
+`b05f1aca3b1dae5817e95315a6129e0cd0e6df3b32f45094a343ff86bd729033`) and the
+in-namespace launcher is `/tmp/opencode/qual-1253-wave8-launch.sh` (sha256
+`4ed9ee42a9b10a966bba46555fa951b9406414ff88516159dc3fd817c936bcde`). The
+wrapper staged the five candidate release binaries into the isolated root,
+recorded the wrapper metadata (matching `worktree_head=d9e2f1cf...`,
+`branch=evidence/1253-snapshot-restore-requal-wave8`, binary hashes, and
+`deploy_rc=1` in `/tmp/opencode/qual-1253-wave8-wrapper-meta.txt`), and ran
+`unshare` with the launcher and `deploy.sh --exec` as follows:
+
+```bash
+WORKTREE=/tmp/opencode/chv-wave8-1253
+HARNESS=/tmp/opencode/qual-1253-wave8-harness
+ROOT=/tmp/opencode/qual-1253-wave8-root
+LAUNCH=/tmp/opencode/qual-1253-wave8-launch.sh
+TARGET=/tmp/opencode/qual-1253-wave8-target
+LOG=/tmp/opencode/qual-1253-wave8-live-run.log
+cd "$WORKTREE"
+
+# Stage release binaries from the current worktree build.
+for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+    install -m 0755 -o root -g root "$TARGET/release/${b}" "$ROOT/bin/${b}"
+done
+printf '%s\n' "$(git rev-parse HEAD)" > "$ROOT/bin/CANDIDATE_SHA"
+chown root:root "$ROOT/bin/CANDIDATE_SHA"
+chmod 0644 "$ROOT/bin/CANDIDATE_SHA"
+
+{
+  echo "wrapper_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "worktree_head=$(git rev-parse HEAD)"
+  echo "branch=$(git rev-parse --abbrev-ref HEAD)"
+  for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+      sha256sum "$ROOT/bin/${b}"
+  done
+} > /tmp/opencode/qual-1253-wave8-wrapper-meta.txt
+
+set +e
+GUEST_IMAGE=noble-server-cloudimg-amd64.img \
+QUAL_REPO="$WORKTREE" \
+unshare --mount --propagation private --net --pid --fork --mount-proc \
+  "$LAUNCH" bash -c "cd '$WORKTREE' && exec bash scripts/integration/qual/deploy.sh --binary-dir /var/lib/chv-qual/bin --exec '$HARNESS/snapshot-migration.sh'" \
+  > "$LOG" 2>&1
+rc=$?
+set -e
+{
+  echo "wrapper_finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "deploy_rc=$rc"
+} >> /tmp/opencode/qual-1253-wave8-wrapper-meta.txt
+echo "deploy_rc=$rc log=$LOG"
+exit "$rc"
+```
+
+Inside the private namespace, `/tmp/opencode/qual-1253-wave8-launch.sh`
+performed the mount isolation and loopback setup before `exec`ing the
+`bash -c` deploy command above:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+# Runs inside a private mount+net+pid namespace created by the wrapper.
+# Bind-mount isolated qualification roots so fixed deploy.sh paths and ports
+# cannot touch the host CHV deployment.
+mount --bind /var/lib/chv-qual/images /tmp/opencode/qual-1253-wave8-root/images
+mount -o remount,bind,ro /tmp/opencode/qual-1253-wave8-root/images
+mount --bind /tmp/opencode/qual-1253-wave8-run /run
+mount --bind /tmp/opencode/qual-1253-wave8-varlibchv /var/lib/chv
+mount --rbind /tmp/opencode/qual-1253-wave8-root /var/lib/chv-qual
+ip link set lo up
+exec "$@"
+```
+
+The resulting live log (`/tmp/opencode/qual-1253-wave8-live-run.log`, sha256
+`d0ff0daf2bfca883cb05b4d72bfd4089a1decd183f050f2aa309a652108986f5`) begins
+with the candidate SHA and runs `deploy.sh` plus
+`/tmp/opencode/qual-1253-wave8-harness/snapshot-migration.sh` (harness copies
+archived under `harness/` with the hashes in the evidence-hash table below).
+No additional host setup or deployment commands were run by the wrapper.
+
+## Live snapshot creation: PASS
+
+The direct-kernel VM was created, imported/prepared, and booted live with real
+`chv-nwd` networking and pinned CH v53.0 on real `/dev/kvm`. The primary
+snapshot and all ten refusal snapshots were then created live while the VM was
+Running. Every one of the eleven `SnapshotVm` operations reached terminal
+`Succeeded` with empty error code; every BFF `vm_snapshots` row reached
+terminal `ready` with `operation_id` equal to the accepted task ID,
+`dispatch_correlation_id` equal to the confined snapshot path, and empty error
+fields. Each snapshot directory contained exactly the three expected artifacts
+(`config.json`, `state.json`, `memory-ranges`) under the confined path
+`/var/lib/chv-qual/deployments/chv-qual-YgmCO5/agent/vms/53caac895b254d0975a871acf59f4356/snapshots/<snapshot_id>`.
+
+| Snapshot name | Snapshot ID | `SnapshotVm` task ID |
+|---------------|-------------|----------------------|
+| `l3b-primary` | `9afacc51015c74f5001c5803ed3e681a` | `SnapshotVm-00153a98eb0e0de46fb56a8c4f3892f8` |
+| `l3b-refusal-missing_snapshot_artifact` | `541153711203d75ff5d8cfac374470f4` | `SnapshotVm-53de7b7ba8826788d74155ff0f80b1c2` |
+| `l3b-refusal-boot_snapshot_mismatch` | `99e0f95f9f7d6cfec11f60fa576baf33` | `SnapshotVm-0118288c6f2b958fa089d8db85b5b9c3` |
+| `l3b-refusal-identity_missing` | `74ef533840a27a8d87483ee5c749a221` | `SnapshotVm-5e7e959b33072caaae43887e404432c1` |
+| `l3b-refusal-identity_invalid` | `aa600f4306a7864ccdfd3a2f17a2f305` | `SnapshotVm-a650da7b9bba44e6914f16deb09abc97` |
+| `l3b-refusal-identity_mismatch` | `6d280512cf970e61de11e2a184b9afdf` | `SnapshotVm-bc066c70316a7185d56361c44ac3ec04` |
+| `l3b-refusal-payload_mismatch` | `3040e616f0f751f01b1b6936d5102660` | `SnapshotVm-3dacd9ef7ae7fe34222cecd791dd3c32` |
+| `l3b-refusal-boot_set_missing` | `3e06f0bff9915c694f9a770d4a19f914` | `SnapshotVm-38040e6f7ebaa2ddef808d17fcbe3f60` |
+| `l3b-refusal-manifest_digest_mismatch` | `1b0fc0facfcce24ef22d961a0538580e` | `SnapshotVm-b1a26c47b1db1e612ffd3116a84110a6` |
+| `l3b-refusal-object_missing` | `48a6b7984d6cdba447892422137c52cb` | `SnapshotVm-b5123f806555ddadf5a6d1f99313aa0f` |
+| `l3b-refusal-object_digest_mismatch` | `8203237e0c8729bdc9879f5c4e1dc1fc` | `SnapshotVm-ffdb5da7a4f28bc6f874ae9eda67d480` |
+
+Primary snapshot exact artifacts (also unchanged across all refusal cases):
+
+| Artifact | Size | SHA-256 |
+|----------|------|---------|
+| `config.json` | 2,447 bytes | `fc6d6d0e3d7118c673b1f3337cced1b24a2ddf64d65c36d32909895a62eb8ece` |
+| `state.json` | 74,844 bytes | `b3cb363aa1826dd0cd1a2bd7183f3273b16380ecdebcbcd7a228ec122754fef1` |
+| `memory-ranges` | 1,073,741,824 bytes | `9db9aecf505221132105ea02fda01973747ac5f6f267de3766f1c9a5f4bb56d3` |
+
+Persisted boot/config/sidecar/store bytes matched the baseline before
+snapshotting, after snapshot creation, after StopVm, and after all refusal
+cases: `vm-config.json` sha256
+`5f8cede509bc1e94a98d01495be9f0a84524332151c34d1bacc4fd3705a01af9`,
+`vm-boot-identity.json` sha256
+`01c68eafd573b1312bb8057e11d2d3ba3d221e2f381b4d3acd9332ab0530c715`,
+boot-set manifest sha256
+`7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`,
+kernel object sha256
+`41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f`,
+initramfs object sha256
+`bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186`,
+firmware object sha256
+`dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`.
+The verified persisted state remained `mode=direct_kernel`,
+`boot_set_digest=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`,
+kernel release `6.8.0-147-generic`, cmdline
+`console=ttyS0 root=/dev/vda1 rw`, platform UUID
+`e23f8e37-6e9f-48dd-9d0a-a51ee74d48fc`, platform serial
+`53caac895b254d0975a871acf59f4356`, with firmware digest empty. Snapshot
+creation kept the same CH PID `2155`, exactly one scoped CH process, the same
+guest boot_id `696975e2-f95b-4f53-b14f-1dca747de4f4`, and resumed guest
+heartbeats (1 -> 33, same boot_id) after snapshotting. StopVm
+(`StopVm-5fb508df4cf3b1a0cd52b356ea766cee`) then reached `Succeeded`; the VM
+was explicitly observed `Stopped`, the scoped CH process was reaped, and no
+restore marker or staging existed.
+
+## Live restore refusal matrix: mutation hygiene PASS, typed Core refusals NOT PROVEN
+
+All ten planned refusal cases were exercised live against the stopped VM with
+a non-vacuous mutation applied, the restore dispatched, the refusal task
+observed, the mutation restored with exact-byte verification, and persisted
+bundle/snapshot artifacts rechecked. Every case retained `VM Stopped` (including
+explicit observed state), produced no restore marker, left restore staging at
+0, spawned no scoped CH process, left the persisted config/sidecar/store bundle
+unchanged and equal to baseline, and restored all snapshot artifact
+hashes/metadata exactly to creation state. Final post-refusal verification
+confirmed direct-kernel boot mode/digest/kernel/cmdline unchanged with empty
+firmware digest (no firmware fallback).
+
+The two snapshot-local mutation targets were proven non-vacuous and
+snapshot-local:
+
+- `missing_snapshot_artifact` targeted snapshot
+  `541153711203d75ff5d8cfac374470f4`'s own
+  `.../snapshots/541153711203d75ff5d8cfac374470f4/memory-ranges` (existed,
+  1,073,741,824 bytes, sha256
+  `8c7eb6b91088d48da0823bd89fe42b20837c12c5f721537fcca9c2c02a3ad9f2`;
+  removed, then restored byte-exact).
+- `boot_snapshot_mismatch` targeted snapshot
+  `99e0f95f9f7d6cfec11f60fa576baf33`'s own
+  `.../snapshots/99e0f95f9f7d6cfec11f60fa576baf33/config.json` (existed,
+  2,447 bytes, sha256
+  `fc6d6d0e3d7118c673b1f3337cced1b24a2ddf64d65c36d32909895a62eb8ece`;
+  mutated to sha256
+  `1890a69118d2c5d1d1c40993090017f7b434ee3d4073396485caeb7f1bdb7255`,
+  then restored byte-exact).
+
+The other eight mutations targeted the persisted boot identity/boot-artifact
+store (`identity_missing` removed `vm-boot-identity.json`; `identity_invalid`,
+`identity_mismatch`, and `payload_mismatch` mutated that sidecar;
+`boot_set_missing` removed the manifest; `manifest_digest_mismatch` mutated the
+manifest; `object_missing` removed the kernel object; `object_digest_mismatch`
+mutated the kernel object). All were confirmed non-vacuous (target existed and
+was removed or bytes changed) via archived mutation manifests/logs, and were
+restored byte-exact with bundle equality to baseline. Every case's restored
+snapshot artifacts matched creation exactly, and the primary snapshot artifacts
+remained unchanged across all refusals.
+
+However, **none of the ten refusal restore tasks reached terminal `Failed` or
+produced the expected typed Core `BOOT_*` code**:
+
+| Case | Snapshot | Restore task ID | Expected typed code | Observed task status / error_code |
+|------|----------|-----------------|---------------------|-----------------------------------|
+| `missing_snapshot_artifact` | `541153711203d75ff5d8cfac374470f4` | `RestoreSnapshot-6a987285cbee114b2764b8f49f2de0fc` | `INVALID_REQUEST` | `RetryPending` / empty |
+| `boot_snapshot_mismatch` | `99e0f95f9f7d6cfec11f60fa576baf33` | `RestoreSnapshot-3dc85cebc6fc9b958a2ad37d9153827b` | `BOOT_SNAPSHOT_MISMATCH` | `RetryPending` / empty |
+| `identity_missing` | `74ef533840a27a8d87483ee5c749a221` | `RestoreSnapshot-b22610e78d4a55a48c1dfd9c75d50982` | `BOOT_IDENTITY_MISSING` | `RetryPending` / empty |
+| `identity_invalid` | `aa600f4306a7864ccdfd3a2f17a2f305` | `RestoreSnapshot-b2ce9b4056507ba4b42fc941bb0ebca8` | `BOOT_IDENTITY_INVALID` | `RetryPending` / empty |
+| `identity_mismatch` | `6d280512cf970e61de11e2a184b9afdf` | `RestoreSnapshot-59358255a2550ddcae6904b55a27d06f` | `BOOT_IDENTITY_MISMATCH` | `RetryPending` / empty |
+| `payload_mismatch` | `3040e616f0f751f01b1b6936d5102660` | `RestoreSnapshot-67b9f5a18ed7dc89eea807fb6103c484` | `BOOT_PAYLOAD_MISMATCH` | `RetryPending` / empty |
+| `boot_set_missing` | `3e06f0bff9915c694f9a770d4a19f914` | `RestoreSnapshot-4edea2a9f992e0e5f621daaad0b6c78f` | `BOOT_ARTIFACT_SET_MISSING` | `RetryPending` / empty |
+| `manifest_digest_mismatch` | `1b0fc0facfcce24ef22d961a0538580e` | `RestoreSnapshot-cfc34b1725056935dbe586071be2f984` | `BOOT_ARTIFACT_DIGEST_MISMATCH` | `RetryPending` / empty |
+| `object_missing` | `48a6b7984d6cdba447892422137c52cb` | `RestoreSnapshot-e749ed3ab1aefe0a33733fedae941611` | `BOOT_ARTIFACT_UNAVAILABLE` | `RetryPending` / empty |
+| `object_digest_mismatch` | `8203237e0c8729bdc9879f5c4e1dc1fc` | `RestoreSnapshot-6eff4c72f63ac74b1a30f61e8868505c` | `BOOT_ARTIFACT_DIGEST_MISMATCH` | `RetryPending` / empty |
+
+Each case's task-get/parsed evidence shows status `RetryPending`, null
+`error_code`, null `finished_unix_ms`, and `error_message=core-managed
+operation execution state is unknown after a dispatch error` at observation,
+and each case failed the harness assertions for terminal `Failed` and typed
+`error_code`. The restore tasks were accepted by CP and created as Core-managed
+`RestoreSnapshot` operations, but the agent rejected the RPC before
+journaling/Core validation and CP never surfaced that rejection as `Failed`.
+The observed "no marker / no staging / no CH / bundle unchanged" checks in the
+refusal cases are consistent with a dispatch that never executed a restore, so
+they prove mutation restoration and absence of side effects around that
+rejected dispatch; they **do not** prove the intended Core `BOOT_*` refusal
+behavior.
+
+## Successful restore/resume and heartbeat continuity: NOT PROVEN
+
+The primary restore (`9afacc51015c74f5001c5803ed3e681a`, task
+`RestoreSnapshot-8ff291d24c99aaceefdc4c42fae92fad`, started
+`2026-12-28T11:10:04Z`) was accepted by BFF/CP and watched by `chvctl` for
+180 s until timeout. It stayed `RetryPending` with null `error_code`,
+`finished_unix_ms=null`, and error message
+`core-managed operation execution state is unknown after a dispatch error`.
+No `restore-marker.json` was ever written; no fresh restored-paused CH process
+spawned (scoped CH PID count stayed 0); the VM remained explicitly observed
+`Stopped` in BFF after the timeout
+(`restore-success/vm-get-restored-paused.json` shows `power_state=Stopped`,
+`explicit_observed_power_state=Stopped`, `runtime_status=Stopped`). The
+harness's later `chvctl vm start` performed a cold `StartVm`
+(`StartVm-58d98d6886ee3a073ee521e20df34e6f`, `Succeeded`
+`2026-12-28T11:16:40Z`) spawning new CH PID `8645` and a new guest boot_id
+`2582119c-248e-495f-962d-130d12cc1db6` (new console banner
+`Linux version 6.8.0-147-generic`; the prior console preserved the old boot_id
+`696975e2-f95b-4f53-b14f-1dca747de4f4`). The expected same restored CH process
+and post-resume same-pre-snapshot-boot_id heartbeat both timed out/failed.
+Several harness `PASS` labels in this section are vacuous absence checks
+(marker absent, staging 0, empty restored VMM JSON/argv/PID file, fresh-console
+counts 0) and the "restore-marker resume" label is inaccurate because no marker
+ever existed; none is restore/resume evidence.
+
+## Confirmed live product defect recurring on current main: `RestoreSnapshot` generation mismatch and dispatch-error swallowing
+
+All eleven CP `RestoreSnapshot` operations stuck `RetryPending` with null
+`error_code`: all eleven have `expected_generation = 1798454372505` (the
+StopVm desired generation), while their own `desired_generation` values are
+later timestamp values (`1798454385685` through `1798456204945`). Their
+`dispatch_attempts` values were 154-793 (sum 5,129) at evidence export. The
+first CP log lines after each restore acceptance show no terminal outcome; the
+first four CP operations later carry the degraded polling message `the node
+has not reported a terminal outcome for this operation within the expected
+window; continuing to poll at a reduced cadence`, while the remaining seven
+retain `core-managed operation execution state is unknown after a dispatch
+error`. Agent `core.db` contains zero restore operations and zero restore
+events: its operations are only `create_vm` 1, `snapshot_vm` 11, `stop_vm` 1,
+and `start_vm` 2, and its last events before the cold start are StopVm success
+at sequence 42, then cold StartVm at sequences 43-45. The agent log has zero
+restore-handler mentions; the CP log shows restore dispatch audit lines and
+degraded polling warnings but no underlying `InvalidArgument` line because the
+orchestrator swallows it.
+
+The candidate code on `d9e2f1cf` contains the same defect path as Wave 7:
+
+1. CP desired-state generations are millisecond timestamp values allocated by
+   `crates/chv-controlplane-store/src/generation.rs` `allocate_generation`
+   (`MAX(..., now_ms)`). In this run's CP DB, `CreateVm` is generation `1`,
+   initial `StartVm` is `1798454283517`, StopVm
+   (`StopVm-5fb508df4cf3b1a0cd52b356ea766cee`) has desired generation
+   `1798454372505`, and the eleven `SnapshotVm` operations use timestamp
+   generations. CP restore admission
+   `crates/chv-controlplane-service/src/lifecycle.rs` `restore_snapshot` (line
+   13378) calls `prepare_core_restore_snapshot` (line 4511), which validates the
+   caller's `request.expected_generation` against the current CP
+   `vm_desired_state.desired_generation` and records the accepted operations'
+   `expected_generation` as `1798454372505`.
+2. At dispatch, `crates/chv-controlplane-service/src/orchestrator.rs` lines
+   6924-6947 reads `row.expected_generation` and passes it as the proto
+   `RestoreSnapshotRequest.expected_generation`.
+3. The agent Core handler `crates/chv-agent-core/src/agent_server.rs`
+   `restore_snapshot` (line 9396) resolves `legacy_expected_core_version`
+   (line 9451) before journaling; on first arrival it reads the Core VM's
+   `resource_version` via the authority lookup. Core DB `vms.resource_version`
+   ended at `4`: `StopVm` request carried `expected_vm_version=2` (advancing
+   to 3 after the stop), the cold `StartVm` carried `expected_vm_version=3`
+   (advancing to 4), and no restore operation was ever journaled. Thus during
+   all restore dispatches the resolved Core version was 3, and the handler's
+   binding at lines 9463-9472 compares `1798454372505` against `3`, returning
+   `Status::invalid_argument` with the message `expected_generation ...
+   does not match the resolved expected Core VM version ...` before the
+   journal/adapt/runtime restore validation at line 9473. This is the same CP
+   desired-generation vs Core resource-version namespace mismatch, not a
+   snapshot payload problem.
+4. In `crates/chv-controlplane-service/src/orchestrator.rs`, the dispatch ack
+   error path lines 9902-9939 classifies Core-managed rows via
+   `is_core_managed_restore_snapshot_row` (line 802) and, for any error other
+   than `Unimplemented`/`StaleGenerationRefused`, replaces it with the generic
+   `core-managed operation execution state is unknown after a dispatch error`
+   message and routes it to `poll_core_operation_execution` without logging the
+   underlying `InvalidArgument`. Because the agent never journaled an operation
+   to poll, CP loops `RetryPending` indefinitely (degrading to reduced cadence)
+   and `chvctl` watches timeout. The exact returned error string is proven by
+   the candidate code path plus the live absence of a Core journal row and the
+   generic error message; it was not emitted to the archived agent log because
+   the CP swallowed it.
+
+This defect simultaneously blocks the live `BOOT_*` refusal matrix (the handler
+rejects before snapshot/boot validation) and successful restore/resume. Per the
+lane rule, no production code was modified to change expectations. The
+qualification result is a live failure at restore dispatch, not a snapshot
+failure: snapshot creation is re-proven PASS on current main, while restore
+remains unqualified.
+
+## Cross-host migration: BLOCKED (not attempted)
+
+Cross-host migration was not attempted and remains **BLOCKED / UNQUALIFIED**.
+The deployment has only one node (`qual-node-1`), with no second node or
+multi-node artifact distribution. In addition, the production-default CH v53.0
+seccomp TLS migration defect tracked by `#1246` remains unfixed; ADR-056
+requires native mTLS for every `tcp:` memory stream and forbids plaintext
+fallback. This run did not use plaintext fallback, `--seccomp false`, `log`, or
+`errno`, and did not re-prove `#1246` locally. Cross-host migration stays
+unqualified on both the `#1246` blocker and the missing second node/distribution.
+
+## L1 requirement matrix
+
+| L1 requirement | Result |
+|----------------|--------|
+| Live snapshot create task terminal `Succeeded`, row terminal `ready`, exact `config.json`/`memory-ranges`/`state.json` under confined path | **PASS** — all 11 live snapshots (primary + 10 refusal snapshots) satisfied this on current main. |
+| Persisted boot identity/config/sidecar/boot set manifest/kernel/initramfs/firmware/cmdline/platform identity preserved | **PASS** — baseline hashes and verified fields unchanged through snapshot creation, stop, and all refusal cases. |
+| Live restore refusal matrix reaches Core validation and yields typed `BOOT_*` codes | **FAIL / NOT PROVEN** — all 10 restore tasks stayed `RetryPending`, error_code empty; rejected in pre-journal generation binding, never reached snapshot/boot validation. |
+| Snapshot-local mutations non-vacuous | **PASS** — both snapshot-local cases (`missing_snapshot_artifact` memory-ranges removal, `boot_snapshot_mismatch` config mutation) targeted and changed the intended snapshot's artifact and restored byte-exact; all other mutation manifests also non-vacuous and restored byte-exact. |
+| No restore marker/staging/spawn and bundle unchanged after refusals | **Observed but not proof of Core refusal** — checks passed, but dispatch never journaled/executed a restore; no typed refusal occurred. |
+| Successful restore/resume: restored-paused CH spawn, durable marker, same guest boot identity/heartbeat continuity, marker cleared | **FAIL / NOT PROVEN** — primary restore timed out `RetryPending`; no marker/spawn; later `chvctl vm start` was a cold respawn (new CH PID `8645`, new boot_id `2582119c-248e-495f-962d-130d12cc1db6`); same-boot-id heartbeat failed; marker-absent checks vacuous. |
+| Cross-host migration leg | **BLOCKED** — `#1246` production-default seccomp TLS defect and no second node/distribution; not attempted, no plaintext/seccomp bypass. |
+| `#1253` status / qualification claim | **Remains open; NOT QUALIFIED.** Direct-kernel remains **CODE-SUPPORTED, UNQUALIFIED**; no full qualification claim is made. |
+
+## Archived evidence hashes
+
+All paths below are relative to
+`/tmp/opencode/qual-1253-wave8-harness/artifacts/run-20261228T103728Z/`
+unless absolute. SHA-256 values:
+
+| Evidence file | SHA-256 |
+|---------------|---------|
+| `result.txt` | `8318e0e1b30eafd5f7cab329ba84b9bedd5a15c3fdf3551f8bb3895441cf5421` |
+| `logs/agent.log` | `578893ea7c64e4f64bae03626edc579a151822ba8e86d0673241f28fc2d5295f` |
+| `logs/controlplane.log` | `2f9b31c255ad290756fbd2c147d43b6aa7b82a9e1fc7afb7c0a02797ed99c521` |
+| `logs/nwd.log` | `44510cf2d18f60ef1800478a119eb08366d888cf067c2a6b6be4843504d41f32` |
+| `logs/stord.log` | `a34b131a518902f05e8b4b413630bae77f767bb29b863b2d8a0b6dc79c96d20b` |
+| `db/operations.txt` | `396a78390a567bf8ed29492a13b7c3e625ff39db5d013f60b2c5fac87182fc5f` |
+| `db/vm-snapshots-rows.txt` | `7994fb43d973913b884d391f00dbcccb897c3a6315868058c580877ecaf07744` |
+| `db/controlplane.db` | `a2786e12d1b6960cf2d0301fbe90c4a574289c22f66bdc5ba01dac3c4b91ffdd` |
+| `db/core.db` | `217ce30e81fc666472f7e8f6ab404b4927842ecc355029accbccd366c3ba8325` |
+| `direct/persisted-bundle-baseline.txt` | `9c664748b8dc1d386902228ee824b9eb0069612a0a24a50302dfa471651f19da` |
+| `direct/snapshot-list.json` | `0177960e98178c1c8408050f97935f2b6604ca17b3a4bc28ea647013509783da` |
+| `direct/vm-get-initial.json` | `9cdcb8df75ac44324017945e645dd9ae631b8924e8903ff5c543e060e7833c59` |
+| `direct/boot-set-manifest.json` | `7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a` |
+| `snapshot-ops/primary/artifacts-after-ready.txt` | `2715bd6090ef52d26328bf2cf4c823fbdd45f0a207d6041447ba8cd5ec78e570` |
+| `states/direct-initial.verify.txt` | `82937f9ef8a93374d5709be2f49a56d413a76de0f9bac864a4730b74dbff88f9` |
+| `states/after-snapshots.verify.txt` | `d7942d30f8f1bfdfd0141421d4119788c316aee5806936c6374c8de79d79ad73` |
+| `states/stopped-before-refusals.verify.txt` | `d7942d30f8f1bfdfd0141421d4119788c316aee5806936c6374c8de79d79ad73` |
+| `states/after-all-refusals-stopped.verify.txt` | `d7942d30f8f1bfdfd0141421d4119788c316aee5806936c6374c8de79d79ad73` |
+| `states/restored-paused.verify.txt` | `d7942d30f8f1bfdfd0141421d4119788c316aee5806936c6374c8de79d79ad73` |
+| `stop/vm-get-stopped-observed.json` | `56ef87a123e1580167f5c088d06f2fc25c590d28362a9bb75942b969f4b2197b` |
+| `console/direct-initial.console.log` | `a623b835d914e1dd661ae2b54b83f1cef96b87acb149a0d626108125a4211466` |
+| `console/after-snapshots.console.log` | `ebf61457948a30575fb97bc1d00935b08d33d159758c715e1200c5d2ccda5913` |
+| `console/restored-failed-heartbeat.console.log` | `2fbeb3b754dfeea39f4af93fd2b912a82f8a8610b8ead9d42e15fc39105ad24b` |
+| `restore-success/primary-artifacts-before-restore.txt` | `2715bd6090ef52d26328bf2cf4c823fbdd45f0a207d6041447ba8cd5ec78e570` |
+| `restore-success/task-get.json` | `28f7b18f4544839202898c0440918af566a0f3840e4953aed5c47657cb6124cf` |
+| `restore-success/restore-cli.json` | `aac7c3287db0ee5622067760af9a8d18d51af9dc10d3eba7a210720893dc69c9` |
+| `restore-success/restore-cli.stderr` | `86cf454d9b07910a2edef3fd4a67d487cfbf0040db2215134b49765427d188d9` |
+| `restore-success/vm-get-restored-paused.json` | `abcb76491dceff6209b2c97d8b578b89911866113b1e2b104bc310a9f257f0da` |
+| `restore-refusals/missing_snapshot_artifact/mutation-manifest.json` | `a9a6da88739b4f640852ffc6aa38c025058b1086d338e597b6fdacd5969e19fb` |
+| `restore-refusals/boot_snapshot_mismatch/mutation-manifest.json` | `26321e2c6a317a1aa7525db4d8c1598e0b9e807ef863b9dfe99dab1069e84f29` |
+| `harness/snapshot-migration.sh` | `76bc5f9f0e20c4f0b06caace0431b0c26c6b58d03106babc8c2a8c827d9cc4cf` |
+| `harness/mutate_case.py` | `d7a63b1a1bdd0c9ee3e69834422e7edf0eb460e9e72234ab3fd488e313d76ef6` |
+| `harness/verify_state.py` | `d9a64a6802b05c3657496cdeb6b5de1a99d49bacbab1a174b60af9b7c992df54` |
+| `harness/marker-user-data.yaml` | `183257354d5d0b7389d93ee3e7a6eb66d70c1ee301a9b835e339153097095c95` |
+| `/tmp/opencode/qual-1253-wave8-live-run.log` | `d0ff0daf2bfca883cb05b4d72bfd4089a1decd183f050f2aa309a652108986f5` |
+| `/tmp/opencode/qual-1253-wave8-wrapper-meta.txt` | `4400611b47c247d46d4931b67bc079f3a281a6b3ad0a0f727207801c66b50276` |
+| `/tmp/opencode/qual-1253-wave8-host-guard-before.txt` | `0c3612af6e05301fb44d2fdc0599987e71fa2056ea53b47f9dbe49f990de226d` |
+| `/tmp/opencode/qual-1253-wave8-host-guard-after.txt` | `d517e1cd76fb009c7e5c0c8b1bdf88969afcc869e8a8556621dff47cac07853d` |
+| `/tmp/opencode/qual-1253-wave8/host-guard.sh` | `b3dcbb68794afb3e479035f0c10d806c58396944a37c834a85cd459115f9d2a0` |
+| `/tmp/opencode/qual-1253-wave8-launch.sh` | `4ed9ee42a9b10a966bba46555fa951b9406414ff88516159dc3fd817c936bcde` |
+| `/tmp/opencode/qual-1253-wave8-run.sh` | `b05f1aca3b1dae5817e95315a6129e0cd0e6df3b32f45094a343ff86bd729033` |
+| `/tmp/opencode/qual-1253-wave8-build.log` | `8d2fa270634eca9c91e6023d6f78922066a0372840d43639e8e977c2c0d7b837` |
+
+## Non-claims and handoff
+
+- This addendum **does not** qualify full direct-kernel snapshot/restore. It
+  live-proves snapshot creation (task/row/artifacts/bundle preservation) and
+  non-vacuous refusal mutation application/restoration on current main, and
+  independently confirms that the live `RestoreSnapshot`
+  generation-accounting plus dispatch-error-swallowing defect remains.
+- Typed Core `BOOT_*` restore refusal codes, no-fallback refusal behavior
+  through Core validation, durable restore markers, restored-paused CH spawn,
+  same-boot-id resume/heartbeat continuity, and marker clearing remain
+  **unproven live** in this Wave 8 run (existing automated tests remain test
+  coverage only; the Wave 6 and Wave 7 addenda above are historical).
+- Cross-host migration remains unqualified/blocked (`#1246`, no second node);
+  no plaintext TCP fallback, `--seccomp false`, `log`, or `errno` was used.
+- No production code, migration, proto/API, CLI/UI, capability token, or
+  release configuration was changed in this evidence lane. The confirmed
+  defect is recorded for a separate follow-up fix and full-stack re-run before
+  any qualification claim. Issue `#1253` stays open and direct-kernel remains
+  **CODE-SUPPORTED, UNQUALIFIED**; firmware remains the default boot mode.
+- High-risk disclosure: snapshot/restore and cross-host migration are
+  high-risk paths (data-loss, lifecycle authority, isolation). The isolated
+  namespace and before/after host guard show the host CHV stack and unrelated
+  lab nodes were not stopped, mutated, or restarted; the only guard difference
+  is the unrelated concurrent cargo-test listener documented above.
