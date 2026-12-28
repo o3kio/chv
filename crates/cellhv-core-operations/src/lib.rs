@@ -307,14 +307,18 @@ pub enum MutationCommand {
     /// desired-state row or bumps its resource version. `snapshot_path` is
     /// validated structurally here; the runtime confines its canonical parent
     /// to `{runtime_dir}/vms/{vm_id}/snapshots`. `expected_generation` is the
-    /// caller-observed VM generation the restore is fenced on; it is part of
-    /// the canonical request fingerprint so a retry with a different positive
-    /// generation conflicts instead of replaying.
+    /// caller-observed control-plane VM desired generation the restore is
+    /// fenced on; it is part of the canonical request fingerprint so a retry
+    /// with a different positive generation conflicts instead of replaying.
+    /// It is a distinct namespace from the Core VM CAS counter carried in
+    /// `SubmitMutation.expected_vm_version` and must not be equated to it.
     RestoreSnapshot {
         vm_id: VmId,
         snapshot_path: String,
-        /// Caller-observed VM generation the restore is fenced on. Must be
-        /// positive and match the submission's expected VM version.
+        /// Caller-observed control-plane VM desired generation the restore is
+        /// fenced on. Must be positive and fit the signed journal column; it
+        /// is fingerprint-bound while the Core CAS target is
+        /// `SubmitMutation.expected_vm_version`.
         expected_generation: ResourceVersion,
         /// Optional Cloud Hypervisor v53 restore overrides. Omitted preserves
         /// the pre-#1259 request shape and behavior.
@@ -2369,15 +2373,14 @@ impl OperationService {
                         i64::MAX
                     )));
                 }
-                if expected_generation != &expected {
-                    return Err(OperationServiceError::Invalid(
-                        "restore_snapshot expected_generation must match expected_vm_version"
-                            .to_owned(),
-                    ));
-                }
+                // `expected_generation` is the caller-observed control-plane
+                // desired generation (fingerprint-bound in the command); the
+                // Core VM CAS target is the submission's `expected_vm_version`
+                // (`expected` here). They are separate namespaces and must not
+                // be compared for equality.
                 // Restoring a snapshot does not change desired state or the
                 // VM resource version, but the journal must not accept a
-                // stale or missing generation: the store re-checks the same
+                // stale or missing Core version: the store re-checks the same
                 // predicate while holding its write lock.
                 let current = self.store.get_vm(vm_id)?;
                 if current.resource_version != expected {
@@ -3715,12 +3718,11 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                         i64::MAX
                     )));
                 }
-                if submission.expected_vm_version != Some(*expected_generation) {
-                    return Err(OperationServiceError::Invalid(
-                        "restore_snapshot expected_generation must match expected_vm_version"
-                            .to_owned(),
-                    ));
-                }
+                // `expected_generation` is the caller-observed control-plane
+                // desired generation fingerprint-bound in the command; it is
+                // intentionally not compared to the Core CAS target in
+                // `submission.expected_vm_version`. The generic VM-subject
+                // check above still requires that CAS target to be present.
             }
         }
         OperationSubject::Volume(_) => {
@@ -8570,6 +8572,8 @@ mod tests {
         }
     }
 
+    const RESTORE_TIMESTAMP_E: u64 = 1_798_454_372_505;
+
     #[test]
     fn restore_snapshot_command_is_vm_subject_and_validates_paths() {
         let (_dir, _path, mut service) = service();
@@ -8583,7 +8587,13 @@ mod tests {
                 1,
             ))
             .unwrap();
-        let command = restore_snapshot_command("vm-restore", "snap-1", version(1));
+        let timestamp_e = version(RESTORE_TIMESTAMP_E);
+        assert_ne!(
+            timestamp_e,
+            version(1),
+            "the CP desired generation E must be distinct from the Core CAS version V"
+        );
+        let command = restore_snapshot_command("vm-restore", "snap-1", timestamp_e);
         assert_eq!(
             command.subject(),
             OperationSubject::Vm(VmId::new("vm-restore").unwrap())
@@ -8596,6 +8606,9 @@ mod tests {
             vec![OperationSubject::Vm(VmId::new("vm-restore").unwrap())]
         );
 
+        // A timestamp-shaped caller-observed E that differs from the Core VM
+        // CAS version V is accepted: E is only fingerprint-bound, while the
+        // submission's expected_vm_version remains the Core CAS target.
         let accepted = service
             .submit(submission(
                 command.clone(),
@@ -8632,18 +8645,35 @@ mod tests {
             .unwrap()
             .expect("restore snapshot request must be a canonical envelope");
         assert_eq!(parsed.command, command);
-        assert_eq!(parsed.expected_vm_version, serde_json::json!(1));
+        assert_eq!(
+            parsed.expected_vm_version,
+            serde_json::json!(1),
+            "the canonical envelope keeps the Core CAS version V"
+        );
+        let MutationCommand::RestoreSnapshot {
+            expected_generation,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected RestoreSnapshot command");
+        };
+        assert_eq!(
+            expected_generation, timestamp_e,
+            "the journaled command keeps the CP desired generation E"
+        );
 
         // The expected generation is bound into both the persisted command and
         // the canonical fingerprint: retrying the same idempotency key with a
-        // different positive generation conflicts instead of replaying.
-        let changed = restore_snapshot_command("vm-restore", "snap-1", version(2));
+        // different positive generation (even with the same Core CAS V)
+        // conflicts instead of replaying.
+        let changed =
+            restore_snapshot_command("vm-restore", "snap-1", version(RESTORE_TIMESTAMP_E + 1));
         let error = service
             .submit(submission(
                 changed,
                 "restore-snapshot-changed-e",
                 "restore-snapshot-key",
-                2,
+                1,
             ))
             .unwrap_err();
         assert!(
@@ -8653,27 +8683,41 @@ mod tests {
             ),
             "expected idempotency conflict from expected_generation change, got {error:?}"
         );
+        assert_eq!(
+            service
+                .operations()
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.operation.kind == OperationKind::RestoreSnapshot)
+                .count(),
+            1,
+            "changed E must not journal a second row"
+        );
 
-        // The command generation must also agree with the submission's expected
-        // VM version; a mismatch is refused before journaling.
-        let mismatch = restore_snapshot_command("vm-restore", "snap-1", version(2));
-        let error = service
+        // The command's E is intentionally independent of expected_vm_version;
+        // the same E/V pairing is accepted for a different command identity.
+        let accepted_same_shape = service
             .submit(submission(
-                mismatch,
-                "restore-snapshot-mismatched-e",
-                "restore-snapshot-mismatched-e-key",
+                restore_snapshot_command("vm-restore", "snap-2", timestamp_e),
+                "restore-snapshot-2",
+                "restore-snapshot-key-2",
                 1,
             ))
-            .unwrap_err();
-        assert!(
-            matches!(error, OperationServiceError::Invalid(_)),
-            "mismatched expected_generation/expected_vm_version must be refused, got {error:?}"
+            .unwrap();
+        assert_eq!(accepted_same_shape.disposition, Acceptance::Accepted);
+        assert_eq!(
+            service.vm(&VmId::new("vm-restore").unwrap()).unwrap(),
+            vm("vm-restore"),
+            "journal-only restore must not bump the VM version"
         );
 
         // Zero is rejected at the domain deserialization boundary.
-        let mut zero =
-            serde_json::to_value(restore_snapshot_command("vm-restore", "snap-1", version(1)))
-                .unwrap();
+        let mut zero = serde_json::to_value(restore_snapshot_command(
+            "vm-restore",
+            "snap-1",
+            timestamp_e,
+        ))
+        .unwrap();
         zero["expected_generation"] = serde_json::json!(0);
         assert!(
             serde_json::from_value::<MutationCommand>(zero).is_err(),
@@ -8688,12 +8732,51 @@ mod tests {
                 restore_snapshot_command("vm-restore", "snap-1", overflow),
                 "restore-snapshot-overflow-e",
                 "restore-snapshot-overflow-e-key",
-                overflow.get(),
+                1,
             ))
             .unwrap_err();
         assert!(
             matches!(error, OperationServiceError::Invalid(_)),
             "overflow expected_generation must be refused, got {error:?}"
+        );
+        assert!(
+            service
+                .operation(&OperationId::new("restore-snapshot-overflow-e").unwrap())
+                .is_err(),
+            "overflow expected_generation must not be journaled"
+        );
+
+        // Invalid restore options fail closed before journaling even when E is
+        // a valid timestamp distinct from the Core CAS version.
+        let invalid_options = RestoreOptions {
+            prefault: Some(true),
+            memory_restore_mode: Some(cellhv_core_types::MemoryRestoreMode::OnDemand),
+        };
+        let mut options_command = restore_snapshot_command("vm-restore", "snap-1", timestamp_e);
+        let MutationCommand::RestoreSnapshot {
+            restore_options, ..
+        } = &mut options_command
+        else {
+            panic!("expected RestoreSnapshot command");
+        };
+        *restore_options = invalid_options;
+        let error = service
+            .submit(submission(
+                options_command,
+                "restore-snapshot-invalid-options",
+                "restore-snapshot-invalid-options-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(_)),
+            "invalid restore options must be refused, got {error:?}"
+        );
+        assert!(
+            service
+                .operation(&OperationId::new("restore-snapshot-invalid-options").unwrap())
+                .is_err(),
+            "invalid restore options must not be journaled"
         );
 
         // A single normal relative filename and a structurally valid absolute
@@ -8707,7 +8790,7 @@ mod tests {
             let key = format!("restore-snapshot-valid-key-{index}");
             let accepted = service
                 .submit(submission(
-                    restore_snapshot_command("vm-restore", path, version(1)),
+                    restore_snapshot_command("vm-restore", path, timestamp_e),
                     &op,
                     &key,
                     1,
@@ -8720,7 +8803,7 @@ mod tests {
         assert_eq!(boundary_path.len(), 4096);
         let accepted = service
             .submit(submission(
-                restore_snapshot_command("vm-restore", &boundary_path, version(1)),
+                restore_snapshot_command("vm-restore", &boundary_path, timestamp_e),
                 "restore-snapshot-boundary",
                 "restore-snapshot-boundary-key",
                 1,
@@ -8762,7 +8845,7 @@ mod tests {
             let key = format!("restore-snapshot-invalid-key-{index}");
             let error = service
                 .submit(submission(
-                    restore_snapshot_command("vm-restore", &path, version(1)),
+                    restore_snapshot_command("vm-restore", &path, timestamp_e),
                     &op,
                     &key,
                     1,
@@ -8783,7 +8866,7 @@ mod tests {
             let key = format!("restore-snapshot-bad-vm-key-{index}");
             let error = service
                 .submit(submission(
-                    restore_snapshot_command(vm_id, "snap-1", version(1)),
+                    restore_snapshot_command(vm_id, "snap-1", timestamp_e),
                     &op,
                     &key,
                     1,
@@ -8813,10 +8896,13 @@ mod tests {
                 1,
             ))
             .unwrap();
+        let timestamp_e = version(RESTORE_TIMESTAMP_E);
 
+        // A timestamp-shaped E never weakens the Core CAS check on V: a stale
+        // expected_vm_version is still refused before journaling.
         let stale = service
             .submit(submission(
-                restore_snapshot_command("a", "snap-1", version(2)),
+                restore_snapshot_command("a", "snap-1", timestamp_e),
                 "restore-stale",
                 "restore-stale-key",
                 2,
@@ -8837,7 +8923,7 @@ mod tests {
 
         let missing = service
             .submit(submission(
-                restore_snapshot_command("missing", "snap-1", version(1)),
+                restore_snapshot_command("missing", "snap-1", timestamp_e),
                 "restore-missing",
                 "restore-missing-key",
                 1,
@@ -8859,6 +8945,108 @@ mod tests {
                 "{operation} must not be journaled after a subject check failure"
             );
         }
+    }
+
+    #[test]
+    fn restore_snapshot_replays_same_e_after_core_vm_version_advances() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-restore-replay"),
+                },
+                "create-restore-replay",
+                "create-restore-replay-key",
+                1,
+            ))
+            .unwrap();
+        let timestamp_e = version(RESTORE_TIMESTAMP_E);
+        let command = restore_snapshot_command("vm-restore-replay", "snap-1", timestamp_e);
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "restore-replay-1",
+                "restore-replay-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+
+        // Advance the Core VM CAS counter V from 1 to 2 after the restore row
+        // was journaled with V=1.
+        service
+            .submit(submission(
+                MutationCommand::StopVm {
+                    vm_id: VmId::new("vm-restore-replay").unwrap(),
+                },
+                "stop-restore-replay",
+                "stop-restore-replay-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(
+            service
+                .vm(&VmId::new("vm-restore-replay").unwrap())
+                .unwrap()
+                .resource_version,
+            version(2)
+        );
+
+        // Exact same E/op/key/G replay resolves the journaled V=1 and must
+        // replay even though the live Core VM version is now 2.
+        let replay = service
+            .submit(submission(
+                command.clone(),
+                "restore-replay-1",
+                "restore-replay-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+        let entry = service.operation(&accepted.operation.id).unwrap();
+        let parsed = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("restore snapshot request must be a canonical envelope");
+        assert_eq!(parsed.command, command);
+        assert_eq!(
+            parsed.expected_vm_version,
+            serde_json::json!(1),
+            "replay keeps the journaled Core CAS version, not the advanced live V"
+        );
+
+        // Changed E under the same identity still conflicts without a second
+        // journal row (even now that the live V is 2).
+        let changed = restore_snapshot_command(
+            "vm-restore-replay",
+            "snap-1",
+            version(RESTORE_TIMESTAMP_E + 1),
+        );
+        let error = service
+            .submit(submission(
+                changed,
+                "restore-replay-2",
+                "restore-replay-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+            ),
+            "changed E must conflict with the journaled fingerprint, got {error:?}"
+        );
+        assert_eq!(
+            service
+                .operations()
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.operation.kind == OperationKind::RestoreSnapshot)
+                .count(),
+            1,
+            "changed E must not journal a second restore row"
+        );
     }
 
     fn adapt_nfs_delete_command(spec: &serde_json::Value) -> MutationCommand {

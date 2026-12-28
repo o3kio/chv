@@ -14648,6 +14648,44 @@ async fn submit_restore_test_vm(authority: &cellhv_core_operations::AuthorityHan
         .expect("restore test VM create must journal");
 }
 
+/// Advance a restore-test VM's Core resource version by journaling a
+/// journal-only-compatible `StopVm` (requested power is already Stopped), so
+/// replay tests can observe the journaled Core CAS version rather than the
+/// live one.
+async fn advance_restore_test_vm_version(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    vm_id: &str,
+) {
+    let id = cellhv_core_types::VmId::new(vm_id).unwrap();
+    let before = authority.vm(id.clone()).await.unwrap().resource_version;
+    let operation_id = format!("op-bump-restore-{vm_id}");
+    authority
+        .submit(cellhv_core_operations::SubmitMutation {
+            operation_id: cellhv_core_types::OperationId::new(operation_id.clone()).unwrap(),
+            idempotency_scope: format!("row4-restore-tests-{vm_id}"),
+            idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                "bump-for-restore-{vm_id}"
+            ))
+            .unwrap(),
+            expected_vm_version: Some(before),
+            metadata: cellhv_core_types::OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: operation_id,
+                request_unix_ms: 1,
+                legacy_generation: None,
+            },
+            command: cellhv_core_operations::MutationCommand::StopVm { vm_id: id.clone() },
+        })
+        .await
+        .expect("restore test VM version bump must journal");
+    let after = authority.vm(id).await.unwrap().resource_version;
+    assert_eq!(
+        after.get(),
+        before.get() + 1,
+        "restore test VM version must advance by one"
+    );
+}
+
 fn core_restore_snapshot_request(
     operation_id: &str,
     vm_id: &str,
@@ -14667,13 +14705,22 @@ fn core_restore_snapshot_request(
 
 /// Row 4: a Core-managed VM snapshot restore journals a VM-subject
 /// journal-only command, replays without duplicating the row, and reports
-/// through the read-only operation-status surface.
+/// through the read-only operation-status surface. The caller-observed CP
+/// desired generation E is timestamp-shaped and distinct from the Core VM CAS
+/// version V; both are preserved independently.
 #[tokio::test]
 async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
     let (server, authority, _dir, join) = shim_server().await;
     submit_restore_test_vm(&authority, "vm-core-restore").await;
+    let timestamp_e = 1_798_454_372_505_u64;
+    assert_ne!(timestamp_e, 1, "E must differ from the Core VM version V=1");
     let request = || {
-        core_restore_snapshot_request("op-core-restore-snapshot", "vm-core-restore", "snap-1", 1)
+        core_restore_snapshot_request(
+            "op-core-restore-snapshot",
+            "vm-core-restore",
+            "snap-1",
+            timestamp_e,
+        )
     };
     let resp = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
         &server,
@@ -14688,6 +14735,7 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
         "a journaled-but-unexecuted restore is in progress, never ok"
     );
 
+    let vmid = cellhv_core_types::VmId::new("vm-core-restore").unwrap();
     let operations = authority.operations().await.unwrap();
     let entries: Vec<_> = operations
         .iter()
@@ -14695,10 +14743,9 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
         .collect();
     assert_eq!(entries.len(), 1, "exactly one restore row journaled");
     let entry = entries[0];
-    let vm_id = cellhv_core_types::VmId::new("vm-core-restore").unwrap();
     assert_eq!(
         entry.operation.subject,
-        cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+        cellhv_core_types::OperationSubject::Vm(vmid.clone())
     );
     assert_eq!(
         entry
@@ -14713,7 +14760,8 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
             .request
             .get("expected_vm_version")
             .and_then(|v| v.as_u64()),
-        Some(1)
+        Some(1),
+        "the envelope keeps the Core CAS version V=1"
     );
     let command: cellhv_core_operations::MutationCommand =
         serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
@@ -14726,12 +14774,21 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
     else {
         panic!("expected RestoreSnapshot command");
     };
-    assert_eq!(command_vm, vm_id);
+    assert_eq!(command_vm, vmid);
     assert_eq!(snapshot_path, "snap-1");
-    assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
+    assert_eq!(
+        expected_generation,
+        cellhv_core_types::ResourceVersion::new(timestamp_e).unwrap(),
+        "the journaled command keeps the caller-observed CP desired generation E"
+    );
     assert_eq!(
         restore_options,
         chv_common::restore_options::RestoreOptions::default()
+    );
+    assert_eq!(
+        authority.vm(vmid.clone()).await.unwrap().resource_version,
+        cellhv_core_types::ResourceVersion::ONE,
+        "journal-only restore must leave the VM Core version V unchanged"
     );
 
     let observation = observed_operation(
@@ -14795,7 +14852,7 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
             "op-core-restore-snapshot",
             "vm-core-restore",
             "snap-2",
-            1,
+            timestamp_e,
         )),
     )
     .await
@@ -14818,19 +14875,28 @@ async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
             .count(),
         1
     );
+    assert_eq!(
+        authority.vm(vmid).await.unwrap().resource_version,
+        cellhv_core_types::ResourceVersion::ONE,
+        "replays and conflicts must not bump the VM Core version"
+    );
 
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();
 }
 
 /// Row 4 review fix: the agent-level replay identity binds the caller's
-/// positive `expected_generation`. A retry with the same operation id,
-/// source, and desired generation but a different E is refused without
-/// journaling a second row, while the exact same E replays.
+/// positive `expected_generation` E (the CP desired generation), while the
+/// Core CAS target resolves from the journaled envelope version on replay. A
+/// retry with the same operation id, source, and desired generation G but a
+/// different E is refused without journaling a second row, while the exact
+/// same E replays even after the live Core VM version advances.
 #[tokio::test]
 async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
     let (server, authority, _dir, join) = shim_server().await;
     submit_restore_test_vm(&authority, "vm-core-restore-e").await;
+    let timestamp_e = 1_798_454_372_505_u64;
+    assert_ne!(timestamp_e, 1, "E must differ from the Core VM version V=1");
     let request = |expected_generation: u64| {
         core_restore_snapshot_request(
             "op-core-restore-snapshot-e",
@@ -14842,15 +14908,16 @@ async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
 
     let first = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
         &server,
-        Request::new(request(1)),
+        Request::new(request(timestamp_e)),
     )
     .await
-    .expect("first E=1 restore must be accepted");
+    .expect("first timestamp-E restore must be accepted");
     assert_eq!(
         first.into_inner().result.unwrap().status,
         chv_common::ACK_STATUS_IN_PROGRESS
     );
 
+    let vmid = cellhv_core_types::VmId::new("vm-core-restore-e").unwrap();
     let operations = authority.operations().await.unwrap();
     let entries: Vec<_> = operations
         .iter()
@@ -14858,6 +14925,11 @@ async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
         .collect();
     assert_eq!(entries.len(), 1, "exactly one restore row journaled");
     let entry = entries[0];
+    assert_eq!(
+        entry.request["expected_vm_version"].as_u64(),
+        Some(1),
+        "the journaled envelope holds Core V=1"
+    );
     let command: cellhv_core_operations::MutationCommand =
         serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
     let cellhv_core_operations::MutationCommand::RestoreSnapshot {
@@ -14869,14 +14941,23 @@ async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
     };
     assert_eq!(
         expected_generation,
-        cellhv_core_types::ResourceVersion::ONE,
+        cellhv_core_types::ResourceVersion::new(timestamp_e).unwrap(),
         "the journaled command must carry E"
     );
 
-    // Same op/source/G with a different positive E is refused, not replayed.
+    // Advance the live Core VM version V from 1 to 2 after journaling the
+    // restore with V=1.
+    advance_restore_test_vm_version(&authority, "vm-core-restore-e").await;
+    assert_eq!(
+        authority.vm(vmid.clone()).await.unwrap().resource_version,
+        cellhv_core_types::ResourceVersion::new(2).unwrap()
+    );
+
+    // Same op/source/G with a different positive E is refused, not replayed,
+    // even though the live Core V is now 2 and the journaled V is 1.
     let conflict = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
         &server,
-        Request::new(request(2)),
+        Request::new(request(timestamp_e + 1)),
     )
     .await
     .expect_err("same operation id with changed E must not replay");
@@ -14889,27 +14970,29 @@ async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
         conflict.code()
     );
 
-    // Exact same E replays without a second journal row.
+    // Exact same E resolves the journaled Core version V=1 (not the live V=2)
+    // and replays without a second journal row.
     let replay = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
         &server,
-        Request::new(request(1)),
+        Request::new(request(timestamp_e)),
     )
     .await
-    .expect("exact same E replay must succeed");
+    .expect("exact same E replay must succeed after V advanced");
     assert_eq!(
         replay.into_inner().result.unwrap().status,
         chv_common::ACK_STATUS_IN_PROGRESS
     );
 
     let after = authority.operations().await.unwrap();
+    let restore_rows: Vec<_> = after
+        .iter()
+        .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot)
+        .collect();
+    assert_eq!(restore_rows.len(), 1);
     assert_eq!(
-        after
-            .iter()
-            .filter(
-                |entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot
-            )
-            .count(),
-        1
+        restore_rows[0].request["expected_vm_version"],
+        serde_json::json!(1),
+        "replay preserves the journaled Core CAS version V=1"
     );
 
     authority.shutdown().await.unwrap();
@@ -14936,9 +15019,6 @@ async fn core_managed_restore_snapshot_refuses_unqualified_requests_before_journ
         r.node_id = "node-2".to_string()
     });
     push("zero expected generation", |r| r.expected_generation = 0);
-    push("mismatched positive expected generation", |r| {
-        r.expected_generation = 2
-    });
     push("overflow expected generation", |r| {
         r.expected_generation = (i64::MAX as u64) + 1
     });
@@ -15016,6 +15096,62 @@ async fn core_managed_restore_snapshot_refuses_unqualified_requests_before_journ
             .all(|entry| entry.operation.kind != cellhv_core_types::OperationKind::RestoreSnapshot),
         "refused requests must journal nothing"
     );
+
+    // A timestamp-shaped E != Core V is not a refusal: it is accepted and
+    // journaled with command E and envelope expected_vm_version V, leaving the
+    // journal-only VM version unchanged.
+    let timestamp_e = 1_798_454_372_505_u64;
+    let accepted = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+        &server,
+        Request::new(core_restore_snapshot_request(
+            "op-core-restore-timestamp-e",
+            "vm-core-restore-bad",
+            "snap-1",
+            timestamp_e,
+        )),
+    )
+    .await
+    .expect("timestamp E != Core V must be accepted");
+    assert_eq!(
+        accepted.into_inner().result.unwrap().status,
+        chv_common::ACK_STATUS_IN_PROGRESS
+    );
+    let after = authority.operations().await.unwrap();
+    let restore_rows: Vec<_> = after
+        .iter()
+        .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot)
+        .collect();
+    assert_eq!(restore_rows.len(), 1, "exactly one restore row journaled");
+    let entry = restore_rows[0];
+    assert_eq!(
+        entry.request["expected_vm_version"].as_u64(),
+        Some(1),
+        "the envelope keeps Core V=1"
+    );
+    let command: cellhv_core_operations::MutationCommand =
+        serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+    let cellhv_core_operations::MutationCommand::RestoreSnapshot {
+        expected_generation,
+        ..
+    } = command
+    else {
+        panic!("expected RestoreSnapshot command");
+    };
+    assert_eq!(
+        expected_generation,
+        cellhv_core_types::ResourceVersion::new(timestamp_e).unwrap(),
+        "the journaled command keeps timestamp E"
+    );
+    assert_eq!(
+        authority
+            .vm(cellhv_core_types::VmId::new("vm-core-restore-bad").unwrap())
+            .await
+            .unwrap()
+            .resource_version,
+        cellhv_core_types::ResourceVersion::ONE,
+        "journal-only restore must not bump the VM Core version"
+    );
+
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();
 }
@@ -15098,8 +15234,13 @@ async fn core_managed_restore_snapshot_forwards_options_and_refuses_invalid_befo
         prefault: Some(false),
         memory_restore_mode: Some(MemoryRestoreMode::OnDemand),
     };
-    let mut request =
-        core_restore_snapshot_request("op-core-restore-opts", "vm-core-restore-opts", "snap-1", 1);
+    let timestamp_e = 1_798_454_372_505_u64;
+    let mut request = core_restore_snapshot_request(
+        "op-core-restore-opts",
+        "vm-core-restore-opts",
+        "snap-1",
+        timestamp_e,
+    );
     request.prefault = options.prefault;
     request.memory_restore_mode = proto::MemoryRestoreMode::Ondemand as i32;
     let response = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
@@ -15118,14 +15259,37 @@ async fn core_managed_restore_snapshot_forwards_options_and_refuses_invalid_befo
         .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot)
         .collect();
     assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].request["expected_vm_version"].as_u64(),
+        Some(1),
+        "the envelope keeps Core V=1"
+    );
     let command: cellhv_core_operations::MutationCommand =
         serde_json::from_value(entries[0].request["command"].clone()).expect("command decodes");
     match command {
         cellhv_core_operations::MutationCommand::RestoreSnapshot {
-            restore_options, ..
-        } => assert_eq!(restore_options, options),
+            expected_generation,
+            restore_options,
+            ..
+        } => {
+            assert_eq!(
+                expected_generation,
+                cellhv_core_types::ResourceVersion::new(timestamp_e).unwrap(),
+                "options must not disturb timestamp E binding"
+            );
+            assert_eq!(restore_options, options);
+        }
         other => panic!("expected RestoreSnapshot command, got {other:?}"),
     }
+    assert_eq!(
+        authority
+            .vm(cellhv_core_types::VmId::new("vm-core-restore-opts").unwrap())
+            .await
+            .unwrap()
+            .resource_version,
+        cellhv_core_types::ResourceVersion::ONE,
+        "journal-only restore must not bump the VM Core version"
+    );
 
     for (label, prefault, mode, expected) in [
         (
@@ -15145,7 +15309,7 @@ async fn core_managed_restore_snapshot_forwards_options_and_refuses_invalid_befo
             &format!("op-core-restore-opts-invalid-{label}"),
             "vm-core-restore-opts",
             "snap-1",
-            1,
+            timestamp_e,
         );
         invalid.prefault = prefault;
         invalid.memory_restore_mode = mode;

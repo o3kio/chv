@@ -30,9 +30,11 @@ The Core-managed path implemented for Row 4 is deliberately narrow:
   durable VM record or missing/invalid owning node fails closed;
 - exact `legacy` or `core-managed` authority only; missing/NULL/`core-native`/
   unknown authority fails closed before journaling or side effects;
-- positive caller-observed `expected_generation` that fits `1..=i64::MAX` and
-  equals the VM's current `desired_generation`; the restore is journal-only and
-  writes no desired state or generation bump;
+- positive caller-observed `expected_generation` (E) that fits `1..=i64::MAX`
+  and equals the VM's current control-plane `desired_generation`; E is a
+  control-plane desired-generation value (timestamp-shaped in practice) and is
+  distinct from the Core VM `resource_version` CAS counter. The restore is
+  journal-only and writes no desired state or generation bump;
 - strict safe VM IDs and a structurally validated snapshot path: non-empty,
   at most 4096 bytes, no NUL, no `.`/`..` segments or traversal, no prefixes,
   no trailing slash, no double/backslash separators; a relative path is a
@@ -166,24 +168,32 @@ qualification is claimed.
   running-interrupted restart policy `InspectRequired`.
   `MutationCommand::RestoreSnapshot { vm_id, snapshot_path,
   expected_generation }` is journal-only (`source_generation()` is `None`),
-  binds the caller-observed generation into the canonical request fingerprint
-  and journaled command, validates the same path shape, and requires a
-  positive `expected_generation` ≤`i64::MAX` equal to `expected_vm_version`.
-  Submit/desired-state checks require the VM to exist and the expected version
-  to equal `resource_version`, writing no desired state or generation bump.
+  binds the caller-observed control-plane desired generation E into the
+  canonical request fingerprint and journaled command, validates the same path
+  shape, and requires a positive `expected_generation` E ≤`i64::MAX`. E is not
+  compared to the submission's `expected_vm_version`: the envelope carries the
+  Core VM CAS target V, and submit/desired-state checks require the VM to exist
+  and V to equal the live VM `resource_version`, writing no desired state or
+  generation bump. E and V are separate namespaces and need not be equal.
   Additive migration `0013_restore_snapshot_operation.sql` preserves existing
   rows/order and the five indexes and extends the kind/subject constraints
   with `restore_snapshot`; the immutable-migration fixture hash is updated. No
   standalone Core snapshot table is introduced.
 - **Agent adapter and projection.** The Core handler in `agent_server.rs`
   requires `meta.target_node_id == node_id`, a positive `expected_generation`
-  (≤`i64::MAX`), and a safe VM id, adapts through
-  `LegacyVmMutation::RestoreSnapshot` with a replay-stable expected version,
-  submits to Core, and waits for the terminal ack. `GetOperationStatus` maps
-  `RestoreSnapshot` to a VM subject. Projection treats `RestoreSnapshot` as a
-  journal-only VM no-op that saves no cache fragment or generation. The legacy
-  direct Cloud Hypervisor path ignores the additive field and preserves its
-  stale-generation check; `SnapshotVm` is unchanged.
+  E (≤`i64::MAX`), and a safe VM id; it resolves the Core CAS version V
+  (`legacy_expected_core_version`: the journaled envelope version on replay,
+  the live VM `resource_version` on first arrival), passes V unchanged as
+  `expected_core_version` into the adapted submission's `expected_vm_version`,
+  and passes E unchanged into `LegacyVmMutation::RestoreSnapshot`, without
+  requiring E == V. It submits to Core and waits for the terminal ack.
+  `GetOperationStatus` maps `RestoreSnapshot` to a VM subject. Projection treats `RestoreSnapshot` as a
+  journal-only VM no-op that saves no cache fragment or generation. Replay
+  binds the caller's E in the command fingerprint and resolves the journaled
+  Core V (a changed E conflicts without a second row); a fresh timestamp E may
+  differ from Core V. The legacy direct Cloud Hypervisor path ignores the
+  additive field and preserves its stale-generation check; `SnapshotVm` is
+  unchanged.
 - **Fresh VMM restore.** The runtime requires and validates the persisted
   `vm-config.json` (and never overwrites it) plus any existing marker before
   staging or spawning, then copies only `config.json`, `state.json`, and
@@ -272,7 +282,10 @@ qualification is claimed.
 
 ## Tests and residual risk
 
-Coverage spans Core operation validation/store/migration/fixture checks, agent
+Coverage spans Core operation validation/store/migration/fixture checks
+(including timestamp-shaped E distinct from the Core VM CAS version V,
+stale-V/missing-V refusal, changed-E idempotency conflict, and replay after V
+advances), agent
 adapter/handler/status/projection/legacy-preservation tests, control-plane
 lifecycle authority/replay/qualification/refusal/stopped-gate/power-gate
 tests, orchestrator dispatch provenance/pre-send refusal/response-loss/status/

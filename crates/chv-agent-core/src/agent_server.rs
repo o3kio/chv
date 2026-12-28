@@ -9455,21 +9455,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 &meta.operation_id,
             )
             .await?;
-            // Bind the caller's positive expected_generation to the resolved
-            // Core expected version (the journaled one on replay, the live VM
-            // version on first arrival). A retry under the same operation id,
-            // source, and dispatch generation with a different E is refused
-            // rather than silently replaying or conflicting later.
-            let expected_generation =
-                cellhv_core_types::ResourceVersion::new(inner.expected_generation)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            if expected_generation != expected_version {
-                return Err(Status::invalid_argument(format!(
-                    "expected_generation {} does not match the resolved expected Core VM version {}",
-                    inner.expected_generation,
-                    expected_version.get()
-                )));
-            }
+            // `inner.expected_generation` is the caller-observed control-plane
+            // VM desired generation (timestamp-shaped in practice), distinct
+            // from the Core VM CAS counter resolved above as `expected_version`
+            // (the journaled one on replay, the live VM version on first
+            // arrival). Pass both through unchanged: E stays bound into the
+            // journaled command/fingerprint while the resolved Core version is
+            // the submission's `expected_vm_version` CAS target. Do not require
+            // E == Core V.
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
                 &legacy_meta,
                 &inner.node_id,
