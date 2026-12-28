@@ -431,7 +431,12 @@ fn migration_server_rustls_config(tls: &MigrationServerTls) -> Result<ServerConf
             reason: "migration TLS client CA contains an unparseable certificate".to_string(),
         })?;
     }
-    let verifier = WebPkiClientVerifier::builder(roots.into())
+    // ring is the workspace-wide provider (root Cargo.toml; sqlx
+    // `tls-rustls-ring`). Pin it explicitly so this config does not depend
+    // on a process-wide rustls default provider.
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
         .build()
         .map_err(|e| ChvError::Internal {
             reason: format!("migration TLS client verifier error: {e}"),
@@ -448,7 +453,11 @@ fn migration_server_rustls_config(tls: &MigrationServerTls) -> Result<ServerConf
         reason: format!("migration TLS server key parse error: {e}"),
     })?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ChvError::Internal {
+            reason: format!("migration TLS server protocol versions error: {e}"),
+        })?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| ChvError::Internal {
