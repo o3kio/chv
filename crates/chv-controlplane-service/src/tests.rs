@@ -36415,6 +36415,9 @@ fake_core_preflight_agent_impl!(
     attach_network(proto::AttachNetworkRequest),
     detach_network(proto::DetachNetworkRequest),
     replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
+    attach_iso_media(proto::AttachIsoMediaRequest),
+    detach_iso_media(proto::DetachIsoMediaRequest),
+    update_boot_order(proto::UpdateBootOrderRequest),
     resize_disk(proto::ResizeDiskRequest),
     snapshot_vm(proto::SnapshotVmRequest),
     restore_snapshot(proto::RestoreSnapshotRequest),
@@ -39583,4 +39586,1355 @@ async fn restore_snapshot_core_replays_same_explicit_options_and_fails_closed_on
         vm_desired_power_and_generation(&pool, "vm-cm-opt").await,
         (1, Some("Stopped".to_string()))
     );
+}
+
+// ---------------------------------------------------------------------------
+// #1213: stopped-VM ISO media (read-only raw disk) / firmware boot-order
+// control-plane admission, capability gating, replay and audit coupling.
+// ---------------------------------------------------------------------------
+
+const MEDIA_BOOT_NODE: &str = "node-media";
+const MEDIA_BOOT_ISO: &str = "/srv/chv-media/install.iso";
+
+fn media_boot_meta(node_id: &str, operation_id: &str, generation: &str) -> proto::RequestMeta {
+    proto::RequestMeta {
+        operation_id: operation_id.into(),
+        requested_by: "test-user".into(),
+        target_node_id: node_id.into(),
+        desired_state_version: generation.into(),
+        request_unix_ms: 1000,
+    }
+}
+
+fn attach_iso_media_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment_id: &str,
+    source_path: &str,
+) -> proto::AttachIsoMediaRequest {
+    proto::AttachIsoMediaRequest {
+        meta: Some(media_boot_meta(node_id, operation_id, "auto")),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        attachment: Some(proto::IsoMediaAttachmentSpec {
+            attachment_id: attachment_id.into(),
+            source_path: source_path.into(),
+        }),
+    }
+}
+
+fn detach_iso_media_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    attachment_id: &str,
+) -> proto::DetachIsoMediaRequest {
+    proto::DetachIsoMediaRequest {
+        meta: Some(media_boot_meta(node_id, operation_id, "auto")),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        attachment_id: attachment_id.into(),
+    }
+}
+
+fn update_boot_order_request(
+    node_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    ordered_attachment_ids: &[&str],
+) -> proto::UpdateBootOrderRequest {
+    proto::UpdateBootOrderRequest {
+        meta: Some(media_boot_meta(node_id, operation_id, "auto")),
+        node_id: node_id.into(),
+        vm_id: vm_id.into(),
+        ordered_attachment_ids: ordered_attachment_ids
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect(),
+    }
+}
+
+async fn seed_media_boot_capabilities(pool: &StorePool, node_id: &str, capabilities_json: &str) {
+    sqlx::query("DELETE FROM node_feature_capabilities WHERE node_id = ?")
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES (?, ?)")
+        .bind(node_id)
+        .bind(capabilities_json)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn seed_media_boot_node(
+    pool: &StorePool,
+    node_id: &str,
+    mode: Option<&str>,
+    capabilities_json: Option<&str>,
+) {
+    seed_node_with_authority_mode(pool, node_id, mode).await;
+    if let Some(capabilities_json) = capabilities_json {
+        seed_media_boot_capabilities(pool, node_id, capabilities_json).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_media_boot_vm(
+    pool: &StorePool,
+    vm_id: &str,
+    node_id: &str,
+    desired_generation: i64,
+    desired_power_state: Option<&str>,
+    runtime_status: Option<&str>,
+    observed_power_state: Option<&str>,
+    boot_mode: Option<&str>,
+    boot_contract_version: Option<i64>,
+    boot_v1_mode: Option<&str>,
+) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id, boot_mode, \
+          boot_contract_version, boot_v1_mode) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(desired_generation)
+    .bind(desired_power_state)
+    .bind(node_id)
+    .bind(boot_mode)
+    .bind(boot_contract_version)
+    .bind(boot_v1_mode)
+    .execute(pool)
+    .await
+    .unwrap();
+    if runtime_status.is_some() || observed_power_state.is_some() {
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, ?, ?, 'healthy', ?, ?)",
+        )
+        .bind(vm_id)
+        .bind(desired_generation)
+        .bind(runtime_status.unwrap_or("Stopped"))
+        .bind(node_id)
+        .bind(observed_power_state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn seed_stopped_media_boot_vm(pool: &StorePool, vm_id: &str, node_id: &str) {
+    seed_media_boot_vm(
+        pool,
+        vm_id,
+        node_id,
+        1,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+}
+
+async fn seed_iso_media_image(
+    pool: &StorePool,
+    image_id: &str,
+    source_url: &str,
+    image_type: &str,
+    format: &str,
+    status: &str,
+    node_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO images \
+         (image_id, display_name, image_type, format, source_url, status, node_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(image_id)
+    .bind(image_id)
+    .bind(image_type)
+    .bind(format)
+    .bind(source_url)
+    .bind(status)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn attach_volume_to_media_vm(pool: &StorePool, volume_id: &str, node_id: &str, vm_id: &str) {
+    seed_volume_on_node(pool, volume_id, node_id).await;
+    sqlx::query("UPDATE volume_desired_state SET attached_vm_id = ? WHERE volume_id = ?")
+        .bind(vm_id)
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn media_boot_operation_row(
+    pool: &StorePool,
+    operation_id: &str,
+) -> (String, Option<String>, String, Option<i64>, Option<String>) {
+    sqlx::query_as(
+        "SELECT operation_type, dispatch_node_id, status, desired_generation, correlation_id \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn media_boot_audit_insert(
+    outbox_id: &str,
+    audit_id: &str,
+    action: &str,
+    vm_id: &str,
+) -> AuditOutboxInsert {
+    AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: audit_id.into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "test-user".into(),
+            actor_username: "test-user".into(),
+            actor_role: "operator".into(),
+            action: action.into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/MediaBoot".into(),
+            resource_kind: Some("vm".into()),
+            resource_id: Some(vm_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    }
+}
+
+async fn media_count(pool: &StorePool, vm_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM vm_media_desired_state WHERE vm_id = ?")
+        .bind(vm_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn boot_order_json(pool: &StorePool, vm_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT boot_order_json FROM vm_desired_state WHERE vm_id = ?")
+        .bind(vm_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn core_managed_iso_media_boot_order_admission_refuses_before_journaling() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media", MEDIA_BOOT_NODE).await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-ok",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+    attach_volume_to_media_vm(&pool, "vol-a", MEDIA_BOOT_NODE, "vm-media").await;
+    sqlx::query(
+        "INSERT INTO networks (network_id, node_id, display_name) VALUES ('net-a', ?, 'net-a')",
+    )
+    .bind(MEDIA_BOOT_NODE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, nic_model) \
+         VALUES ('nic-1', 'vm-media', 'net-a', 'virtio')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-stopped VM (desired running or observed running) refuses all three
+    // operations before journaling.
+    seed_media_boot_vm(
+        &pool,
+        "vm-running",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Running"),
+        Some("Running"),
+        Some("Running"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    seed_media_boot_vm(
+        &pool,
+        "vm-observed-running",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Stopped"),
+        Some("Stopped"),
+        Some("Running"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    for vm_id in ["vm-running", "vm-observed-running"] {
+        let error = service
+            .attach_iso_media(
+                attach_iso_media_request(
+                    MEDIA_BOOT_NODE,
+                    vm_id,
+                    &format!("op-stop-attach-{vm_id}"),
+                    "media-a",
+                    MEDIA_BOOT_ISO,
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-stopped attach must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::Unsupported(ref message) if message.contains("stop the VM")),
+            "{error:?}"
+        );
+        let error = service
+            .detach_iso_media(
+                detach_iso_media_request(
+                    MEDIA_BOOT_NODE,
+                    vm_id,
+                    &format!("op-stop-detach-{vm_id}"),
+                    "media-a",
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-stopped detach must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::Unsupported(ref message) if message.contains("stop the VM")),
+            "{error:?}"
+        );
+        let error = service
+            .update_boot_order(
+                update_boot_order_request(
+                    MEDIA_BOOT_NODE,
+                    vm_id,
+                    &format!("op-stop-order-{vm_id}"),
+                    &["vol-a"],
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-stopped boot order must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::Unsupported(ref message) if message.contains("stop the VM")),
+            "{error:?}"
+        );
+    }
+
+    // Missing observed state also fails closed (not durably stopped).
+    seed_media_boot_vm(
+        &pool,
+        "vm-unobserved",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Stopped"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-unobserved",
+                "op-unobserved",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("unobserved VM must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Unsupported(_)),
+        "{error:?}"
+    );
+
+    // Authority: legacy is Unsupported; missing/NULL/missing-inventory fail
+    // closed as FailedPrecondition. None may journal.
+    seed_media_boot_node(
+        &pool,
+        "node-legacy",
+        Some("legacy"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-legacy", "node-legacy").await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                "node-legacy",
+                "vm-legacy",
+                "op-legacy",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("legacy node must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Unsupported(_)),
+        "{error:?}"
+    );
+    seed_media_boot_node(
+        &pool,
+        "node-null-auth",
+        None,
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-null-auth", "node-null-auth").await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                "node-null-auth",
+                "vm-null-auth",
+                "op-null-auth",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("NULL authority must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::FailedPrecondition(_)),
+        "{error:?}"
+    );
+    seed_node_without_inventory(&pool, "node-no-inventory").await;
+    seed_stopped_media_boot_vm(&pool, "vm-no-inventory", "node-no-inventory").await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                "node-no-inventory",
+                "vm-no-inventory",
+                "op-no-inventory",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("missing inventory authority must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::FailedPrecondition(_)),
+        "{error:?}"
+    );
+
+    // Absent or malformed capability tokens refuse 501 FEATURE_UNAVAILABLE.
+    seed_media_boot_node(&pool, "node-nocap", Some("core-managed"), None).await;
+    seed_stopped_media_boot_vm(&pool, "vm-nocap", "node-nocap").await;
+    for (label, result) in [
+        (
+            "attach",
+            service
+                .attach_iso_media(
+                    attach_iso_media_request(
+                        "node-nocap",
+                        "vm-nocap",
+                        "op-nocap-attach",
+                        "media-a",
+                        MEDIA_BOOT_ISO,
+                    ),
+                    None,
+                )
+                .await,
+        ),
+        (
+            "detach",
+            service
+                .detach_iso_media(
+                    detach_iso_media_request(
+                        "node-nocap",
+                        "vm-nocap",
+                        "op-nocap-detach",
+                        "media-a",
+                    ),
+                    None,
+                )
+                .await,
+        ),
+        (
+            "boot-order",
+            service
+                .update_boot_order(
+                    update_boot_order_request(
+                        "node-nocap",
+                        "vm-nocap",
+                        "op-nocap-order",
+                        &["vol-a"],
+                    ),
+                    None,
+                )
+                .await,
+        ),
+    ] {
+        match result {
+            Err(ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message,
+            }) => {
+                assert_eq!(status, 501, "{label}");
+                assert_eq!(code, "FEATURE_UNAVAILABLE", "{label}");
+                assert!(message.contains("capability"), "{label}: {message}");
+            }
+            other => panic!("{label}: expected 501 FEATURE_UNAVAILABLE, got {other:?}"),
+        }
+    }
+    seed_media_boot_node(
+        &pool,
+        "node-malformed-cap",
+        Some("core-managed"),
+        Some("not-json"),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-malformed-cap", "node-malformed-cap").await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                "node-malformed-cap",
+                "vm-malformed-cap",
+                "op-malformed-cap",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("malformed capability report must fail closed");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 501, ref code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
+        "{error:?}"
+    );
+    // Each token gates only its operation family; exact case matters.
+    seed_media_boot_node(
+        &pool,
+        "node-only-iso",
+        Some("core-managed"),
+        Some(r#"["iso-media-attach"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-only-iso", "node-only-iso").await;
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                "node-only-iso",
+                "vm-only-iso",
+                "op-only-iso-order",
+                &["vol-a"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("boot order requires boot-order-ordering token");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 501, ref code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
+        "{error:?}"
+    );
+    seed_media_boot_node(
+        &pool,
+        "node-only-order",
+        Some("core-managed"),
+        Some(r#"["boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-only-order", "node-only-order").await;
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                "node-only-order",
+                "vm-only-order",
+                "op-only-order-attach",
+                "media-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("attach requires iso-media-attach token");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 501, ref code, .. }
+                if code == "FEATURE_UNAVAILABLE"
+        ),
+        "{error:?}"
+    );
+
+    // Stale explicit generation refuses with Conflict before journaling.
+    let mut stale = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-stale",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    stale.meta.as_mut().unwrap().desired_state_version = "2".into();
+    let error = service
+        .attach_iso_media(stale, None)
+        .await
+        .expect_err("stale generation must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+
+    // Malformed request payloads: missing attachment, invalid ids/paths,
+    // duplicates, unknown refs, network refs.
+    let mut missing_attachment = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-missing-attachment",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    missing_attachment.attachment = None;
+    let error = service
+        .attach_iso_media(missing_attachment, None)
+        .await
+        .expect_err("missing attachment must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    for (index, bad_path) in [
+        "relative/install.iso",
+        "/srv/chv-media/../install.iso",
+        "/srv/chv-media/install\\x.iso",
+        "/srv/chv-media/inst\0all.iso",
+        "https://example.invalid/install.iso",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = service
+            .attach_iso_media(
+                attach_iso_media_request(
+                    MEDIA_BOOT_NODE,
+                    "vm-media",
+                    &format!("op-bad-path-{index}"),
+                    "media-a",
+                    bad_path,
+                ),
+                None,
+            )
+            .await
+            .expect_err("bad media path must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "{bad_path:?}: {error:?}"
+        );
+    }
+    for (index, bad_id) in ["", "../bad", "a/b", "a\0b"].into_iter().enumerate() {
+        let error = service
+            .detach_iso_media(
+                detach_iso_media_request(
+                    MEDIA_BOOT_NODE,
+                    "vm-media",
+                    &format!("op-bad-detach-id-{index}"),
+                    bad_id,
+                ),
+                None,
+            )
+            .await
+            .expect_err("bad detach id must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+            "{bad_id:?}: {error:?}"
+        );
+    }
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-dup-order",
+                &["vol-a", "vol-a"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("duplicate boot-order ids must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-unknown-order",
+                &["vol-unknown"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("unknown boot-order attachment must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(MEDIA_BOOT_NODE, "vm-media", "op-network-order", &["nic-1"]),
+            None,
+        )
+        .await
+        .expect_err("network/PXE boot entry must be ineligible");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+
+    // Media registration approval: unregistered, wrong type/format/status,
+    // wrong node, and duplicate attachment id colliding with storage/network.
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-unregistered",
+                "media-a",
+                "/srv/chv-media/unregistered.iso",
+            ),
+            None,
+        )
+        .await
+        .expect_err("unregistered media must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::FailedPrecondition(_)),
+        "{error:?}"
+    );
+    seed_media_boot_node(&pool, "node-other", Some("core-managed"), Some("[]")).await;
+    for (image_id, image_type, format, status, node) in [
+        ("img-wrong-type", "disk", "raw", "available", None),
+        ("img-wrong-format", "iso_media", "qcow2", "available", None),
+        ("img-unavailable", "iso_media", "raw", "pending", None),
+        (
+            "img-wrong-node",
+            "iso_media",
+            "raw",
+            "available",
+            Some("node-other"),
+        ),
+    ] {
+        seed_iso_media_image(
+            &pool,
+            image_id,
+            "/srv/chv-media/bad-approval.iso",
+            image_type,
+            format,
+            status,
+            node,
+        )
+        .await;
+        let error = service
+            .attach_iso_media(
+                attach_iso_media_request(
+                    MEDIA_BOOT_NODE,
+                    "vm-media",
+                    &format!("op-{image_id}"),
+                    "media-a",
+                    "/srv/chv-media/bad-approval.iso",
+                ),
+                None,
+            )
+            .await
+            .expect_err("mis-registered media must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::FailedPrecondition(_)),
+            "{image_id}: {error:?}"
+        );
+    }
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-collide-volume",
+                "vol-a",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("storage id collision must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    let error = service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-collide-nic",
+                "nic-1",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect_err("network id collision must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+
+    // Direct-kernel non-empty boot order refuses before journaling (both the
+    // explicit v1 boot contract and legacy boot_mode shapes).
+    seed_media_boot_vm(
+        &pool,
+        "vm-direct-v1",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        Some(1),
+        Some("direct_kernel"),
+    )
+    .await;
+    attach_volume_to_media_vm(&pool, "vol-direct", MEDIA_BOOT_NODE, "vm-direct-v1").await;
+    seed_media_boot_vm(
+        &pool,
+        "vm-direct-legacy",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        Some("direct_kernel"),
+        None,
+        None,
+    )
+    .await;
+    attach_volume_to_media_vm(
+        &pool,
+        "vol-direct-legacy",
+        MEDIA_BOOT_NODE,
+        "vm-direct-legacy",
+    )
+    .await;
+    for (vm_id, order_id, label) in [
+        ("vm-direct-v1", "vol-direct", "v1"),
+        ("vm-direct-legacy", "vol-direct-legacy", "legacy"),
+    ] {
+        let error = service
+            .update_boot_order(
+                update_boot_order_request(
+                    MEDIA_BOOT_NODE,
+                    vm_id,
+                    &format!("op-direct-{label}"),
+                    &[order_id],
+                ),
+                None,
+            )
+            .await
+            .expect_err("direct-kernel non-empty boot order must refuse");
+        assert!(
+            matches!(error, ControlPlaneServiceError::Unsupported(_)),
+            "{label}: {error:?}"
+        );
+    }
+
+    // Every refusal above happened before journaling and before any desired
+    // state or outbox side effect.
+    assert_eq!(operation_count(&pool).await, 0, "refusals must not journal");
+    assert_eq!(media_count(&pool, "vm-media").await, 0);
+    assert_eq!(boot_order_json(&pool, "vm-media").await, None);
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 0);
+}
+
+#[tokio::test]
+async fn core_managed_iso_media_boot_order_acceptance_replay_audit_and_persistence() {
+    use crate::audit_coupling::AdoptedAudit;
+    use crate::error::ControlPlaneServiceError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-media", MEDIA_BOOT_NODE).await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-ok",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-other",
+        "/srv/chv-media/other.iso",
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+    attach_volume_to_media_vm(&pool, "vol-a", MEDIA_BOOT_NODE, "vm-media").await;
+    attach_volume_to_media_vm(&pool, "vol-b", MEDIA_BOOT_NODE, "vm-media").await;
+
+    // Accepted attach with coupled audit outbox.
+    let attach_request = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-media-attach",
+        "media-a",
+        MEDIA_BOOT_ISO,
+    );
+    let attach_insert = media_boot_audit_insert(
+        "ob-media-attach",
+        "audit-media-attach",
+        "vm.iso_media_attach",
+        "vm-media",
+    );
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&attach_insert, &committed);
+    let ack = service
+        .attach_iso_media(attach_request.clone(), Some(&audit))
+        .await
+        .expect("stopped attach on capable core-managed VM must accept");
+    let attach_operation_id = ack.result.clone().expect("ack result").operation_id;
+    assert!(
+        committed.load(Ordering::SeqCst),
+        "attach audit must commit with desired state"
+    );
+    assert_eq!(ack.result.unwrap().status, "OK");
+    let (op_type, dispatch_node, status, generation, correlation) =
+        media_boot_operation_row(&pool, &attach_operation_id).await;
+    assert_eq!(op_type, "AttachIsoMedia");
+    assert_eq!(dispatch_node.as_deref(), Some(MEDIA_BOOT_NODE));
+    assert_eq!(status, "Accepted");
+    assert!(generation.is_some_and(|value| value > 0));
+    assert!(
+        correlation.is_some(),
+        "correlation envelope must be durable"
+    );
+    let media_row: (String, String, String) = sqlx::query_as(
+        "SELECT vm_id, source_path, desired_status FROM vm_media_desired_state \
+         WHERE attachment_id = 'media-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        media_row,
+        ("vm-media".into(), MEDIA_BOOT_ISO.into(), "Attached".into())
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1);
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // Exact replay is idempotent and returns the same operation id.
+    let replay_ack = service
+        .attach_iso_media(attach_request.clone(), None)
+        .await
+        .expect("exact attach replay must be idempotent");
+    assert_eq!(replay_ack.result.unwrap().operation_id, attach_operation_id);
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(media_count(&pool, "vm-media").await, 1);
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1, "replay must not enqueue a second audit row");
+
+    // Same caller operation id with a different payload conflicts.
+    let changed_attach = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-media-attach",
+        "media-a",
+        "/srv/chv-media/other.iso",
+    );
+    let error = service
+        .attach_iso_media(changed_attach, None)
+        .await
+        .expect_err("changed attach replay payload must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT source_path FROM vm_media_desired_state WHERE attachment_id = 'media-a'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        MEDIA_BOOT_ISO
+    );
+
+    // A fresh operation trying to attach the same id with a different
+    // registered path fails before journaling.
+    let conflicting_duplicate = attach_iso_media_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-media-attach-conflict",
+        "media-a",
+        "/srv/chv-media/other.iso",
+    );
+    let error = service
+        .attach_iso_media(conflicting_duplicate, None)
+        .await
+        .expect_err("duplicate attachment id with different config must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    // A freshly constructed service (restart) replays the durable operation
+    // without re-persisting or duplicating desired state.
+    let restarted = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    );
+    let restart_ack = restarted
+        .attach_iso_media(attach_request, None)
+        .await
+        .expect("restart replay must be idempotent");
+    assert_eq!(
+        restart_ack.result.unwrap().operation_id,
+        attach_operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(media_count(&pool, "vm-media").await, 1);
+
+    // Accepted firmware boot-order edit with coupled audit.
+    let order_request = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-media-order",
+        &["media-a", "vol-a"],
+    );
+    let order_insert = media_boot_audit_insert(
+        "ob-media-order",
+        "audit-media-order",
+        "vm.update_boot_order",
+        "vm-media",
+    );
+    let order_committed = AtomicBool::new(false);
+    let order_audit = AdoptedAudit::new(&order_insert, &order_committed);
+    let order_ack = service
+        .update_boot_order(order_request.clone(), Some(&order_audit))
+        .await
+        .expect("firmware boot order on stopped VM must accept");
+    let order_operation_id = order_ack.result.unwrap().operation_id;
+    assert!(order_committed.load(Ordering::SeqCst));
+    let (op_type, _, status, _, _) = media_boot_operation_row(&pool, &order_operation_id).await;
+    assert_eq!(op_type, "UpdateBootOrder");
+    assert_eq!(status, "Accepted");
+    assert_eq!(
+        boot_order_json(&pool, "vm-media").await.as_deref(),
+        Some(r#"["media-a","vol-a"]"#)
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 2);
+    let replay_order_ack = service
+        .update_boot_order(order_request, None)
+        .await
+        .expect("boot-order replay must be idempotent");
+    assert_eq!(
+        replay_order_ack.result.unwrap().operation_id,
+        order_operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 2);
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-media-order",
+                &["vol-a", "media-a"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("changed boot-order replay must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        boot_order_json(&pool, "vm-media").await.as_deref(),
+        Some(r#"["media-a","vol-a"]"#)
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+
+    // Detach while referenced by boot order is refused before journaling.
+    let error = service
+        .detach_iso_media(
+            detach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-media-detach-referenced",
+                "media-a",
+            ),
+            None,
+        )
+        .await
+        .expect_err("referenced media detach must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+    assert_eq!(media_count(&pool, "vm-media").await, 1);
+
+    // Edit the order to remove the media, then detach with coupled audit.
+    let clear_media_request = update_boot_order_request(
+        MEDIA_BOOT_NODE,
+        "vm-media",
+        "op-media-order-without-media",
+        &["vol-a"],
+    );
+    service
+        .update_boot_order(clear_media_request, None)
+        .await
+        .expect("boot order without media must accept");
+    assert_eq!(
+        boot_order_json(&pool, "vm-media").await.as_deref(),
+        Some(r#"["vol-a"]"#)
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+
+    let detach_request =
+        detach_iso_media_request(MEDIA_BOOT_NODE, "vm-media", "op-media-detach", "media-a");
+    let detach_insert = media_boot_audit_insert(
+        "ob-media-detach",
+        "audit-media-detach",
+        "vm.iso_media_detach",
+        "vm-media",
+    );
+    let detach_committed = AtomicBool::new(false);
+    let detach_audit = AdoptedAudit::new(&detach_insert, &detach_committed);
+    let detach_ack = service
+        .detach_iso_media(detach_request.clone(), Some(&detach_audit))
+        .await
+        .expect("detach must accept once boot order no longer references media");
+    let detach_operation_id = detach_ack.result.unwrap().operation_id;
+    assert!(detach_committed.load(Ordering::SeqCst));
+    let (op_type, _, status, _, _) = media_boot_operation_row(&pool, &detach_operation_id).await;
+    assert_eq!(op_type, "DetachIsoMedia");
+    assert_eq!(status, "Accepted");
+    assert_eq!(media_count(&pool, "vm-media").await, 0);
+    assert_eq!(
+        boot_order_json(&pool, "vm-media").await.as_deref(),
+        Some(r#"["vol-a"]"#)
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 3);
+    assert_eq!(operation_count(&pool).await, 4);
+
+    // Detach replay after the row was deleted still succeeds idempotently.
+    let detach_replay = service
+        .detach_iso_media(detach_request, None)
+        .await
+        .expect("detach replay must remain idempotent after deletion");
+    assert_eq!(
+        detach_replay.result.unwrap().operation_id,
+        detach_operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 4);
+    assert_eq!(media_count(&pool, "vm-media").await, 0);
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 3);
+
+    // A fresh detach of an unknown attachment refuses before journaling.
+    let error = service
+        .detach_iso_media(
+            detach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-media",
+                "op-media-detach-missing",
+                "media-missing",
+            ),
+            None,
+        )
+        .await
+        .expect_err("detaching an unknown attachment must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 4);
+}
+
+#[tokio::test]
+async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_media_boot_vm(
+        &pool,
+        "vm-direct",
+        MEDIA_BOOT_NODE,
+        1,
+        Some("Stopped"),
+        Some("Stopped"),
+        None,
+        None,
+        Some(1),
+        Some("direct_kernel"),
+    )
+    .await;
+    seed_iso_media_image(
+        &pool,
+        "img-media-ok",
+        MEDIA_BOOT_ISO,
+        "iso_media",
+        "raw",
+        "available",
+        None,
+    )
+    .await;
+
+    // ISO media attach is still allowed for direct-kernel VMs (the media is a
+    // read-only next-boot disk; only non-empty boot ordering is ineligible).
+    service
+        .attach_iso_media(
+            attach_iso_media_request(
+                MEDIA_BOOT_NODE,
+                "vm-direct",
+                "op-direct-attach",
+                "media-direct",
+                MEDIA_BOOT_ISO,
+            ),
+            None,
+        )
+        .await
+        .expect("direct-kernel VM may still attach approved media");
+
+    // A non-empty boot order is refused, but clearing the order is allowed.
+    let error = service
+        .update_boot_order(
+            update_boot_order_request(
+                MEDIA_BOOT_NODE,
+                "vm-direct",
+                "op-direct-nonempty",
+                &["media-direct"],
+            ),
+            None,
+        )
+        .await
+        .expect_err("direct-kernel non-empty boot order must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Unsupported(_)),
+        "{error:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+
+    let ack = service
+        .update_boot_order(
+            update_boot_order_request(MEDIA_BOOT_NODE, "vm-direct", "op-direct-clear", &[]),
+            None,
+        )
+        .await
+        .expect("direct-kernel empty boot-order clear must accept");
+    assert_eq!(ack.result.unwrap().status, "OK");
+    assert_eq!(
+        boot_order_json(&pool, "vm-direct").await.as_deref(),
+        Some("[]")
+    );
+    assert_eq!(operation_count(&pool).await, 2);
 }

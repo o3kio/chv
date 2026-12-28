@@ -283,6 +283,24 @@ export type VmEvent = {
 	state: string;
 };
 
+export type MediaAttachment = {
+	attachment_id: string;
+	source_path: string;
+	desired_status: string;
+	read_only: boolean;
+};
+
+export type MediaBootGate = {
+	iso_media_attach_capability: boolean;
+	boot_order_ordering_capability: boolean;
+	stopped: boolean;
+	boot_mode: string;
+	firmware_boot: boolean;
+	direct_kernel_boot: boolean;
+	iso_media_attach_supported: boolean;
+	boot_order_supported: boolean;
+};
+
 export type VmSummary = {
 	vm_id: string;
 	name: string;
@@ -308,6 +326,12 @@ export type VmSummary = {
 	recent_tasks: RelatedTask[];
 	attached_volumes?: AttachedVolume[];
 	attached_nics?: AttachedNic[];
+	/** #1213: read-only ISO media attachments (additive, absent when unused). */
+	media_attachments?: MediaAttachment[];
+	/** #1213: next-boot attachment id ordering hint (additive, absent when empty). */
+	boot_order?: string[];
+	/** #1213: capability/stopped/boot-mode gate for media and boot-order edits. */
+	media_boot_gate?: MediaBootGate | null;
 	snapshot_count?: number;
 	/** #1202: operator metadata projected from Core/CP. */
 	description?: string | null;

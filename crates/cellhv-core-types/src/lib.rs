@@ -1009,6 +1009,11 @@ pub enum OperationKind {
     AttachNetwork,
     DetachNetwork,
     ReplaceNetworkAttachment,
+    /// #1213: stopped-VM ISO media attach/detach (read-only raw disk).
+    AttachIsoMedia,
+    DetachIsoMedia,
+    /// #1213: stopped-VM firmware boot-order hint update.
+    UpdateBootOrder,
     SnapshotVolume,
     CloneVolume,
     DeleteVolume,
@@ -1400,6 +1405,89 @@ impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
     }
 }
 
+/// Maximum accepted ISO media source path length in bytes.
+pub const MAX_ISO_MEDIA_PATH_BYTES: usize = 4096;
+
+/// Validate the structural syntax of a node-local ISO media source path.
+///
+/// Pure/domain-level syntax only: the node runtime authoritatively checks the
+/// configured media-root allowlist, canonicalization, symlink containment,
+/// regular-file type, readability, and ISO9660/UDF signature under the VM
+/// lifecycle lock immediately before use.
+pub fn validate_iso_media_source_path(value: &str, field: &str) -> Result<(), ChvError> {
+    if value.is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must not be empty".to_string(),
+        });
+    }
+    if value.len() > MAX_ISO_MEDIA_PATH_BYTES {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: format!("must be at most {MAX_ISO_MEDIA_PATH_BYTES} bytes"),
+        });
+    }
+    if !value.starts_with('/') {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must be an absolute node-local path (relative paths and URLs are rejected)"
+                .to_string(),
+        });
+    }
+    if value.starts_with("//") {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must not begin with a double slash".to_string(),
+        });
+    }
+    if value.ends_with('/') || value == "/" {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must name a regular file, not a directory".to_string(),
+        });
+    }
+    if value.contains('\\') || value.contains("://") {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must be an absolute node-local path without URL or backslash syntax"
+                .to_string(),
+        });
+    }
+    if value.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(ChvError::InvalidArgument {
+            field: field.to_string(),
+            reason: "must not contain NUL or control characters".to_string(),
+        });
+    }
+    for component in value[1..].split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(ChvError::InvalidArgument {
+                field: field.to_string(),
+                reason: "must not contain empty, '.' or '..' path components".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// #1213: one read-only ISO media attachment (ordinary read-only raw disk).
+///
+/// `read_only` is not a field: the attachment is read-only by definition.
+/// Unknown fields (including a caller-supplied `read_only`) are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsoMediaAttachmentRef {
+    pub attachment_id: String,
+    pub source_path: String,
+}
+
+impl IsoMediaAttachmentRef {
+    pub fn validate(&self) -> Result<(), ChvError> {
+        require_safe_network_attachment_id(&self.attachment_id, "media.attachment_id")?;
+        validate_iso_media_source_path(&self.source_path, "media.source_path")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawNetworkAttachmentRef")]
 pub struct NetworkAttachmentRef {
@@ -1685,6 +1773,14 @@ pub struct VmDefinition {
     pub compute: ComputeSpec,
     pub storage: Vec<StorageAttachmentRef>,
     pub networks: Vec<NetworkAttachmentRef>,
+    /// #1213: stopped-VM read-only ISO media attachments (read-only raw disk).
+    /// Empty/absent is omitted to keep pre-change JSON byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<IsoMediaAttachmentRef>,
+    /// #1213: firmware boot-order hint (storage/media attachment ids only).
+    /// Empty/absent is omitted to keep pre-change JSON byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_order: Vec<String>,
     pub requested_power_state: RequestedPowerState,
     pub observed_power_state: ObservedPowerState,
     pub resource_version: ResourceVersion,
@@ -1881,6 +1977,10 @@ struct RawVmDefinition {
     compute: ComputeSpec,
     storage: Vec<StorageAttachmentRef>,
     networks: Vec<NetworkAttachmentRef>,
+    #[serde(default)]
+    media: Vec<IsoMediaAttachmentRef>,
+    #[serde(default)]
+    boot_order: Vec<String>,
     requested_power_state: RequestedPowerState,
     observed_power_state: ObservedPowerState,
     resource_version: ResourceVersion,
@@ -1910,6 +2010,8 @@ impl TryFrom<RawVmDefinition> for VmDefinition {
             compute: raw.compute,
             storage: raw.storage,
             networks: raw.networks,
+            media: raw.media,
+            boot_order: raw.boot_order,
             requested_power_state: raw.requested_power_state,
             observed_power_state: raw.observed_power_state,
             resource_version: raw.resource_version,
@@ -1943,18 +2045,60 @@ impl VmDefinition {
         for attachment in &self.networks {
             attachment.validate()?;
         }
+        for attachment in &self.media {
+            attachment.validate()?;
+        }
         let mut attachment_ids = std::collections::HashSet::new();
         for attachment_id in self
             .storage
             .iter()
             .map(|item| item.attachment_id.as_str())
             .chain(self.networks.iter().map(|item| item.attachment_id.as_str()))
+            .chain(self.media.iter().map(|item| item.attachment_id.as_str()))
         {
             if !attachment_ids.insert(attachment_id) {
                 return Err(ChvError::InvalidArgument {
                     field: "vm.attachments".to_string(),
                     reason: format!("duplicate attachment_id {attachment_id}"),
                 });
+            }
+        }
+        // #1213: boot order is an ordered unique list of safe ids whose
+        // targets exist as storage or media attachments in this definition.
+        // Network/PXE ids are not eligible and direct-kernel boot has no
+        // device-selection order.
+        let mut boot_ids = std::collections::HashSet::new();
+        for boot_id in &self.boot_order {
+            require_safe_id(boot_id, "vm.boot_order")?;
+            if !boot_ids.insert(boot_id.as_str()) {
+                return Err(ChvError::InvalidArgument {
+                    field: "vm.boot_order".to_string(),
+                    reason: format!("duplicate boot_order attachment_id {boot_id}"),
+                });
+            }
+        }
+        if !self.boot_order.is_empty() {
+            if self.boot.mode() == BootMode::DirectKernel {
+                return Err(ChvError::InvalidArgument {
+                    field: "vm.boot_order".to_string(),
+                    reason: "non-empty boot_order is unsupported for direct-kernel boot; boot order requires firmware boot".to_string(),
+                });
+            }
+            let eligible: std::collections::HashSet<&str> = self
+                .storage
+                .iter()
+                .map(|item| item.attachment_id.as_str())
+                .chain(self.media.iter().map(|item| item.attachment_id.as_str()))
+                .collect();
+            for boot_id in &self.boot_order {
+                if !eligible.contains(boot_id.as_str()) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "vm.boot_order".to_string(),
+                        reason: format!(
+                            "boot_order attachment_id {boot_id} does not reference an existing storage or media attachment"
+                        ),
+                    });
+                }
             }
         }
         let mut mac_addresses = std::collections::HashSet::new();
@@ -2648,6 +2792,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         let encoded = serde_json::to_string(&definition).unwrap();
         let decoded: VmDefinition = serde_json::from_str(&encoded).unwrap();
@@ -2762,6 +2908,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         let error = validate_migration_definition(&definition, "local").unwrap_err();
         assert!(
@@ -3025,6 +3173,8 @@ mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         let encoded = serde_json::to_string(&definition).unwrap();
         let decoded: VmDefinition = serde_json::from_str(&encoded).unwrap();
@@ -3259,6 +3409,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         definition.hypervisor_tuning = Some(HypervisorTuning {
             serial_mode: Some("Hero".to_string()),
@@ -3358,6 +3510,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
 
         // Same MAC across different networks is still a duplicate.
@@ -4700,6 +4854,8 @@ mod tests {
             platform: Some(PlatformIdentity::new(
                 "550e8400-e29b-41d4-a716-446655440000",
             )),
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         let topology = CpuTopology {
             threads_per_core: 1,
@@ -4868,6 +5024,8 @@ mod tests {
             hypervisor_tuning: Some(sized.clone()),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         assert!(
             definition.validate().is_err(),
@@ -4875,5 +5033,174 @@ mod tests {
         );
         definition.compute = ComputeSpec::new(2, 4_194_304).unwrap();
         assert!(definition.validate().is_ok());
+    }
+
+    fn media_definition() -> VmDefinition {
+        VmDefinition {
+            balloon: None,
+            id: VmId::new("vm-media").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: "test".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn iso_media_and_boot_order_fields_are_additive_and_preserve_old_bytes() {
+        let pre = r#"{
+            "id": "vm-1",
+            "name": "test",
+            "boot": { "kernel": "kernel-ref" },
+            "compute": { "vcpus": 2, "memory_bytes": 1024 },
+            "storage": [],
+            "networks": [],
+            "requested_power_state": "stopped",
+            "observed_power_state": "unknown",
+            "resource_version": 1
+        }"#;
+        let decoded: VmDefinition = serde_json::from_str(pre).unwrap();
+        assert!(decoded.media.is_empty());
+        assert!(decoded.boot_order.is_empty());
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!encoded.contains("media"), "{encoded}");
+        assert!(!encoded.contains("boot_order"), "{encoded}");
+        assert_eq!(
+            serde_json::from_str::<VmDefinition>(&encoded).unwrap(),
+            decoded
+        );
+
+        let ref_json = r#"{"attachment_id":"media-a","source_path":"/var/lib/chv/media/a.iso"}"#;
+        let attachment: IsoMediaAttachmentRef = serde_json::from_str(ref_json).unwrap();
+        assert_eq!(attachment.attachment_id, "media-a");
+        // `read_only` is implicit and must not be accepted as an input field.
+        assert!(serde_json::from_str::<IsoMediaAttachmentRef>(
+            r#"{"attachment_id":"media-a","source_path":"/var/lib/chv/media/a.iso","read_only":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<IsoMediaAttachmentRef>(
+            r#"{"attachment_id":"media-a","source_path":"/var/lib/chv/media/a.iso","bogus":1}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn iso_media_source_path_rejects_relative_traversal_control_url_and_backslash() {
+        assert!(validate_iso_media_source_path("/var/lib/chv/media/boot.iso", "p").is_ok());
+        for bad in [
+            "",
+            "var/lib/chv/media/boot.iso",
+            "file:///var/lib/chv/media/boot.iso",
+            "http://example/boot.iso",
+            "//server/share/boot.iso",
+            "/var/lib/chv/media/",
+            "/",
+            "/var/lib/chv/../etc/passwd",
+            "/var/lib/chv/./boot.iso",
+            "/var/lib//chv/boot.iso",
+            "/var/lib/chv/boot\\x.iso",
+            "/var/lib/chv/boot\n.iso",
+            "/var/lib/chv/boot\0.iso",
+        ] {
+            assert!(
+                validate_iso_media_source_path(bad, "p").is_err(),
+                "path should be rejected: {bad:?}"
+            );
+        }
+        let too_long = format!("/{}", "a".repeat(MAX_ISO_MEDIA_PATH_BYTES));
+        assert!(validate_iso_media_source_path(&too_long, "p").is_err());
+    }
+
+    #[test]
+    fn vm_definition_validates_iso_media_ids_and_boot_order_references() {
+        let mut definition = media_definition();
+        let mut firmware = definition.boot.clone();
+        firmware.firmware = Some("fw-ref".to_string());
+        definition.boot = firmware;
+        definition.storage.push(StorageAttachmentRef {
+            attachment_id: "disk-0".to_string(),
+            storage_ref: "volume-1".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+            qos: None,
+        });
+        definition.media.push(IsoMediaAttachmentRef {
+            attachment_id: "media-a".to_string(),
+            source_path: "/var/lib/chv/media/a.iso".to_string(),
+        });
+        definition.boot_order = vec!["media-a".to_string(), "disk-0".to_string()];
+        definition.validate().unwrap();
+
+        // Invalid media id/path.
+        for media in [
+            IsoMediaAttachmentRef {
+                attachment_id: "../media".to_string(),
+                source_path: "/var/lib/chv/media/a.iso".to_string(),
+            },
+            IsoMediaAttachmentRef {
+                attachment_id: "media-a".to_string(),
+                source_path: "relative/a.iso".to_string(),
+            },
+        ] {
+            let mut bad = definition.clone();
+            bad.media = vec![media];
+            bad.boot_order.clear();
+            assert!(bad.validate().is_err());
+        }
+        // Cross-kind duplicate attachment id.
+        let mut collision = definition.clone();
+        collision.media[0].attachment_id = "disk-0".to_string();
+        collision.boot_order.clear();
+        assert!(collision.validate().is_err());
+        // Duplicate/unknown boot order ids, including a network id.
+        let mut network = definition.clone();
+        network.networks.push(NetworkAttachmentRef {
+            attachment_id: "nic-0".to_string(),
+            network_ref: "net-1".to_string(),
+            mac_address: None,
+            addressing: None,
+            firewall_policy_json: None,
+            l2: None,
+        });
+        let mut network_order = network.clone();
+        network_order.boot_order = vec!["nic-0".to_string()];
+        assert!(network_order.validate().is_err());
+        let mut duplicate_order = definition.clone();
+        duplicate_order.boot_order = vec!["media-a".to_string(), "media-a".to_string()];
+        assert!(duplicate_order.validate().is_err());
+        let mut unknown_order = definition.clone();
+        unknown_order.boot_order = vec!["missing".to_string()];
+        assert!(unknown_order.validate().is_err());
+        let mut unsafe_order = definition.clone();
+        unsafe_order.boot_order = vec!["../disk-0".to_string()];
+        assert!(unsafe_order.validate().is_err());
+        // Direct-kernel refuses non-empty boot order but allows empty clearing.
+        let mut direct = definition.clone();
+        direct.boot = BootSpec::new("kernel-ref").unwrap();
+        direct.boot_order = vec!["media-a".to_string()];
+        assert!(direct.validate().is_err());
+        direct.boot_order.clear();
+        direct.validate().unwrap();
     }
 }

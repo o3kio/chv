@@ -166,3 +166,76 @@ export async function updateVmMetadata(
 		token
 	});
 }
+
+
+export type VmIsoMediaAttachRequest = {
+	vm_id: string;
+	source_path: string;
+	attachment_id?: string;
+	read_only: true;
+	expected_generation?: number;
+	operation_id?: string;
+};
+
+export type VmIsoMediaDetachRequest = {
+	vm_id: string;
+	attachment_id: string;
+	expected_generation?: number;
+	operation_id?: string;
+};
+
+export type VmBootOrderRequest = {
+	vm_id: string;
+	ordered_attachment_ids: string[];
+	expected_generation?: number;
+	operation_id?: string;
+};
+
+export type VmIsoMediaMutationResponse = {
+	accepted: boolean;
+	task_id: string;
+	vm_id: string;
+	attachment_id?: string;
+	source_path?: string;
+	read_only?: boolean;
+	ordered_attachment_ids?: string[];
+	boot_order?: string[];
+	firmware_dependent?: boolean;
+	summary: string;
+	next_refresh_path?: string | null;
+	semantics?: string;
+	stopped_vm_required?: boolean;
+};
+
+export async function attachVmIsoMedia(
+	req: VmIsoMediaAttachRequest,
+	token?: string
+): Promise<VmIsoMediaMutationResponse> {
+	return bffFetch<VmIsoMediaMutationResponse>(BFFEndpoints.attachVmIsoMedia, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function detachVmIsoMedia(
+	req: VmIsoMediaDetachRequest,
+	token?: string
+): Promise<VmIsoMediaMutationResponse> {
+	return bffFetch<VmIsoMediaMutationResponse>(BFFEndpoints.detachVmIsoMedia, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}
+
+export async function updateVmBootOrder(
+	req: VmBootOrderRequest,
+	token?: string
+): Promise<VmIsoMediaMutationResponse> {
+	return bffFetch<VmIsoMediaMutationResponse>(BFFEndpoints.updateVmBootOrder, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}

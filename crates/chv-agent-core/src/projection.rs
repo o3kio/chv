@@ -439,7 +439,10 @@ impl ProjectingCoreRuntime {
             | MutationCommand::RestoreVolume { .. }
             | MutationCommand::MigrateVm { .. }
             | MutationCommand::CancelMigration { .. }
-            | MutationCommand::InjectNmiVm { .. } => false,
+            | MutationCommand::InjectNmiVm { .. }
+            | MutationCommand::AttachIsoMedia { .. }
+            | MutationCommand::DetachIsoMedia { .. }
+            | MutationCommand::UpdateBootOrder { .. } => false,
         }
     }
 }
@@ -597,6 +600,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 

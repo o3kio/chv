@@ -589,6 +589,7 @@ pub async fn get_vm(
             v.description AS description,
             v.labels AS labels,
             COALESCE(vos.node_id, vds.target_node_id, v.node_id) AS node_id,
+            COALESCE(vds.target_node_id, v.node_id) AS owning_node_id,
             -- Explicit observed power wins over the desired projection;
             -- legacy health observation and #368 P3 Failed-wins retain
             -- their precedence for reports without explicit power.
@@ -676,6 +677,7 @@ pub async fn get_vm(
             vds.boot_ref_size_bytes AS boot_ref_size_bytes,
             vds.boot_ref_media_type AS boot_ref_media_type,
             vds.boot_ref_architecture AS boot_ref_architecture,
+            vds.boot_order_json AS boot_order_json,
             COALESCE(snapshot_counts.snapshot_count, 0) AS snapshot_count
         FROM live_vms v
         LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
@@ -888,8 +890,20 @@ pub async fn get_vm(
             } else {
                 None
             };
-            Ok(Json(json!({
-                "summary": {
+            let media_boot_fields = super::vm_media::media_boot_detail_fields(
+                &state,
+                super::vm_media::MediaBootDetailInput {
+                    vm_id: &r.vm_id,
+                    node_id: r.owning_node_id.as_deref(),
+                    boot_mode: &boot_mode,
+                    desired_power_state: &r.desired_power_state,
+                    runtime_status: r.runtime_status.as_deref(),
+                    observed_power_state: r.observed_power_state.as_deref(),
+                    boot_order_json: r.boot_order_json.as_deref(),
+                },
+            )
+            .await?;
+            let mut summary = json!({
                     "vm_id": r.vm_id,
                     "name": r.name,
                     "description": r.description,
@@ -933,8 +947,17 @@ pub async fn get_vm(
                         .memory_actual_bytes
                         .map_or(Value::Null, |bytes| json!(bytes)),
                     "hugepage_policy": hugepage_policy,
+            });
+            if let Some(extra) = media_boot_fields {
+                if let (Some(summary_obj), Some(extra_obj)) =
+                    (summary.as_object_mut(), extra.as_object())
+                {
+                    for (key, value) in extra_obj {
+                        summary_obj.insert(key.clone(), value.clone());
+                    }
                 }
-            })))
+            }
+            Ok(Json(json!({ "summary": summary })))
         }
         None => Err(BffError::NotFound(format!("vm {} not found", vm_id))),
     }
@@ -4612,6 +4635,7 @@ struct VmSummaryRow {
     description: Option<String>,
     labels: Option<String>,
     node_id: Option<String>,
+    owning_node_id: Option<String>,
     power_state: String,
     desired_power_state: String,
     desired_generation: i64,
@@ -4640,6 +4664,7 @@ struct VmSummaryRow {
     boot_ref_size_bytes: Option<i64>,
     boot_ref_media_type: Option<String>,
     boot_ref_architecture: Option<String>,
+    boot_order_json: Option<String>,
     snapshot_count: i32,
 }
 

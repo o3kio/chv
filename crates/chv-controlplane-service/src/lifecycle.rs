@@ -1,5 +1,12 @@
 use crate::audit_coupling::AdoptedAudit;
 use crate::error::ControlPlaneServiceError;
+use crate::media_boot::{
+    ensure_boot_order_references_exist, ensure_expected_generation_matches,
+    ensure_media_attachment_id_unique, ensure_media_not_referenced_by_boot_order,
+    ensure_media_registered_for_node, iso_media_attachment_from_proto, media_row_from_attachment,
+    replay_correlation_matches, validate_boot_order_ids, MediaBootCorrelation, MediaBootVmState,
+    MEDIA_BOOT_STOPPED_MESSAGE,
+};
 use crate::network_attachment::{
     apply_durable_network_attachment_fields, core_validation_error, decode_correlation,
     encode_correlation, ensure_network_attachment_addressing_unique,
@@ -13,18 +20,19 @@ use cellhv_core_types::NetworkAttachmentRef;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     destroy_lease_gate, inject_nmi_key_with_authority, snapshot_name_from_correlation,
-    AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository,
-    DestroyLeaseClearance, DestroyLeaseRow, EventAppendInput, EventRepository,
-    NetworkAttachmentRevert, NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow,
-    NodeRemovalInput, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
-    NodeWorkloadRow, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
-    ReclaimCloneTarget, ReclaimCloneTargetOutcome, RestoreSnapshotReplayRecord,
-    RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord, SnapshotIntentClear,
-    TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput,
-    VmTeardownOperation, VolumeAttachmentPatchInput, VolumeLeaseRepository, VolumePlacementGuard,
-    VolumeResizePatchInput, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
-    DESIRED_GENERATION_AUTO, INJECT_NMI_AUTHORITY_PREFIX, ONLINE_NIC_ATTACH_CAPABILITY,
-    VOLUME_COPY_AUTHORITY_PREFIX,
+    AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey, BootOrderDesiredRevert,
+    DesiredStateRepository, DestroyLeaseClearance, DestroyLeaseRow, EventAppendInput,
+    EventRepository, MediaBootRevert, MediaDesiredRevert, NetworkAttachmentRevert,
+    NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput,
+    NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
+    ReclaimCloneTargetOutcome, RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord,
+    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
+    VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
+    VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
+    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, BOOT_ORDER_ORDERING_CAPABILITY,
+    DESIRED_GENERATION_AUTO, INJECT_NMI_AUTHORITY_PREFIX, ISO_MEDIA_ATTACH_CAPABILITY,
+    ONLINE_NIC_ATTACH_CAPABILITY, VOLUME_COPY_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -492,6 +500,27 @@ pub trait LifecycleService: Send + Sync {
     async fn replace_network_attachment(
         &self,
         request: proto::ReplaceNetworkAttachmentRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    /// #1213: stopped-VM ISO media (read-only raw disk) and firmware
+    /// boot-order operations. Require exact `core-managed` authority, a
+    /// durably stopped VM, and an advertised default-off capability token.
+    async fn attach_iso_media(
+        &self,
+        request: proto::AttachIsoMediaRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    async fn detach_iso_media(
+        &self,
+        request: proto::DetachIsoMediaRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    async fn update_boot_order(
+        &self,
+        request: proto::UpdateBootOrderRequest,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
@@ -9373,6 +9402,317 @@ impl LifecycleServiceImplementation {
         )
         .await
     }
+    /// #1213: resolve the VM's durable node and require exact `core-managed`
+    /// authority for media/boot-order operations. Missing/NULL/legacy/
+    /// `core-native`/unknown authority fails closed with no legacy fallback.
+    async fn resolve_media_boot_authority(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<NodeId, ControlPlaneServiceError> {
+        let vm_node: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to resolve placement for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some(vm_node) = vm_node else {
+            return Err(ControlPlaneServiceError::NotFound(format!(
+                "vm {vm_id} not found; ISO media/boot-order authority cannot be proven"
+            )));
+        };
+        let node_id = vm_node
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "vm {vm_id} has no owning node; ISO media/boot-order authority cannot be \
+                     proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "vm {vm_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        if mode.as_deref() != Some(AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(match mode.as_deref() {
+                Some(AUTHORITY_MODE_LEGACY) => ControlPlaneServiceError::Unsupported(
+                    "ISO media/boot-order operations require core-managed mode".into(),
+                ),
+                other => ControlPlaneServiceError::FailedPrecondition(format!(
+                    "ISO media/boot-order operations on node {node_id} require explicit \
+                     'core-managed' authority with no legacy fallback; found {}",
+                    match other {
+                        Some(value) => format!("'{value}'"),
+                        None => "missing/NULL".to_string(),
+                    }
+                )),
+            });
+        }
+        Ok(node_id)
+    }
+
+    async fn ensure_media_boot_capability(
+        &self,
+        node_id: &NodeId,
+        capability: &str,
+        operation: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let advertised = self
+            .node_repo
+            .has_feature_capability(node_id, capability)
+            .await?;
+        if !advertised {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: format!(
+                    "{capability} capability is not durably advertised by owning node \
+                     {node_id}; refusing {operation} before journaling"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn ensure_vm_stopped_for_media_boot(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<MediaBootVmState, ControlPlaneServiceError> {
+        let state = crate::media_boot::load_media_boot_vm_state(
+            self.desired_state_repo.pool(),
+            vm_id.as_str(),
+        )
+        .await?;
+        match state {
+            Some(state) if state.is_durably_stopped() => Ok(state),
+            _ => Err(ControlPlaneServiceError::Unsupported(
+                MEDIA_BOOT_STOPPED_MESSAGE.to_string(),
+            )),
+        }
+    }
+
+    async fn media_boot_replay_exists(
+        &self,
+        meta: &proto::RequestMeta,
+        operation_type: &str,
+        vm_id: &ResourceId,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let caller_operation_id = meta.operation_id.trim();
+        if caller_operation_id.is_empty() {
+            return Ok(false);
+        }
+        let key = format!("request:{caller_operation_id}");
+        Ok(self
+            .operation_repo
+            .recorded_control_plane_operation_by_key(&key, operation_type, "vm", vm_id.as_str())
+            .await?
+            .is_some())
+    }
+
+    async fn ensure_media_boot_replay_matches(
+        &self,
+        operation_id: &OperationId,
+        operation_type: &str,
+        vm_id: &ResourceId,
+        correlation: &MediaBootCorrelation,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read replayed {operation_type} operation {operation_id}: {e}"
+            ))
+        })?;
+        let Some((recorded_type, recorded_resource, recorded_correlation)) = row else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "replayed {operation_type} operation {operation_id} disappeared from the journal"
+            )));
+        };
+        if recorded_type != operation_type || recorded_resource.as_deref() != Some(vm_id.as_str()) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists for {recorded_type} on resource {}, \
+                 not this {operation_type} on resource {vm_id}",
+                recorded_resource.as_deref().unwrap_or("<none>")
+            )));
+        }
+        let recorded = crate::media_boot::decode_correlation(recorded_correlation.as_deref())
+            .map_err(|error| {
+                ControlPlaneServiceError::Conflict(format!(
+                    "operation {operation_id} has no valid ISO media/boot-order correlation \
+                     payload: {error}"
+                ))
+            })?;
+        if !replay_correlation_matches(&recorded, correlation) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {operation_id} already exists with a different ISO media/boot-order \
+                 request"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_core_media_boot_operation(
+        &self,
+        operation_type: &str,
+        vm_node_id: NodeId,
+        vm_id: &ResourceId,
+        meta: &proto::RequestMeta,
+        correlation: &MediaBootCorrelation,
+        audit: Option<&AdoptedAudit<'_>>,
+        success_summary: &str,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let correlation_json = crate::media_boot::encode_correlation(correlation)?;
+        let discriminator = match operation_type {
+            "AttachIsoMedia" => {
+                let source_path = correlation
+                    .attachment
+                    .as_ref()
+                    .map(|attachment| attachment.source_path.as_str())
+                    .unwrap_or("");
+                format!(
+                    "attachment_id={}:source_path={}",
+                    correlation.attachment_id, source_path
+                )
+            }
+            "DetachIsoMedia" => format!("attachment_id={}", correlation.attachment_id),
+            "UpdateBootOrder" => format!(
+                "ordered_attachment_ids={}",
+                correlation
+                    .ordered_attachment_ids
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .join(",")
+            ),
+            _ => {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "unsupported media/boot-order operation type '{operation_type}'"
+                )))
+            }
+        };
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
+                operation_type,
+                vm_node_id.clone(),
+                ResourceKind::Vm,
+                Some(vm_id.clone()),
+                meta,
+                Some(discriminator),
+                Some(correlation_json),
+                Some(vm_node_id.as_str()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        if !operation_created {
+            self.ensure_media_boot_replay_matches(
+                &operation_id,
+                operation_type,
+                vm_id,
+                correlation,
+            )
+            .await?;
+            let outcome = self
+                .operation_repo
+                .operation_outcome_details(&operation_id)
+                .await?;
+            let Some((status, error_code, error_message)) = outcome else {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "replayed {operation_type} operation {operation_id} disappeared from the journal"
+                )));
+            };
+            if status == "Failed" && error_code.as_deref() == Some("NODE_REMOVED") {
+                return Err(Self::node_removed_during_admission());
+            }
+            if status != "Pending" {
+                if matches!(
+                    status.as_str(),
+                    "Succeeded" | "Accepted" | "Running" | "RetryPending" | "AwaitingOperatorInput"
+                ) {
+                    return Ok(Self::ok_ack(&operation_id, success_summary));
+                }
+                return Ok(Self::recorded_terminal_failure_ack(
+                    &operation_id,
+                    operation_type,
+                    &status,
+                    error_code.as_deref(),
+                    error_message.as_deref(),
+                ));
+            }
+        }
+        let revert = correlation.revert.clone();
+        let attachment_id = correlation.attachment_id.clone();
+        let vm_id_for_persist = vm_id.clone();
+        let ordered_for_persist = correlation
+            .ordered_attachment_ids
+            .clone()
+            .unwrap_or_default();
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+            match operation_type {
+                "AttachIsoMedia" => {
+                    let expected = revert
+                        .media
+                        .as_ref()
+                        .and_then(|media| media.expected.clone())
+                        .ok_or_else(|| {
+                            ControlPlaneServiceError::Internal(
+                                "ISO media attach correlation has no expected row".into(),
+                            )
+                        })?;
+                    self.desired_state_repo
+                        .upsert_vm_media(&expected, audit.map(AdoptedAudit::insert))
+                        .await
+                        .map_err(ControlPlaneServiceError::from)
+                }
+                "DetachIsoMedia" => self
+                    .desired_state_repo
+                    .delete_vm_media(
+                        &vm_id_for_persist,
+                        &attachment_id,
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(ControlPlaneServiceError::from),
+                "UpdateBootOrder" => self
+                    .desired_state_repo
+                    .set_vm_boot_order(
+                        &vm_id_for_persist,
+                        &ordered_for_persist,
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+                    .map_err(ControlPlaneServiceError::from),
+                other => Err(ControlPlaneServiceError::Internal(format!(
+                    "unsupported media/boot-order operation type '{other}'"
+                ))),
+            }
+        })
+        .await?;
+        Ok(Self::ok_ack(&operation_id, success_summary))
+    }
 }
 
 /// #1208: map an image relay error to a typed control-plane error preserving
@@ -9640,6 +9980,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         vsock_enabled: None,
                         balloon,
                         platform_uuid: Some(chv_common::platform::generate_platform_uuid()),
+                        boot_order: None,
                         requested_unix_ms: Self::now_ms(),
                         boot: None,
                     },
@@ -13482,6 +13823,249 @@ impl LifecycleService for LifecycleServiceImplementation {
             &correlation,
             audit,
             "replace network attachment accepted",
+        )
+        .await
+    }
+
+    async fn attach_iso_media(
+        &self,
+        request: proto::AttachIsoMediaRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let operation_type = "AttachIsoMedia";
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
+        self.require_node_admits_operation(operation_type, &vm_node_id)
+            .await?;
+        self.ensure_media_boot_capability(
+            &vm_node_id,
+            ISO_MEDIA_ATTACH_CAPABILITY,
+            "attach ISO media",
+        )
+        .await?;
+        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            Some(Self::desired_generation_from_meta(&meta)?.get())
+        };
+        let proto_attachment = request.attachment.ok_or_else(|| {
+            ControlPlaneServiceError::InvalidArgument("missing attachment".into())
+        })?;
+        let attachment = iso_media_attachment_from_proto(proto_attachment)?;
+        let replay = self
+            .media_boot_replay_exists(&meta, operation_type, &vm_id)
+            .await?;
+        if !replay {
+            let state = self.ensure_vm_stopped_for_media_boot(&vm_id).await?;
+            ensure_expected_generation_matches(&state, expected_generation, vm_id.as_str())?;
+            ensure_media_registered_for_node(
+                self.desired_state_repo.pool(),
+                &attachment,
+                vm_node_id.as_str(),
+            )
+            .await?;
+            ensure_media_attachment_id_unique(
+                self.desired_state_repo.pool(),
+                vm_id.as_str(),
+                &attachment.attachment_id,
+            )
+            .await?;
+        }
+        let existing = self
+            .desired_state_repo
+            .get_vm_media(&vm_id, &attachment.attachment_id)
+            .await?;
+        if !replay {
+            if let Some(existing_row) = existing.as_ref() {
+                if existing_row.source_path != attachment.source_path
+                    || existing_row.desired_status != "Attached"
+                {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "ISO media attachment '{}' is already attached to vm {} with a different \
+                         configuration",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+            }
+        }
+        let expected = media_row_from_attachment(vm_id.as_str(), &attachment);
+        let revert = MediaBootRevert {
+            media: Some(MediaDesiredRevert {
+                vm_id: vm_id.as_str().to_string(),
+                attachment_id: attachment.attachment_id.clone(),
+                prior: existing,
+                expected: Some(expected),
+            }),
+            boot_order: None,
+        };
+        let correlation = MediaBootCorrelation {
+            attachment_id: attachment.attachment_id.clone(),
+            attachment: Some(attachment),
+            ordered_attachment_ids: None,
+            revert,
+            expected_generation,
+        };
+        self.accept_core_media_boot_operation(
+            operation_type,
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "attach ISO media accepted",
+        )
+        .await
+    }
+
+    async fn detach_iso_media(
+        &self,
+        request: proto::DetachIsoMediaRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let operation_type = "DetachIsoMedia";
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
+        self.require_node_admits_operation(operation_type, &vm_node_id)
+            .await?;
+        self.ensure_media_boot_capability(
+            &vm_node_id,
+            ISO_MEDIA_ATTACH_CAPABILITY,
+            "detach ISO media",
+        )
+        .await?;
+        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            Some(Self::desired_generation_from_meta(&meta)?.get())
+        };
+        let attachment_id = request.attachment_id.trim().to_string();
+        cellhv_core_types::require_safe_network_attachment_id(
+            &attachment_id,
+            "media.attachment_id",
+        )
+        .map_err(core_validation_error)?;
+        let replay = self
+            .media_boot_replay_exists(&meta, operation_type, &vm_id)
+            .await?;
+        if !replay {
+            let state = self.ensure_vm_stopped_for_media_boot(&vm_id).await?;
+            ensure_expected_generation_matches(&state, expected_generation, vm_id.as_str())?;
+            ensure_media_not_referenced_by_boot_order(
+                self.desired_state_repo.pool(),
+                vm_id.as_str(),
+                &attachment_id,
+            )
+            .await?;
+        }
+        let existing = self
+            .desired_state_repo
+            .get_vm_media(&vm_id, &attachment_id)
+            .await?;
+        if !replay && existing.is_none() {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "ISO media attachment '{attachment_id}' is not attached to vm {vm_id}"
+            )));
+        }
+        let revert = MediaBootRevert {
+            media: Some(MediaDesiredRevert {
+                vm_id: vm_id.as_str().to_string(),
+                attachment_id: attachment_id.clone(),
+                prior: existing,
+                expected: None,
+            }),
+            boot_order: None,
+        };
+        let correlation = MediaBootCorrelation {
+            attachment: None,
+            attachment_id,
+            ordered_attachment_ids: None,
+            revert,
+            expected_generation,
+        };
+        self.accept_core_media_boot_operation(
+            operation_type,
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "detach ISO media accepted",
+        )
+        .await
+    }
+
+    async fn update_boot_order(
+        &self,
+        request: proto::UpdateBootOrderRequest,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let operation_type = "UpdateBootOrder";
+        let meta = self.meta_from_request(request.meta)?;
+        let _request_node = Self::parse_node_id(request.node_id)?;
+        let vm_id = Self::parse_vm_id(request.vm_id)?;
+        let vm_node_id = self.resolve_media_boot_authority(&vm_id).await?;
+        self.require_node_admits_operation(operation_type, &vm_node_id)
+            .await?;
+        self.ensure_media_boot_capability(
+            &vm_node_id,
+            BOOT_ORDER_ORDERING_CAPABILITY,
+            "update boot order",
+        )
+        .await?;
+        let expected_generation = if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            Some(Self::desired_generation_from_meta(&meta)?.get())
+        };
+        let ordered_attachment_ids = request.ordered_attachment_ids;
+        validate_boot_order_ids(&ordered_attachment_ids)?;
+        let replay = self
+            .media_boot_replay_exists(&meta, operation_type, &vm_id)
+            .await?;
+        if !replay {
+            let state = self.ensure_vm_stopped_for_media_boot(&vm_id).await?;
+            ensure_expected_generation_matches(&state, expected_generation, vm_id.as_str())?;
+            if !ordered_attachment_ids.is_empty() && state.is_direct_kernel() {
+                return Err(ControlPlaneServiceError::Unsupported(format!(
+                    "non-empty boot order is unsupported for direct-kernel boot on vm {vm_id}; \
+                     boot order requires firmware boot"
+                )));
+            }
+            ensure_boot_order_references_exist(
+                self.desired_state_repo.pool(),
+                vm_id.as_str(),
+                &ordered_attachment_ids,
+            )
+            .await?;
+        }
+        let prior = self.desired_state_repo.get_vm_boot_order(&vm_id).await?;
+        let revert = MediaBootRevert {
+            media: None,
+            boot_order: Some(BootOrderDesiredRevert {
+                vm_id: vm_id.as_str().to_string(),
+                prior,
+                expected: Some(ordered_attachment_ids.clone()),
+            }),
+        };
+        let correlation = MediaBootCorrelation {
+            attachment: None,
+            attachment_id: String::new(),
+            ordered_attachment_ids: Some(ordered_attachment_ids),
+            revert,
+            expected_generation,
+        };
+        self.accept_core_media_boot_operation(
+            operation_type,
+            vm_node_id,
+            &vm_id,
+            &meta,
+            &correlation,
+            audit,
+            "update boot order accepted",
         )
         .await
     }

@@ -64,6 +64,16 @@ pub const ONLINE_VOLUME_ATTACH_CAPABILITY: &str = "online-volume-attach";
 /// stopped or legacy fallback.
 pub const ONLINE_NIC_ATTACH_CAPABILITY: &str = "online-nic-attach";
 
+/// #1213 compatibility feature capability token for stopped-VM ISO media
+/// attach/detach. Default off and unadvertised: absence from a node's durable
+/// capability report refuses the operation before journaling.
+pub const ISO_MEDIA_ATTACH_CAPABILITY: &str = "iso-media-attach";
+
+/// #1213 compatibility feature capability token for firmware boot-order
+/// editing. Default off and unadvertised until lab qualification proves
+/// firmware honors payload ordering.
+pub const BOOT_ORDER_ORDERING_CAPABILITY: &str = "boot-order-ordering";
+
 /// Parse the copy authority marker from an operation idempotency key.
 /// Returns `None` when the key is unmarked or the marker is malformed.
 pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {
@@ -806,6 +816,24 @@ SELECT operation_id, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('AttachNetwork', 'DetachNetwork', 'ReplaceNetworkAttachment')
+  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  AND resource_kind = 'vm'
+  AND "#,
+    crate::effective_operation_node_sql!("operations"),
+    r#" = $2
+ORDER BY requested_at DESC, operation_id DESC
+"#
+);
+
+/// #1213: the queued media/boot-order operations that removal will fail,
+/// captured newest-first so their optimistic desired-state rows can be
+/// reverted in the same transaction.
+const FAILED_MEDIA_BOOT_OPS_ON_REMOVAL_SQL: &str = concat!(
+    r#"
+SELECT operation_id, correlation_id
+FROM operations
+WHERE operation_id != $1
+  AND operation_type IN ('AttachIsoMedia', 'DetachIsoMedia', 'UpdateBootOrder')
   AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
   AND resource_kind = 'vm'
   AND "#,
@@ -2711,6 +2739,26 @@ impl NodeRepository {
             })?;
             network_attachment_reverts.push(revert);
         }
+        // #1213: capture queued media/boot-order intents and resolve their
+        // failure-only desired-state reverts before the mass terminal write.
+        let media_boot_ops: Vec<(String, Option<String>)> =
+            sqlx::query_as(FAILED_MEDIA_BOOT_OPS_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut media_boot_reverts = Vec::with_capacity(media_boot_ops.len());
+        for (operation_id, correlation_id) in &media_boot_ops {
+            let revert = crate::operations::media_boot_revert_from_correlation(
+                correlation_id.as_deref(),
+            )
+            .map_err(|error| StoreError::InvalidConfiguration {
+                reason: format!(
+                    "media/boot-order operation {operation_id} has invalid correlation revert JSON: {error}"
+                ),
+            })?;
+            media_boot_reverts.push(revert);
+        }
         let error_message = format!("node {} was removed", input.node_id);
         sqlx::query(FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL)
             .bind(&input.operation_id)
@@ -2762,6 +2810,9 @@ impl NodeRepository {
         // rather than terminalising the operation with a stranded NIC row.
         crate::operations::revert_network_attachments_in(&mut tx, &network_attachment_reverts)
             .await?;
+        for revert in &media_boot_reverts {
+            let _ = crate::operations::revert_media_boot_in(&mut tx, revert).await?;
+        }
 
         sqlx::query(TOMBSTONE_NODE_SQL)
             .bind(input.node_id.as_str())

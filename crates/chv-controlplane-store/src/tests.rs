@@ -2504,6 +2504,7 @@ async fn test_upsert_vm_rejects_stale_generation() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -2553,6 +2554,7 @@ async fn test_upsert_vm_accepts_newer_generation() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -2599,6 +2601,7 @@ async fn test_upsert_vm_accepts_same_generation_idempotent() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -2636,6 +2639,7 @@ async fn test_upsert_vm_audit_is_atomic_with_the_desired_state_write() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -2747,6 +2751,7 @@ async fn test_upsert_vm_audit_commit_failure_rolls_back_the_desired_state_write(
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -5494,6 +5499,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -5564,6 +5570,7 @@ async fn test_set_vm_metadata_atomic_cas_clear_and_tombstone() {
             vsock_enabled: None,
             balloon: None,
             platform_uuid: None,
+            boot_order: None,
             requested_unix_ms: 1_000,
             boot: None,
         },
@@ -5784,6 +5791,7 @@ async fn test_vm_fragment_reconcile_preserves_operator_metadata() {
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: generation as i64 * 1_000,
         boot: None,
     };
@@ -7537,6 +7545,7 @@ async fn test_upsert_vm_vsock_opt_in_defaults_off_and_is_preserved_by_unspecifie
         vsock_enabled: None,
         balloon: None,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1000,
         boot: None,
     };
@@ -23928,13 +23937,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0115");
+        .expect("clean populated pre-0105 database must upgrade through 0116");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        115
+        116
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24136,13 +24145,13 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0115 database must upgrade through 0115");
+        .expect("pre-0115 database must upgrade through 0116");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        115
+        116
     );
     type LegacySnapshotRow = (
         String,
@@ -24246,6 +24255,231 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
     .expect("maximum bounded metadata must be accepted");
 }
 
+/// Stage a file-backed database through migration 0115 (the schema before
+/// `0116_vm_iso_media_boot_order`) for additive-upgrade regression tests.
+async fn pre_0116_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > 115 {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join(db_name).display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .pragma("foreign_keys", "ON")
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0116 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0115");
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max applied version");
+    assert_eq!(applied, 115, "fixture must stop at pre-0116 schema");
+    (dir, pool)
+}
+
+/// `0116_vm_iso_media_boot_order` is additive: existing `vm_desired_state`
+/// rows keep NULL `boot_order_json`, the media table starts empty, and the
+/// new CHECK constraints reject malformed boot-order/media carriers.
+#[tokio::test]
+async fn migration_0116_is_additive_and_constrains_media_and_boot_order() {
+    let (_dir, pool) = pre_0116_database("media-0116.db").await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-legacy', 'legacy')")
+        .execute(&pool)
+        .await
+        .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state) \
+         VALUES ('vm-legacy', 7, 'Stopped')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed legacy desired state");
+
+    let pre_media_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = 'vm_media_desired_state'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pre_media_table, 0, "pre-0116 schema has no media table");
+
+    crate::run_migrations(&pool, None)
+        .await
+        .expect("pre-0116 database must upgrade through 0116");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        116
+    );
+    let presaved: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, boot_order_json \
+         FROM vm_desired_state WHERE vm_id = 'vm-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        presaved,
+        (7, None),
+        "0116 must leave existing desired rows semantically untouched"
+    );
+    let media_index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_vm_media_desired_vm_id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(media_index, 1);
+
+    // Valid attached row and Detached transition are accepted without any
+    // host-file interaction.
+    sqlx::query(
+        "INSERT INTO vm_media_desired_state \
+             (vm_id, attachment_id, source_path, desired_status) \
+         VALUES ('vm-legacy', 'media-a', '/var/lib/chv/media/a.iso', 'Attached')",
+    )
+    .execute(&pool)
+    .await
+    .expect("valid media desired row");
+    assert!(
+        sqlx::query(
+            "INSERT INTO vm_media_desired_state \
+                 (vm_id, attachment_id, source_path, desired_status) \
+             VALUES ('vm-legacy', 'media-a', '/var/lib/chv/media/a.iso', 'Attached')",
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "duplicate (vm_id, attachment_id) must be rejected"
+    );
+    sqlx::query(
+        "UPDATE vm_media_desired_state SET desired_status = 'Detached' \
+         WHERE vm_id = 'vm-legacy' AND attachment_id = 'media-a'",
+    )
+    .execute(&pool)
+    .await
+    .expect("detach desired status transition");
+    let detached_status: String = sqlx::query_scalar(
+        "SELECT desired_status FROM vm_media_desired_state \
+         WHERE vm_id = 'vm-legacy' AND attachment_id = 'media-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detached_status, "Detached");
+
+    for (label, attachment_id, source_path, status) in [
+        ("empty-id", "", "/var/lib/chv/media/a.iso", "Attached"),
+        ("dotdot-id", "..", "/var/lib/chv/media/a.iso", "Attached"),
+        ("slash-id", "a/b", "/var/lib/chv/media/a.iso", "Attached"),
+        ("relative-path", "media-b", "var/lib/chv/a.iso", "Attached"),
+        (
+            "traversal-path",
+            "media-b",
+            "/var/lib/chv/../etc/a.iso",
+            "Attached",
+        ),
+        (
+            "trailing-traversal",
+            "media-b",
+            "/var/lib/chv/media/..",
+            "Attached",
+        ),
+        (
+            "bad-status",
+            "media-b",
+            "/var/lib/chv/media/b.iso",
+            "Mounted",
+        ),
+    ] {
+        let result = sqlx::query(
+            "INSERT INTO vm_media_desired_state \
+                 (vm_id, attachment_id, source_path, desired_status) \
+             VALUES ('vm-legacy', ?, ?, ?)",
+        )
+        .bind(attachment_id)
+        .bind(source_path)
+        .bind(status)
+        .execute(&pool)
+        .await;
+        assert!(result.is_err(), "{label} must be rejected by 0116 CHECK");
+    }
+
+    // Boot order JSON must be a bounded JSON array.
+    sqlx::query("UPDATE vm_desired_state SET boot_order_json = '[\"disk-0\",\"media-a\"]' WHERE vm_id = 'vm-legacy'")
+        .execute(&pool)
+        .await
+        .expect("valid boot order array");
+    for (label, value) in [
+        ("not-json", "not-json".to_string()),
+        ("object", "{\"a\":1}".to_string()),
+        ("string", "\"disk-0\"".to_string()),
+        ("too-long", format!("[\"{}\"]", "a".repeat(65536))),
+    ] {
+        let result = sqlx::query(
+            "UPDATE vm_desired_state SET boot_order_json = ? WHERE vm_id = 'vm-legacy'",
+        )
+        .bind(&value)
+        .execute(&pool)
+        .await;
+        assert!(result.is_err(), "{label} boot order must be rejected");
+    }
+    let stored: String = sqlx::query_scalar(
+        "SELECT boot_order_json FROM vm_desired_state WHERE vm_id = 'vm-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, "[\"disk-0\",\"media-a\"]");
+}
+
 fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmDesiredStateInput {
     VmDesiredStateInput {
         vm_id: ResourceId::new(vm_id).unwrap(),
@@ -24267,6 +24501,7 @@ fn platform_desired_state_input(vm_id: &str, platform_uuid: Option<&str>) -> VmD
         balloon: None,
         platform_uuid: platform_uuid.map(str::to_string),
         boot: None,
+        boot_order: None,
         requested_unix_ms: 1000,
     }
 }
@@ -25304,6 +25539,7 @@ async fn test_vm_balloon_upsert_refuses_missing_or_nonpositive_memory() {
             free_page_reporting: true,
         }),
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1_000,
         boot: None,
     };
@@ -25384,6 +25620,7 @@ async fn test_vm_balloon_upsert_preserves_shape_and_target_patch_is_fenced() {
         vsock_enabled: None,
         balloon: Some(balloon),
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1_000,
         boot: None,
     };
@@ -25499,6 +25736,7 @@ async fn test_set_vm_resources_enforces_balloon_below_memory_boundary() {
         vsock_enabled: None,
         balloon,
         platform_uuid: None,
+        boot_order: None,
         requested_unix_ms: 1_000,
         boot: None,
     };

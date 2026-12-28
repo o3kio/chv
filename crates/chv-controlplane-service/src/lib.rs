@@ -18,6 +18,7 @@ mod fabric_planner;
 mod hugepage;
 mod inventory;
 mod lifecycle;
+mod media_boot;
 pub mod migration;
 mod migration_boot_identity;
 mod migration_core;

@@ -111,6 +111,22 @@ pub enum RuntimeFailure {
     InjectNmiVmStateUnobserved,
     /// Issue #1249: NMI injection target VM is missing.
     InjectNmiVmNotFound,
+    /// #1213: stopped-VM ISO media/boot-order edit refused because the VM is
+    /// not durably stopped (unexpected runnable state at execution time).
+    IsoMediaVmNotStopped,
+    /// #1213: observed power state was unavailable while revalidating a
+    /// stopped-only media/boot-order edit.
+    IsoMediaVmStateUnobserved,
+    /// #1213: ISO media detach refused because boot_order still references it.
+    IsoMediaDetachReferencedByBootOrder,
+    /// #1213: ISO media path/allowlist/regular-file/ISO-signature refusal.
+    IsoMediaInvalid,
+    /// #1213: firmware boot-order edit refused on a non-stopped VM.
+    BootOrderVmNotStopped,
+    /// #1213: firmware boot-order edit refused without observed stopped state.
+    BootOrderVmStateUnobserved,
+    /// #1213: non-empty boot-order edit refused for direct-kernel boot.
+    BootOrderDirectKernelUnsupported,
     /// #1036/#1032: the create reached the hypervisor and materialised the
     /// VMM and its attached storage, but the subsequent boot did not execute.
     /// Distinct from `Internal`: the control plane must NOT treat the boot
@@ -299,6 +315,15 @@ impl RuntimeFailure {
             Self::InjectNmiVmNotRunning => "INJECT_NMI_VM_NOT_RUNNING",
             Self::InjectNmiVmStateUnobserved => "INJECT_NMI_VM_STATE_UNOBSERVED",
             Self::InjectNmiVmNotFound => "INJECT_NMI_VM_NOT_FOUND",
+            Self::IsoMediaVmNotStopped => "ISO_MEDIA_VM_NOT_STOPPED",
+            Self::IsoMediaVmStateUnobserved => "ISO_MEDIA_VM_STATE_UNOBSERVED",
+            Self::IsoMediaDetachReferencedByBootOrder => {
+                "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER"
+            }
+            Self::IsoMediaInvalid => "ISO_MEDIA_INVALID",
+            Self::BootOrderVmNotStopped => "BOOT_ORDER_VM_NOT_STOPPED",
+            Self::BootOrderVmStateUnobserved => "BOOT_ORDER_VM_STATE_UNOBSERVED",
+            Self::BootOrderDirectKernelUnsupported => "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED",
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",

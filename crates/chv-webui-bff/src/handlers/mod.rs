@@ -29,6 +29,7 @@ pub mod tasks;
 pub mod templates;
 pub mod tokens;
 pub mod users;
+pub mod vm_media;
 pub mod vm_nics;
 pub mod vms;
 pub mod volumes;

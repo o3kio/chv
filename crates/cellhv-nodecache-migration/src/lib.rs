@@ -435,6 +435,8 @@ fn convert_vm(
         hypervisor_tuning,
         vsock,
         platform,
+        media: Vec::new(),
+        boot_order: Vec::new(),
     };
     definition
         .validate()

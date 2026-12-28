@@ -1,4 +1,11 @@
-import type { AttachedNic, AttachedVolume, RelatedTask, VmSummary } from '#lib/bff/types.ts';
+import type {
+	AttachedNic,
+	AttachedVolume,
+	MediaAttachment,
+	MediaBootGate,
+	RelatedTask,
+	VmSummary
+} from '#lib/bff/types.ts';
 import { powerPresentation } from '#lib/webui/vm-detail-power.ts';
 import { valueOrNotAvailable, valueOrNotObserved } from '#lib/webui/detail-presentation.ts';
 import { formatVmLabels } from '#lib/webui/vm-metadata.ts';
@@ -36,6 +43,12 @@ export type VmDetailModel = {
 		memory: string;
 		attached_volumes?: AttachedVolume[];
 		attached_nics?: AttachedNic[];
+		/** #1213: additive read-only ISO media attachments. */
+		media_attachments?: MediaAttachment[];
+		/** #1213: additive next-boot ordering hint. */
+		boot_order?: string[];
+		/** #1213: additive capability/stopped/boot-mode gate. */
+		media_boot_gate?: MediaBootGate | null;
 		snapshot_count?: number;
 		/** #1202: operator metadata projected from Core/CP. */
 		description?: string | null;
@@ -253,6 +266,13 @@ export function buildDetailModel(
 			memory: summary.memory,
 			attached_volumes: summary.attached_volumes ?? [],
 			attached_nics: summary.attached_nics ?? [],
+			...(summary.media_attachments !== undefined
+				? { media_attachments: summary.media_attachments }
+				: {}),
+			...(summary.boot_order !== undefined ? { boot_order: summary.boot_order } : {}),
+			...(summary.media_boot_gate !== undefined
+				? { media_boot_gate: summary.media_boot_gate }
+				: {}),
 			snapshot_count: summary.snapshot_count ?? 0,
 			description: summary.description ?? null,
 			labels: { ...(summary.labels ?? {}) }

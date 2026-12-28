@@ -640,6 +640,8 @@ where
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
         .with_lvm_volume_group(stord_backend.volume_group())
+        // #1213: node-local ISO media-root allowlist (empty fails closed).
+        .with_media_roots(config.media_roots.clone())
         // #405: delete-time side-effect fallback drain. The in-memory
         // handle map dies with the process; without this, a delete of a
         // VM created before an agent restart leaks its host taps and
@@ -832,6 +834,8 @@ async fn start_core_native(
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
         .with_lvm_volume_group(stord_backend.volume_group())
+        // #1213: same node-local ISO media-root allowlist as core-managed.
+        .with_media_roots(config.media_roots.clone())
         // E04 M2: same live-disk gate as core-managed. The in-memory cache is
         // re-seeded from the `vms()` projection above, so a volume attached to
         // a Running Core VM is refused instead of copied.
@@ -5722,6 +5726,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 
@@ -6651,6 +6657,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         cache
             .lock()

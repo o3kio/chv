@@ -193,10 +193,12 @@ use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
     NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    OperationRepository, TopologyRepository, BOOT_ORDER_ORDERING_CAPABILITY,
+    ISO_MEDIA_ATTACH_CAPABILITY,
 };
 use chv_webui_bff::mutations::{
-    MutationService, ReclaimCloneTargetResponse, VmNicAttachmentRequest,
+    MutationService, ReclaimCloneTargetResponse, VmBootOrderRequest, VmIsoMediaAttachRequest,
+    VmIsoMediaDetachRequest, VmNicAttachmentRequest,
 };
 use chv_webui_bff::{AppState, BffError};
 use chvctl::client::{BffClient, CliError};
@@ -698,6 +700,52 @@ impl MutationService for RecordingMutations {
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNetworkResponse, BffError> {
         self.record(format!("mutate_network:{network_id}:{action}:{force}"));
         Ok(network_response(&network_id))
+    }
+
+    async fn attach_iso_media(
+        &self,
+        request: VmIsoMediaAttachRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "attach_iso_media:{}:{}:{}:gen={:?}:op={:?}",
+            request.vm_id,
+            request.attachment_id,
+            request.source_path,
+            request.expected_generation,
+            request.operation_id
+        ));
+        Ok(vm_response(&request.vm_id))
+    }
+
+    async fn detach_iso_media(
+        &self,
+        request: VmIsoMediaDetachRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "detach_iso_media:{}:{}:gen={:?}:op={:?}",
+            request.vm_id, request.attachment_id, request.expected_generation, request.operation_id
+        ));
+        Ok(vm_response(&request.vm_id))
+    }
+
+    async fn update_boot_order(
+        &self,
+        request: VmBootOrderRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "update_boot_order:{}:{:?}:gen={:?}:op={:?}",
+            request.vm_id,
+            request.ordered_attachment_ids,
+            request.expected_generation,
+            request.operation_id
+        ));
+        Ok(vm_response(&request.vm_id))
     }
 }
 
@@ -11355,4 +11403,476 @@ async fn vm_resize_balloon_size_row() {
             "unexpected clap conflict error: {rendered}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// #1213: stopped-VM ISO media (read-only disk) and boot-order CLI rows
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    async fn seed_media_boot_environment(&self, media_path: &str) {
+        self.seed_node().await;
+        self.seed_vm("vm-1").await;
+        self.seed_vm_desired_state("vm-1").await;
+        self.seed_vm_stopped("vm-1").await;
+        self.seed_vm_observed_state("vm-1", "Stopped", Some("healthy"), Some("Stopped"))
+            .await;
+        sqlx::query(
+            "INSERT INTO node_feature_capabilities (node_id, capabilities_json) VALUES ('n-1', ?)",
+        )
+        .bind(
+            serde_json::to_string(&[ISO_MEDIA_ATTACH_CAPABILITY, BOOT_ORDER_ORDERING_CAPABILITY])
+                .unwrap(),
+        )
+        .execute(&self.pool)
+        .await
+        .expect("seed media/boot node capabilities");
+        sqlx::query(
+            "INSERT INTO images \
+             (image_id, display_name, image_type, format, size_bytes, checksum, source_url, os, \
+              version, status, node_id, created_at, updated_at) \
+             VALUES ('img-iso', 'install.iso', 'iso_media', 'raw', NULL, NULL, ?, '', '', \
+                     'available', NULL, datetime('now'), datetime('now'))",
+        )
+        .bind(media_path)
+        .execute(&self.pool)
+        .await
+        .expect("approve ISO media");
+    }
+
+    async fn seed_attached_media_row(&self, vm_id: &str, attachment_id: &str, source_path: &str) {
+        sqlx::query(
+            "INSERT INTO vm_media_desired_state \
+             (vm_id, attachment_id, source_path, desired_status) \
+             VALUES (?, ?, ?, 'Attached')",
+        )
+        .bind(vm_id)
+        .bind(attachment_id)
+        .bind(source_path)
+        .execute(&self.pool)
+        .await
+        .expect("seed media desired state");
+    }
+
+    async fn seed_attached_volume_row(&self, vm_id: &str, volume_id: &str) {
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, updated_at) \
+             VALUES (?, 'n-1', ?, 'u-operator', 1073741824, datetime('now'))",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, requested_by, attached_vm_id) \
+             VALUES (?, 1, 'Active', 'u-operator', ?)",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed attached volume desired state");
+    }
+}
+
+#[tokio::test]
+async fn vm_iso_media_attach_detach_rows() {
+    let media_path = "/srv/chv-media/install.iso";
+    let h = Harness::start().await;
+    h.seed_media_boot_environment(media_path).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Iso {
+            command: vm::VmIsoCommands::Attach {
+                vm_id: " vm-1 ".to_string(),
+                source_path: " /srv/chv-media/install.iso ".to_string(),
+                attachment_id: Some(" media-a ".to_string()),
+                expected_generation: Some(1),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm iso attach");
+    assert_eq!(
+        h.request_routes(),
+        vec![("POST".to_string(), "/v1/vms/iso-media/attach".to_string())]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/iso-media/attach"),
+        vec![serde_json::json!({
+            "vm_id": "vm-1",
+            "source_path": media_path,
+            "attachment_id": "media-a",
+            "read_only": true,
+            "expected_generation": 1,
+        })]
+    );
+    h.mutations.assert_recorded(
+        "attach_iso_media:vm-1:media-a:/srv/chv-media/install.iso:gen=Some(1):op=None",
+    );
+
+    // Attach without an explicit attachment id leaves the field to the
+    // server (one-shot server allocation).
+    vm::execute(
+        &client,
+        vm::VmCommands::Iso {
+            command: vm::VmIsoCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                source_path: media_path.to_string(),
+                attachment_id: None,
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm iso attach with server-assigned id");
+    let attach_bodies = h.request_bodies("POST", "/v1/vms/iso-media/attach");
+    assert_eq!(
+        attach_bodies[1],
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "source_path": media_path,
+            "read_only": true,
+        })
+    );
+
+    h.seed_attached_media_row("vm-1", "media-a", media_path)
+        .await;
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Iso {
+            command: vm::VmIsoCommands::Detach {
+                vm_id: "vm-1".to_string(),
+                attachment_id: " media-a ".to_string(),
+                expected_generation: Some(1),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm iso detach");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/iso-media/detach"),
+        vec![serde_json::json!({
+            "vm_id": "vm-1",
+            "attachment_id": "media-a",
+            "expected_generation": 1,
+        })]
+    );
+    h.mutations
+        .assert_recorded("detach_iso_media:vm-1:media-a:gen=Some(1):op=None");
+
+    // Destructive confirmation refusal sends zero requests.
+    let before = h.request_count();
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Iso {
+            command: vm::VmIsoCommands::Detach {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "media-a".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::non_interactive(),
+    )
+    .await
+    .expect_err("detach must require confirmation");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert_eq!(h.request_count(), before);
+
+    // Local validation failures never send a request.
+    let before = h.request_count();
+    for (command, expected_fragment) in [
+        (
+            vm::VmIsoCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                source_path: "relative.iso".to_string(),
+                attachment_id: None,
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "absolute",
+        ),
+        (
+            vm::VmIsoCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                source_path: "/srv/media/../etc/passwd".to_string(),
+                attachment_id: None,
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "..",
+        ),
+        (
+            vm::VmIsoCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                source_path: media_path.to_string(),
+                attachment_id: Some("bad/id".to_string()),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "--attachment-id",
+        ),
+        (
+            vm::VmIsoCommands::Attach {
+                vm_id: "vm-1".to_string(),
+                source_path: media_path.to_string(),
+                attachment_id: Some("media-a".to_string()),
+                expected_generation: Some(0),
+                wait: false,
+                timeout: 900,
+            },
+            "expected-generation",
+        ),
+    ] {
+        let err = vm::execute(
+            &client,
+            vm::VmCommands::Iso { command },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("invalid ISO media arguments must fail locally");
+        assert!(matches!(err, CliError::Parse(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(expected_fragment),
+            "expected {expected_fragment:?} in {err}"
+        );
+    }
+    assert_eq!(
+        h.request_count(),
+        before,
+        "local validation must not send any request"
+    );
+}
+
+#[tokio::test]
+async fn vm_boot_order_rows_and_refusals() {
+    let media_path = "/srv/chv-media/install.iso";
+    let h = Harness::start().await;
+    h.seed_media_boot_environment(media_path).await;
+    h.seed_attached_media_row("vm-1", "media-a", media_path)
+        .await;
+    h.seed_attached_volume_row("vm-1", "vol-root").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::BootOrder {
+            command: vm::VmBootOrderCommands::Show {
+                vm_id: " vm-1 ".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm boot-order show");
+    assert_eq!(
+        h.request_routes(),
+        vec![("POST".to_string(), "/v1/vms/get".to_string())]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/get"),
+        vec![serde_json::json!({"vm_id": "vm-1"})]
+    );
+
+    vm::execute(
+        &client,
+        vm::VmCommands::BootOrder {
+            command: vm::VmBootOrderCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_ids: " vol-root , media-a ".to_string(),
+                expected_generation: Some(1),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm boot-order set");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/boot-order"),
+        vec![serde_json::json!({
+            "vm_id": "vm-1",
+            "ordered_attachment_ids": ["vol-root", "media-a"],
+            "expected_generation": 1,
+        })]
+    );
+    h.mutations
+        .assert_recorded("update_boot_order:vm-1:[\"vol-root\", \"media-a\"]:gen=Some(1):op=None");
+
+    vm::execute(
+        &client,
+        vm::VmCommands::BootOrder {
+            command: vm::VmBootOrderCommands::Clear {
+                vm_id: "vm-1".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm boot-order clear");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/boot-order")[1],
+        serde_json::json!({
+            "vm_id": "vm-1",
+            "ordered_attachment_ids": [],
+        })
+    );
+    h.mutations
+        .assert_recorded("update_boot_order:vm-1:[]:gen=None:op=None");
+
+    // Local validation (duplicate/empty/malformed ids and generation 0)
+    // refuses before any request.
+    let before = h.request_count();
+    for (command, expected_fragment) in [
+        (
+            vm::VmBootOrderCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_ids: "a,a".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "duplicate",
+        ),
+        (
+            vm::VmBootOrderCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_ids: "a,".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "non-empty",
+        ),
+        (
+            vm::VmBootOrderCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_ids: "bad/id".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+            "attachment_id",
+        ),
+        (
+            vm::VmBootOrderCommands::Clear {
+                vm_id: "vm-1".to_string(),
+                expected_generation: Some(0),
+                wait: false,
+                timeout: 900,
+            },
+            "expected-generation",
+        ),
+    ] {
+        let err = vm::execute(
+            &client,
+            vm::VmCommands::BootOrder { command },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect_err("invalid boot-order arguments must fail locally");
+        assert!(matches!(err, CliError::Parse(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(expected_fragment),
+            "expected {expected_fragment:?} in {err}"
+        );
+    }
+    assert_eq!(
+        h.request_count(),
+        before,
+        "local validation must not send any request"
+    );
+
+    // Direct-kernel boot refuses a non-empty boot order; CLI surfaces the
+    // typed server refusal.
+    sqlx::query("UPDATE vm_desired_state SET boot_mode = 'direct_kernel' WHERE vm_id = 'vm-1'")
+        .execute(&h.pool)
+        .await
+        .expect("set direct-kernel boot mode");
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::BootOrder {
+            command: vm::VmBootOrderCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_ids: "vol-root".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("direct-kernel boot order must be refused");
+    match &err {
+        CliError::Api { status, message } => {
+            assert_eq!(*status, 409, "{err}");
+            assert!(message.contains("BOOT_ORDER_REQUIRES_FIRMWARE"), "{err}");
+        }
+        other => panic!("expected typed API refusal, got {other:?}"),
+    }
+    sqlx::query("UPDATE vm_desired_state SET boot_mode = 'firmware' WHERE vm_id = 'vm-1'")
+        .execute(&h.pool)
+        .await
+        .expect("restore firmware boot mode");
+
+    // Absent capability tokens refuse typed FEATURE_UNAVAILABLE before any
+    // mutation side effect.
+    sqlx::query("DELETE FROM node_feature_capabilities WHERE node_id = 'n-1'")
+        .execute(&h.pool)
+        .await
+        .expect("withdraw node capabilities");
+    let calls_before = h.mutations.calls().len();
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::BootOrder {
+            command: vm::VmBootOrderCommands::Clear {
+                vm_id: "vm-1".to_string(),
+                expected_generation: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("absent boot-order capability must refuse");
+    match &err {
+        CliError::Api { status, message } => {
+            assert_eq!(*status, 501, "{err}");
+            assert!(message.contains("FEATURE_UNAVAILABLE"), "{err}");
+        }
+        other => panic!("expected typed API refusal, got {other:?}"),
+    }
+    assert_eq!(
+        h.mutations.calls().len(),
+        calls_before,
+        "capability refusal must not reach the mutation adapter"
+    );
 }

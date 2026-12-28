@@ -58,6 +58,8 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
                 hypervisor_tuning: None,
                 vsock: None,
                 platform: None,
+                media: Vec::new(),
+                boot_order: Vec::new(),
             },
         },
     }
@@ -140,6 +142,8 @@ fn submit_update(
                 hypervisor_tuning: None,
                 vsock: None,
                 platform: None,
+                media: Vec::new(),
+                boot_order: Vec::new(),
             },
         },
     }

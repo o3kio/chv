@@ -127,6 +127,8 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
         hypervisor_tuning: None,
         vsock: None,
         platform: None,
+        media: Vec::new(),
+        boot_order: Vec::new(),
     }
 }
 
@@ -18578,4 +18580,296 @@ async fn inject_nmi_interrupted_operation_is_inspect_required_and_never_replayed
         "interrupted NMI must not invoke the adapter"
     );
     fixture.finish().await;
+}
+
+// ── #1213 stopped-VM ISO media / firmware boot order runtime tests ──────
+
+fn media_iso_fixture(dir: &Path) -> PathBuf {
+    let path = dir.join("install.iso");
+    let mut bytes = vec![0u8; 32768 + 2048];
+    bytes[32769..32774].copy_from_slice(b"CD001");
+    std::fs::write(&path, bytes).expect("write ISO fixture");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    path
+}
+
+fn seed_media_vm_config(runtime_dir: &Path, vm_id: &str, direct_kernel: bool) {
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let payload = if direct_kernel {
+        serde_json::json!({"kernel": "/boot/vmlinux"})
+    } else {
+        serde_json::json!({"firmware": "/usr/share/OVMF/OVMF.fd"})
+    };
+    let config = serde_json::json!({
+        "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+        "payload": payload,
+        "disks": [
+            {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+            {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+        ],
+        "net": [],
+    });
+    std::fs::write(vm_config_file(&vm_dir), config.to_string()).unwrap();
+}
+
+fn media_runtime_fixture(
+    direct_kernel: bool,
+) -> (
+    TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    Arc<MockCloudHypervisorAdapter>,
+    Arc<MockHostResourceController>,
+    Arc<CloudHypervisorCoreRuntime>,
+) {
+    install_fake_genisoimage();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let media_root = dir.path().join("media");
+    std::fs::create_dir_all(&media_root).unwrap();
+    let iso = media_iso_fixture(&media_root);
+    let runtime_dir = dir.path().join("runtime");
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_media_roots(vec![media_root.clone()])
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    seed_media_vm_config(&runtime_dir, "vm-media", direct_kernel);
+    (
+        dir,
+        media_root,
+        iso,
+        runtime_dir,
+        adapter,
+        controller,
+        runtime,
+    )
+}
+
+#[tokio::test]
+async fn iso_media_boot_order_runtime_rejects_running_vm_without_side_effects() {
+    let (_dir, media_root, iso, runtime_dir, adapter, controller, runtime) =
+        media_runtime_fixture(false);
+    adapter.seed_vm("vm-media", "Running");
+    let config_path = runtime_dir.join("vms/vm-media/vm-config.json");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    let attachment = cellhv_core_types::IsoMediaAttachmentRef {
+        attachment_id: "media-a".into(),
+        source_path: iso.to_string_lossy().into_owned(),
+    };
+
+    let error = runtime
+        .execute(entry(
+            OperationKind::AttachIsoMedia,
+            "vm-media",
+            "op-media-running-attach",
+            envelope(MutationCommand::AttachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment,
+            }),
+        ))
+        .await
+        .expect_err("running VM must refuse ISO media attach");
+    assert!(
+        matches!(error, RuntimeFailure::IsoMediaVmNotStopped),
+        "{error:?}"
+    );
+    let error = runtime
+        .execute(entry(
+            OperationKind::UpdateBootOrder,
+            "vm-media",
+            "op-media-running-order",
+            envelope(MutationCommand::UpdateBootOrder {
+                vm_id: VmId::new("vm-media").unwrap(),
+                ordered_attachment_ids: vec!["disk-b".into()],
+            }),
+        ))
+        .await
+        .expect_err("running VM must refuse boot-order update");
+    assert!(
+        matches!(error, RuntimeFailure::BootOrderVmNotStopped),
+        "{error:?}"
+    );
+    let error = runtime
+        .execute(entry(
+            OperationKind::DetachIsoMedia,
+            "vm-media",
+            "op-media-running-detach",
+            envelope(MutationCommand::DetachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment_id: "media-a".into(),
+            }),
+        ))
+        .await
+        .expect_err("running VM must refuse ISO media detach");
+    assert!(
+        matches!(error, RuntimeFailure::IsoMediaVmNotStopped),
+        "{error:?}"
+    );
+
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+    assert!(!runtime_dir
+        .join("vms/vm-media/vm-media-state.json")
+        .exists());
+    assert!(adapter.added_disks.lock().unwrap().is_empty());
+    assert!(adapter.removed_devices.lock().unwrap().is_empty());
+    assert!(calls(&controller).is_empty());
+    assert!(iso.exists());
+    assert!(media_root.exists());
+}
+
+#[tokio::test]
+async fn iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls() {
+    let (_dir, _media_root, iso, runtime_dir, adapter, controller, runtime) =
+        media_runtime_fixture(false);
+    let attachment = cellhv_core_types::IsoMediaAttachmentRef {
+        attachment_id: "media-a".into(),
+        source_path: iso.to_string_lossy().into_owned(),
+    };
+    runtime
+        .execute(entry(
+            OperationKind::AttachIsoMedia,
+            "vm-media",
+            "op-media-stopped-attach",
+            envelope(MutationCommand::AttachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment,
+            }),
+        ))
+        .await
+        .expect("stopped attach must persist next-boot config");
+    let config_path = runtime_dir.join("vms/vm-media/vm-config.json");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let media_disk = payload["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|disk| disk["id"] == "media-a")
+        .expect("media disk entry persisted");
+    assert_eq!(media_disk["readonly"], serde_json::json!(true));
+    assert_eq!(media_disk["image_type"], serde_json::json!("Raw"));
+
+    // A fresh runtime instance (simulating agent restart) converges the boot
+    // order and detach from the durable persisted sidecar only.
+    let restarted = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_media_roots(vec![iso.parent().unwrap().to_path_buf()])
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    restarted
+        .execute(entry(
+            OperationKind::UpdateBootOrder,
+            "vm-media",
+            "op-media-boot-order",
+            envelope(MutationCommand::UpdateBootOrder {
+                vm_id: VmId::new("vm-media").unwrap(),
+                ordered_attachment_ids: vec!["media-a".into(), "disk-b".into()],
+            }),
+        ))
+        .await
+        .expect("firmware boot order must persist");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let ids: Vec<&str> = payload["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|disk| disk["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["media-a", "disk-b", "disk-a"]);
+
+    let error = restarted
+        .execute(entry(
+            OperationKind::DetachIsoMedia,
+            "vm-media",
+            "op-media-referenced-detach",
+            envelope(MutationCommand::DetachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment_id: "media-a".into(),
+            }),
+        ))
+        .await
+        .expect_err("referenced media detach must be refused");
+    assert!(
+        matches!(error, RuntimeFailure::IsoMediaDetachReferencedByBootOrder),
+        "{error:?}"
+    );
+
+    restarted
+        .execute(entry(
+            OperationKind::UpdateBootOrder,
+            "vm-media",
+            "op-media-clear-order",
+            envelope(MutationCommand::UpdateBootOrder {
+                vm_id: VmId::new("vm-media").unwrap(),
+                ordered_attachment_ids: Vec::new(),
+            }),
+        ))
+        .await
+        .expect("empty boot order clear must persist");
+    restarted
+        .execute(entry(
+            OperationKind::DetachIsoMedia,
+            "vm-media",
+            "op-media-stopped-detach",
+            envelope(MutationCommand::DetachIsoMedia {
+                vm_id: VmId::new("vm-media").unwrap(),
+                attachment_id: "media-a".into(),
+            }),
+        ))
+        .await
+        .expect("detach must remove next-boot media only");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(payload["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|disk| disk["id"] != "media-a"));
+    assert!(iso.exists(), "detach must preserve the host ISO file");
+    assert!(adapter.added_disks.lock().unwrap().is_empty());
+    assert!(adapter.removed_devices.lock().unwrap().is_empty());
+    assert!(calls(&controller).is_empty());
+}
+
+#[tokio::test]
+async fn boot_order_runtime_refuses_non_empty_direct_kernel_but_allows_clear() {
+    let (_dir, _media_root, _iso, runtime_dir, _adapter, _controller, runtime) =
+        media_runtime_fixture(true);
+    let error = runtime
+        .execute(entry(
+            OperationKind::UpdateBootOrder,
+            "vm-media",
+            "op-media-direct-order",
+            envelope(MutationCommand::UpdateBootOrder {
+                vm_id: VmId::new("vm-media").unwrap(),
+                ordered_attachment_ids: vec!["disk-a".into()],
+            }),
+        ))
+        .await
+        .expect_err("direct-kernel non-empty boot order must refuse");
+    assert!(
+        matches!(error, RuntimeFailure::BootOrderDirectKernelUnsupported),
+        "{error:?}"
+    );
+    runtime
+        .execute(entry(
+            OperationKind::UpdateBootOrder,
+            "vm-media",
+            "op-media-direct-clear",
+            envelope(MutationCommand::UpdateBootOrder {
+                vm_id: VmId::new("vm-media").unwrap(),
+                ordered_attachment_ids: Vec::new(),
+            }),
+        ))
+        .await
+        .expect("direct-kernel empty boot order clear is allowed");
+    assert!(runtime_dir.join("vms/vm-media/vm-config.json").exists());
 }

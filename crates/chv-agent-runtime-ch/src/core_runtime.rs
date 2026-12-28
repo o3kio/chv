@@ -61,7 +61,7 @@ use chv_hypervisor_api::resources::{
     VmNicAttachmentRef, DEFAULT_NIC_CIDR,
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -498,6 +498,50 @@ enum StoppedNetworkMutationAction {
     },
 }
 
+enum StoppedMediaMutationAction {
+    Attach {
+        attachment: cellhv_core_types::IsoMediaAttachmentRef,
+    },
+    Detach {
+        attachment_id: String,
+    },
+    UpdateBootOrder {
+        ordered_attachment_ids: Vec<String>,
+    },
+}
+
+struct RuntimeStoppedMediaMutation<'a> {
+    runtime: &'a CloudHypervisorCoreRuntime,
+    vm_id: String,
+    op_id: String,
+    action: StoppedMediaMutationAction,
+    failure: Arc<Mutex<Option<RuntimeFailure>>>,
+}
+
+#[async_trait::async_trait]
+impl StoppedVmNetworkMutation for RuntimeStoppedMediaMutation<'_> {
+    async fn apply(&self) -> Result<(), ChvError> {
+        let result = self
+            .runtime
+            .apply_media_boot_mutation_locked(&self.vm_id, &self.op_id, &self.action)
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let mut slot = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(failure);
+                Err(ChvError::Internal {
+                    reason: "stopped media/boot-order mutation failed; captured typed failure"
+                        .to_string(),
+                })
+            }
+        }
+    }
+}
+
 struct RuntimeStoppedNetworkMutation<'a> {
     runtime: &'a CloudHypervisorCoreRuntime,
     vm_id: String,
@@ -700,6 +744,9 @@ pub struct CloudHypervisorCoreRuntime {
     /// node's `/var/lib/chv/boot-artifacts` (derived from the runtime root);
     /// tests and composition may override with `with_boot_artifact_store`.
     boot_artifacts: crate::boot_artifacts::BootArtifactStore,
+    /// #1213: node-local ISO media-root allowlist. Empty fails closed: no
+    /// ISO media source can be attached until an operator configures a root.
+    media_roots: Vec<PathBuf>,
 }
 
 /// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
@@ -774,6 +821,7 @@ impl CloudHypervisorCoreRuntime {
             migration_tls_materializer: None,
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
+            media_roots: Vec::new(),
         }
     }
 
@@ -837,6 +885,13 @@ impl CloudHypervisorCoreRuntime {
     /// derivation agree.
     pub fn with_lvm_volume_group(mut self, volume_group: impl Into<String>) -> Self {
         self.lvm_volume_group = volume_group.into();
+        self
+    }
+
+    /// Configure the node-local ISO media-root allowlist (#1213). Empty (the
+    /// default) fails closed for every media attach.
+    pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.media_roots = roots;
         self
     }
 
@@ -1837,6 +1892,26 @@ impl CloudHypervisorCoreRuntime {
             return Err(e);
         }
 
+        // #1213: validate any create-time ISO media and boot-order payload
+        // before opening storage/NIC side effects. The minimal slice defers a
+        // create wizard surface, but a Core definition that carries media or
+        // boot order must converge through the same node-local rules.
+        let mut canonical_media: Vec<cellhv_core_types::IsoMediaAttachmentRef> = Vec::new();
+        for media in &definition.media {
+            let canonical = crate::process::validate_iso_media_source(&self.media_roots, media)
+                .map_err(Self::map_err)?;
+            canonical_media.push(cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: media.attachment_id.clone(),
+                source_path: canonical,
+            });
+        }
+        if !definition.boot_order.is_empty() {
+            let firmware_boot = matches!(boot_mode, Some(cellhv_core_types::BootMode::Firmware))
+                || (boot_mode.is_none() && boot_firmware.is_some());
+            if !firmware_boot {
+                return Err(RuntimeFailure::BootOrderDirectKernelUnsupported);
+            }
+        }
         let mut opened_volumes: Vec<(String, String, bool)> = Vec::new();
         let mut attached_nic_ids: Vec<VmNicAttachmentRef> = Vec::new();
         let mut disks: Vec<VmDiskConfig> = Vec::new();
@@ -1864,6 +1939,30 @@ impl CloudHypervisorCoreRuntime {
                 .await;
                 return Err(e);
             }
+        }
+        for media in &canonical_media {
+            disks.push(VmDiskConfig {
+                path: PathBuf::from(&media.source_path),
+                read_only: true,
+                id: Some(media.attachment_id.clone()),
+                serial: None,
+                image_type: Some("raw".to_string()),
+                direct: false,
+                qos: None,
+            });
+        }
+        if !definition.boot_order.is_empty() {
+            let mut ordered = Vec::with_capacity(disks.len());
+            for id in &definition.boot_order {
+                if let Some(index) = disks
+                    .iter()
+                    .position(|disk| disk.id.as_deref() == Some(id.as_str()))
+                {
+                    ordered.push(disks.remove(index));
+                }
+            }
+            ordered.append(&mut disks);
+            disks = ordered;
         }
         for network in &definition.networks {
             if let Err(e) = self
@@ -1965,6 +2064,21 @@ impl CloudHypervisorCoreRuntime {
             self.teardown_partial_create(vm_id, &vm_dir, &attached_nic_ids, &opened_volumes, op_id)
                 .await;
             return Err(Self::map_err(e));
+        }
+        if !canonical_media.is_empty() || !definition.boot_order.is_empty() {
+            crate::process::persist_initial_media_state(
+                &vm_dir,
+                &canonical_media,
+                &definition.boot_order,
+            )
+            .map_err(|error| {
+                warn!(vm_id, operation_id = op_id, error = %error, "failed to persist initial ISO media state");
+                if error.to_string().contains("ambiguous") {
+                    RuntimeFailure::Ambiguous
+                } else {
+                    RuntimeFailure::Internal
+                }
+            })?;
         }
         // The adapter accepted the create: the VMM shell is materialised
         // (CH state `Created`). A requested Running create boots below and
@@ -4410,6 +4524,260 @@ impl CloudHypervisorCoreRuntime {
             "replaced network NIC on stopped VM"
         );
         Ok(())
+    }
+
+    fn map_media_persist_error(
+        error: ChvError,
+        action: &StoppedMediaMutationAction,
+    ) -> RuntimeFailure {
+        warn!(error = %error, "ISO media/boot-order persisted-config mutation failed");
+        if matches!(
+            &error,
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }
+        ) {
+            return RuntimeFailure::Ambiguous;
+        }
+        let text = error.to_string();
+        if text.contains("ambiguous") {
+            return RuntimeFailure::Ambiguous;
+        }
+        if text.contains("symlink")
+            || text.contains("media-root allowlist")
+            || text.contains("ISO9660")
+            || text.contains("regular file")
+            || text.contains("boot-order updates require firmware boot")
+            || text.contains("boot_order attachment_id")
+            || text.contains("duplicate boot_order")
+        {
+            return match action {
+                StoppedMediaMutationAction::UpdateBootOrder { .. } => {
+                    RuntimeFailure::BootOrderDirectKernelUnsupported
+                }
+                _ => RuntimeFailure::IsoMediaInvalid,
+            };
+        }
+        if text.contains("still referenced by boot_order") {
+            return RuntimeFailure::IsoMediaDetachReferencedByBootOrder;
+        }
+        match error {
+            ChvError::InvalidArgument { .. } => match action {
+                StoppedMediaMutationAction::UpdateBootOrder { .. } => {
+                    RuntimeFailure::BootOrderDirectKernelUnsupported
+                }
+                _ => RuntimeFailure::IsoMediaInvalid,
+            },
+            ChvError::Conflict { .. } => match action {
+                StoppedMediaMutationAction::Detach { .. } => {
+                    RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+                }
+                _ => RuntimeFailure::Conflict,
+            },
+            other => Self::map_err(other),
+        }
+    }
+
+    async fn apply_media_boot_mutation_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        action: &StoppedMediaMutationAction,
+    ) -> Result<(), RuntimeFailure> {
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let vm_dir_check = vm_dir.clone();
+        let vm_id_log = vm_id.to_string();
+        let op_id_log = op_id.to_string();
+        let action_owned = match action {
+            StoppedMediaMutationAction::Attach { attachment } => {
+                StoppedMediaMutationAction::Attach {
+                    attachment: attachment.clone(),
+                }
+            }
+            StoppedMediaMutationAction::Detach { attachment_id } => {
+                StoppedMediaMutationAction::Detach {
+                    attachment_id: attachment_id.clone(),
+                }
+            }
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            } => StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids: ordered_attachment_ids.clone(),
+            },
+        };
+        let media_roots = self.media_roots.clone();
+        let result = tokio::task::spawn_blocking(move || match action_owned {
+            StoppedMediaMutationAction::Attach { attachment } => {
+                crate::process::persist_iso_media_attach(&vm_dir_check, &media_roots, &attachment)
+                    .map_err(|error| (error, "attach_iso_media"))
+            }
+            StoppedMediaMutationAction::Detach { attachment_id } => {
+                crate::process::persist_iso_media_detach(&vm_dir_check, &attachment_id)
+                    .map_err(|error| (error, "detach_iso_media"))
+            }
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            } => crate::process::persist_boot_order(&vm_dir_check, &ordered_attachment_ids)
+                .map_err(|error| (error, "update_boot_order")),
+        })
+        .await
+        .map_err(|error| {
+            error!(
+                vm_id = vm_id_log,
+                operation_id = op_id_log,
+                error = %error,
+                "ISO media/boot-order blocking persistence task failed"
+            );
+            RuntimeFailure::Internal
+        })?;
+        match result {
+            Ok(()) => {
+                info!(
+                    vm_id,
+                    operation_id = op_id,
+                    "persisted stopped-VM ISO media/boot-order next-boot configuration"
+                );
+                Ok(())
+            }
+            Err((error, _phase)) => Err(Self::map_media_persist_error(error, action)),
+        }
+    }
+
+    async fn apply_stopped_media_mutation(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        action: StoppedMediaMutationAction,
+    ) -> Result<(), RuntimeFailure> {
+        let failure = Arc::new(Mutex::new(None));
+        let is_boot_order = matches!(action, StoppedMediaMutationAction::UpdateBootOrder { .. });
+        let mutation = RuntimeStoppedMediaMutation {
+            runtime: self,
+            vm_id: vm_id.to_string(),
+            op_id: op_id.to_string(),
+            action,
+            failure: Arc::clone(&failure),
+        };
+        match self
+            .adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some(op_id), &mutation)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StoppedVmNetworkMutationError::RequiresStoppedVm { reason }) => {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    reason = %reason,
+                    "ISO media/boot-order mutation refused: VM is not proven stopped"
+                );
+                Err(if is_boot_order {
+                    RuntimeFailure::BootOrderVmNotStopped
+                } else {
+                    RuntimeFailure::IsoMediaVmNotStopped
+                })
+            }
+            Err(StoppedVmNetworkMutationError::Failed(error)) => {
+                let captured = failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match captured {
+                    Some(failure) => Err(failure),
+                    None => Err(Self::map_err(error)),
+                }
+            }
+        }
+    }
+
+    async fn attach_iso_media(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::AttachIsoMedia { vm_id, attachment } =
+            Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id) || !is_safe_resource_id(&attachment.attachment_id) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        attachment
+            .validate()
+            .map_err(|_| RuntimeFailure::IsoMediaInvalid)?;
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::Attach { attachment },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn detach_iso_media(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::DetachIsoMedia {
+            vm_id,
+            attachment_id,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id)
+            || cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "media.attachment_id",
+            )
+            .is_err()
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::Detach { attachment_id },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn update_boot_order(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::UpdateBootOrder {
+            vm_id,
+            ordered_attachment_ids,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let mut seen = HashSet::new();
+        for id in &ordered_attachment_ids {
+            if cellhv_core_types::require_safe_id(id, "boot_order.attachment_id").is_err()
+                || !seen.insert(id.as_str())
+            {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        }
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            },
+        )
+        .await?;
+        Ok(None)
     }
 
     async fn apply_stopped_network_mutation(
@@ -13337,6 +13705,9 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             },
             OperationKind::CancelMigration => self.cancel_migration(&operation).await,
             OperationKind::InjectNmiVm => self.inject_nmi(&operation, op_id).await,
+            OperationKind::AttachIsoMedia => self.attach_iso_media(&operation, op_id).await,
+            OperationKind::DetachIsoMedia => self.detach_iso_media(&operation, op_id).await,
+            OperationKind::UpdateBootOrder => self.update_boot_order(&operation, op_id).await,
         }
     }
 
@@ -13397,6 +13768,8 @@ mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 
@@ -14524,5 +14897,23 @@ mod tests {
             CloudHypervisorCoreRuntime::hugepage_failure_for_code("NOT_HUGEPAGE", "r".into())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn media_boot_persistence_ambiguity_maps_to_inspect_required() {
+        let error = ChvError::OutcomeUnknown {
+            operation: "vm.iso-media.attach".into(),
+            reason: "injected durability uncertainty".into(),
+        };
+        let failure = CloudHypervisorCoreRuntime::map_media_persist_error(
+            error,
+            &StoppedMediaMutationAction::Attach {
+                attachment: cellhv_core_types::IsoMediaAttachmentRef {
+                    attachment_id: "media-a".into(),
+                    source_path: "/srv/media/install.iso".into(),
+                },
+            },
+        );
+        assert!(matches!(failure, RuntimeFailure::Ambiguous), "{failure:?}");
     }
 }

@@ -147,6 +147,23 @@ pub enum MutationCommand {
         /// `attachment_id` so replace cannot alias a different NIC.
         attachment: cellhv_core_types::NetworkAttachmentRef,
     },
+    /// #1213: stopped-VM ISO media attach (read-only raw disk).
+    AttachIsoMedia {
+        vm_id: VmId,
+        attachment: cellhv_core_types::IsoMediaAttachmentRef,
+    },
+    /// #1213: stopped-VM ISO media detach (next-boot config only; never
+    /// deletes the host ISO file).
+    DetachIsoMedia {
+        vm_id: VmId,
+        attachment_id: String,
+    },
+    /// #1213: stopped-VM firmware boot-order hint (storage/media attachment
+    /// ids only).
+    UpdateBootOrder {
+        vm_id: VmId,
+        ordered_attachment_ids: Vec<String>,
+    },
     SnapshotVolume {
         volume_id: VolumeId,
         snapshot_name: String,
@@ -410,6 +427,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::ReplaceNetworkAttachment { vm_id, .. }
+            | Self::AttachIsoMedia { vm_id, .. }
+            | Self::DetachIsoMedia { vm_id, .. }
+            | Self::UpdateBootOrder { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
@@ -443,6 +463,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::ReplaceNetworkAttachment { vm_id, .. }
+            | Self::AttachIsoMedia { vm_id, .. }
+            | Self::DetachIsoMedia { vm_id, .. }
+            | Self::UpdateBootOrder { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
             | Self::RestoreSnapshot { vm_id, .. }
             | Self::MigrateVm { vm_id, .. }
@@ -572,6 +595,9 @@ impl MutationCommand {
             Self::AttachNetwork { .. } => OperationKind::AttachNetwork,
             Self::DetachNetwork { .. } => OperationKind::DetachNetwork,
             Self::ReplaceNetworkAttachment { .. } => OperationKind::ReplaceNetworkAttachment,
+            Self::AttachIsoMedia { .. } => OperationKind::AttachIsoMedia,
+            Self::DetachIsoMedia { .. } => OperationKind::DetachIsoMedia,
+            Self::UpdateBootOrder { .. } => OperationKind::UpdateBootOrder,
             Self::SnapshotVolume { .. } => OperationKind::SnapshotVolume,
             Self::CloneVolume { .. } => OperationKind::CloneVolume,
             Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
@@ -822,6 +848,12 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "INJECT_NMI_VM_NOT_FOUND",
     "INJECT_NMI_VM_STATE_UNOBSERVED",
     "INJECT_NMI_VM_NOT_RUNNING",
+    "ISO_MEDIA_VM_NOT_STOPPED",
+    "ISO_MEDIA_VM_STATE_UNOBSERVED",
+    "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER",
+    "BOOT_ORDER_VM_NOT_STOPPED",
+    "BOOT_ORDER_VM_STATE_UNOBSERVED",
+    "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED",
     "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
     "MIGRATION_UNSUPPORTED_QCOW2",
     "MIGRATION_VOLUME_READ_ONLY",
@@ -1994,6 +2026,12 @@ impl OperationService {
                         "update definitions cannot modify attachment topology".to_owned(),
                     ));
                 }
+                if definition.media != current.media || definition.boot_order != current.boot_order
+                {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot modify ISO media or boot order; use the dedicated AttachIsoMedia/DetachIsoMedia/UpdateBootOrder operations".to_owned(),
+                    ));
+                }
                 if definition.cloud_init_userdata != current.cloud_init_userdata {
                     return Err(OperationServiceError::Invalid(
                         "update definitions cannot change cloud-init userdata".to_owned(),
@@ -2315,6 +2353,115 @@ impl OperationService {
                 // Replace atomically in the next definition: there is no
                 // intermediate no-NIC definition for this attachment id.
                 current.networks[index] = attachment.clone();
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
+            }
+            MutationCommand::AttachIsoMedia { vm_id, attachment } => {
+                attachment
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                let mut current = self.store.get_vm(vm_id)?;
+                ensure_iso_media_or_boot_order_stopped(&current, "ISO_MEDIA_VM_NOT_STOPPED")?;
+                if current
+                    .storage
+                    .iter()
+                    .any(|item| item.attachment_id == attachment.attachment_id)
+                    || current
+                        .networks
+                        .iter()
+                        .any(|item| item.attachment_id == attachment.attachment_id)
+                {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "attachment_id {} is already used by another attachment on vm {}",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+                if let Some(existing) = current
+                    .media
+                    .iter()
+                    .find(|item| item.attachment_id == attachment.attachment_id)
+                {
+                    if existing == attachment {
+                        current.resource_version = expected_next(expected)?;
+                        current
+                            .validate()
+                            .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                        return Ok(Some(current));
+                    }
+                    return Err(OperationServiceError::Invalid(format!(
+                        "ISO media attachment {} is already attached to vm {} with a different source_path",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+                current.media.push(attachment.clone());
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
+            }
+            MutationCommand::DetachIsoMedia {
+                vm_id,
+                attachment_id,
+            } => {
+                cellhv_core_types::require_safe_network_attachment_id(
+                    attachment_id,
+                    "media.attachment_id",
+                )
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                let mut current = self.store.get_vm(vm_id)?;
+                ensure_iso_media_or_boot_order_stopped(&current, "ISO_MEDIA_VM_NOT_STOPPED")?;
+                if current.boot_order.iter().any(|id| id == attachment_id) {
+                    return Err(OperationServiceError::Refused {
+                        code: "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER".to_owned(),
+                        reason: format!(
+                            "ISO media attachment {attachment_id} is referenced by vm {vm_id} boot_order; update boot_order before detaching it"
+                        ),
+                    });
+                }
+                current
+                    .media
+                    .retain(|item| item.attachment_id != *attachment_id);
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
+            }
+            MutationCommand::UpdateBootOrder {
+                vm_id,
+                ordered_attachment_ids,
+            } => {
+                validate_boot_order_input(ordered_attachment_ids)?;
+                let mut current = self.store.get_vm(vm_id)?;
+                ensure_iso_media_or_boot_order_stopped(&current, "BOOT_ORDER_VM_NOT_STOPPED")?;
+                if !ordered_attachment_ids.is_empty()
+                    && current.boot.mode() != cellhv_core_types::BootMode::Firmware
+                {
+                    return Err(OperationServiceError::Refused {
+                        code: "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED".to_owned(),
+                        reason: format!(
+                            "vm {vm_id} uses direct-kernel boot; non-empty boot-order updates are permitted only for firmware boot"
+                        ),
+                    });
+                }
+                let eligible: std::collections::HashSet<&str> = current
+                    .storage
+                    .iter()
+                    .map(|item| item.attachment_id.as_str())
+                    .chain(current.media.iter().map(|item| item.attachment_id.as_str()))
+                    .collect();
+                for id in ordered_attachment_ids {
+                    if !eligible.contains(id.as_str()) {
+                        return Err(OperationServiceError::Invalid(format!(
+                            "boot_order attachment_id {id} does not reference an existing storage or media attachment on vm {vm_id}"
+                        )));
+                    }
+                }
+                current.boot_order = ordered_attachment_ids.clone();
                 current.resource_version = expected_next(expected)?;
                 current
                     .validate()
@@ -3557,6 +3704,54 @@ fn validate_migration_operation_binding(submission: &SubmitMutation) -> Result<(
     Ok(())
 }
 
+fn ensure_iso_media_or_boot_order_stopped(
+    current: &VmDefinition,
+    code: &'static str,
+) -> Result<()> {
+    if current.observed_power_state == ObservedPowerState::Unknown {
+        let unobserved_code = if code.starts_with("BOOT_ORDER") {
+            "BOOT_ORDER_VM_STATE_UNOBSERVED"
+        } else {
+            "ISO_MEDIA_VM_STATE_UNOBSERVED"
+        };
+        return Err(OperationServiceError::Refused {
+            code: unobserved_code.to_owned(),
+            reason: format!(
+                "vm {} has no observed power state for stopped-only media/boot-order mutation",
+                current.id
+            ),
+        });
+    }
+    let observed_stopped = matches!(
+        current.observed_power_state,
+        ObservedPowerState::Created | ObservedPowerState::Stopped
+    );
+    if current.requested_power_state != RequestedPowerState::Stopped || !observed_stopped {
+        return Err(OperationServiceError::Refused {
+            code: code.to_owned(),
+            reason: format!(
+                "vm {} must be durably stopped (desired Stopped and observed Created/Stopped; desired={:?}, observed={:?})",
+                current.id, current.requested_power_state, current.observed_power_state
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_boot_order_input(ids: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        cellhv_core_types::require_safe_id(id, "boot_order.attachment_id")
+            .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+        if !seen.insert(id.as_str()) {
+            return Err(OperationServiceError::Invalid(format!(
+                "duplicate boot_order attachment_id {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Extract the coherent hugepage policy pair from optional Core tuning.
 fn hugepage_policy_pair(
     tuning: Option<&cellhv_core_types::HypervisorTuning>,
@@ -3610,6 +3805,24 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                     if *online {
                         validate_online_network_attach_attachment(vm_id, attachment)?;
                     }
+                }
+                MutationCommand::AttachIsoMedia { attachment, .. } => {
+                    attachment
+                        .validate()
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                }
+                MutationCommand::DetachIsoMedia { attachment_id, .. } => {
+                    cellhv_core_types::require_safe_network_attachment_id(
+                        attachment_id,
+                        "media.attachment_id",
+                    )
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                }
+                MutationCommand::UpdateBootOrder {
+                    ordered_attachment_ids,
+                    ..
+                } => {
+                    validate_boot_order_input(ordered_attachment_ids)?;
                 }
                 MutationCommand::MigrateVm {
                     migration_id,
@@ -3871,6 +4084,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 
@@ -12156,5 +12371,490 @@ mod tests {
                 "{operation_kind:?}: {error:?}"
             );
         }
+    }
+
+    fn media_ref(id: &str, path: &str) -> cellhv_core_types::IsoMediaAttachmentRef {
+        cellhv_core_types::IsoMediaAttachmentRef {
+            attachment_id: id.to_string(),
+            source_path: path.to_string(),
+        }
+    }
+
+    fn firmware_vm(id: &str) -> VmDefinition {
+        let mut definition = vm(id);
+        definition.boot.firmware = Some("fw-ref".to_string());
+        definition
+    }
+
+    fn seed_stopped_vm(
+        service: &mut OperationService,
+        definition: VmDefinition,
+        suffix: &str,
+    ) -> VmId {
+        let vm_id = definition.id.clone();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                &format!("create-media-{suffix}"),
+                &format!("key-create-media-{suffix}"),
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        vm_id
+    }
+
+    #[test]
+    fn iso_media_attach_is_stopped_only_replays_and_rejects_cross_kind_collisions() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = seed_stopped_vm(&mut service, firmware_vm("vm-media-ops"), "base");
+
+        // Unknown observed state refuses before journaling or persistence.
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Unknown)
+            .unwrap();
+        let unobserved = service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+                },
+                "op-media-unobserved",
+                "key-media-unobserved",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(unobserved, OperationServiceError::Refused { ref code, .. } if code == "ISO_MEDIA_VM_STATE_UNOBSERVED"),
+            "{unobserved:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-media-unobserved").unwrap())
+            .is_err());
+        assert!(service.store.get_vm(&vm_id).unwrap().media.is_empty());
+
+        // Running observed state is refused and leaves the definition untouched.
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        let running = service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+                },
+                "op-media-running",
+                "key-media-running",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(running, OperationServiceError::Refused { ref code, .. } if code == "ISO_MEDIA_VM_NOT_STOPPED"),
+            "{running:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-media-running").unwrap())
+            .is_err());
+        assert!(service.store.get_vm(&vm_id).unwrap().media.is_empty());
+
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let attach = MutationCommand::AttachIsoMedia {
+            vm_id: vm_id.clone(),
+            attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+        };
+        let accepted = service
+            .submit(submission(
+                attach.clone(),
+                "op-media-attach",
+                "key-media-attach",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::AttachIsoMedia);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Vm(vm_id.clone())
+        );
+        let after = service.store.get_vm(&vm_id).unwrap();
+        assert_eq!(
+            after.media,
+            vec![media_ref("media-a", "/var/lib/chv/media/a.iso")]
+        );
+        assert_eq!(after.resource_version.get(), 2);
+
+        let replay = service
+            .submit(submission(
+                attach,
+                "op-media-attach-replay",
+                "key-media-attach",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-media-attach");
+        assert_eq!(service.store.get_vm(&vm_id).unwrap().media.len(), 1);
+
+        let conflict = service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/b.iso"),
+                },
+                "op-media-conflict",
+                "key-media-attach",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                conflict,
+                OperationServiceError::Store(
+                    cellhv_core_store::StoreError::IdempotencyConflict { .. }
+                )
+            ),
+            "{conflict:?}"
+        );
+
+        // Same id with a different payload on a new key is refused; cross-kind
+        // collision is refused as well.
+        let mismatch = service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/b.iso"),
+                },
+                "op-media-mismatch",
+                "key-media-mismatch",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(mismatch, OperationServiceError::Invalid(_)),
+            "{mismatch:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-media-mismatch").unwrap())
+            .is_err());
+
+        let mut with_storage = service.store.get_vm(&vm_id).unwrap();
+        with_storage
+            .storage
+            .push(cellhv_core_types::StorageAttachmentRef {
+                attachment_id: "disk-0".to_string(),
+                storage_ref: "vol-1".to_string(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: None,
+            });
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: with_storage.storage[0].clone(),
+                    online: false,
+                },
+                "op-media-storage",
+                "key-media-storage",
+                2,
+            ))
+            .unwrap();
+        let collision = service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("disk-0", "/var/lib/chv/media/c.iso"),
+                },
+                "op-media-collision",
+                "key-media-collision",
+                3,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(collision, OperationServiceError::Invalid(_)),
+            "{collision:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-media-collision").unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn iso_media_detach_refuses_boot_order_reference_and_preserves_other_media() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = seed_stopped_vm(&mut service, firmware_vm("vm-media-detach"), "detach");
+        service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+                },
+                "op-detach-attach-a",
+                "key-detach-attach-a",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec!["media-a".to_string()],
+                },
+                "op-detach-boot-order",
+                "key-detach-boot-order",
+                2,
+            ))
+            .unwrap();
+        let refused = service
+            .submit(submission(
+                MutationCommand::DetachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "media-a".to_string(),
+                },
+                "op-detach-refused",
+                "key-detach-refused",
+                3,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(refused, OperationServiceError::Refused { ref code, .. } if code == "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{refused:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-detach-refused").unwrap())
+            .is_err());
+        assert_eq!(service.store.get_vm(&vm_id).unwrap().media.len(), 1);
+
+        service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec![],
+                },
+                "op-detach-clear-order",
+                "key-detach-clear-order",
+                3,
+            ))
+            .unwrap();
+        let detached = service
+            .submit(submission(
+                MutationCommand::DetachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "media-a".to_string(),
+                },
+                "op-detach-accept",
+                "key-detach-accept",
+                4,
+            ))
+            .unwrap();
+        assert_eq!(detached.disposition, Acceptance::Accepted);
+        assert_eq!(detached.operation.kind, OperationKind::DetachIsoMedia);
+        let after = service.store.get_vm(&vm_id).unwrap();
+        assert!(after.media.is_empty());
+        assert!(after.boot_order.is_empty());
+    }
+
+    #[test]
+    fn boot_order_requires_firmware_stopped_and_only_storage_or_media_refs() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = seed_stopped_vm(&mut service, firmware_vm("vm-boot-order"), "order");
+        // Unknown/missing/network ids are rejected before journaling.
+        for (label, ids) in [
+            ("unknown", vec!["missing".to_string()]),
+            ("unsafe", vec!["../x".to_string()]),
+            (
+                "duplicate",
+                vec!["media-a".to_string(), "media-a".to_string()],
+            ),
+        ] {
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateBootOrder {
+                        vm_id: vm_id.clone(),
+                        ordered_attachment_ids: ids,
+                    },
+                    &format!("op-order-{label}"),
+                    &format!("key-order-{label}"),
+                    1,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label}: {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(format!("op-order-{label}")).unwrap())
+                .is_err());
+        }
+        service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+                },
+                "op-order-media",
+                "key-order-media",
+                1,
+            ))
+            .unwrap();
+        // Valid order with media id succeeds when stopped and firmware booted.
+        let accepted = service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec!["media-a".to_string()],
+                },
+                "op-order-accept",
+                "key-order-accept",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(accepted.operation.kind, OperationKind::UpdateBootOrder);
+        let stored = service.store.get_vm(&vm_id).unwrap();
+        assert_eq!(stored.boot_order, vec!["media-a".to_string()]);
+        let replay = service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec!["media-a".to_string()],
+                },
+                "op-order-accept-replay",
+                "key-order-accept",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+
+        // Running VM refuses boot-order edits.
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        let running = service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec![],
+                },
+                "op-order-running",
+                "key-order-running",
+                3,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(running, OperationServiceError::Refused { ref code, .. } if code == "BOOT_ORDER_VM_NOT_STOPPED"),
+            "{running:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-order-running").unwrap())
+            .is_err());
+
+        // Direct-kernel VM refuses non-empty boot order, but empty clearing
+        // remains allowed.
+        let direct_id = seed_stopped_vm(&mut service, vm("vm-boot-order-direct"), "order-direct");
+        let direct = service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: direct_id.clone(),
+                    ordered_attachment_ids: vec!["media-a".to_string()],
+                },
+                "op-order-direct",
+                "key-order-direct",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(direct, OperationServiceError::Refused { ref code, .. } if code == "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED"),
+            "{direct:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-order-direct").unwrap())
+            .is_err());
+        service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: direct_id.clone(),
+                    ordered_attachment_ids: vec![],
+                },
+                "op-order-direct-empty",
+                "key-order-direct-empty",
+                1,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn update_vm_rejects_media_and_boot_order_changes() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = seed_stopped_vm(&mut service, firmware_vm("vm-update-media"), "update");
+        let current = service.store.get_vm(&vm_id).unwrap();
+
+        let mut with_media = current.clone();
+        with_media.resource_version = version(2);
+        with_media
+            .media
+            .push(media_ref("media-a", "/var/lib/chv/media/a.iso"));
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: with_media,
+                },
+                "op-update-media",
+                "key-update-media",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref message) if message.contains("ISO media or boot order")),
+            "{error:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-update-media").unwrap())
+            .is_err());
+        assert!(service.store.get_vm(&vm_id).unwrap().media.is_empty());
+
+        service
+            .submit(submission(
+                MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: media_ref("media-a", "/var/lib/chv/media/a.iso"),
+                },
+                "op-update-attach",
+                "key-update-attach",
+                1,
+            ))
+            .unwrap();
+        let current = service.store.get_vm(&vm_id).unwrap();
+        let mut with_order = current.clone();
+        with_order.resource_version = version(3);
+        with_order.boot_order = vec!["media-a".to_string()];
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: with_order,
+                },
+                "op-update-order",
+                "key-update-order",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(ref message) if message.contains("ISO media or boot order")),
+            "{error:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("op-update-order").unwrap())
+            .is_err());
     }
 }

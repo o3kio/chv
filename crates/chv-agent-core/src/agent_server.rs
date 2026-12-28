@@ -9262,6 +9262,197 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    async fn attach_iso_media(
+        &self,
+        req: Request<proto::AttachIsoMediaRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "attach_iso_media")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "attach_iso_media requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let proto_attachment = inner
+            .attachment
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("missing attachment"))?;
+        let attachment = cellhv_core_types::IsoMediaAttachmentRef {
+            attachment_id: proto_attachment.attachment_id,
+            source_path: proto_attachment.source_path,
+        };
+        attachment
+            .validate()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::AttachIsoMedia {
+                vm_id: inner.vm_id.clone(),
+                attachment,
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn detach_iso_media(
+        &self,
+        req: Request<proto::DetachIsoMediaRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "detach_iso_media")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "detach_iso_media requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::DetachIsoMedia {
+                vm_id: inner.vm_id.clone(),
+                attachment_id: inner.attachment_id.clone(),
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn update_boot_order(
+        &self,
+        req: Request<proto::UpdateBootOrderRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "update_boot_order")
+            .await?;
+        let inner = req.into_inner();
+        let Some(ref authority) = self.core_authority else {
+            return Err(Status::unimplemented(
+                "update_boot_order requires core-managed mode",
+            ));
+        };
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+            operation_id: meta.operation_id.clone(),
+            requested_by: meta.requested_by.clone(),
+            target_node_id: meta.target_node_id.clone(),
+            desired_state_version: meta.desired_state_version.clone(),
+            request_unix_ms: meta.request_unix_ms,
+        };
+        let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let expected_version = legacy_expected_core_version(
+            authority,
+            &meta.target_node_id,
+            &vm_id,
+            &meta.operation_id,
+        )
+        .await?;
+        let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+            &legacy_meta,
+            &meta.target_node_id,
+            crate::legacy_core_adapter::LegacyVmMutation::UpdateBootOrder {
+                vm_id: inner.vm_id.clone(),
+                ordered_attachment_ids: inner.ordered_attachment_ids.clone(),
+            },
+            expected_version,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let core_operation_id = intent.submission.operation_id.clone();
+        authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let outcome = await_core_topology_outcome(authority, &core_operation_id).await?;
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: outcome.status,
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: outcome.error_code,
+                human_summary: outcome.human_summary,
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
     async fn resize_disk(
         &self,
         req: Request<proto::ResizeDiskRequest>,
@@ -11353,6 +11544,30 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
                 (
                     cellhv_core_types::OperationKind::StartVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::AttachIsoMedia => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::AttachIsoMedia,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::DetachIsoMedia => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::DetachIsoMedia,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::UpdateBootOrder => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::UpdateBootOrder,
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }

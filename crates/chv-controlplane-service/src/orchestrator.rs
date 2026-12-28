@@ -15,8 +15,9 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
-    BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_COPY_AUTHORITY_PREFIX, VOLUME_CREATE_AUTHORITY_PREFIX,
+    VmMediaDesiredStateRow, VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED,
+    AUTHORITY_MODE_LEGACY, BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_COPY_AUTHORITY_PREFIX,
+    VOLUME_CREATE_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -278,6 +279,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
             | "AttachNetwork"
             | "DetachNetwork"
             | "ReplaceNetworkAttachment"
+            | "AttachIsoMedia"
+            | "DetachIsoMedia"
+            | "UpdateBootOrder"
     )
 }
 
@@ -480,6 +484,9 @@ fn core_operation_status_identity(
         "StartVm" if is_core_managed_start_vm_row(row) => CoreOperationKind::StartVm,
         "InjectNmiVm" if is_core_managed_inject_nmi_row(row) => CoreOperationKind::InjectNmiVm,
         "ResizeVm" | "UpdateVmMetadata" => CoreOperationKind::UpdateVm,
+        "AttachIsoMedia" => CoreOperationKind::AttachIsoMedia,
+        "DetachIsoMedia" => CoreOperationKind::DetachIsoMedia,
+        "UpdateBootOrder" => CoreOperationKind::UpdateBootOrder,
         _ => return None,
     };
     let generation = row
@@ -7816,6 +7823,140 @@ impl Orchestrator {
                     )
                     .await
             }
+            "AttachIsoMedia" => {
+                let correlation = decode_media_boot_dispatch_correlation(row)?;
+                let attachment =
+                    correlation
+                        .attachment
+                        .as_ref()
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "attachment".to_string(),
+                            reason: format!(
+                                "AttachIsoMedia operation {} has no attachment payload",
+                                row.operation_id
+                            ),
+                        })?;
+                let node_domain = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+                    reason: format!("invalid dispatch node id '{node_id}': {e}"),
+                })?;
+                let advertised = NodeRepository::new(self.pool.clone())
+                    .has_feature_capability(
+                        &node_domain,
+                        chv_controlplane_store::ISO_MEDIA_ATTACH_CAPABILITY,
+                    )
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to read feature capabilities for node {node_id}: {e}"
+                        ),
+                    })?;
+                if !advertised {
+                    return Err(ChvError::Precondition {
+                        code: "FEATURE_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "AttachIsoMedia operation {} requires the durably advertised \
+                             iso-media-attach capability on node {node_id}",
+                            row.operation_id
+                        ),
+                    });
+                }
+                client
+                    .attach_iso_media(
+                        node_id,
+                        &row.resource_id,
+                        control_plane_node_api::control_plane_node_api::IsoMediaAttachmentSpec {
+                            attachment_id: attachment.attachment_id.clone(),
+                            source_path: attachment.source_path.clone(),
+                        },
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "DetachIsoMedia" => {
+                let correlation = decode_media_boot_dispatch_correlation(row)?;
+                let node_domain = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+                    reason: format!("invalid dispatch node id '{node_id}': {e}"),
+                })?;
+                let advertised = NodeRepository::new(self.pool.clone())
+                    .has_feature_capability(
+                        &node_domain,
+                        chv_controlplane_store::ISO_MEDIA_ATTACH_CAPABILITY,
+                    )
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to read feature capabilities for node {node_id}: {e}"
+                        ),
+                    })?;
+                if !advertised {
+                    return Err(ChvError::Precondition {
+                        code: "FEATURE_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "DetachIsoMedia operation {} requires the durably advertised \
+                             iso-media-attach capability on node {node_id}",
+                            row.operation_id
+                        ),
+                    });
+                }
+                client
+                    .detach_iso_media(
+                        node_id,
+                        &row.resource_id,
+                        &correlation.attachment_id,
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "UpdateBootOrder" => {
+                let correlation = decode_media_boot_dispatch_correlation(row)?;
+                let ordered = correlation.ordered_attachment_ids.clone().ok_or_else(|| {
+                    ChvError::InvalidArgument {
+                        field: "ordered_attachment_ids".to_string(),
+                        reason: format!(
+                            "UpdateBootOrder operation {} has no boot-order payload",
+                            row.operation_id
+                        ),
+                    }
+                })?;
+                let node_domain = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+                    reason: format!("invalid dispatch node id '{node_id}': {e}"),
+                })?;
+                let advertised = NodeRepository::new(self.pool.clone())
+                    .has_feature_capability(
+                        &node_domain,
+                        chv_controlplane_store::BOOT_ORDER_ORDERING_CAPABILITY,
+                    )
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to read feature capabilities for node {node_id}: {e}"
+                        ),
+                    })?;
+                if !advertised {
+                    return Err(ChvError::Precondition {
+                        code: "FEATURE_UNAVAILABLE".to_string(),
+                        reason: format!(
+                            "UpdateBootOrder operation {} requires the durably advertised \
+                             boot-order-ordering capability on node {node_id}",
+                            row.operation_id
+                        ),
+                    });
+                }
+                client
+                    .update_boot_order(
+                        node_id,
+                        &row.resource_id,
+                        ordered,
+                        &generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
             "ResizeVolume" => {
                 let Some((
                     new_size,
@@ -9935,6 +10076,9 @@ impl Orchestrator {
                         | "AttachNetwork"
                         | "DetachNetwork"
                         | "ReplaceNetworkAttachment"
+                        | "AttachIsoMedia"
+                        | "DetachIsoMedia"
+                        | "UpdateBootOrder"
                 ) {
                     if let ChvError::CoreOperationPending { operation_id, .. } = e {
                         let pending_id =
@@ -11702,6 +11846,50 @@ impl Orchestrator {
         status_update: &chv_controlplane_store::OperationStatusUpdateInput,
         guard: TerminalStatusGuard,
     ) -> Result<bool, ChvError> {
+        // #1213: stopped-VM ISO media / firmware boot-order operations carry
+        // the optimistic `vm_media_desired_state` / `boot_order_json` snapshot
+        // in the correlation envelope. Commit the terminal status write and
+        // the failure-only desired-state revert in one transaction; a
+        // successful operation keeps the intent persisted at accept time.
+        if matches!(
+            row.operation_type.as_str(),
+            "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+        ) {
+            let revert = if status_update.status == OperationStatus::Succeeded {
+                None
+            } else {
+                Some(
+                    chv_controlplane_store::media_boot_revert_from_correlation(
+                        row.correlation_id.as_deref(),
+                    )
+                    .map_err(|error| ChvError::Internal {
+                        reason: format!(
+                            "failed to parse media/boot-order revert for {} {}: {error}",
+                            row.operation_type, row.operation_id
+                        ),
+                    })?,
+                )
+            };
+            let applied = self
+                .operation_repo
+                .complete_terminal_media_boot_operation(status_update, revert.as_ref(), guard)
+                .await
+                .map_err(|error| ChvError::Internal {
+                    reason: format!(
+                        "failed to terminalize {} {} with its media/boot-order revert: {error}",
+                        row.operation_type, row.operation_id
+                    ),
+                })?;
+            if applied && status_update.status != OperationStatus::Succeeded {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    vm_id = %row.resource_id,
+                    "terminal ISO media/boot-order failure; reverted the optimistic desired state"
+                );
+            }
+            return Ok(applied);
+        }
         // B1 (#1201): Core-managed network attachment operations carry the
         // optimistic `vm_nic_desired_state` snapshot in the correlation
         // envelope. Commit the terminal status write and the failure-only
@@ -12359,6 +12547,7 @@ impl Orchestrator {
                 vds.boot_ref_size_bytes,
                 vds.boot_ref_media_type,
                 vds.boot_ref_architecture,
+                vds.boot_order_json,
                 vds.balloon_enabled,
                 vds.balloon_size_bytes,
                 vds.balloon_deflate_on_oom,
@@ -12508,6 +12697,64 @@ impl Orchestrator {
         .map_err(|e| ChvError::Internal {
             reason: format!("failed to query vm nic desired state: {e}"),
         })?;
+
+        // #1213: deterministic attached ISO media state (read-only raw disks).
+        let media_rows = sqlx::query_as::<_, VmMediaDesiredStateRow>(
+            r#"
+            SELECT vm_id, attachment_id, source_path, desired_status
+            FROM vm_media_desired_state
+            WHERE vm_id = ? AND desired_status = 'Attached'
+            ORDER BY attachment_id
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to query vm ISO media desired state: {e}"),
+        })?;
+        let media: Vec<cellhv_core_types::IsoMediaAttachmentRef> = media_rows
+            .into_iter()
+            .map(|row| {
+                let attachment = cellhv_core_types::IsoMediaAttachmentRef {
+                    attachment_id: row.attachment_id,
+                    source_path: row.source_path,
+                };
+                attachment
+                    .validate()
+                    .map_err(|error| ChvError::InvalidArgument {
+                        field: "media".to_string(),
+                        reason: format!("persisted ISO media attachment is invalid: {error}"),
+                    })?;
+                Ok(attachment)
+            })
+            .collect::<Result<_, ChvError>>()?;
+        let boot_order: Vec<String> = match vm_row.boot_order_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str(raw).map_err(|error| ChvError::InvalidArgument {
+                    field: "boot_order".to_string(),
+                    reason: format!("persisted boot_order_json is malformed: {error}"),
+                })?
+            }
+            _ => Vec::new(),
+        };
+        if !boot_order.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for id in &boot_order {
+                cellhv_core_types::require_safe_id(id, "boot_order.attachment_id").map_err(
+                    |error| ChvError::InvalidArgument {
+                        field: "boot_order".to_string(),
+                        reason: format!("persisted boot_order is invalid: {error}"),
+                    },
+                )?;
+                if !seen.insert(id.as_str()) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_order".to_string(),
+                        reason: format!("persisted boot_order has duplicate id '{id}'"),
+                    });
+                }
+            }
+        }
 
         // #1253 / ADR-022: explicit v1 desired state dispatches solely from
         // durable content identity; legacy rows retain the historical
@@ -13053,6 +13300,8 @@ impl Orchestrator {
                 V1BootDispatch::Firmware(firmware) => Some(firmware.clone()),
                 V1BootDispatch::DirectKernel { .. } => None,
             }),
+            media,
+            boot_order,
             disk_seed_path,
             disks,
             nics,
@@ -13387,6 +13636,9 @@ struct VmDesiredStateRow {
     boot_ref_size_bytes: Option<i64>,
     boot_ref_media_type: Option<String>,
     boot_ref_architecture: Option<String>,
+    /// #1213: firmware boot-order hint persisted as a JSON array of
+    /// storage/media attachment ids (NULL = absent/unset).
+    boot_order_json: Option<String>,
     /// #1254: optional virtio-balloon desired state (migration 0113).
     balloon_enabled: Option<bool>,
     balloon_size_bytes: Option<i64>,
@@ -13549,6 +13801,12 @@ struct AgentVmSpec {
     cmdline: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     firmware_artifact: Option<cellhv_core_types::BootArtifactRef>,
+    /// #1213: stopped-VM ISO media attachments (read-only raw disks).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    media: Vec<cellhv_core_types::IsoMediaAttachmentRef>,
+    /// #1213: firmware boot-order hint (storage/media attachment ids only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boot_order: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_seed_path: Option<String>,
     disks: Vec<AgentDiskSpec>,
@@ -13658,6 +13916,20 @@ struct AgentNicSpec {
     migratable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+}
+
+fn decode_media_boot_dispatch_correlation(
+    row: &AcceptedOperationRow,
+) -> Result<crate::media_boot::MediaBootCorrelation, ChvError> {
+    crate::media_boot::decode_correlation(row.correlation_id.as_deref()).map_err(|error| {
+        ChvError::InvalidArgument {
+            field: "correlation_id".to_string(),
+            reason: format!(
+                "{} operation {} has no valid media/boot-order correlation payload: {error}",
+                row.operation_type, row.operation_id
+            ),
+        }
+    })
 }
 
 fn decode_network_dispatch_correlation(
@@ -24823,6 +25095,27 @@ mod tests {
             _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
         ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("not exercised by this test"))
+        }
+
+        async fn attach_iso_media(
+            &self,
+            _request: tonic::Request<proto::AttachIsoMediaRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn detach_iso_media(
+            &self,
+            _request: tonic::Request<proto::DetachIsoMediaRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn update_boot_order(
+            &self,
+            _request: tonic::Request<proto::UpdateBootOrderRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
         }
 
         /// #947: answer from the programmable status knob, echoing the

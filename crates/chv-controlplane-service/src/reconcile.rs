@@ -624,6 +624,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                     vsock_enabled: None,
                     balloon,
                     platform_uuid: None,
+                    boot_order: None,
                     requested_unix_ms: now,
                     boot: None,
                 },

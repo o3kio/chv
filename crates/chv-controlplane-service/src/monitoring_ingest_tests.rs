@@ -90,6 +90,7 @@ impl Fixture {
                     vsock_enabled: None,
                     balloon: None,
                     platform_uuid: None,
+                    boot_order: None,
                     requested_unix_ms: 0,
                     boot: None,
                 },

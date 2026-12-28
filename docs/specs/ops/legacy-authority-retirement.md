@@ -1571,11 +1571,13 @@ after the rc.23 cut, not in rc.22/rc.23):
 `crates/chv-agent-core/src/agent_server.rs` carries the executable source of
 truth for the currently composed Row 8/9 surfaces: `Row89Effector`,
 `row_89_effectors!`, and the completeness/count test
-`row_8_9_effector_disposition_table_is_complete`. The table classifies 50
+`row_8_9_effector_disposition_table_is_complete`. The table classifies 53
 legacy `AgentServer`/Core-supported surfaces audited for Row 8/9 disposition
 (including Core-routed compatibility handlers owned by other rows and explicit
-gate/contract surfaces): 14 Core-gated legacy-only RPCs, 26 Core-routed
-compatibility RPCs (including the three B1 stopped-VM network attachment RPCs and the journal-only `inject_nmi_vm` diagnostic),
+gate/contract surfaces): 14 Core-gated legacy-only RPCs, 29 Core-routed
+compatibility RPCs (including the three B1 stopped-VM network attachment RPCs,
+the three #1213 stopped-VM ISO media/boot-order RPCs, and the journal-only
+`inject_nmi_vm` diagnostic),
 0 Core executor-only unsupported commands, and 10 explicit
 carve-out/gate/observation/control-plane-only/shared-carrier contracts. This
 audit is behavior-neutral: it does not close rows 8/9, delete legacy handlers,
@@ -1625,7 +1627,7 @@ the gate. Evidence:
 | `update_overlay` | 9 | Fail closed; legacy body retained; CP internal fan-out fast-fails `UNSUPPORTED_BY_AGENT` |
 | `send_gratuitous_arp` | 9 | Fail closed; legacy body retained; best-effort legacy post-migration cleanup caller; CP admission rejects pre-journal on exact `core-managed` (P3-L1) and has no orchestrator dispatch arm |
 
-#### Core-routed compatibility RPCs (26)
+#### Core-routed compatibility RPCs (29)
 
 These are not gated at request entry in `core-managed`: the generic
 degenerate-request test proves they reach request validation
@@ -1664,6 +1666,9 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `attach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM attach (exact `core-managed` only; explicit `legacy` returns typed `Unsupported("attach_network requires core-managed mode")`; additive migration `0017_network_attachment_operations.sql`; durable desired/observed stopped proof; runtime config+nwd port with new-port tracking and compensating rollback; rollback failures typed `NetworkAttachmentRollbackFailed`; running/unproven refused typed `Unsupported` by default; legacy `AddNet` retained). ADR-053 O2c adds a distinct online live path only behind a default-false internal gate: `AttachNetworkRequest.online` + additive Core online correlation/authority preserving stopped B1 bytes when absent/default; exact durable owning-node `online-nic-attach` capability report (CP migration `0107_node_feature_capabilities.sql`, no new Core/CP migration); strict explicit attachment/MAC/complete IPv4 addressing/access-mode and desired+observed `Running` validation; BFF strict online ingress; nwd transactional port/tap/DHCP then exact VMM `add_net`, observed device, atomic `vm-config.json` convergence, durable events, metadata convergence; proven pre-device rollback with typed `NetworkAttachmentRollbackFailed`; ambiguity preserving port/device for `InspectRequired`; post-device/config failure preserving live NIC/port for idempotent convergence; no duplicate `add_net` retry/stop/restart/legacy fallback; detach/replace remain stopped-only/refused live; token unadvertised, no UI/CLI/live-KVM/guest-network qualification |
 | `detach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM detach: exact `core-managed` only (legacy typed `Unsupported("detach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, idempotent already-detached convergence, reverse compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); stopped-only, and ADR-053 O2c online/live detach is refused; legacy `RemoveDevice` retained |
 | `replace_network_attachment` | 8 | B1 step 1 explicit Core-routed stopped-VM replace: exact `core-managed` only (legacy typed `Unsupported("replace_network_attachment requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, single atomic Core definition update with create-new-port-before-detach-old and compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details, not an unconditional multi-component transaction); stopped-only, and ADR-053 O2c online/live replace is refused; no legacy replace carrier |
+| `attach_iso_media` | 1213 | #1213 stopped-VM ISO media attach as a read-only raw disk (no ATAPI/CD-ROM/eject claim): exact `core-managed` only (legacy path fails closed `unimplemented`); additive Core migration `0020_iso_media_boot_order_operations.sql` and CP migration `0116_vm_iso_media_boot_order.sql`; node-local path under the configured media-root allowlist, approved admin-registered media, stopped-only, read-only `"Raw"` disk, no legacy `AddDisk` fallback, and ambiguous post-effect persistence preserved for inspection. UI/CLI and CP admission are gated behind default-false/unadvertised `iso-media-attach` capability tokens; no qualification/enablement claim. Evidence: `iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls` |
+| `detach_iso_media` | 1213 | #1213 stopped-VM ISO media detach: exact `core-managed` only, additive Core migration `0020_iso_media_boot_order_operations.sql`; detaching never deletes the operator-owned host media file, refuses detach while a boot-order reference remains, and never falls back to legacy `RemoveDevice`; default-false/unadvertised `iso-media-attach` capability gate. Evidence: `iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls` |
+| `update_boot_order` | 1213 | #1213 stopped-VM firmware boot-order hint update: exact `core-managed` only, additive Core migration `0020_iso_media_boot_order_operations.sql` and CP migration `0116_vm_iso_media_boot_order.sql`; ordered unique references limited to existing storage/media attachments (no network/PXE), non-empty boot order refused for direct-kernel boot, firmware-dependent next-boot hint only; default-false/unadvertised `boot-order-ordering` capability gate. Evidence: `boot_order_runtime_refuses_non_empty_direct_kernel_but_allows_clear` and `iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls` |
 
 #### Explicit contract surfaces (10)
 

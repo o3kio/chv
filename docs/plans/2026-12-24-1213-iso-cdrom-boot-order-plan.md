@@ -1,15 +1,35 @@
 # Issue #1213 plan: stopped-VM ISO media and boot-order editing
 
-**Status:** bounded execution plan (2026-12-24), recorded before implementation.
+**Status:** maintainer decisions recorded 2026-12-27; Wave 8 Lane L7
+implementation starting 2026-12-28.
 **Issue:** #1213 (ISO/CD-ROM attach/detach and boot-order editing; cloud-init
 editing is context from the same day-2 gap).
 
-**Baseline:** `docs/open-issues-batch-2-plan` worktree at `f1cd078a`.
-Core migrations end at `0017_network_attachment_operations.sql`; CP migrations
-end at `0107_node_feature_capabilities.sql`. Core operation journal and
-attachment `CHECK` constraints are SQL-enforced; CP `operations.operation_type`
-is application-validated, but CP VM desired state has no media or boot-order
+**Baseline:** `origin/main` at `d9e2f1cf` (Wave 8 lane worktree).
+Core migrations end at `0019_inject_nmi_operation.sql`; CP migrations end at
+`0115_vm_snapshot_lifecycle.sql`. Core operation journal and attachment `CHECK`
+constraints are SQL-enforced; CP `operations.operation_type` is
+application-validated, but CP VM desired state has no media or boot-order
 carrier today.
+
+**Recorded maintainer decisions (2026-12-27, governing this slice):**
+
+1. Media source is a node-local path under the node-configured media-root
+   allowlist; admins register/approve media and owner-level operators may
+   attach approved media.
+2. API/UI naming is “ISO media (read-only disk)”; no ATAPI/CD-ROM/eject claim.
+   `read_only` is always true and `read_only=false` is rejected.
+3. Routes are `POST /v1/vms/iso-media/attach`,
+   `POST /v1/vms/iso-media/detach`, `POST /v1/vms/boot-order`; CLI is
+   `chvctl vm iso attach/detach` and `chvctl vm boot-order ...`.
+4. Boot order is restricted to storage/media attachment ids (no network/PXE);
+   non-empty boot order is rejected for direct-kernel boot.
+5. Capability tokens `iso-media-attach` and `boot-order-ordering` stay
+   default-false and unadvertised; absent tokens refuse typed before side
+   effects.
+6. Create-time parity and cloud-init editing are deferred follow-ups.
+7. Migration slots Core `0020` and CP `0116` are reserved after confirming one
+   migration per store suffices.
 
 **Design authority:**
 [`ADR-053`](../specs/adr/053-online-volume-and-network-attachment.md),
@@ -181,19 +201,19 @@ Existing pinned migrations must not be edited. New migrations must be pinned in
 `tests/fixtures/immutable-migrations.sha256` and Core migrations registered in
 `crates/cellhv-core-store/src/lib.rs`.
 
-Current reservations (Day-2 Phase D plan):
+Current reservations (Day-2 Phase D plan), confirmed at baseline
+`d9e2f1cf`:
 
 | Track | Core | CP |
 |---|---|---|
-| P7-5 | `0018_migration_destination_staging.sql` | `0108_core_managed_migration_orchestration.sql` |
-| P7-6 | `0019` only if truly required | `0109_node_rehome_plans.sql` |
-| #1213 | Do not allocate while P7-5/P7-6 are unmerged; take the first unreserved slot after their actual outcomes (for example `0019` or `0020`) and update the reservation table first. | Do not take `0108`/`0109`; take the first unreserved slot after P7-5/P7-6 outcomes (for example `0110`) and update the reservation table first. |
+| P7-5 | **Merged outcome:** `0018_migration_destination_staging.sql` | **Merged outcome:** `0108_core_managed_migration_orchestration.sql` |
+| P7-6 | **Merged outcome:** none (`0019` was later used by `inject_nmi_vm`) | **Merged outcome:** `0109_node_rehome_plans.sql` |
+| #1213 (L7) | **Reserved:** `0020_iso_media_boot_order_operations.sql` — operation-kind `CHECK` expansion (`attach_iso_media`, `detach_iso_media`, `update_boot_order`) plus `attachments.kind='media'` and `(vm_id, kind)`/media indexes, preserving all rows/children/indexes. | **Reserved:** `0116_vm_iso_media_boot_order.sql` — additive media desired-state table and `vm_desired_state.boot_order_json` carrier. |
+| L8 (#1208) | Do not use `0020`; next free `0021` only if unavoidable after stopping. | Do not use `0116`; next free `0117` only if unavoidable after stopping. |
 
-This slice expects one Core migration (operation-kind `CHECK` expansion plus
-`attachments.kind` `'media'` and indexes) and one CP migration (media desired
-state + boot-order carrier). If implementation finds a way to reuse existing
-generic storage with no schema expansion, stop and update this plan before
-changing the slot table.
+This slice uses exactly one Core migration (operation-kind `CHECK` expansion
+plus `attachments.kind='media'` and indexes) and one CP migration (media
+desired state + boot-order carrier); no existing pinned migration is edited.
 
 ## 4. Validation and safety rules
 

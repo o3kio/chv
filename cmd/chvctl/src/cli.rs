@@ -120,6 +120,9 @@ impl Commands {
                 vm::VmCommands::Nic {
                     command: vm::VmNicCommands::Remove { attachment_id, .. },
                 } => Some(("remove NIC", attachment_id)),
+                vm::VmCommands::Iso {
+                    command: vm::VmIsoCommands::Detach { attachment_id, .. },
+                } => Some(("detach ISO media", attachment_id)),
                 vm::VmCommands::Snapshot {
                     command: vm::VmSnapshotCommands::Restore { snapshot_id, .. },
                 } => Some(("restore snapshot", snapshot_id)),

@@ -81,6 +81,10 @@ const MIGRATION_DESTINATION_STAGING_SQL: &str =
 // diagnostic operation (`inject_nmi_vm`).
 const INJECT_NMI_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0019_inject_nmi_operation.sql");
+// Additive journal kind expansion and media attachment projection for
+// stopped-VM ISO media (read-only raw disk) and firmware boot-order edits.
+const ISO_MEDIA_BOOT_ORDER_OPERATIONS_MIGRATION_SQL: &str =
+    include_str!("../migrations/0020_iso_media_boot_order_operations.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -663,6 +667,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 19,
         name: "inject_nmi_operation",
         sql: INJECT_NMI_OPERATION_MIGRATION_SQL,
+    },
+    Migration {
+        version: 20,
+        name: "iso_media_boot_order_operations",
+        sql: ISO_MEDIA_BOOT_ORDER_OPERATIONS_MIGRATION_SQL,
     },
 ];
 
@@ -7621,6 +7630,125 @@ fn resize_volume_attachment_request(
     })
 }
 
+struct ParsedIsoMediaCommand {
+    vm_id: String,
+    attachment_id: String,
+    source_path: String,
+}
+
+fn parse_iso_media_command(
+    request: &serde_json::Value,
+    accepted_tags: &[&str],
+) -> Result<ParsedIsoMediaCommand> {
+    let command = request
+        .get("command")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("iso media request has no command object".to_owned())
+        })?;
+    let tag = command
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            StoreError::InvalidDomain("iso media request has no command tag".to_owned())
+        })?;
+    if !accepted_tags.contains(&tag) {
+        return Err(StoreError::InvalidDomain(format!(
+            "iso media request command tag '{tag}' is not one of {accepted_tags:?}"
+        )));
+    }
+    let vm_id = command
+        .get("vm_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| StoreError::InvalidDomain("iso media request has no vm_id".to_owned()))?
+        .to_owned();
+    let (attachment_id, source_path) = match tag {
+        "attach_iso_media" => {
+            let attachment = command
+                .get("attachment")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "attach_iso_media request has no attachment object".to_owned(),
+                    )
+                })?;
+            let attachment_id = attachment
+                .get("attachment_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "attach_iso_media attachment has no attachment_id".to_owned(),
+                    )
+                })?
+                .to_owned();
+            let source_path = attachment
+                .get("source_path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "attach_iso_media attachment has no source_path".to_owned(),
+                    )
+                })?
+                .to_owned();
+            (attachment_id, source_path)
+        }
+        "detach_iso_media" => {
+            let attachment_id = command
+                .get("attachment_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    StoreError::InvalidDomain(
+                        "detach_iso_media request has no attachment_id".to_owned(),
+                    )
+                })?
+                .to_owned();
+            (attachment_id, String::new())
+        }
+        "update_boot_order" => (String::new(), String::new()),
+        _ => unreachable!(),
+    };
+    Ok(ParsedIsoMediaCommand {
+        vm_id,
+        attachment_id,
+        source_path,
+    })
+}
+
+fn validate_iso_media_boot_order_stopped_conn(
+    conn: &Connection,
+    vm_id: &VmId,
+    expected: ResourceVersion,
+) -> Result<()> {
+    let vm_row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT requested_power_state, observed_power_state, CAST(resource_version AS TEXT) FROM vms WHERE vm_id=?1 AND deleted_at IS NULL",
+            [vm_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((requested, observed, version_text)) = vm_row else {
+        return Err(StoreError::InvalidDomain(format!(
+            "ISO_MEDIA_VM_NOT_FOUND: vm {vm_id} is missing or deleted"
+        )));
+    };
+    if version_text != expected.get().to_string() {
+        return Err(StoreError::InvalidDomain(format!(
+            "stale expected version for stopped-only media/boot-order mutation on vm {vm_id}"
+        )));
+    }
+    if observed == "unknown" {
+        return Err(StoreError::InvalidDomain(format!(
+            "ISO_MEDIA_VM_STATE_UNOBSERVED: vm {vm_id} has no observed power state"
+        )));
+    }
+    if requested != "stopped" || !matches!(observed.as_str(), "created" | "stopped") {
+        return Err(StoreError::InvalidDomain(format!(
+            "ISO_MEDIA_VM_NOT_STOPPED: vm {vm_id} must be durably stopped (desired={requested}, observed={observed})"
+        )));
+    }
+    Ok(())
+}
+
 fn persist_accepted_desired_state(
     conn: &Connection,
     request: &AcceptOperation<'_>,
@@ -7908,6 +8036,98 @@ fn persist_accepted_desired_state(
             sync_network_attachments(conn, desired, accepted)?;
             Ok(accepted)
         }
+        // #1213: stopped-VM ISO media attach/detach and firmware boot-order
+        // edits advance the VM desired definition atomically with the media
+        // attachment projection. Re-check stopped state under the acceptance
+        // transaction so a start racing an edit fails closed.
+        OperationKind::AttachIsoMedia
+        | OperationKind::DetachIsoMedia
+        | OperationKind::UpdateBootOrder => {
+            let expected = required_expected_vm_version(request)?;
+            let requested_vm_id = required_vm_id(operation)?;
+            let desired = required_desired_vm(request)?;
+            let accepted = expected
+                .next()
+                .map_err(|error| StoreError::InvalidDomain(error.to_string()))?;
+            if desired.resource_version != accepted {
+                return Err(StoreError::InvalidDomain(
+                    "desired VM state must carry expected resource version + 1".to_owned(),
+                ));
+            }
+            validate_iso_media_boot_order_stopped_conn(conn, requested_vm_id, expected)?;
+            if operation.kind == OperationKind::UpdateBootOrder
+                && !desired.boot_order.is_empty()
+                && desired.boot.mode() != cellhv_core_types::BootMode::Firmware
+            {
+                return Err(StoreError::InvalidDomain(
+                    "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED: boot-order updates require firmware boot"
+                        .to_owned(),
+                ));
+            }
+            if operation.kind == OperationKind::AttachIsoMedia {
+                let parsed = parse_iso_media_command(request.request, &["attach_iso_media"])?;
+                if parsed.vm_id != requested_vm_id.as_str() {
+                    return Err(StoreError::InvalidDomain(
+                        "attach_iso_media command vm_id disagrees with operation subject VM"
+                            .to_owned(),
+                    ));
+                }
+                if !desired.media.iter().any(|item| {
+                    item.attachment_id == parsed.attachment_id
+                        && item.source_path == parsed.source_path
+                }) {
+                    return Err(StoreError::InvalidDomain(
+                        "attach_iso_media desired topology does not carry the requested attachment"
+                            .to_owned(),
+                    ));
+                }
+            } else if operation.kind == OperationKind::DetachIsoMedia {
+                let parsed = parse_iso_media_command(request.request, &["detach_iso_media"])?;
+                if parsed.vm_id != requested_vm_id.as_str() {
+                    return Err(StoreError::InvalidDomain(
+                        "detach_iso_media command vm_id disagrees with operation subject VM"
+                            .to_owned(),
+                    ));
+                }
+                if desired
+                    .media
+                    .iter()
+                    .any(|item| item.attachment_id == parsed.attachment_id)
+                {
+                    return Err(StoreError::InvalidDomain(
+                        "detach_iso_media desired topology still carries the detached attachment"
+                            .to_owned(),
+                    ));
+                }
+                if desired
+                    .boot_order
+                    .iter()
+                    .any(|id| id == &parsed.attachment_id)
+                {
+                    return Err(StoreError::InvalidDomain(
+                        "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER: detached ISO media is still referenced by boot_order"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                let parsed = parse_iso_media_command(request.request, &["update_boot_order"])?;
+                if parsed.vm_id != requested_vm_id.as_str() {
+                    return Err(StoreError::InvalidDomain(
+                        "update_boot_order command vm_id disagrees with operation subject VM"
+                            .to_owned(),
+                    ));
+                }
+            }
+            let changed = conn.execute(
+                "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
+                params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
+            )?;
+            if changed != 1 {
+                return Err(vm_version_error(conn, requested_vm_id, expected)?);
+            }
+            sync_media_attachments(conn, desired, accepted)?;
+            Ok(accepted)
+        }
         _ => {
             let expected = required_expected_vm_version(request)?;
             let requested_vm_id = required_vm_id(operation)?;
@@ -8100,12 +8320,59 @@ fn sync_network_attachments(
     Ok(())
 }
 
+/// Reconcile the VM's `media` attachment rows to the accepted topology.
+fn sync_media_attachments(
+    conn: &Connection,
+    definition: &VmDefinition,
+    accepted: ResourceVersion,
+) -> Result<()> {
+    let desired: Vec<(&str, &str)> = definition
+        .media
+        .iter()
+        .map(|item| (item.attachment_id.as_str(), item.source_path.as_str()))
+        .collect();
+    let existing: Vec<String> = {
+        let mut statement =
+            conn.prepare("SELECT attachment_id FROM attachments WHERE vm_id=?1 AND kind='media'")?;
+        let rows = statement
+            .query_map([definition.id.as_str()], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    for attachment_id in existing {
+        if !desired
+            .iter()
+            .any(|(desired_id, _)| *desired_id == attachment_id)
+        {
+            conn.execute(
+                "DELETE FROM attachments WHERE vm_id=?1 AND attachment_id=?2 AND kind='media'",
+                params![definition.id.as_str(), attachment_id],
+            )?;
+        }
+    }
+    for (attachment_id, provider_ref) in desired {
+        conn.execute(
+            "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'media',?3,'attached','unknown',?4) \
+             ON CONFLICT(vm_id,attachment_id) DO UPDATE SET provider_ref=excluded.provider_ref,requested_state='attached',resource_version=excluded.resource_version",
+            params![attachment_id, definition.id.as_str(), provider_ref, version_i64(accepted)?],
+        )?;
+    }
+    conn.execute(
+        "UPDATE attachments SET resource_version=?1 WHERE vm_id=?2 AND kind='media'",
+        params![version_i64(accepted)?, definition.id.as_str()],
+    )?;
+    Ok(())
+}
+
 fn insert_attachments(conn: &Connection, definition: &VmDefinition) -> Result<()> {
     for attachment in &definition.storage {
         conn.execute("INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'storage',?3,'attached','unknown',?4)", params![attachment.attachment_id, definition.id.as_str(), attachment.storage_ref, version_i64(definition.resource_version)?])?;
     }
     for attachment in &definition.networks {
         conn.execute("INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'network',?3,'attached','unknown',?4)", params![attachment.attachment_id, definition.id.as_str(), attachment.network_ref, version_i64(definition.resource_version)?])?;
+    }
+    for attachment in &definition.media {
+        conn.execute("INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES (?1,?2,'media',?3,'attached','unknown',?4)", params![attachment.attachment_id, definition.id.as_str(), attachment.source_path, version_i64(definition.resource_version)?])?;
     }
     Ok(())
 }
@@ -8126,6 +8393,13 @@ fn require_same_attachments(conn: &Connection, definition: &VmDefinition) -> Res
                 item.attachment_id.clone(),
                 "network".to_owned(),
                 item.network_ref.clone(),
+            )
+        }))
+        .chain(definition.media.iter().map(|item| {
+            (
+                item.attachment_id.clone(),
+                "media".to_owned(),
+                item.source_path.clone(),
             )
         }))
         .collect::<Vec<_>>();
@@ -9408,6 +9682,9 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::AttachNetwork => "attach_network",
         OperationKind::DetachNetwork => "detach_network",
         OperationKind::ReplaceNetworkAttachment => "replace_network_attachment",
+        OperationKind::AttachIsoMedia => "attach_iso_media",
+        OperationKind::DetachIsoMedia => "detach_iso_media",
+        OperationKind::UpdateBootOrder => "update_boot_order",
         OperationKind::SnapshotVolume => "snapshot_volume",
         OperationKind::CloneVolume => "clone_volume",
         OperationKind::DeleteVolume => "delete_volume",
@@ -9437,6 +9714,9 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "attach_network" => Ok(OperationKind::AttachNetwork),
         "detach_network" => Ok(OperationKind::DetachNetwork),
         "replace_network_attachment" => Ok(OperationKind::ReplaceNetworkAttachment),
+        "attach_iso_media" => Ok(OperationKind::AttachIsoMedia),
+        "detach_iso_media" => Ok(OperationKind::DetachIsoMedia),
+        "update_boot_order" => Ok(OperationKind::UpdateBootOrder),
         "snapshot_volume" => Ok(OperationKind::SnapshotVolume),
         "clone_volume" => Ok(OperationKind::CloneVolume),
         "delete_volume" => Ok(OperationKind::DeleteVolume),
@@ -9540,6 +9820,8 @@ mod tests {
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
     fn operation(id: &str, fingerprint: &str) -> Operation {
@@ -21098,7 +21380,7 @@ mod tests {
                               vm_id: Option<&str>,
                               volume_id: Option<&str>| {
             upgraded.conn.execute(
-                "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,?3,?4,'fp','{}','accepted',0,0)",
+                "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,?3,?4,'fp','{}','accepted',0,3)",
                 params![op_id, kind, vm_id, volume_id],
             )
         };
@@ -24860,6 +25142,8 @@ mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 
@@ -27316,5 +27600,386 @@ mod tests {
                 "{operation_kind:?}: {error:?}"
             );
         }
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-19
+    /// shape so migration 0020 can be exercised from a genuine predecessor.
+    fn rewind_to_version_nineteen(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE attachments_0019 (
+                attachment_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL REFERENCES vms(vm_id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('network', 'storage')),
+                provider_ref TEXT NOT NULL,
+                requested_state TEXT NOT NULL,
+                observed_state TEXT NOT NULL,
+                resource_version INTEGER NOT NULL CHECK (resource_version >= 1),
+                PRIMARY KEY (vm_id, attachment_id)
+            ) STRICT;
+            INSERT INTO attachments_0019 (
+                attachment_id, vm_id, kind, provider_ref, requested_state,
+                observed_state, resource_version
+            )
+            SELECT
+                attachment_id, vm_id, kind, provider_ref, requested_state,
+                observed_state, resource_version
+            FROM attachments
+            ORDER BY vm_id, attachment_id;
+            DROP TABLE attachments;
+            ALTER TABLE attachments_0019 RENAME TO attachments;
+            CREATE INDEX attachments_vm_kind_idx ON attachments(vm_id, kind);
+            CREATE UNIQUE INDEX attachments_storage_provider_ref_idx
+            ON attachments(vm_id, provider_ref)
+            WHERE kind = 'storage';
+
+            CREATE TABLE operations_0019 (
+                operation_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(operation_id)) > 0),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                    'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                    'detach_network', 'replace_network_attachment', 'snapshot_volume',
+                    'clone_volume', 'delete_volume', 'create_volume',
+                    'delete_volume_snapshot', 'resize_volume', 'restore_volume',
+                    'snapshot_vm', 'restore_snapshot', 'pause_vm', 'resume_vm',
+                    'migrate_vm', 'cancel_migration', 'inject_nmi_vm'
+                )),
+                vm_id TEXT REFERENCES vms(vm_id) ON DELETE RESTRICT,
+                volume_id TEXT CHECK (volume_id IS NULL OR length(trim(volume_id)) > 0),
+                request_fingerprint TEXT NOT NULL CHECK (length(trim(request_fingerprint)) > 0),
+                request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+                result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+                error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+                status TEXT NOT NULL CHECK (status IN ('accepted', 'running', 'succeeded', 'failed', 'unsupported')),
+                retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+                max_retries INTEGER NOT NULL DEFAULT 0 CHECK (max_retries >= 0),
+                accepted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                completed_at TEXT,
+                active_attempt_token TEXT CHECK (
+                    active_attempt_token IS NULL OR (
+                        length(active_attempt_token) BETWEEN 1 AND 128
+                        AND active_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                completed_attempt_token TEXT CHECK (
+                    completed_attempt_token IS NULL OR (
+                        length(completed_attempt_token) BETWEEN 1 AND 128
+                        AND completed_attempt_token NOT GLOB '*[^!-~]*'
+                    )
+                ),
+                requested_by TEXT,
+                external_operation_id TEXT,
+                request_unix_ms INTEGER,
+                legacy_generation INTEGER,
+                CHECK ((vm_id IS NOT NULL) <> (volume_id IS NOT NULL)),
+                CHECK (
+                    (
+                        kind IN (
+                            'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
+                            'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
+                            'detach_network', 'replace_network_attachment', 'snapshot_vm',
+                            'restore_snapshot', 'pause_vm', 'resume_vm', 'migrate_vm',
+                            'cancel_migration', 'inject_nmi_vm'
+                        )
+                        AND vm_id IS NOT NULL
+                        AND volume_id IS NULL
+                    )
+                    OR (
+                        kind IN (
+                            'snapshot_volume', 'clone_volume', 'delete_volume',
+                            'delete_volume_snapshot', 'create_volume', 'resize_volume', 'restore_volume'
+                        )
+                        AND volume_id IS NOT NULL
+                        AND vm_id IS NULL
+                    )
+                ),
+                CHECK (retry_count <= max_retries)
+            ) STRICT;
+            INSERT INTO operations_0019 (
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            )
+            SELECT
+                operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
+                result_json, error_json, status, retry_count, max_retries, accepted_at,
+                completed_at, active_attempt_token, completed_attempt_token, requested_by,
+                external_operation_id, request_unix_ms, legacy_generation
+            FROM operations
+            ORDER BY rowid;
+            DROP TABLE operations;
+            ALTER TABLE operations_0019 RENAME TO operations;
+            CREATE INDEX operations_vm_id_idx ON operations(vm_id);
+            CREATE INDEX operations_volume_id_idx ON operations(volume_id);
+            CREATE INDEX operations_recovery_idx ON operations(status, accepted_at, operation_id);
+            CREATE INDEX operations_listing_idx ON operations(accepted_at, operation_id);
+            CREATE INDEX operations_volume_recovery_idx
+            ON operations(volume_id, status, accepted_at, operation_id);
+            DELETE FROM schema_migrations WHERE version >= 20;
+            PRAGMA user_version = 19;
+            "#,
+        )
+        .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=19",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    #[test]
+    fn migration_0020_upgrades_populated_0019_schema_preserving_rows_and_checks_media_kind() {
+        let (_dir, path, mut store, recovery_id) = running_recovery_store("op-recovery-0020");
+        store
+            .record_recovery_assessment(
+                &recovery_id,
+                "attempt-recovery",
+                0,
+                RecoveryClassification::AmbiguousPreserve,
+                RecoveryDisposition::Quarantined,
+                &serde_json::json!({"proof": "0020-upgrade"}),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO operation_steps (operation_id,step_index,name,status,attempt_count) \
+                 VALUES (?1,0,'prepare','pending',0)",
+                [recovery_id.as_str()],
+            )
+            .unwrap();
+        // A second operation row makes rowid/order preservation observable.
+        let empty_fp = canonical_request_fingerprint(&serde_json::json!({})).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0020-nmi','inject_nmi_vm','vm-1',NULL,?1,'{}','accepted',0,3)",
+                [empty_fp.as_str()],
+            )
+            .unwrap();
+
+        let snapshot = |conn: &Connection| -> Vec<(String, Vec<String>)> {
+            let mut tables = Vec::new();
+            for (label, sql) in [
+                (
+                    "attachments",
+                    "SELECT attachment_id || '|' || vm_id || '|' || kind || '|' || provider_ref || '|' || requested_state || '|' || observed_state || '|' || resource_version FROM attachments ORDER BY vm_id, attachment_id",
+                ),
+                (
+                    "operations",
+                    "SELECT operation_id || '|' || kind || '|' || coalesce(vm_id,'') || '|' || coalesce(volume_id,'') || '|' || request_fingerprint || '|' || request_json || '|' || status || '|' || retry_count || '|' || max_retries FROM operations ORDER BY rowid",
+                ),
+                (
+                    "operation_steps",
+                    "SELECT operation_id || '|' || step_index || '|' || name || '|' || status FROM operation_steps ORDER BY operation_id, step_index",
+                ),
+                (
+                    "idempotency_keys",
+                    "SELECT scope || '|' || idempotency_key || '|' || operation_id FROM idempotency_keys ORDER BY scope, idempotency_key",
+                ),
+                (
+                    "operation_recovery_assessments",
+                    "SELECT operation_id || '|' || revision || '|' || active_attempt_token || '|' || classification || '|' || disposition || '|' || evidence_fingerprint FROM operation_recovery_assessments ORDER BY operation_id, revision",
+                ),
+                (
+                    "events",
+                    "SELECT sequence || '|' || coalesce(operation_id,'') || '|' || coalesce(vm_id,'') || '|' || kind FROM events ORDER BY sequence",
+                ),
+            ] {
+                let mut statement = conn.prepare(sql).unwrap();
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+                tables.push((label.to_string(), rows));
+            }
+            tables
+        };
+        let before = snapshot(&store.conn);
+        assert_eq!(before[0].1.len(), 2, "storage + network attachments exist");
+        assert_eq!(before[1].1.len(), 2, "recovery + NMI operations exist");
+        assert_eq!(before[2].1.len(), 1, "operation step exists");
+        assert!(!before[3].1.is_empty(), "idempotency mappings exist");
+        assert_eq!(before[4].1.len(), 1, "recovery assessment exists");
+        drop(store);
+        rewind_to_version_nineteen(&path);
+
+        // Predecessor rejects new kinds and media attachment kind.
+        {
+            let conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            assert!(conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0019-media','attach_iso_media','vm-1',NULL,'fp','{}','accepted',0,0)",
+                    [],
+                )
+                .is_err());
+            assert!(conn
+                .execute(
+                    "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('media-pre','vm-1','media','/var/lib/chv/a.iso','attached','unknown',1)",
+                    [],
+                )
+                .is_err());
+        }
+
+        let upgraded = CoreStore::open_existing(&path)
+            .expect("populated 0019 store must upgrade to migration 0020");
+        let user_version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        let ledger_20: i64 = upgraded
+            .conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=20",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger_20, 1);
+        assert_eq!(
+            snapshot(&upgraded.conn),
+            before,
+            "migration 0020 must preserve attachments, operations, children, events, and row order"
+        );
+
+        let index_names: Vec<String> = upgraded
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND tbl_name IN ('attachments','operations') ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "attachments_media_provider_ref_idx",
+                "attachments_storage_provider_ref_idx",
+                "attachments_vm_kind_idx",
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+        let media_index_sql: String = upgraded
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='attachments_media_provider_ref_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            media_index_sql.contains("kind = 'media'"),
+            "{media_index_sql}"
+        );
+
+        // Media attachment kind and new operation kinds are accepted as VM
+        // subjects and rejected with volume/both subjects.
+        upgraded
+            .conn
+            .execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('media-a','vm-1','media','/var/lib/chv/media/shared.iso','attached','unknown',1)",
+                [],
+            )
+            .unwrap();
+        upgraded
+            .conn
+            .execute(
+                "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('media-b','vm-1','media','/var/lib/chv/media/shared.iso','attached','unknown',1)",
+                [],
+            )
+            .expect("media provider_ref is indexed but not uniquely constrained");
+        assert!(
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('disk-dup','vm-1','storage','volume-1','attached','unknown',1)",
+                    [],
+                )
+                .is_err(),
+            "storage provider_ref uniqueness must remain enforced"
+        );
+        for (op_id, kind) in [
+            ("op-0020-attach", "attach_iso_media"),
+            ("op-0020-detach", "detach_iso_media"),
+            ("op-0020-order", "update_boot_order"),
+        ] {
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,'vm-1',NULL,?3,'{}','accepted',0,3)",
+                    params![op_id, kind, empty_fp],
+                )
+                .unwrap_or_else(|error| panic!("0020 must accept kind {kind}: {error}"));
+            for (label, vm_id, volume_id) in [
+                ("volume", None, Some("vol-1")),
+                ("both", Some("vm-1"), Some("vol-1")),
+                ("neither", None, None),
+            ] {
+                assert!(
+                    upgraded
+                        .conn
+                        .execute(
+                            "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES (?1,?2,?3,?4,?5,'{}','accepted',0,3)",
+                            params![format!("{op_id}-{label}"), kind, vm_id, volume_id, empty_fp],
+                        )
+                        .is_err(),
+                    "{kind} with {label} subject must be rejected"
+                );
+            }
+        }
+        assert!(
+            upgraded
+                .conn
+                .execute(
+                    "INSERT INTO operations (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,status,retry_count,max_retries) VALUES ('op-0020-unknown','not_a_kind','vm-1',NULL,'fp','{}','accepted',0,3)",
+                    [],
+                )
+                .is_err(),
+            "unknown operation kind must remain rejected"
+        );
+        // Remove the synthetic rows before integrity-on-open validation so the
+        // definition_json/attachment projection remains coherent.
+        upgraded
+            .conn
+            .execute(
+                "DELETE FROM attachments WHERE vm_id='vm-1' AND kind='media'",
+                [],
+            )
+            .unwrap();
+        upgraded
+            .conn
+            .execute(
+                "DELETE FROM operations WHERE operation_id LIKE 'op-0020-%'",
+                [],
+            )
+            .unwrap();
+        let fk_violations: i64 = upgraded
+            .conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "0020 upgrade must preserve foreign keys");
+        drop(upgraded);
+        CoreStore::open_existing(&path).expect("upgraded authority must validate and reopen");
     }
 }

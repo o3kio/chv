@@ -78,6 +78,37 @@ pub struct ImageDeleteResult {
     pub absolute_path: String,
 }
 
+/// #1213: validated request for a stopped-VM ISO media (read-only raw disk)
+/// attach. `read_only` is implicit and always true; callers cannot pass false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmIsoMediaAttachRequest {
+    pub vm_id: String,
+    pub attachment_id: String,
+    pub source_path: String,
+    pub expected_generation: Option<u64>,
+    pub operation_id: Option<String>,
+}
+
+/// #1213: validated request for stopping a VM's next-boot ISO media
+/// attachment. Detach never deletes the operator-owned host file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmIsoMediaDetachRequest {
+    pub vm_id: String,
+    pub attachment_id: String,
+    pub expected_generation: Option<u64>,
+    pub operation_id: Option<String>,
+}
+
+/// #1213: validated firmware boot-order hint update (storage/media attachment
+/// ids only; an empty list clears the order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmBootOrderRequest {
+    pub vm_id: String,
+    pub ordered_attachment_ids: Vec<String>,
+    pub expected_generation: Option<u64>,
+    pub operation_id: Option<String>,
+}
+
 /// #990: result of an audited operator clone-target reclaim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimCloneTargetResponse {
@@ -395,6 +426,59 @@ pub trait MutationService: Send + Sync {
         Err(BffError::NotImplemented(
             "network attachments are not supported by this mutation adapter".into(),
         ))
+    }
+
+    /// #1213: attach admin-registered ISO media as a read-only raw disk on a
+    /// stopped firmware-boot VM. Default fails closed with a typed
+    /// FEATURE_UNAVAILABLE before any side effect when this adapter does not
+    /// advertise/support the default-off `iso-media-attach` token.
+    async fn attach_iso_media(
+        &self,
+        _request: VmIsoMediaAttachRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: "iso-media-attach capability is not available through this adapter; \
+                      refusing ISO media attach before side effects"
+                .to_string(),
+        })
+    }
+
+    /// #1213: detach ISO media from the VM's next-boot configuration. Detach
+    /// never deletes the operator-owned source file.
+    async fn detach_iso_media(
+        &self,
+        _request: VmIsoMediaDetachRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: "iso-media-attach capability is not available through this adapter; \
+                      refusing ISO media detach before side effects"
+                .to_string(),
+        })
+    }
+
+    /// #1213: update the firmware boot-order hint (storage/media attachment
+    /// ids only). Default fails closed with typed FEATURE_UNAVAILABLE.
+    async fn update_boot_order(
+        &self,
+        _request: VmBootOrderRequest,
+        _requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        Err(BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: "boot-order-ordering capability is not available through this adapter; \
+                      refusing boot-order update before side effects"
+                .to_string(),
+        })
     }
 
     /// Remove a node (destructive lifecycle change). Defaults to the legacy

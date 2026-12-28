@@ -85,6 +85,8 @@ fn create_submission(vm_id: &str, op_id: &str) -> SubmitMutation {
         hypervisor_tuning: None,
         vsock: None,
         platform: None,
+        media: Vec::new(),
+        boot_order: Vec::new(),
     };
     base_submission(vm_id, op_id, MutationCommand::CreateVm { definition })
 }

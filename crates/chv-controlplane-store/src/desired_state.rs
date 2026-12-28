@@ -60,7 +60,8 @@ INSERT INTO vm_desired_state (
     balloon_enabled,
     balloon_size_bytes,
     balloon_deflate_on_oom,
-    balloon_free_page_reporting
+    balloon_free_page_reporting,
+    boot_order_json
 )
 VALUES (
     $1,
@@ -89,7 +90,8 @@ VALUES (
     $23,
     $24,
     $25,
-    $26
+    $26,
+    $27
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -163,6 +165,12 @@ ON CONFLICT (vm_id) DO UPDATE SET
     balloon_free_page_reporting = CASE
         WHEN $23 IS NULL THEN vm_desired_state.balloon_free_page_reporting
         ELSE EXCLUDED.balloon_free_page_reporting
+    END,
+    -- #1213: optional firmware boot-order hint. Omitting it (`$27 IS NULL`)
+    -- preserves the stored order; `Some(&[])` explicitly clears it.
+    boot_order_json = CASE
+        WHEN $27 IS NULL THEN vm_desired_state.boot_order_json
+        ELSE EXCLUDED.boot_order_json
     END
 WHERE vm_desired_state.desired_generation <= EXCLUDED.desired_generation
 "#;
@@ -862,6 +870,14 @@ impl DesiredStateRepository {
                     reason: format!("invalid balloon: {reason}"),
                 })?;
         }
+        let boot_order_json = input
+            .boot_order
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StoreError::InvalidConfiguration {
+                reason: format!("invalid boot_order: {error}"),
+            })?;
         let mut tx = self.pool.begin().await?;
         let generation = generation_to_i64(input.desired_generation)?;
 
@@ -923,6 +939,7 @@ impl DesiredStateRepository {
             .bind(input.balloon.map(|balloon| balloon.size_bytes as i64))
             .bind(input.balloon.map(|balloon| balloon.deflate_on_oom))
             .bind(input.balloon.map(|balloon| balloon.free_page_reporting))
+            .bind(boot_order_json.as_deref())
             .execute(&mut *tx)
             .await?;
 
@@ -2427,6 +2444,220 @@ impl DesiredStateRepository {
             }
         }
     }
+
+    /// Read one durable desired ISO media attachment row
+    /// (`vm_media_desired_state`).
+    pub async fn get_vm_media(
+        &self,
+        vm_id: &ResourceId,
+        attachment_id: &str,
+    ) -> Result<Option<VmMediaDesiredStateRow>, StoreError> {
+        let row = sqlx::query_as::<_, VmMediaDesiredStateRow>(
+            r#"
+            SELECT vm_id, attachment_id, source_path, desired_status
+            FROM vm_media_desired_state
+            WHERE vm_id = ? AND attachment_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .bind(attachment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Read every desired ISO media attachment row for a VM ordered by id.
+    pub async fn list_vm_media(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<Vec<VmMediaDesiredStateRow>, StoreError> {
+        let rows = sqlx::query_as::<_, VmMediaDesiredStateRow>(
+            r#"
+            SELECT vm_id, attachment_id, source_path, desired_status
+            FROM vm_media_desired_state
+            WHERE vm_id = ?
+            ORDER BY attachment_id
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Persist one desired ISO media attachment row. `audit` couples the
+    /// outbox enqueue with the media write in one `BEGIN IMMEDIATE`
+    /// transaction.
+    pub async fn upsert_vm_media(
+        &self,
+        row: &VmMediaDesiredStateRow,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        sqlx::query(
+            r#"
+            INSERT INTO vm_media_desired_state (
+                vm_id, attachment_id, source_path, desired_status,
+                created_at, updated_at
+            )
+            VALUES (
+                ?, ?, ?, ?,
+                strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            )
+            ON CONFLICT (vm_id, attachment_id) DO UPDATE SET
+                source_path = EXCLUDED.source_path,
+                desired_status = EXCLUDED.desired_status,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(&row.vm_id)
+        .bind(&row.attachment_id)
+        .bind(&row.source_path)
+        .bind(&row.desired_status)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
+                StoreError::NotFound {
+                    entity: "vm",
+                    id: row.vm_id.clone(),
+                }
+            }
+            _ => StoreError::from(e),
+        })?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Delete one desired ISO media attachment row (detach). Never touches
+    /// any host file. `audit` follows [`Self::upsert_vm_media`].
+    pub async fn delete_vm_media(
+        &self,
+        vm_id: &ResourceId,
+        attachment_id: &str,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                delete_vm_media_on(&mut conn, vm_id, attachment_id).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                let deleted = delete_vm_media_on(&mut tx, vm_id, attachment_id).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(deleted)
+            }
+        }
+    }
+
+    /// Read the durable firmware boot-order hint (`vm_desired_state.boot_order_json`).
+    /// NULL means no explicit hint; a stored JSON array is returned verbatim.
+    pub async fn get_vm_boot_order(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let raw: Option<Option<String>> =
+            sqlx::query_scalar("SELECT boot_order_json FROM vm_desired_state WHERE vm_id = ?")
+                .bind(vm_id.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        match raw.flatten() {
+            None => Ok(None),
+            Some(text) => serde_json::from_str::<Vec<String>>(&text)
+                .map(Some)
+                .map_err(|error| StoreError::InvalidConfiguration {
+                    reason: format!(
+                        "stored vm_desired_state.boot_order_json is malformed: {error}"
+                    ),
+                }),
+        }
+    }
+
+    /// Persist the firmware boot-order hint without touching any other
+    /// `vm_desired_state` column. An empty list stores `[]` (clearing the hint).
+    /// `audit` couples the outbox enqueue with the boot-order write.
+    pub async fn set_vm_boot_order(
+        &self,
+        vm_id: &ResourceId,
+        ordered_attachment_ids: &[String],
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        let encoded = serde_json::to_string(ordered_attachment_ids).map_err(|error| {
+            StoreError::InvalidConfiguration {
+                reason: format!("invalid boot_order: {error}"),
+            }
+        })?;
+        if encoded.len() > 65536 {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "invalid boot_order: encoded list exceeds 65536 bytes".to_string(),
+            });
+        }
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                let result =
+                    sqlx::query("UPDATE vm_desired_state SET boot_order_json = ? WHERE vm_id = ?")
+                        .bind(&encoded)
+                        .bind(vm_id.as_str())
+                        .execute(&mut *conn)
+                        .await?;
+                if result.rows_affected() == 0 {
+                    return Err(StoreError::NotFound {
+                        entity: "vm_desired_state",
+                        id: vm_id.to_string(),
+                    });
+                }
+                Ok(())
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                let result =
+                    sqlx::query("UPDATE vm_desired_state SET boot_order_json = ? WHERE vm_id = ?")
+                        .bind(&encoded)
+                        .bind(vm_id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                if result.rows_affected() == 0 {
+                    return Err(StoreError::NotFound {
+                        entity: "vm_desired_state",
+                        id: vm_id.to_string(),
+                    });
+                }
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// One durable desired ISO media attachment (`vm_media_desired_state`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct VmMediaDesiredStateRow {
+    pub vm_id: String,
+    pub attachment_id: String,
+    pub source_path: String,
+    pub desired_status: String,
+}
+
+async fn delete_vm_media_on(
+    conn: &mut sqlx::SqliteConnection,
+    vm_id: &ResourceId,
+    attachment_id: &str,
+) -> Result<bool, StoreError> {
+    let result =
+        sqlx::query("DELETE FROM vm_media_desired_state WHERE vm_id = ? AND attachment_id = ?")
+            .bind(vm_id.as_str())
+            .bind(attachment_id)
+            .execute(&mut *conn)
+            .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// One durable desired network attachment (`vm_nic_desired_state`).
@@ -2645,6 +2876,10 @@ pub struct VmDesiredStateInput {
     /// #1253 / ADR-022 explicit v1 boot identity. `None` leaves existing v1
     /// columns untouched (legacy rows stay NULL and dispatch compatibly).
     pub boot: Option<VmBootDesiredState>,
+    /// #1213: optional firmware boot-order hint (ordered storage/media
+    /// attachment ids). `None` preserves an existing row on upsert; an empty
+    /// vector explicitly clears the hint.
+    pub boot_order: Option<Vec<String>>,
     pub requested_unix_ms: i64,
 }
 
