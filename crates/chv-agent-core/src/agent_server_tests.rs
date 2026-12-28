@@ -6,6 +6,24 @@ fn test_server() -> AgentServer {
     test_server_with_runtime_dir(std::path::PathBuf::from("/var/lib/chv/agent"))
 }
 
+/// Seed a paired VM fragment/generation fixture. #1203: generation entries
+/// on fragment-backed axes never exist without the matching fragment.
+fn seed_vm_fragment_generation(cache: &mut NodeCache, vm_id: &str, generation: &str) {
+    cache.store_fragment(
+        "vm",
+        vm_id,
+        crate::cache::DesiredStateFragment {
+            id: vm_id.to_string(),
+            kind: "vm".to_string(),
+            generation: generation.to_string(),
+            spec_json: Vec::new(),
+            policy_json: Vec::new(),
+            updated_at: String::new(),
+            updated_by: String::new(),
+        },
+    );
+}
+
 struct TestMigrationTlsMaterializer {
     root: std::path::PathBuf,
 }
@@ -408,6 +426,10 @@ async fn applied_generation_does_not_regress_runtime_or_cache() {
         .vm_runtime
         .record_adopted("vm-a", "9".to_string(), 1, 1024, "Running")
         .await;
+    {
+        let mut cache = server.cache.lock().await;
+        seed_vm_fragment_generation(&mut cache, "vm-a", "9");
+    }
 
     server.record_applied_vm_generation("vm-a", "9").await;
     server.record_applied_vm_generation("vm-a", "8").await;
@@ -2189,11 +2211,10 @@ async fn refused_create_tombstone_is_gated_on_the_current_generation_and_absent_
     let server = test_server();
     let meta = test_meta("1");
     // A newer generation already landed: this dispatch is stale.
-    server
-        .cache
-        .lock()
-        .await
-        .observe_generation("vm", "vm-1", "2");
+    {
+        let mut cache = server.cache.lock().await;
+        seed_vm_fragment_generation(&mut cache, "vm-1", "2");
+    }
     let err = server
         .record_refused_tombstone_if_current(&meta, "vm-1")
         .await
@@ -2372,7 +2393,7 @@ async fn delete_vm_keeps_a_non_not_found_runtime_error() {
         .as_str()
         .to_string();
     cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
-    cache.observe_generation("vm", "vm-1", "1");
+    seed_vm_fragment_generation(&mut cache, "vm-1", "1");
     let server = AgentServer::new(
         Arc::new(tokio::sync::Mutex::new(cache)),
         VmRuntime::new(Arc::new(adapter)),
@@ -3334,7 +3355,7 @@ async fn create_vm_boot_failure_retains_resources_when_compensating_delete_fails
 async fn lifecycle_stale_generation_rejected() {
     let server = test_server();
     let mut cache = server.cache.lock().await;
-    cache.observe_generation("vm", "vm-1", "10");
+    seed_vm_fragment_generation(&mut cache, "vm-1", "10");
     drop(cache);
 
     let req = proto::StartVmRequest {
@@ -3389,7 +3410,7 @@ async fn reboot_vm_success() {
 async fn acknowledge_generation_matches() {
     let server = test_server();
     let mut cache = server.cache.lock().await;
-    cache.observe_generation("vm", "vm-1", "5");
+    seed_vm_fragment_generation(&mut cache, "vm-1", "5");
     drop(cache);
 
     let req = proto::AcknowledgeDesiredStateVersionRequest {
@@ -9071,10 +9092,11 @@ async fn observe_volume_generation_gates_targeting_and_seeds_core_authority() {
     );
 }
 
-/// Legacy (non-core-managed) backfill seeds both maps so the direct-stord
-/// delete equality and the authoritative observation agree.
+/// Legacy (non-core-managed) backfill records the node-bound observation,
+/// never a fragment-less `volume_generations` orphan, and the direct-stord
+/// delete equality reads that observation through the stale check.
 #[tokio::test]
-async fn observe_volume_generation_legacy_seeds_both_maps_monotonically() {
+async fn observe_volume_generation_legacy_records_observed_without_orphan() {
     let (server, _opens, _dir) = create_volume_test_server().await;
     let request = |generation: u64| proto::ObserveVolumeGenerationRequest {
         meta: Some(test_meta(&generation.to_string())),
@@ -9095,12 +9117,18 @@ async fn observe_volume_generation_legacy_seeds_both_maps_monotonically() {
         cache
             .get_generation("volume", "vol-legacy-obs")
             .map(String::as_str),
-        Some("9")
+        None,
+        "legacy backfill must not create a fragment-less volume_generations orphan"
     );
     assert_eq!(
         cache.observed_volume_generation("vol-legacy-obs"),
         Some("9")
     );
+    assert!(
+        cache.is_stale("volume", "vol-legacy-obs", "8").unwrap(),
+        "the legacy delete/stale gate still reads the observed generation"
+    );
+    assert!(!cache.is_stale("volume", "vol-legacy-obs", "9").unwrap());
 }
 
 /// Review R2-2: a volume created or attached before the agent recorded
@@ -9175,16 +9203,21 @@ async fn pre_upgrade_volume_is_backfilled_before_delete() {
     )
     .await
     .expect("older backfill");
-    assert_eq!(
-        server
-            .cache
-            .lock()
-            .await
-            .get_generation("volume", "vol-upgrade")
-            .map(String::as_str),
-        Some("7"),
-        "backfill is monotonic and idempotent"
-    );
+    {
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-upgrade")
+                .map(String::as_str),
+            None,
+            "backfill must not create a fragment-less volume_generations orphan"
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-upgrade"),
+            Some("7"),
+            "backfill is monotonic and idempotent in the observed evidence map"
+        );
+    }
 
     proto::lifecycle_service_server::LifecycleService::delete_volume(
         &server,
@@ -9739,11 +9772,7 @@ async fn detach_drops_the_attachment_before_ack_and_telemetry_reports_available(
 
     {
         let cache = server.cache.lock().await;
-        let states = crate::telemetry::volume_states_for_tick(
-            &cache.volume_handles,
-            &cache.volume_generations,
-            &cache.vm_attachments,
-        );
+        let states = crate::telemetry::volume_states_for_tick_from_cache(&cache);
         let state = states.get("vol-detach").expect("attached volume report");
         assert_eq!(state.runtime_status, "Attached");
         assert_eq!(state.observed_generation, "2");
@@ -9771,11 +9800,7 @@ async fn detach_drops_the_attachment_before_ack_and_telemetry_reports_available(
         !cache.volume_handles.contains_key("vol-detach"),
         "the detached volume's handle must be evicted"
     );
-    let states = crate::telemetry::volume_states_for_tick(
-        &cache.volume_handles,
-        &cache.volume_generations,
-        &cache.vm_attachments,
-    );
+    let states = crate::telemetry::volume_states_for_tick_from_cache(&cache);
     let state = states
         .get("vol-detach")
         .expect("a detached but undeleted volume stays reported");
@@ -11869,6 +11894,217 @@ async fn apply_volume_desired_state_rejects_stale() {
     )
     .await;
     assert_eq!(resp.unwrap_err().code(), tonic::Code::FailedPrecondition);
+}
+
+/// #1203 review: a desired-only volume fragment (valid with no vm_id, or the
+/// malformed-spec refusal path) is not observed evidence. It must not produce
+/// Available telemetry or satisfy the direct-stord delete equality gate.
+#[tokio::test]
+async fn desired_only_volume_fragment_is_not_observed_telemetry_or_delete_evidence() {
+    let (server, opens, _dir) = create_volume_test_server().await;
+    let apply = |volume_id: &'static str, generation: &'static str, spec_json: Vec<u8>| {
+        let server = &server;
+        async move {
+            let req = proto::ApplyVolumeDesiredStateRequest {
+                meta: Some(test_meta(generation)),
+                node_id: "node-1".to_string(),
+                volume_id: volume_id.to_string(),
+                fragment: Some(proto::DesiredStateFragment {
+                    id: volume_id.to_string(),
+                    kind: "volume".to_string(),
+                    generation: generation.to_string(),
+                    spec_json,
+                    policy_json: vec![],
+                    updated_at: "".to_string(),
+                    updated_by: "cp".to_string(),
+                }),
+            };
+            proto::reconcile_service_server::ReconcileService::apply_volume_desired_state(
+                server,
+                Request::new(req),
+            )
+            .await
+            .expect("desired-state RPC must answer")
+            .into_inner()
+            .result
+            .expect("ack must carry result meta")
+        }
+    };
+
+    // Valid desired-only fragment (no vm_id): desired pair exists, no
+    // observation/attachment/handle.
+    let result = apply(
+        "vol-desired-only",
+        "7",
+        br#"{"backend_class":"local","locator":"vol-desired-only.img"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(result.status, "ok");
+    {
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-desired-only")
+                .map(String::as_str),
+            Some("7"),
+            "fragment/generation pair invariant still holds"
+        );
+        assert_eq!(
+            cache
+                .get_fragment("volume", "vol-desired-only")
+                .unwrap()
+                .generation,
+            "7"
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-desired-only"),
+            None,
+            "desired-only state must not be recorded as observed"
+        );
+        assert_eq!(cache.observed_delete_generation("vol-desired-only"), None);
+        assert!(
+            !crate::telemetry::volume_states_for_tick_from_cache(&cache)
+                .contains_key("vol-desired-only"),
+            "desired-only fragment must not emit Available telemetry"
+        );
+        cache.validate_projection_invariants().unwrap();
+    }
+
+    // The paired desired generation 7 must not satisfy delete equality.
+    let mut delete = delete_volume_request("vol-desired-only", "");
+    delete.meta = Some(test_meta("8"));
+    delete.expected_generation = 7;
+    let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+        &server,
+        Request::new(delete),
+    )
+    .await
+    .expect_err("desired-only volume must not authorize a destroy");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("NFS_DESTROY_GENERATION_MISMATCH"));
+    assert!(error.message().contains("no generation"), "{error}");
+
+    // Malformed spec refusal path persists only desired evidence too.
+    let result = apply("vol-desired-malformed", "4", b"{not-json".to_vec()).await;
+    assert_eq!(result.status, "failed");
+    assert_eq!(result.error_code, "INVALID_ARGUMENT");
+    {
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-desired-malformed")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-desired-malformed"),
+            None
+        );
+        assert_eq!(
+            cache.observed_delete_generation("vol-desired-malformed"),
+            None
+        );
+        assert!(
+            !crate::telemetry::volume_states_for_tick_from_cache(&cache)
+                .contains_key("vol-desired-malformed"),
+            "malformed desired-only fragment must not emit Available telemetry"
+        );
+        cache.validate_projection_invariants().unwrap();
+    }
+    let mut delete = delete_volume_request("vol-desired-malformed", "");
+    delete.meta = Some(test_meta("5"));
+    delete.expected_generation = 4;
+    let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+        &server,
+        Request::new(delete),
+    )
+    .await
+    .expect_err("malformed desired-only volume must not authorize a destroy");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("NFS_DESTROY_GENERATION_MISMATCH"));
+    assert!(error.message().contains("no generation"), "{error}");
+    assert!(
+        opens.events.lock().unwrap().is_empty(),
+        "refused deletes must not close or destroy anything"
+    );
+}
+
+/// #1203 review: a paired desired-only generation newer than the node's
+/// observation must not override observation evidence for telemetry or delete.
+#[tokio::test]
+async fn paired_desired_volume_generation_does_not_override_observed_evidence() {
+    let (server, opens, _dir) = create_volume_test_server().await;
+    {
+        let mut cache = server.cache.lock().await;
+        cache.store_fragment(
+            "volume",
+            "vol-split",
+            crate::cache::DesiredStateFragment {
+                id: "vol-split".to_string(),
+                kind: "volume".to_string(),
+                generation: "9".to_string(),
+                spec_json: b"{}".to_vec(),
+                policy_json: Vec::new(),
+                updated_at: String::new(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        cache.record_observed_volume_generation("vol-split", "5");
+        cache.validate_projection_invariants().unwrap();
+        let reports = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+        let state = reports
+            .get("vol-split")
+            .expect("observed volume is reported Available");
+        assert_eq!(state.runtime_status, "Available");
+        assert_eq!(
+            state.observed_generation, "5",
+            "telemetry must use observed evidence, not the newer desired pair"
+        );
+        assert_eq!(
+            cache
+                .latest_known_generation("volume", "vol-split")
+                .map(String::as_str),
+            Some("9"),
+            "desired-state ordering still sees the newer desired pair"
+        );
+        assert_eq!(cache.observed_delete_generation("vol-split"), Some("5"));
+    }
+
+    let mut wrong = delete_volume_request("vol-split", "");
+    wrong.meta = Some(test_meta("10"));
+    wrong.expected_generation = 9;
+    let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+        &server,
+        Request::new(wrong),
+    )
+    .await
+    .expect_err("paired desired generation must not satisfy delete equality");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("NFS_DESTROY_GENERATION_MISMATCH"));
+    assert!(error.message().contains("\"5\""), "{error}");
+    assert!(opens.events.lock().unwrap().is_empty());
+
+    let mut right = delete_volume_request("vol-split", "");
+    right.meta = Some(test_meta("10"));
+    right.expected_generation = 5;
+    let resp = proto::lifecycle_service_server::LifecycleService::delete_volume(
+        &server,
+        Request::new(right),
+    )
+    .await;
+    assert!(
+        resp.is_ok(),
+        "delete matching observed evidence must succeed: {:?}",
+        resp.err()
+    );
+    assert_eq!(
+        opens.destroys.lock().unwrap().as_slice(),
+        [(
+            "vol-split".to_string(),
+            "local".to_string(),
+            "vol-split.img".to_string(),
+        )]
+    );
 }
 
 /// One dispatched `set_firewall_policy` RPC: `(network_id, policy_json)`.
@@ -15301,11 +15537,10 @@ async fn legacy_restore_snapshot_path_ignores_expected_generation_and_stays_non_
     assert_eq!(ack.human_summary, "snapshot restored");
 
     // Stale observed generation still fails the legacy precondition check.
-    server
-        .cache
-        .lock()
-        .await
-        .observe_generation("vm", "vm-stale-restore", "5");
+    {
+        let mut cache = server.cache.lock().await;
+        seed_vm_fragment_generation(&mut cache, "vm-stale-restore", "5");
+    }
     let stale = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
         &server,
         Request::new(proto::RestoreSnapshotRequest {
@@ -18262,7 +18497,11 @@ async fn legacy_inject_nmi_vm_requires_strict_running_evidence() {
         cache.observed_generation, observed_generation_before,
         "NMI must not advance the observed generation"
     );
-    assert!(cache.get_generation("vm", vm_id).is_none());
+    assert_eq!(
+        cache.get_generation("vm", vm_id).map(String::as_str),
+        Some("1"),
+        "NMI must not clear or advance the paired VM generation"
+    );
     assert_eq!(
         cache
             .vm_power_state_evidence(vm_id)
@@ -21429,7 +21668,7 @@ async fn core_managed_desired_state_rejects_stale_generation() {
     server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
     {
         let mut cache = server.cache.lock().await;
-        cache.observe_generation("vm", "vm-old", "5");
+        seed_vm_fragment_generation(&mut cache, "vm-old", "5");
     }
     let spec = r#"{"name":"vm-old","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
     let error = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(

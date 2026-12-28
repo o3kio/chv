@@ -2452,7 +2452,7 @@ impl Reconciler {
                 let _lifecycle_guard = vm_lifecycle_locks.lock(&r.vm_id).await;
                 let mut cache = self.cache.lock().await;
                 if r.remove_fragment {
-                    cache.vm_fragments.remove(&r.vm_id);
+                    cache.remove_fragment("vm", &r.vm_id);
                 }
                 if r.remove_state {
                     cache.remove_vm_state(&r.vm_id);

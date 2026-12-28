@@ -41341,7 +41341,7 @@ mod tests {
         use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
         use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
         use chv_agent_core::cache::NodeCache;
-        use chv_agent_core::telemetry::{volume_states_for_tick, TelemetryReporter};
+        use chv_agent_core::telemetry::{volume_states_for_tick_from_cache, TelemetryReporter};
         use chv_controlplane_store::{
             volume_topology_revert_target, AlertRepository, DesiredStateRepository,
             EventRepository, NodeRepository, ObservedStateRepository, VolumeTopologyRevert,
@@ -41438,11 +41438,7 @@ mod tests {
             .unwrap();
         let mut home = NodeCache::new("node-home-a");
         home.observe_generation("volume", "vol-home-a", "3");
-        let states = volume_states_for_tick(
-            &home.volume_handles,
-            &home.volume_generations,
-            &home.vm_attachments,
-        );
+        let states = volume_states_for_tick_from_cache(&home);
         let state = states.get("vol-home-a").expect("home volume report");
         assert_eq!(state.runtime_status, "Available");
         assert_eq!(state.attached_vm_id, None);

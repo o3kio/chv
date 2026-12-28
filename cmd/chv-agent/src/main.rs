@@ -743,7 +743,7 @@ async fn start_core_native(
     // adapter the Core runtime uses. The startup transaction above has already
     // released its NodeCache authority lock; the manager is the only writer of
     // the dedicated lease-hint file.
-    let cache = load_core_native_cache(config).await;
+    let cache = load_core_native_cache(config).await?;
     // The Core store owns host identity in core-native. When the operator did
     // not configure a node id, activation may have generated one; the lease
     // holder must be that identity, never the cache bootstrap default.
@@ -937,7 +937,7 @@ fn initial_node_id(config: &AgentConfig) -> String {
     }
 }
 
-async fn load_or_initialize_cache(config: &AgentConfig) -> NodeCache {
+async fn load_or_initialize_cache(config: &AgentConfig) -> Result<NodeCache, ChvError> {
     // Fail fast and loud when the cache parent is unusable: a missing
     // directory would otherwise make every later save fail as a per-tick
     // warning while the node re-enrolls on each boot (state silently
@@ -948,19 +948,50 @@ async fn load_or_initialize_cache(config: &AgentConfig) -> NodeCache {
             warn!(parent = %parent.display(), error = %e, "cannot create cache parent directory");
         }
     }
-    match NodeCache::load(&config.cache_path).await {
-        Ok(cache) => {
+    match NodeCache::load_with_projection_upgrade(&config.cache_path).await {
+        Ok((cache, upgraded)) => {
+            if upgraded {
+                // #1203: write the normalized projection back before Core
+                // activation/import reads the raw cache bytes, so a legacy
+                // fragment-less volume generation cannot trip the import
+                // planner with a stale malformed-shape warning. No fragments
+                // or capacity are fabricated; only known legacy shapes were
+                // normalized by `NodeCache::load`.
+                if let Err(error) = cache.save(&config.cache_path).await {
+                    // #1203: Core activation reads the raw cache bytes, so a
+                    // failed normalization write must fail closed rather than
+                    // let Core plan against the stale legacy shape.
+                    warn!(
+                        path = %config.cache_path.display(),
+                        error = %error,
+                        "failed to persist upgraded legacy NodeCache projection"
+                    );
+                    return Err(error);
+                }
+                info!(
+                    path = %config.cache_path.display(),
+                    "persisted upgraded legacy NodeCache projection"
+                );
+            }
             info!(
                 node_id = %cache.node_id,
                 node_state = %cache.node_state,
                 "loaded cache"
             );
-            cache
+            Ok(cache)
         }
-        Err(chv_errors::ChvError::NotFound { .. }) => NodeCache::new(initial_node_id(config)),
-        Err(e) => {
-            warn!(error = %e, "failed to load cache, starting fresh");
-            NodeCache::new(initial_node_id(config))
+        Err(ChvError::NotFound { .. }) => Ok(NodeCache::new(initial_node_id(config))),
+        Err(error) => {
+            // #1203: never replace an unreadable/malformed cache with a fresh
+            // empty one. Starting fresh would silently drop node-local
+            // evidence (enrollment identity, observed volume generations,
+            // projection fragments) on the next save.
+            warn!(
+                path = %config.cache_path.display(),
+                error = %error,
+                "failed to load cache; refusing to start with a fresh cache"
+            );
+            Err(error)
         }
     }
 }
@@ -1844,8 +1875,10 @@ fn core_native_lease_hint_path(config: &AgentConfig) -> PathBuf {
 /// NodeCache transaction/authority lock, so this load and every later manager
 /// save happen strictly after the startup transaction has finished. Core-native
 /// writes no other NodeCache file.
-async fn load_core_native_cache(config: &AgentConfig) -> Arc<tokio::sync::Mutex<NodeCache>> {
-    let mut cache = load_or_initialize_cache(config).await;
+async fn load_core_native_cache(
+    config: &AgentConfig,
+) -> Result<Arc<tokio::sync::Mutex<NodeCache>>, ChvError> {
+    let mut cache = load_or_initialize_cache(config).await?;
     let hint_path = core_native_lease_hint_path(config);
     match NodeCache::load(&hint_path).await {
         Ok(saved) => {
@@ -1872,7 +1905,7 @@ async fn load_core_native_cache(config: &AgentConfig) -> Arc<tokio::sync::Mutex<
             );
         }
     }
-    Arc::new(tokio::sync::Mutex::new(cache))
+    Ok(Arc::new(tokio::sync::Mutex::new(cache)))
 }
 
 /// Build the core-native class-`nfs` lease manager with the same authority,
@@ -3566,7 +3599,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // would let a hung mount leak a blocking thread every cycle.
     let nfs_prober = Arc::new(chv_agent_core::NfsProber::new());
 
-    let mut cache = load_or_initialize_cache(&config).await;
+    let mut cache = load_or_initialize_cache(&config).await?;
     // Finish an interrupted enrollment first: the marker plus a committed
     // generation carrying matching enrollment metadata means the control
     // plane already consumed the one-time token. Finalizing here avoids a
@@ -4926,11 +4959,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let volume_states = {
             let cache = cache.lock().await;
-            chv_agent_core::telemetry::volume_states_for_tick(
-                &cache.volume_handles,
-                &cache.volume_generations,
-                &cache.vm_attachments,
-            )
+            chv_agent_core::telemetry::volume_states_for_tick_from_cache(&cache)
         };
         for (volume_id, state) in volume_states {
             let vol_report = reporter.volume_state_report(
@@ -6046,7 +6075,7 @@ mod tests {
             "server-cert.pem",
         );
         let cache = Arc::new(tokio::sync::Mutex::new(
-            load_or_initialize_cache(&config).await,
+            load_or_initialize_cache(&config).await.unwrap(),
         ));
         let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
             Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
@@ -6195,7 +6224,7 @@ mod tests {
         );
 
         let cache = Arc::new(tokio::sync::Mutex::new(
-            load_or_initialize_cache(&config).await,
+            load_or_initialize_cache(&config).await.unwrap(),
         ));
         let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
             Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
@@ -6299,7 +6328,7 @@ mod tests {
         );
 
         let cache = Arc::new(tokio::sync::Mutex::new(
-            load_or_initialize_cache(&config).await,
+            load_or_initialize_cache(&config).await.unwrap(),
         ));
         let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
             Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
@@ -6549,7 +6578,7 @@ mod tests {
             ..AgentConfig::default()
         };
 
-        let loaded = load_or_initialize_cache(&config).await;
+        let loaded = load_or_initialize_cache(&config).await.unwrap();
         assert_eq!(loaded.node_state, "Maintenance");
     }
 
@@ -6562,9 +6591,60 @@ mod tests {
             ..AgentConfig::default()
         };
 
-        let cache = load_or_initialize_cache(&config).await;
+        let cache = load_or_initialize_cache(&config).await.unwrap();
         assert_eq!(cache.node_id, "node-123");
         assert_eq!(cache.node_state, "Bootstrapping");
+    }
+
+    #[tokio::test]
+    async fn load_or_initialize_cache_rejects_malformed_cache_without_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("agent-cache.json");
+        let malformed = b"{\"cache_version\":1,\"node_id\":\"node-1\"}";
+        std::fs::write(&cache_path, malformed).unwrap();
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = AgentConfig {
+            cache_path: cache_path.clone(),
+            node_id: "fallback-ignored".to_string(),
+            ..AgentConfig::default()
+        };
+
+        let error = load_or_initialize_cache(&config)
+            .await
+            .expect_err("a malformed cache must fail closed instead of starting fresh");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            malformed,
+            "a rejected cache must not be replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_or_initialize_cache_persists_known_legacy_projection_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("agent-cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache
+            .volume_generations
+            .insert("vol-legacy".to_string(), "7".to_string());
+        std::fs::write(&cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = AgentConfig {
+            cache_path: cache_path.clone(),
+            ..AgentConfig::default()
+        };
+
+        let loaded = load_or_initialize_cache(&config).await.unwrap();
+        assert!(loaded.volume_generations.is_empty());
+        assert_eq!(loaded.observed_volume_generation("vol-legacy"), Some("7"));
+        loaded.validate_projection_invariants().unwrap();
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert!(reloaded.volume_generations.is_empty());
+        assert_eq!(reloaded.observed_volume_generation("vol-legacy"), Some("7"));
     }
 
     #[tokio::test]
@@ -6578,7 +6658,7 @@ mod tests {
             ..AgentConfig::default()
         };
 
-        let cache = load_core_native_cache(&config).await;
+        let cache = load_core_native_cache(&config).await.unwrap();
         let volume_leases = core_native_volume_leases(&config, &cache).await;
         let resources = core_native_resources(&config, volume_leases);
 
@@ -6610,7 +6690,7 @@ mod tests {
             node_id: "node-native".to_string(),
             ..AgentConfig::default()
         };
-        let cache = load_core_native_cache(&config).await;
+        let cache = load_core_native_cache(&config).await.unwrap();
         let definition = VmDefinition {
             balloon: None,
             id: VmId::new("vm-1").unwrap(),
@@ -6706,7 +6786,7 @@ mod tests {
         );
         saved.save(&hint_path).await.unwrap();
 
-        let cache = load_core_native_cache(&config).await;
+        let cache = load_core_native_cache(&config).await.unwrap();
         let cache = cache.lock().await;
         assert_eq!(
             cache.volume_leases.get("vol-1").map(|hint| hint.epoch),
@@ -6748,7 +6828,7 @@ mod tests {
         );
         saved.save(&hint_path).await.unwrap();
 
-        let cache = load_core_native_cache(&config).await;
+        let cache = load_core_native_cache(&config).await.unwrap();
         let oracle = chv_agent_core::CacheLeaseFenceOracle::new(
             cache.clone(),
             Some(core_native_lease_hint_path(&config)),
@@ -8321,7 +8401,7 @@ mod tests {
         );
 
         for restart in 0..2 {
-            let mut restarted = load_or_initialize_cache(&config).await;
+            let mut restarted = load_or_initialize_cache(&config).await.unwrap();
             assert!(
                 !finalize_enrollment_from_marker(&config, &mut restarted).await,
                 "restart {restart}: a completed enrollment has no marker"
@@ -8628,7 +8708,7 @@ mod tests {
 
         // Restart 2: the cache and pointer already agree; a new finalize is a
         // no-op and the same generation stays current.
-        let mut second = load_or_initialize_cache(&config).await;
+        let mut second = load_or_initialize_cache(&config).await.unwrap();
         assert!(!finalize_enrollment_from_marker(&config, &mut second).await);
         recover_identity_layout(&config, &mut second).await;
         assert!(second.enrollment_complete);
@@ -9404,7 +9484,7 @@ mod tests {
         // already serving.
         std::fs::remove_dir(&config.cache_path).unwrap();
         std::fs::write(&config.cache_path, previous_cache_bytes).unwrap();
-        let mut restarted = load_or_initialize_cache(&config).await;
+        let mut restarted = load_or_initialize_cache(&config).await.unwrap();
         recover_identity_layout(&config, &mut restarted).await;
         assert!(restarted.enrollment_complete);
         assert!(

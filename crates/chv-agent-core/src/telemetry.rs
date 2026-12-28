@@ -256,21 +256,19 @@ pub struct VolumeTickState {
     pub attached_vm_id: Option<String>,
 }
 
-/// Build the volume reports for one telemetry tick.
+/// Build the volume reports for one telemetry tick from legacy map inputs.
 ///
 /// #876: telemetry used to iterate only `volume_handles`, so a raw disk
 /// attached by `CreateVm` (present only in `vm_attachments`) never produced a
 /// `VolumeStateReport` and its control-plane observed row stayed absent —
-/// permanent drift. A standalone `CreateVolume` also closes its provisioning
-/// session, so it is present only in `volume_generations`; reporting that
-/// union is what lets a created-but-never-attached volume converge.
+/// permanent drift. Available inventory now comes only from node-bound
+/// observed evidence or a local handle; `volume_generations` is a paired
+/// desired-state map and never proves a volume was created/observed by itself.
 ///
-/// Generation precedence:
-/// 1. the volume's own successfully applied generation
-///    (`volume_generations`);
-/// 2. the generation frozen when the VM attachment was observed
-///    (`VmAttachmentState::volume_generations`), written by VM create,
-///    attach and reconciliation.
+/// Generation precedence for a reported volume: node-bound observed evidence,
+/// then the paired `volume_generations` fallback for handles/attachments, then
+/// the generation frozen when the VM attachment was observed
+/// (`VmAttachmentState::volume_generations`).
 ///
 /// There is deliberately no fallback to the VM's current generation. A power
 /// op advances the VM without moving the disk's desired row, and a pre-fix
@@ -283,10 +281,64 @@ pub fn volume_states_for_tick(
     volume_generations: &HashMap<String, String>,
     vm_attachments: &HashMap<String, crate::cache::VmAttachmentState>,
 ) -> std::collections::BTreeMap<String, VolumeTickState> {
+    volume_states_for_tick_inner(
+        volume_handles,
+        volume_generations,
+        &HashMap::new(),
+        vm_attachments,
+    )
+}
+
+/// Build volume reports from the full cache, including the node-bound
+/// `observed_volume_generations` evidence for standalone fragment-less
+/// volumes (#1203). Foreign-node observations are ignored by
+/// [`crate::cache::NodeCache::observed_volume_generation`].
+///
+/// Available inventory requires observed evidence or a local handle; a
+/// desired-only volume fragment/generation pair is never synthesized into an
+/// Available report. Generation precedence: the node's observed volume
+/// generation, then the paired `volume_generations` entry (for handles and
+/// attachments only), then the VM attachment frozen generation. An unknown
+/// generation stays empty (visible drift); it never falls back to the VM's
+/// current generation.
+pub fn volume_states_for_tick_from_cache(
+    cache: &crate::cache::NodeCache,
+) -> std::collections::BTreeMap<String, VolumeTickState> {
+    let observed: HashMap<String, String> = cache
+        .observed_volume_generations
+        .keys()
+        .filter_map(|volume_id| {
+            cache
+                .observed_volume_generation(volume_id)
+                .map(|generation| (volume_id.clone(), generation.to_string()))
+        })
+        .collect();
+    volume_states_for_tick_inner(
+        &cache.volume_handles,
+        &cache.volume_generations,
+        &observed,
+        &cache.vm_attachments,
+    )
+}
+
+fn volume_states_for_tick_inner(
+    volume_handles: &HashMap<String, String>,
+    volume_generations: &HashMap<String, String>,
+    observed_generations: &HashMap<String, String>,
+    vm_attachments: &HashMap<String, crate::cache::VmAttachmentState>,
+) -> std::collections::BTreeMap<String, VolumeTickState> {
+    let effective_generation = |volume_id: &str| -> Option<&String> {
+        observed_generations
+            .get(volume_id)
+            .or_else(|| volume_generations.get(volume_id))
+    };
     let mut reports = std::collections::BTreeMap::new();
 
-    // Created volumes live only here once their provisioning session closes.
-    for (volume_id, generation) in volume_generations {
+    // Created/standalone volumes are proven by node-bound observed evidence
+    // (for example a Core CreateVolume/Resize projection or a legacy create).
+    // A paired `volume_generations` entry alone is desired state and must not
+    // synthesize an Available report.
+    for (volume_id, generation) in observed_generations {
         reports.insert(
             volume_id.clone(),
             VolumeTickState {
@@ -302,10 +354,7 @@ pub fn volume_states_for_tick(
         reports
             .entry(volume_id.clone())
             .or_insert_with(|| VolumeTickState {
-                observed_generation: volume_generations
-                    .get(volume_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                observed_generation: effective_generation(volume_id).cloned().unwrap_or_default(),
                 runtime_status: "Available",
                 attached_vm_id: None,
             });
@@ -326,8 +375,7 @@ pub fn volume_states_for_tick(
             {
                 continue;
             }
-            let generation = volume_generations
-                .get(volume_id)
+            let generation = effective_generation(volume_id)
                 .cloned()
                 .or_else(|| state.volume_generations.get(volume_id).cloned())
                 .unwrap_or_default();
@@ -392,8 +440,8 @@ mod tests {
         );
         assert_eq!(
             reports.get("vol-created"),
-            Some(&state("11")),
-            "a created-but-never-attached volume is reported (Available)"
+            None,
+            "a paired desired-only generation is not inventory and must not report Available"
         );
         assert_eq!(
             reports.get("vol-frozen"),
@@ -486,22 +534,14 @@ mod tests {
         let mut cache = crate::cache::NodeCache::new("node-1");
         cache.observe_generation("volume", "vol-1", "9");
         cache.observe_vm_attachment_with_generation("vm-1", &["vol-1".to_string()], &[], "7");
-        let attached = volume_states_for_tick(
-            &cache.volume_handles,
-            &cache.volume_generations,
-            &cache.vm_attachments,
-        );
+        let attached = volume_states_for_tick_from_cache(&cache);
         assert_eq!(
             attached.get("vol-1").map(|state| state.runtime_status),
             Some("Attached")
         );
 
         cache.observe_vm_detachment("vm-1", &["vol-1".to_string()], &[]);
-        let detached = volume_states_for_tick(
-            &cache.volume_handles,
-            &cache.volume_generations,
-            &cache.vm_attachments,
-        );
+        let detached = volume_states_for_tick_from_cache(&cache);
         assert_eq!(
             detached.get("vol-1"),
             Some(&state("9")),
@@ -513,14 +553,39 @@ mod tests {
         );
 
         cache.forget_volume("vol-1");
-        let deleted = volume_states_for_tick(
-            &cache.volume_handles,
-            &cache.volume_generations,
-            &cache.vm_attachments,
-        );
+        let deleted = volume_states_for_tick_from_cache(&cache);
         assert!(
             !deleted.contains_key("vol-1"),
             "a deleted volume must stop being reported"
+        );
+    }
+
+    #[test]
+    fn volume_tick_from_cache_requires_observed_evidence_not_desired_pair() {
+        let fragment = |volume_id: &str, generation: &str| crate::cache::DesiredStateFragment {
+            id: volume_id.to_string(),
+            kind: "volume".to_string(),
+            generation: generation.to_string(),
+            spec_json: b"{}".to_vec(),
+            policy_json: Vec::new(),
+            updated_at: String::new(),
+            updated_by: String::new(),
+        };
+        let mut cache = crate::cache::NodeCache::new("node-1");
+        cache.store_fragment("volume", "vol-desired", fragment("vol-desired", "7"));
+        let desired_only = volume_states_for_tick_from_cache(&cache);
+        assert!(
+            !desired_only.contains_key("vol-desired"),
+            "a desired-only fragment pair must not be reported Available"
+        );
+
+        cache.store_fragment("volume", "vol-split", fragment("vol-split", "9"));
+        cache.record_observed_volume_generation("vol-split", "5");
+        let split = volume_states_for_tick_from_cache(&cache);
+        assert_eq!(
+            split.get("vol-split"),
+            Some(&state("5")),
+            "observed evidence wins over a newer paired desired generation"
         );
     }
 
