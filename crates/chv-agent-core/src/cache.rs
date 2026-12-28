@@ -58,17 +58,6 @@ fn is_lower_generation(incoming: &str, current: &str) -> bool {
     }
 }
 
-/// Insert `incoming` only when it does not move a resource's observed
-/// generation backwards (#876 review).
-fn record_monotonic_generation(map: &mut HashMap<String, String>, id: &str, incoming: String) {
-    if let Some(current) = map.get(id) {
-        if is_lower_generation(&incoming, current) {
-            return;
-        }
-    }
-    map.insert(id.to_string(), incoming);
-}
-
 #[derive(Default)]
 struct SaveOrder {
     next: u64,
@@ -841,7 +830,58 @@ pub(crate) fn nic_ids_same_attachment(left: &str, right: &str) -> bool {
         || chv_agent_runtime_ch::process::network_port_matches_attachment(right, left)
 }
 
-fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value {
+/// Exact identity of one projected disk for carrying truthful cached
+/// capacity across a projection/rebuild when Core omits `size_bytes`.
+type DiskCapacityKey = (String, Option<String>);
+
+fn normalized_attachment_id(attachment_id: &str) -> Option<String> {
+    if attachment_id.is_empty() {
+        None
+    } else {
+        Some(attachment_id.to_string())
+    }
+}
+
+fn disk_capacity_key(storage: &cellhv_core_types::StorageAttachmentRef) -> DiskCapacityKey {
+    (
+        storage.storage_ref.clone(),
+        normalized_attachment_id(&storage.attachment_id),
+    )
+}
+
+/// Extract per-disk capacity evidence from a cached VM fragment, keyed by
+/// exact `(volume_id, attachment_id)` identity. Unparseable/absent capacity
+/// is skipped — never fabricated.
+fn cached_disk_capacities_from_fragment(
+    fragment: &DesiredStateFragment,
+) -> HashMap<DiskCapacityKey, u64> {
+    let mut capacities = HashMap::new();
+    let Ok(spec) = serde_json::from_slice::<serde_json::Value>(&fragment.spec_json) else {
+        return capacities;
+    };
+    let Some(disks) = spec.get("disks").and_then(|value| value.as_array()) else {
+        return capacities;
+    };
+    for disk in disks {
+        let Some(volume_id) = disk.get("volume_id").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let attachment_id = disk
+            .get("attachment_id")
+            .and_then(|value| value.as_str())
+            .and_then(normalized_attachment_id);
+        let Some(size_bytes) = disk.get("size_bytes").and_then(|value| value.as_u64()) else {
+            continue;
+        };
+        capacities.insert((volume_id.to_string(), attachment_id), size_bytes);
+    }
+    capacities
+}
+
+fn projected_vm_spec(
+    def: &cellhv_core_types::VmDefinition,
+    preserved_capacities: &HashMap<DiskCapacityKey, u64>,
+) -> serde_json::Value {
     let vm_id = def.id.as_str();
     let desired_state = match def.requested_power_state {
         cellhv_core_types::RequestedPowerState::Running => "Running",
@@ -867,7 +907,14 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
         "kernel_path": def.boot.kernel.clone(),
         "firmware_path": def.boot.firmware.clone(),
         "disk_seed_path": disk_seed_path,
-        "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
+        "disks": def.storage.iter().map(|storage| {
+            let preserved_size_bytes = if storage.size_bytes.is_none() {
+                preserved_capacities.get(&disk_capacity_key(storage)).copied()
+            } else {
+                None
+            };
+            storage_disk_json(storage, preserved_size_bytes)
+        }).collect::<Vec<_>>(),
         "nics": def.networks.iter()
             .map(|network| network_attachment_nic_json(vm_id, network))
             .collect::<Vec<_>>(),
@@ -977,6 +1024,18 @@ impl NodeCache {
     }
 
     pub async fn load(path: &Path) -> Result<Self, ChvError> {
+        let (cache, _) = Self::load_with_projection_upgrade(path).await?;
+        Ok(cache)
+    }
+
+    /// Load and validate a cache, reporting whether the known pre-#1203
+    /// projection shape was upgraded in memory.
+    ///
+    /// Callers that own startup persistence can use the flag to write the
+    /// normalized projection back before another component validates the
+    /// raw on-disk bytes (for example the Core import planner). A healthy
+    /// cache always reports `false` and is not rewritten.
+    pub async fn load_with_projection_upgrade(path: &Path) -> Result<(Self, bool), ChvError> {
         if !path.exists() {
             return Err(ChvError::NotFound {
                 resource: "cache".to_string(),
@@ -1009,7 +1068,130 @@ impl NodeCache {
         // #1070: bound retained retirement evidence on load as well, so a
         // copied or damaged cache cannot grow it without bound.
         cache.prune_retired_vm_fragments();
-        Ok(cache)
+        // #1203: upgrade only the known legacy projection shape (a
+        // fragment-less volume generation recorded by the old Core volume
+        // projection, or a fragment-only volume desired state) without
+        // inventing fragments/capacity, then fail closed on every remaining
+        // fragment/generation invariant violation.
+        let upgraded = cache.upgrade_legacy_projection_invariants();
+        cache.validate_projection_invariants()?;
+        Ok((cache, upgraded))
+    }
+
+    /// Validate the fragment/generation pairing required by the Core import
+    /// migration and by the compatibility projection itself.
+    ///
+    /// Every generation entry in the fragment-backed axes (`vm`, `volume`,
+    /// `network`) must have a matching fragment with the same id, kind, and
+    /// generation, and every fragment must have the matching generation
+    /// entry. `observed_volume_generations` and `observed_generation` are
+    /// separate node-local evidence maps and are deliberately not part of the
+    /// fragment-pairing invariant.
+    pub fn validate_projection_invariants(&self) -> Result<(), ChvError> {
+        Self::validate_fragment_axis("vm", &self.vm_fragments, &self.vm_generations)?;
+        Self::validate_fragment_axis("volume", &self.volume_fragments, &self.volume_generations)?;
+        Self::validate_fragment_axis(
+            "network",
+            &self.network_fragments,
+            &self.network_generations,
+        )?;
+        Ok(())
+    }
+
+    fn validate_fragment_axis(
+        kind: &str,
+        fragments: &HashMap<String, DesiredStateFragment>,
+        generations: &HashMap<String, String>,
+    ) -> Result<(), ChvError> {
+        let fragment_ids: std::collections::BTreeSet<&String> = fragments.keys().collect();
+        let generation_ids: std::collections::BTreeSet<&String> = generations.keys().collect();
+        if fragment_ids != generation_ids {
+            return Err(ChvError::InvalidArgument {
+                field: "cache".to_string(),
+                reason: format!(
+                    "malformed NodeCache: {kind}_fragments and {kind}_generations must contain identical IDs"
+                ),
+            });
+        }
+        for (id, fragment) in fragments {
+            if fragment.id != *id || fragment.kind != kind {
+                return Err(ChvError::InvalidArgument {
+                    field: "cache".to_string(),
+                    reason: format!(
+                        "malformed NodeCache: {kind} fragment {id} identity or kind mismatch"
+                    ),
+                });
+            }
+            if generations.get(id) != Some(&fragment.generation) {
+                return Err(ChvError::InvalidArgument {
+                    field: "cache".to_string(),
+                    reason: format!(
+                        "malformed NodeCache: {kind} fragment {id} generation mismatch"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Upgrade the known pre-#1203 projection shapes on load.
+    ///
+    /// - A fragment-less `volume_generations` entry came from observing a
+    ///   standalone volume / Core volume projection. Preserve it in the
+    ///   node-bound `observed_volume_generations` evidence map (monotonic)
+    ///   and remove the orphan generation-map entry; never invent a volume
+    ///   fragment.
+    /// - A fragment-only volume desired-state entry (legacy
+    ///   `ApplyVolumeDesiredState`) gets its own fragment generation into
+    ///   `volume_generations` so the pair matches; the fragment is not
+    ///   fabricated, it already carries its generation.
+    /// - A volume fragment whose generation lagged its generation-map entry
+    ///   (the pre-fix resize projection updated only the map) is aligned to
+    ///   the newer recorded map generation. A map entry older than its
+    ///   fragment is not a known legacy shape; it is left for validation to
+    ///   reject fail-closed.
+    fn upgrade_legacy_projection_invariants(&mut self) -> bool {
+        let mut upgraded = false;
+        let orphan_volume_ids: Vec<String> = self
+            .volume_generations
+            .keys()
+            .filter(|id| !self.volume_fragments.contains_key(*id))
+            .cloned()
+            .collect();
+        for volume_id in orphan_volume_ids {
+            if let Some(generation) = self.volume_generations.remove(&volume_id) {
+                self.record_observed_volume_generation(&volume_id, generation);
+                upgraded = true;
+            }
+        }
+        let unpaired_volume_fragments: Vec<(String, String)> = self
+            .volume_fragments
+            .iter()
+            .filter(|(id, _)| !self.volume_generations.contains_key(*id))
+            .map(|(id, fragment)| (id.clone(), fragment.generation.clone()))
+            .collect();
+        for (volume_id, generation) in unpaired_volume_fragments {
+            self.volume_generations.insert(volume_id, generation);
+            upgraded = true;
+        }
+        let mismatched_volume_fragments: Vec<(String, String)> = self
+            .volume_fragments
+            .iter()
+            .filter_map(|(id, fragment)| {
+                self.volume_generations.get(id).and_then(|generation| {
+                    (generation != &fragment.generation
+                        && is_lower_generation(&fragment.generation, generation))
+                    .then(|| (id.clone(), generation.clone()))
+                })
+            })
+            .collect();
+        for (volume_id, generation) in mismatched_volume_fragments {
+            if let Some(fragment) = self.volume_fragments.get_mut(&volume_id) {
+                fragment.generation = generation;
+                upgraded = true;
+            }
+        }
+        upgraded
     }
 
     pub async fn save(&self, path: &Path) -> Result<(), ChvError> {
@@ -1021,6 +1203,7 @@ impl NodeCache {
         path: &Path,
         before_rename: Option<SaveHook>,
     ) -> Result<(), ChvError> {
+        self.validate_projection_invariants()?;
         let contents = serde_json::to_vec_pretty(self).map_err(|e| ChvError::Internal {
             reason: format!("serialize error: {}", e),
         })?;
@@ -1057,25 +1240,91 @@ impl NodeCache {
     /// An unconditional insert let the older completion regress the cache,
     /// and the control-plane observed-state upsert would then accept the
     /// stale value (for VMs permanently). Equal generations still refresh.
+    ///
+    /// #1203 invariant: the fragment-backed axes (`vm`, `volume`, `network`)
+    /// never create an orphan generation entry. A generation is recorded on
+    /// such an axis only when the matching fragment already exists, and the
+    /// fragment's generation is advanced together with the map so the two
+    /// always match. Volume observations additionally always update the
+    /// node-bound `observed_volume_generations` evidence map (even for a
+    /// standalone fragment-less volume), which is the delete/convergence
+    /// authority. `node` has no fragment axis and keeps the scalar
+    /// `observed_generation`.
     pub fn observe_generation(&mut self, kind: &str, id: &str, generation: impl Into<String>) {
         let gen = generation.into();
         match kind {
-            "vm" => record_monotonic_generation(&mut self.vm_generations, id, gen),
+            "vm" => {
+                if self.vm_fragments.contains_key(id) {
+                    self.observe_vm_generation(id, gen);
+                } else {
+                    self.vm_generations.remove(id);
+                }
+            }
             "volume" => {
                 // The legacy observation path is authoritative for the delete
                 // equality gate too, so a legacy node and a Core-managed node
                 // agree on what this node last observed (#1080 F1).
                 self.record_observed_volume_generation(id, gen.clone());
-                record_monotonic_generation(&mut self.volume_generations, id, gen);
+                if self.volume_fragments.contains_key(id) {
+                    self.observe_volume_generation_paired(id, gen);
+                } else {
+                    // A standalone volume has no fragment: keep the
+                    // observation in the node-bound evidence map only.
+                    self.volume_generations.remove(id);
+                }
             }
             "network" => {
-                self.network_generations.insert(id.to_string(), gen);
+                if let Some(fragment) = self.network_fragments.get(id) {
+                    // Keep a legacy fragment-only pair complete even when the
+                    // incoming generation is stale and cannot advance it.
+                    if !self.network_generations.contains_key(id) {
+                        self.network_generations
+                            .insert(id.to_string(), fragment.generation.clone());
+                    }
+                    let current = self
+                        .network_generations
+                        .get(id)
+                        .or_else(|| self.network_fragments.get(id).map(|f| &f.generation));
+                    if current.is_some_and(|current| is_lower_generation(&gen, current)) {
+                        return;
+                    }
+                    if let Some(fragment) = self.network_fragments.get_mut(id) {
+                        fragment.generation = gen.clone();
+                    }
+                    self.network_generations.insert(id.to_string(), gen);
+                } else {
+                    self.network_generations.remove(id);
+                }
             }
             "node" => {
                 self.observed_generation = gen;
             }
             _ => {}
         };
+    }
+
+    /// Advance a fragment-backed volume generation together with its fragment.
+    fn observe_volume_generation_paired(&mut self, id: &str, generation: String) {
+        let Some(fragment) = self.volume_fragments.get(id) else {
+            return;
+        };
+        // Keep a legacy fragment-only pair complete even when the incoming
+        // generation is stale and cannot advance it.
+        if !self.volume_generations.contains_key(id) {
+            self.volume_generations
+                .insert(id.to_string(), fragment.generation.clone());
+        }
+        let current = self
+            .volume_generations
+            .get(id)
+            .or_else(|| self.volume_fragments.get(id).map(|f| &f.generation));
+        if current.is_some_and(|current| is_lower_generation(&generation, current)) {
+            return;
+        }
+        if let Some(fragment) = self.volume_fragments.get_mut(id) {
+            fragment.generation = generation.clone();
+        }
+        self.volume_generations.insert(id.to_string(), generation);
     }
 
     /// Record the node-bound authoritative last-observed generation for a
@@ -1139,13 +1388,26 @@ impl NodeCache {
     /// `reported_vms`) on the same authority.
     pub fn observe_vm_generation(&mut self, vm_id: &str, generation: impl Into<String>) {
         let generation = generation.into();
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            // #1203: never create an orphan vm generation without a fragment.
+            self.vm_generations.remove(vm_id);
+            return;
+        };
+        // Keep a legacy fragment-only pair complete even when the incoming
+        // generation is stale and cannot advance it.
+        if !self.vm_generations.contains_key(vm_id) {
+            self.vm_generations
+                .insert(vm_id.to_string(), fragment.generation.clone());
+        }
         // #876 review: post-I/O completions race. A newer operation may finish
         // first, so an older one must not regress either the map or the
         // fragment it feeds to telemetry.
-        if let Some(current) = self.vm_generations.get(vm_id) {
-            if is_lower_generation(&generation, current) {
-                return;
-            }
+        let current = self
+            .vm_generations
+            .get(vm_id)
+            .or_else(|| self.vm_fragments.get(vm_id).map(|f| &f.generation));
+        if current.is_some_and(|current| is_lower_generation(&generation, current)) {
+            return;
         }
         if let Some(fragment) = self.vm_fragments.get_mut(vm_id) {
             fragment.generation = generation.clone();
@@ -1161,6 +1423,47 @@ impl NodeCache {
             "node" => Some(&self.observed_generation),
             _ => None,
         }
+    }
+
+    /// The newest known generation used for desired-state ordering checks.
+    ///
+    /// For volumes this is the max of the paired desired-state entry and the
+    /// node-bound observation, so a newer desired-state fragment cannot be
+    /// overwritten by an older dispatch. This is deliberately NOT the delete
+    /// equality authority: a desired-only fragment without observed evidence
+    /// must not authorize a destroy. Delete equality uses
+    /// [`Self::observed_delete_generation`].
+    pub fn latest_known_generation(&self, kind: &str, id: &str) -> Option<&String> {
+        if kind != "volume" {
+            return self.get_generation(kind, id);
+        }
+        let paired = self.volume_generations.get(id);
+        let observed = self
+            .observed_volume_generations
+            .get(id)
+            .filter(|entry| entry.node_id == self.node_id)
+            .map(|entry| &entry.generation);
+        match (paired, observed) {
+            (Some(paired), Some(observed)) => {
+                if is_lower_generation(paired, observed) {
+                    Some(observed)
+                } else {
+                    Some(paired)
+                }
+            }
+            (Some(paired), None) => Some(paired),
+            (None, Some(observed)) => Some(observed),
+            (None, None) => None,
+        }
+    }
+
+    /// The generation this node last observed for a volume, used by the
+    /// legacy direct-stord delete equality gate (contract rule 10).
+    ///
+    /// This is never paired desired-state state: a desired-only fragment
+    /// without node-bound observed evidence must fail delete equality closed.
+    pub fn observed_delete_generation(&self, id: &str) -> Option<&str> {
+        self.observed_volume_generation(id)
     }
 
     pub fn current_node_state(&self) -> NodeState {
@@ -1179,7 +1482,7 @@ impl NodeCache {
 
     pub fn is_stale(&self, kind: &str, id: &str, incoming: &str) -> Result<bool, ChvError> {
         let current = self
-            .get_generation(kind, id)
+            .latest_known_generation(kind, id)
             .map(|s| s.as_str())
             .unwrap_or("");
         if current.is_empty() {
@@ -1201,11 +1504,48 @@ impl NodeCache {
     }
 
     pub fn store_fragment(&mut self, kind: &str, id: &str, fragment: DesiredStateFragment) {
-        match kind {
-            "vm" => self.vm_fragments.insert(id.to_string(), fragment),
-            "volume" => self.volume_fragments.insert(id.to_string(), fragment),
-            "network" => self.network_fragments.insert(id.to_string(), fragment),
+        // #1203: keep the fragment and its generation entry paired in one
+        // atomic cache update; the Core migration requires identical ID sets
+        // and equal fragment/map generations on every fragment-backed axis.
+        let generation = fragment.generation.clone();
+        // A late completion must never regress either half of an already
+        // paired axis. Equal generations still refresh the desired payload;
+        // only a strictly older generation is a complete no-op.
+        let current = match kind {
+            "vm" => self.vm_generations.get(id).or_else(|| {
+                self.vm_fragments
+                    .get(id)
+                    .map(|fragment| &fragment.generation)
+            }),
+            "volume" => self.volume_generations.get(id).or_else(|| {
+                self.volume_fragments
+                    .get(id)
+                    .map(|fragment| &fragment.generation)
+            }),
+            "network" => self.network_generations.get(id).or_else(|| {
+                self.network_fragments
+                    .get(id)
+                    .map(|fragment| &fragment.generation)
+            }),
             _ => None,
+        };
+        if current.is_some_and(|current| is_lower_generation(&generation, current)) {
+            return;
+        }
+        match kind {
+            "vm" => {
+                self.vm_fragments.insert(id.to_string(), fragment);
+                self.vm_generations.insert(id.to_string(), generation);
+            }
+            "volume" => {
+                self.volume_fragments.insert(id.to_string(), fragment);
+                self.volume_generations.insert(id.to_string(), generation);
+            }
+            "network" => {
+                self.network_fragments.insert(id.to_string(), fragment);
+                self.network_generations.insert(id.to_string(), generation);
+            }
+            _ => {}
         };
     }
 
@@ -1222,12 +1562,15 @@ impl NodeCache {
         match kind {
             "vm" => {
                 self.vm_fragments.remove(id);
+                self.vm_generations.remove(id);
             }
             "volume" => {
                 self.volume_fragments.remove(id);
+                self.volume_generations.remove(id);
             }
             "network" => {
                 self.network_fragments.remove(id);
+                self.network_generations.remove(id);
             }
             _ => {}
         };
@@ -1480,6 +1823,12 @@ impl NodeCache {
         self.volume_generations.remove(volume_id);
         self.observed_volume_generations.remove(volume_id);
         self.volume_fragments.remove(volume_id);
+        // Scrub the deleted volume from every VM fragment's disk list so its
+        // cached capacity can never be carried onto a future projection that
+        // reuses the same volume/attachment identity.
+        for fragment in self.vm_fragments.values_mut() {
+            scrub_volume_disk_from_fragment(fragment, volume_id);
+        }
         let marker_vms = self
             .pre_existing_volume_generations
             .iter()
@@ -1655,7 +2004,7 @@ impl NodeCache {
         vm_id: &str,
         storage: &cellhv_core_types::StorageAttachmentRef,
     ) -> bool {
-        let disk_json = storage_disk_json(storage);
+        let disk_json = storage_disk_json(storage, None);
         let volume_id = storage.storage_ref.clone();
         let Some(fragment) = self.vm_fragments.get(vm_id) else {
             return false;
@@ -2337,7 +2686,41 @@ impl NodeCache {
         updated_by: String,
     ) {
         let vm_id = def.id.as_str();
-        let spec = projected_vm_spec(def);
+        let current = self.vm_generations.get(vm_id).or_else(|| {
+            self.vm_fragments
+                .get(vm_id)
+                .map(|fragment| &fragment.generation)
+        });
+        if current.is_some_and(|current| is_lower_generation(&generation, current)) {
+            // A late CreateVm/rebuild completion must not regress the
+            // converged fragment, paired generation, attachments, or power
+            // evidence — mirror `project_vm_update_with_generation`.
+            return;
+        }
+        let preserved_capacities = self
+            .vm_fragments
+            .get(vm_id)
+            .map(cached_disk_capacities_from_fragment)
+            .unwrap_or_default();
+        self.project_vm_with_generation_preserving(
+            def,
+            generation,
+            updated_at,
+            updated_by,
+            &preserved_capacities,
+        );
+    }
+
+    fn project_vm_with_generation_preserving(
+        &mut self,
+        def: &cellhv_core_types::VmDefinition,
+        generation: String,
+        updated_at: String,
+        updated_by: String,
+        preserved_capacities: &HashMap<DiskCapacityKey, u64>,
+    ) {
+        let vm_id = def.id.as_str();
+        let spec = projected_vm_spec(def, preserved_capacities);
         self.store_fragment(
             "vm",
             vm_id,
@@ -2404,7 +2787,12 @@ impl NodeCache {
                 return false;
             }
         }
-        let spec = projected_vm_spec(def);
+        let preserved_capacities = self
+            .vm_fragments
+            .get(vm_id)
+            .map(cached_disk_capacities_from_fragment)
+            .unwrap_or_default();
+        let spec = projected_vm_spec(def, &preserved_capacities);
         self.store_fragment(
             "vm",
             vm_id,
@@ -2468,6 +2856,23 @@ impl NodeCache {
             .iter()
             .map(|(vm_id, state)| (vm_id.clone(), state.volume_generations.clone()))
             .collect();
+        // #1203: Core's definition may omit a disk's `size_bytes` (for
+        // example after an online resize whose capacity was observed only by
+        // the agent). Snapshot the cached exact-identity capacity evidence
+        // before clearing the VM axis and carry it only where Core is silent.
+        let observed_disk_capacities: std::collections::HashMap<
+            String,
+            HashMap<DiskCapacityKey, u64>,
+        > = self
+            .vm_fragments
+            .iter()
+            .map(|(vm_id, fragment)| {
+                (
+                    vm_id.clone(),
+                    cached_disk_capacities_from_fragment(fragment),
+                )
+            })
+            .collect();
         self.vm_fragments.clear();
         self.vm_generations.clear();
         self.vm_attachments.clear();
@@ -2477,11 +2882,16 @@ impl NodeCache {
                 .get(def.id.as_str())
                 .cloned()
                 .unwrap_or_else(|| def.resource_version.get().to_string());
-            self.project_vm_with_generation(
+            let preserved_capacities = observed_disk_capacities
+                .get(def.id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            self.project_vm_with_generation_preserving(
                 def,
                 generation,
                 "core-rebuild".to_string(),
                 "core".to_string(),
+                &preserved_capacities,
             );
             if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
                 // #876 review: Core's `resource_version` is not the legacy
@@ -2542,11 +2952,14 @@ impl NodeCache {
 /// both produce byte-identical disks (the re-attach loop, migration importer,
 /// and buffered-I/O check all parse this shape). Absent fields stay absent —
 /// the same shape the CP's `AgentDiskSpec` emits.
-fn storage_disk_json(storage: &cellhv_core_types::StorageAttachmentRef) -> serde_json::Value {
+fn storage_disk_json(
+    storage: &cellhv_core_types::StorageAttachmentRef,
+    preserved_size_bytes: Option<u64>,
+) -> serde_json::Value {
     let mut disk = serde_json::json!({
         "volume_id": storage.storage_ref.clone(),
         "read_only": storage.read_only,
-        "size_bytes": storage.size_bytes,
+        "size_bytes": storage.size_bytes.or(preserved_size_bytes),
     });
     // O2a: preserve the durable Core attachment id so online-resize evidence
     // can prove exact attachment/session identity after projection/rebuild.
@@ -2633,6 +3046,25 @@ fn projected_mac(vm_id: &str, network_ref: &str, attachment_id: &str) -> String 
     )
 }
 
+/// Remove one deleted volume's disk entries from a projected `VmSpec`
+/// fragment. Unparseable or disk-less fragments are left untouched.
+fn scrub_volume_disk_from_fragment(fragment: &mut DesiredStateFragment, volume_id: &str) {
+    let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&fragment.spec_json) else {
+        return;
+    };
+    let Some(disks) = spec.get_mut("disks").and_then(|value| value.as_array_mut()) else {
+        return;
+    };
+    let before = disks.len();
+    disks.retain(|disk| disk.get("volume_id").and_then(|value| value.as_str()) != Some(volume_id));
+    if disks.len() == before {
+        return;
+    }
+    if let Ok(encoded) = serde_json::to_vec(&spec) {
+        fragment.spec_json = encoded;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2644,7 +3076,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.json");
         let mut cache = NodeCache::new("node-1");
-        cache.observe_generation("vm", "vm-1", "5");
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "5"));
         cache.save(&path).await.unwrap();
 
         let loaded = NodeCache::load(&path).await.unwrap();
@@ -3541,7 +3973,11 @@ mod tests {
             },
         );
         cache.observe_generation("volume", "vol-keep", "1");
-        cache.observe_generation("network", "net-keep", "2");
+        cache.store_fragment(
+            "network",
+            "net-keep",
+            axis_fragment("network", "net-keep", "2"),
+        );
 
         let fresh = vec![projected_definition("vm-new")];
         cache.rebuild_from_core(&fresh);
@@ -3704,12 +4140,18 @@ mod tests {
             "the projected fragment telemetry reads must not regress either"
         );
 
+        cache.store_fragment("volume", "vol-a", axis_fragment("volume", "vol-a", "9"));
         cache.observe_generation("volume", "vol-a", "9");
         cache.observe_generation("volume", "vol-a", "8");
         assert_eq!(
             cache.get_generation("volume", "vol-a"),
             Some(&"9".to_string()),
             "an older volume completion must not regress the map"
+        );
+        assert_eq!(
+            cache.get_fragment("volume", "vol-a").unwrap().generation,
+            "9",
+            "the paired volume fragment must not regress either"
         );
 
         // Equal still refreshes and a newer generation still advances.
@@ -3718,6 +4160,11 @@ mod tests {
         assert_eq!(
             cache.get_generation("volume", "vol-a"),
             Some(&"10".to_string())
+        );
+        assert_eq!(
+            cache.get_fragment("volume", "vol-a").unwrap().generation,
+            "10",
+            "the paired volume fragment advances with the map"
         );
     }
 
@@ -4013,7 +4460,7 @@ mod tests {
     #[test]
     fn cache_stale_generation() {
         let mut cache = NodeCache::new("node-1");
-        cache.observe_generation("vm", "vm-1", "10");
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "10"));
         assert!(cache.is_stale("vm", "vm-1", "9").unwrap());
         assert!(!cache.is_stale("vm", "vm-1", "10").unwrap());
         assert!(!cache.is_stale("vm", "vm-1", "11").unwrap());
@@ -4029,7 +4476,7 @@ mod tests {
     #[test]
     fn cache_non_numeric_generation_rejected() {
         let mut cache = NodeCache::new("node-1");
-        cache.observe_generation("vm", "vm-1", "v2");
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "v2"));
         let err = cache.is_stale("vm", "vm-1", "v1").unwrap_err();
         assert!(matches!(err, ChvError::InvalidArgument { .. }));
     }
@@ -4579,10 +5026,10 @@ mod tests {
         assert_eq!(decoded.state, report.state);
     }
 
-    fn vm_fragment(id: &str, generation: &str) -> DesiredStateFragment {
+    fn axis_fragment(kind: &str, id: &str, generation: &str) -> DesiredStateFragment {
         DesiredStateFragment {
             id: id.to_string(),
-            kind: "vm".to_string(),
+            kind: kind.to_string(),
             generation: generation.to_string(),
             spec_json: b"{}".to_vec(),
             policy_json: Vec::new(),
@@ -4591,13 +5038,12 @@ mod tests {
         }
     }
 
+    fn vm_fragment(id: &str, generation: &str) -> DesiredStateFragment {
+        axis_fragment("vm", id, generation)
+    }
+
     fn populate_vm_axis(cache: &mut NodeCache, id: &str, generation: &str) {
-        cache
-            .vm_generations
-            .insert(id.to_string(), generation.to_string());
-        cache
-            .vm_fragments
-            .insert(id.to_string(), vm_fragment(id, generation));
+        cache.store_fragment("vm", id, vm_fragment(id, generation));
         cache.vm_attachments.insert(
             id.to_string(),
             VmAttachmentState {
@@ -4702,7 +5148,7 @@ mod tests {
         let mut cache = NodeCache::new("node-1");
         for index in 0..(RETIRED_VM_FRAGMENT_MAX + 5) {
             let id = format!("vm-{index}");
-            cache.vm_generations.insert(id.clone(), index.to_string());
+            cache.store_fragment("vm", &id, vm_fragment(&id, &index.to_string()));
             cache
                 .retire_vm_fragment(&id, "authority_unknown", index as i64)
                 .unwrap();
@@ -4721,8 +5167,7 @@ mod tests {
 
         // An old cache written before #1070 has no field at all.
         let mut old = NodeCache::new("node-1");
-        old.vm_generations
-            .insert("vm-known".to_string(), "1".to_string());
+        old.store_fragment("vm", "vm-known", vm_fragment("vm-known", "1"));
         let mut value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         value
@@ -4737,8 +5182,7 @@ mod tests {
         // A new cache reloads the retained record.
         std::fs::remove_file(&path).unwrap();
         let mut new = NodeCache::new("node-1");
-        new.vm_generations
-            .insert("vm-stale".to_string(), "7".to_string());
+        new.store_fragment("vm", "vm-stale", vm_fragment("vm-stale", "7"));
         new.retire_vm_fragment("vm-stale", "authority_unknown", 123)
             .unwrap();
         new.save(&path).await.unwrap();
@@ -5031,5 +5475,554 @@ mod tests {
         fw_spec
             .validate()
             .expect("projected firmware spec validates");
+    }
+
+    fn write_raw_cache(path: &Path, value: &serde_json::Value) {
+        std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(CACHE_FILE_MODE)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn observe_generation_never_creates_fragment_orphans_for_any_subject_type() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_generation("vm", "vm-unbacked", "9");
+        cache.observe_generation("volume", "vol-unbacked", "9");
+        cache.observe_generation("network", "net-unbacked", "9");
+        cache.observe_generation("node", "node-1", "11");
+
+        assert!(
+            !cache.vm_generations.contains_key("vm-unbacked"),
+            "vm observation must not create a fragment-less generation"
+        );
+        assert!(
+            !cache.volume_generations.contains_key("vol-unbacked"),
+            "volume observation must not create a fragment-less generation"
+        );
+        assert!(
+            !cache.network_generations.contains_key("net-unbacked"),
+            "network observation must not create a fragment-less generation"
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-unbacked"),
+            Some("9"),
+            "fragment-less volume observation stays in node-bound evidence"
+        );
+        assert_eq!(cache.observed_generation, "11", "node keeps its scalar");
+        cache.validate_projection_invariants().unwrap();
+
+        // Fragment-backed axes pair atomically on store and advance
+        // monotonically together; remove clears both halves.
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "5"));
+        cache.store_fragment("volume", "vol-1", axis_fragment("volume", "vol-1", "5"));
+        cache.store_fragment("network", "net-1", axis_fragment("network", "net-1", "5"));
+        for (kind, id) in [("vm", "vm-1"), ("volume", "vol-1"), ("network", "net-1")] {
+            cache.observe_generation(kind, id, "4");
+            assert_eq!(
+                cache.get_generation(kind, id).map(String::as_str),
+                Some("5")
+            );
+            assert_eq!(
+                cache.get_fragment(kind, id).unwrap().generation.as_str(),
+                "5",
+                "{kind} stale observation must not regress either half"
+            );
+            cache.observe_generation(kind, id, "6");
+            assert_eq!(
+                cache.get_generation(kind, id).map(String::as_str),
+                Some("6")
+            );
+            assert_eq!(
+                cache.get_fragment(kind, id).unwrap().generation.as_str(),
+                "6",
+                "{kind} advance moves fragment and map together"
+            );
+            cache.validate_projection_invariants().unwrap();
+        }
+        for (kind, id) in [("vm", "vm-1"), ("volume", "vol-1"), ("network", "net-1")] {
+            cache.remove_fragment(kind, id);
+            assert!(cache.get_generation(kind, id).is_none());
+            assert!(cache.get_fragment(kind, id).is_none());
+        }
+        cache.validate_projection_invariants().unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_upgrades_legacy_fragmentless_volume_generation_and_preserves_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut def = projected_definition("vm-a");
+        def.storage[0].attachment_id = "disk-qual-1203-a".to_string();
+        def.storage[0].storage_ref = "vol-data".to_string();
+        def.storage[0].size_bytes = Some(134_217_728);
+        def.networks.clear();
+
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(&def, "1".to_string(), "core".to_string());
+        cache.record_observed_volume_generation("vol-data", "1798469166570");
+        let mut value = serde_json::to_value(&cache).unwrap();
+        // Exact live legacy shape: volume fragment omitted, orphan
+        // volume_generations entry, node-bound observation, cached capacity.
+        value["volume_generations"] = serde_json::json!({
+            "vol-data": "1798469166570"
+        });
+        assert!(value["volume_fragments"].as_object().unwrap().is_empty());
+        write_raw_cache(&path, &value);
+
+        let (loaded, upgraded) = NodeCache::load_with_projection_upgrade(&path)
+            .await
+            .expect("known legacy shape upgrades instead of failing");
+        assert!(upgraded);
+        assert!(
+            loaded.volume_generations.is_empty(),
+            "the fragment-less generation entry is removed, not paired with a fabricated fragment"
+        );
+        assert!(loaded.volume_fragments.is_empty());
+        assert_eq!(
+            loaded.observed_volume_generation("vol-data"),
+            Some("1798469166570"),
+            "truthful generation evidence survives the upgrade"
+        );
+        let frag = loaded.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(134_217_728));
+        loaded.validate_projection_invariants().unwrap();
+
+        loaded.save(&path).await.unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let plan = cellhv_nodecache_migration::plan(&bytes)
+            .expect("normalized cache must plan cleanly for Core import");
+        assert_eq!(plan.definitions().len(), 1);
+        assert_eq!(
+            plan.definitions()[0].storage[0].size_bytes,
+            Some(134_217_728)
+        );
+        let reloaded = NodeCache::load(&path).await.unwrap();
+        assert_eq!(
+            reloaded.observed_volume_generation("vol-data"),
+            Some("1798469166570")
+        );
+        let frag = reloaded.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(134_217_728));
+    }
+
+    #[tokio::test]
+    async fn load_upgrades_known_legacy_volume_pair_shapes_without_dropping_observed_state() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Fragment-only volume desired state from an old ApplyVolumeDesiredState.
+        let fragment_only_path = dir.path().join("fragment-only.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment(
+            "volume",
+            "vol-only",
+            axis_fragment("volume", "vol-only", "4"),
+        );
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["volume_generations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("vol-only");
+        write_raw_cache(&fragment_only_path, &value);
+        let (loaded, upgraded) = NodeCache::load_with_projection_upgrade(&fragment_only_path)
+            .await
+            .unwrap();
+        assert!(upgraded);
+        assert_eq!(
+            loaded
+                .get_generation("volume", "vol-only")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            loaded
+                .get_fragment("volume", "vol-only")
+                .unwrap()
+                .generation,
+            "4"
+        );
+        assert!(loaded.volume_fragments.contains_key("vol-only"));
+        assert_eq!(
+            loaded.observed_delete_generation("vol-only"),
+            None,
+            "legacy fragment-only desired state must not satisfy delete equality"
+        );
+        assert!(
+            !crate::telemetry::volume_states_for_tick_from_cache(&loaded).contains_key("vol-only"),
+            "legacy fragment-only desired state must not emit Available telemetry"
+        );
+        loaded.validate_projection_invariants().unwrap();
+
+        // A pre-fix resize projection advanced only the map, leaving the
+        // fragment at the older generation. Load aligns the fragment to the
+        // newer recorded map generation and preserves observed evidence.
+        let lagged_path = dir.path().join("lagged.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment("volume", "vol-lag", axis_fragment("volume", "vol-lag", "2"));
+        cache.record_observed_volume_generation("vol-lag", "5");
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["volume_generations"]["vol-lag"] = serde_json::json!("5");
+        write_raw_cache(&lagged_path, &value);
+        let (loaded, upgraded) = NodeCache::load_with_projection_upgrade(&lagged_path)
+            .await
+            .unwrap();
+        assert!(upgraded);
+        assert_eq!(
+            loaded
+                .get_generation("volume", "vol-lag")
+                .map(String::as_str),
+            Some("5")
+        );
+        assert_eq!(
+            loaded.get_fragment("volume", "vol-lag").unwrap().generation,
+            "5"
+        );
+        assert_eq!(loaded.observed_volume_generation("vol-lag"), Some("5"));
+        loaded.validate_projection_invariants().unwrap();
+
+        // A healthy cache (paired axes + independent observed evidence) loads
+        // unchanged and reports no rewrite.
+        let healthy_path = dir.path().join("healthy.json");
+        let mut healthy = NodeCache::new("node-1");
+        healthy.store_fragment("vm", "vm-1", vm_fragment("vm-1", "5"));
+        healthy.store_fragment("volume", "vol-1", axis_fragment("volume", "vol-1", "5"));
+        healthy.store_fragment("network", "net-1", axis_fragment("network", "net-1", "5"));
+        healthy.record_observed_volume_generation("vol-1", "7");
+        healthy.save(&healthy_path).await.unwrap();
+        let before = std::fs::read(&healthy_path).unwrap();
+        let (loaded, upgraded) = NodeCache::load_with_projection_upgrade(&healthy_path)
+            .await
+            .unwrap();
+        assert!(!upgraded);
+        assert_eq!(loaded.observed_volume_generation("vol-1"), Some("7"));
+        assert_eq!(
+            loaded.get_generation("volume", "vol-1").map(String::as_str),
+            Some("5")
+        );
+        assert_eq!(std::fs::read(&healthy_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn malformed_projection_cache_is_rejected_fail_closed_without_rewrite() {
+        async fn write_raw_and_load(
+            value: &serde_json::Value,
+        ) -> Result<(NodeCache, bool), ChvError> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cache.json");
+            write_raw_cache(&path, value);
+            let before = std::fs::read(&path).unwrap();
+            let result = NodeCache::load_with_projection_upgrade(&path).await;
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "a rejected cache must not be rewritten"
+            );
+            result
+        }
+
+        let base = || NodeCache::new("node-1");
+
+        // Orphan generation on vm/network axes.
+        let mut value = serde_json::to_value(base()).unwrap();
+        value["vm_generations"]["vm-orphan"] = serde_json::json!("1");
+        let error = write_raw_and_load(&value).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("vm_fragments and vm_generations")),
+            "unexpected error: {error}"
+        );
+
+        let mut value = serde_json::to_value(base()).unwrap();
+        value["network_generations"]["net-orphan"] = serde_json::json!("1");
+        let error = write_raw_and_load(&value).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("network_fragments and network_generations")),
+            "unexpected error: {error}"
+        );
+
+        // Fragment-only vm axis is not a known upgrade shape: reject.
+        let mut cache = base();
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "5"));
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["vm_generations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("vm-1");
+        let error = write_raw_and_load(&value).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("vm_fragments and vm_generations")),
+            "unexpected error: {error}"
+        );
+
+        // A volume map entry older than its fragment is not the known lagged
+        // legacy shape; fail closed instead of regressing the fragment.
+        let mut cache = base();
+        cache.store_fragment(
+            "volume",
+            "vol-older-map",
+            axis_fragment("volume", "vol-older-map", "9"),
+        );
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["volume_generations"]["vol-older-map"] = serde_json::json!("8");
+        let error = write_raw_and_load(&value).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("volume fragment vol-older-map generation mismatch")),
+            "unexpected error: {error}"
+        );
+
+        // Identity/kind mismatch is rejected.
+        let mut cache = base();
+        cache.store_fragment("vm", "vm-1", vm_fragment("vm-1", "5"));
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["vm_fragments"]["vm-1"]["kind"] = serde_json::json!("volume");
+        let error = write_raw_and_load(&value).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("identity or kind mismatch")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_rejects_malformed_in_memory_projection_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache
+            .volume_generations
+            .insert("vol-orphan".to_string(), "1".to_string());
+        let error = cache.save(&path).await.unwrap_err();
+        assert!(
+            matches!(&error, ChvError::InvalidArgument { reason, .. } if reason.contains("volume_fragments and volume_generations")),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !path.exists(),
+            "a failed validation must not leave a cache document"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_and_reload_preserve_cached_disk_capacity_for_matching_attachment() {
+        use cellhv_core_types::StorageAttachmentRef;
+        let disk =
+            |attachment_id: &str, volume_id: &str, size_bytes: Option<u64>| StorageAttachmentRef {
+                attachment_id: attachment_id.to_string(),
+                storage_ref: volume_id.to_string(),
+                read_only: false,
+                size_bytes,
+                seed_from: None,
+                backend_class: Some("local".to_string()),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("raw".to_string()),
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: None,
+            };
+        let mut def = projected_definition("vm-a");
+        def.storage = vec![
+            disk("disk-qual-1203-a", "vol-a", None),
+            disk("disk-qual-1203-b", "vol-b", Some(4096)),
+        ];
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(&def, "1".to_string(), "core".to_string());
+        assert!(cache.project_resize_volume_capacity("vol-a", Some("vm-a"), 134_217_728));
+        cache.record_observed_volume_generation("vol-a", "1798469166570");
+        cache.validate_projection_invariants().unwrap();
+
+        // Restart rebuild sees Core storage with no size_bytes (the live
+        // defect). The matching attachment keeps its cached capacity; a disk
+        // whose attachment identity changed gets no carried capacity.
+        let mut restart_def = def.clone();
+        restart_def.storage[0].size_bytes = None;
+        restart_def.storage[1].attachment_id = "disk-qual-1203-b-changed".to_string();
+        restart_def.storage[1].size_bytes = None;
+        cache.rebuild_from_core(&[restart_def]);
+        cache.validate_projection_invariants().unwrap();
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(134_217_728));
+        assert_eq!(
+            spec.disks[1].size_bytes, None,
+            "changed attachment identity must not inherit another disk's capacity"
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-a"),
+            Some("1798469166570")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        cache.save(&path).await.unwrap();
+        let mut reloaded = NodeCache::load(&path).await.unwrap();
+        reloaded.validate_projection_invariants().unwrap();
+        assert_eq!(
+            reloaded.observed_volume_generation("vol-a"),
+            Some("1798469166570")
+        );
+        let frag = reloaded.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(134_217_728));
+        assert_eq!(spec.disks[1].size_bytes, None);
+
+        // Core's explicit size is authoritative over cached evidence.
+        let mut explicit_def = def.clone();
+        explicit_def.storage[0].size_bytes = Some(268_435_456);
+        reloaded.rebuild_from_core(&[explicit_def]);
+        let frag = reloaded.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks[0].size_bytes, Some(268_435_456));
+
+        // A disk removed from Core does not resurrect from cached capacity.
+        let mut removed_def = def.clone();
+        removed_def.storage.remove(0);
+        reloaded.rebuild_from_core(&[removed_def]);
+        let frag = reloaded.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks.len(), 1);
+        assert_eq!(spec.disks[0].volume_id, "vol-b");
+    }
+    #[tokio::test]
+    async fn forget_volume_scrubs_deleted_disks_from_vm_fragments_and_capacity() {
+        let mut def = projected_definition("vm-a");
+        def.storage[0].storage_ref = "vol-del".to_string();
+        def.storage[0].attachment_id = "disk-del".to_string();
+        def.storage[0].size_bytes = Some(134_217_728);
+        let mut keep = def.storage[0].clone();
+        keep.storage_ref = "vol-keep".to_string();
+        keep.attachment_id = "disk-keep".to_string();
+        keep.size_bytes = Some(4096);
+        def.storage.push(keep);
+
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(&def, "1".to_string(), "core".to_string());
+        cache.forget_volume("vol-del");
+
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.disks.len(), 1, "deleted volume disk must be scrubbed");
+        assert_eq!(spec.disks[0].volume_id, "vol-keep");
+        assert_eq!(spec.disks[0].size_bytes, Some(4096));
+        cache.validate_projection_invariants().unwrap();
+
+        // A later rebuild that sees the same deleted volume/attachment id with
+        // Core omitting capacity must not resurrect the stale cached size.
+        let mut restart = def.clone();
+        restart.storage[0].size_bytes = None;
+        cache.rebuild_from_core(&[restart]);
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        let deleted = spec
+            .disks
+            .iter()
+            .find(|disk| disk.volume_id == "vol-del")
+            .expect("Core still attaches the volume id");
+        assert_eq!(
+            deleted.size_bytes, None,
+            "scrubbed capacity must not be reused for the same id"
+        );
+    }
+
+    #[test]
+    fn store_fragment_and_project_vm_reject_lower_generation_regression() {
+        let mut cache = NodeCache::new("node-1");
+        for (kind, id) in [("vm", "vm-1"), ("volume", "vol-1"), ("network", "net-1")] {
+            cache.store_fragment(kind, id, axis_fragment(kind, id, "5"));
+            let mut stale = axis_fragment(kind, id, "4");
+            stale.spec_json = b"{\"stale\":true}".to_vec();
+            stale.updated_at = "stale".to_string();
+            cache.store_fragment(kind, id, stale);
+            assert_eq!(
+                cache.get_generation(kind, id).map(String::as_str),
+                Some("5"),
+                "{kind} lower-generation store_fragment must not regress the paired map"
+            );
+            let fragment = cache.get_fragment(kind, id).unwrap();
+            assert_eq!(
+                fragment.generation, "5",
+                "{kind} lower-generation store_fragment must not regress the fragment"
+            );
+            assert_ne!(
+                fragment.spec_json,
+                b"{\"stale\":true}".to_vec(),
+                "{kind} stale fragment payload must be a complete no-op"
+            );
+        }
+        cache.validate_projection_invariants().unwrap();
+
+        let mut newer = projected_definition("vm-stale-create");
+        newer.storage[0].attachment_id = "disk-new".to_string();
+        newer.storage[0].storage_ref = "vol-new".to_string();
+        cache.project_vm_with_generation(
+            &newer,
+            "10".to_string(),
+            "t1".to_string(),
+            "cp".to_string(),
+        );
+        let before_spec = cache
+            .get_fragment("vm", "vm-stale-create")
+            .unwrap()
+            .spec_json
+            .clone();
+        let before_volumes = cache
+            .vm_attachment_state("vm-stale-create")
+            .unwrap()
+            .volume_ids
+            .clone();
+        let before_observed_power = cache
+            .vm_power_state_evidence("vm-stale-create")
+            .unwrap()
+            .observed_power_state
+            .clone();
+
+        let mut stale = projected_definition("vm-stale-create");
+        stale.compute = cellhv_core_types::ComputeSpec::new(1, 512).unwrap();
+        stale.storage[0].attachment_id = "disk-stale".to_string();
+        stale.storage[0].storage_ref = "vol-stale".to_string();
+        stale.observed_power_state = cellhv_core_types::ObservedPowerState::Stopped;
+        stale.requested_power_state = cellhv_core_types::RequestedPowerState::Stopped;
+        cache.project_vm_with_generation(
+            &stale,
+            "9".to_string(),
+            "t2".to_string(),
+            "cp".to_string(),
+        );
+
+        assert_eq!(
+            cache
+                .get_generation("vm", "vm-stale-create")
+                .map(String::as_str),
+            Some("10")
+        );
+        let fragment = cache.get_fragment("vm", "vm-stale-create").unwrap();
+        assert_eq!(fragment.generation, "10");
+        assert_eq!(
+            fragment.spec_json, before_spec,
+            "stale CreateVm projection must not overwrite the newer spec"
+        );
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-stale-create")
+                .unwrap()
+                .volume_ids,
+            before_volumes,
+            "stale CreateVm projection must not replace attachments"
+        );
+        assert_eq!(
+            cache
+                .vm_power_state_evidence("vm-stale-create")
+                .unwrap()
+                .observed_power_state,
+            before_observed_power,
+            "stale CreateVm projection must not overwrite power evidence"
+        );
     }
 }

@@ -299,7 +299,10 @@ impl ControlPlaneClient {
     ) -> Result<(), ChvError> {
         let incoming = &meta.desired_state_version;
         if cache.is_stale(kind, id, incoming)? {
-            let current = cache.get_generation(kind, id).cloned().unwrap_or_default();
+            let current = cache
+                .latest_known_generation(kind, id)
+                .cloned()
+                .unwrap_or_default();
             return Err(ChvError::StaleGeneration {
                 resource: kind.to_string(),
                 id: id.to_string(),
@@ -855,6 +858,7 @@ fn prune_permanent_dispatch_subjects(cache: &NodeCache) {
                 || cache.vm_generations.contains_key(subject)
                 || cache.vm_fragments.contains_key(subject)
                 || cache.volume_generations.contains_key(subject)
+                || cache.observed_volume_generation(subject).is_some()
                 || cache.network_generations.contains_key(subject)
         });
     }

@@ -3033,28 +3033,18 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         }
         let mut cache = self.cache.lock().await;
         // #1080 F1: the RPC seeds this node's authoritative last-observed
-        // generation for the volume. In core-managed mode it writes only the
-        // dedicated node-bound observation map, because the compatibility
-        // projection requires `volume_generations` and `volume_fragments` to
-        // have identical id sets and a fragment-less generation entry would
-        // corrupt it. In legacy mode it also seeds `volume_generations` so
-        // the legacy direct-stord delete equality check sees the same value.
-        let previous = if self.core_authority.is_some() {
-            cache
-                .observed_volume_generation(&inner.volume_id)
-                .and_then(|value| value.parse::<u64>().ok())
-        } else {
-            cache
-                .get_generation("volume", &inner.volume_id)
-                .and_then(|value| value.parse::<u64>().ok())
-                .into_iter()
-                .chain(
-                    cache
-                        .observed_volume_generation(&inner.volume_id)
-                        .and_then(|value| value.parse::<u64>().ok()),
-                )
-                .max()
-        };
+        // generation for the volume. Both modes record it in the dedicated
+        // node-bound observation map, because the compatibility projection
+        // requires `volume_generations` and `volume_fragments` to have
+        // identical id sets and a fragment-less generation entry would
+        // corrupt it. Legacy mode additionally advances a paired volume
+        // fragment/generation when one already exists (never creating one),
+        // and the direct-stord delete equality check reads only the observed
+        // generation through `observed_delete_generation`. A paired
+        // desired-only generation must never block or satisfy that backfill.
+        let previous = cache
+            .observed_volume_generation(&inner.volume_id)
+            .and_then(|value| value.parse::<u64>().ok());
         // Idempotent and monotonic: re-seeding the same value is a no-op and
         // an older value never replaces a newer observation. A node that
         // already observed a newer generation still refuses a stale caller
@@ -5570,7 +5560,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                         // failed create as desired state.
                         {
                             let mut cache = self.cache.lock().await;
-                            cache.vm_fragments.remove(&vm.vm_id);
+                            cache.remove_fragment("vm", &vm.vm_id);
                             cache.vm_power_states.remove(&vm.vm_id);
                             self.persist_cache(&cache).await;
                         }
@@ -6117,9 +6107,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let observed = {
             let cache = self.cache.lock().await;
             cache
-                .get_generation("volume", &inner.volume_id)
-                .cloned()
+                .observed_delete_generation(&inner.volume_id)
                 .unwrap_or_default()
+                .to_string()
         };
         let expected = inner.expected_generation;
         let observed_matches = expected > 0

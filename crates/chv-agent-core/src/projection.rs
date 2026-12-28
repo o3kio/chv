@@ -1255,8 +1255,10 @@ mod tests {
                     .volume_ids,
                 vec!["vol-1".to_owned()]
             );
+            cache.validate_projection_invariants().unwrap();
         }
         let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
         let frag = persisted.get_fragment("vm", "vm-a").expect("persisted");
         let spec =
             crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
@@ -1320,8 +1322,10 @@ mod tests {
             let cache = f.cache.lock().await;
             assert_eq!(
                 cache.get_generation("volume", "vol-1").map(String::as_str),
-                Some("7")
+                None,
+                "no volume fragment exists, so no orphan volume generation is created"
             );
+            assert_eq!(cache.observed_volume_generation("vol-1"), Some("7"));
             let frag = cache.get_fragment("vm", "vm-a").unwrap();
             let spec =
                 crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
@@ -1332,18 +1336,39 @@ mod tests {
                 "result capacity_bytes wins over the command size"
             );
             assert_eq!(spec.disks[0].volume_id, "vol-1");
+            cache.validate_projection_invariants().unwrap();
         }
         let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
         assert_eq!(
             persisted
                 .get_generation("volume", "vol-1")
                 .map(String::as_str),
-            Some("7")
+            None
         );
+        assert_eq!(persisted.observed_volume_generation("vol-1"), Some("7"));
         let frag = persisted.get_fragment("vm", "vm-a").unwrap();
         let spec =
             crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
         assert_eq!(spec.disks[0].size_bytes, Some(16384));
+
+        // Simulate an agent restart: Core's rebuilt definition omits
+        // `size_bytes` for the resized disk, but the cache must keep the
+        // truthful capacity observed by the online resize projection.
+        let mut restarted = persisted;
+        let mut core_after_restart = definition("vm-a");
+        core_after_restart.storage = vec![online_attach_attachment()];
+        restarted.rebuild_from_core(&[core_after_restart]);
+        restarted.validate_projection_invariants().unwrap();
+        assert_eq!(restarted.observed_volume_generation("vol-1"), Some("7"));
+        let frag = restarted.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(
+            spec.disks[0].size_bytes,
+            Some(16384),
+            "online resize capacity must survive a Core rebuild after restart"
+        );
 
         // An offline attached resize (`Ok(None)`) falls back to the command
         // size and still converges the existing projected disk capacity.
@@ -1379,8 +1404,9 @@ mod tests {
         let cache = f.cache.lock().await;
         assert_eq!(
             cache.get_generation("volume", "vol-1").map(String::as_str),
-            Some("8")
+            None
         );
+        assert_eq!(cache.observed_volume_generation("vol-1"), Some("8"));
         let frag = cache.get_fragment("vm", "vm-a").unwrap();
         let spec =
             crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
@@ -2411,6 +2437,7 @@ mod tests {
         );
         let cache = f.cache.lock().await;
         assert!(cache.get_fragment("vm", "vol-a").is_none());
+        cache.validate_projection_invariants().unwrap();
     }
 
     #[tokio::test]
@@ -2595,8 +2622,13 @@ mod tests {
                 cache
                     .get_generation("volume", "vol-new")
                     .map(String::as_str),
+                None,
+                "a standalone volume has no fragment, so no orphan generation entry is created"
+            );
+            assert_eq!(
+                cache.observed_volume_generation("vol-new"),
                 Some("3"),
-                "the source generation is recorded on the volume axis"
+                "the source generation is recorded in node-bound observed evidence"
             );
             assert!(
                 !cache.volume_handles.contains_key("vol-new"),
@@ -2611,14 +2643,17 @@ mod tests {
                 Some("2"),
                 "unrelated volume facts survive"
             );
+            cache.validate_projection_invariants().unwrap();
         }
         let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
         assert_eq!(
             persisted
                 .get_generation("volume", "vol-new")
                 .map(String::as_str),
-            Some("3")
+            None
         );
+        assert_eq!(persisted.observed_volume_generation("vol-new"), Some("3"));
         assert!(!persisted.volume_handles.contains_key("vol-new"));
     }
 
@@ -2728,8 +2763,10 @@ mod tests {
                 Some("2")
             );
             assert!(cache.volume_handles.contains_key("vol-keep"));
+            cache.validate_projection_invariants().unwrap();
         }
         let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
         assert!(persisted.get_fragment("volume", "vol-del").is_none());
         assert!(persisted.get_generation("volume", "vol-del").is_none());
         assert!(!persisted.volume_handles.contains_key("vol-del"));
@@ -2854,13 +2891,15 @@ mod tests {
                 cache
                     .get_fragment("volume", "vol-resize")
                     .map(|fragment| fragment.generation.as_str()),
-                Some("2"),
-                "resize preserves the volume fragment"
+                Some("3"),
+                "resize advances the paired volume fragment with its generation"
             );
             assert!(cache.get_fragment("vm", "vol-resize").is_none());
             assert!(cache.vm_attachment_state("vol-resize").is_none());
+            cache.validate_projection_invariants().unwrap();
         }
         let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
         assert_eq!(
             persisted
                 .get_generation("volume", "vol-resize")
@@ -2888,6 +2927,81 @@ mod tests {
                 .map(String::as_str),
             Some("5")
         );
+    }
+
+    #[tokio::test]
+    async fn volume_subject_commands_keep_cache_valid_and_reloadable() {
+        let f = fixture();
+        let stub = Arc::new(StubRuntime::new(vec![
+            Ok(None),
+            Ok(None),
+            Ok(None),
+            Ok(None),
+        ]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+
+        wrapper
+            .execute(volume_entry(
+                OperationKind::CreateVolume,
+                "vol-flow",
+                volume_envelope(create_volume_command("vol-flow")),
+            ))
+            .await
+            .unwrap();
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
+        assert_eq!(persisted.observed_volume_generation("vol-flow"), Some("3"));
+        assert_eq!(persisted.get_generation("volume", "vol-flow"), None);
+        assert!(persisted.volume_fragments.is_empty());
+
+        let mut resize = volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-flow",
+            volume_envelope(resize_volume_command("vol-flow")),
+        );
+        resize.request_metadata.as_mut().unwrap().legacy_generation = Some(6);
+        wrapper.execute(resize).await.unwrap();
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
+        assert_eq!(persisted.observed_volume_generation("vol-flow"), Some("6"));
+        assert_eq!(persisted.get_generation("volume", "vol-flow"), None);
+        assert!(persisted.volume_fragments.is_empty());
+
+        wrapper
+            .execute(volume_entry(
+                OperationKind::SnapshotVolume,
+                "vol-flow",
+                volume_envelope(MutationCommand::SnapshotVolume {
+                    volume_id: cellhv_core_types::VolumeId::new("vol-flow").unwrap(),
+                    snapshot_name: "snap-1".to_owned(),
+                    source_generation: ResourceVersion::new(6).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let cache = f.cache.lock().await;
+        cache.validate_projection_invariants().unwrap();
+        assert_eq!(cache.observed_volume_generation("vol-flow"), Some("6"));
+        drop(cache);
+
+        wrapper
+            .execute(volume_entry(
+                OperationKind::DeleteVolume,
+                "vol-flow",
+                volume_envelope(delete_volume_command("vol-flow")),
+            ))
+            .await
+            .unwrap();
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        persisted.validate_projection_invariants().unwrap();
+        assert_eq!(persisted.observed_volume_generation("vol-flow"), None);
+        assert!(persisted.volume_fragments.is_empty());
+        assert!(persisted.volume_generations.is_empty());
+        assert_eq!(stub.calls(), 4);
     }
 
     #[tokio::test]
