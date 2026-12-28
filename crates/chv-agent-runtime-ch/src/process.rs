@@ -57740,7 +57740,7 @@ while True:
         let media_root = dir.path().join("media");
         std::fs::create_dir_all(&media_root).unwrap();
         let Some((plain, hybrid)) = generate_real_iso_fixtures(&media_root) else {
-            eprintln!(
+            tracing::warn!(
                 "skipping real generated ISO positive test: no genisoimage/mkisofs binary available"
             );
             return;
