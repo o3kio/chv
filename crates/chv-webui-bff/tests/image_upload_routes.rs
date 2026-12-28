@@ -67,10 +67,15 @@ enum UploadMode {
 enum DeleteMode {
     Success,
     FeatureUnavailable,
+    NodeUnavailable,
+    OutcomeUnknown,
     CleanupNotConfirmed,
     CleanupAbsent,
     CleanupMismatchedIdentity,
     CleanupMismatchedPath,
+    /// The artifact was removed, but the first delete attempt returns an
+    /// invalid result shape so the BFF must keep a durable retry claim.
+    RemovedWithInvalidResult,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +103,9 @@ struct RecordingState {
     delete_interference: Mutex<Option<DeleteInterference>>,
     pool: Mutex<Option<SqlitePool>>,
     remove_node_on_upload: AtomicBool,
+    release_failures: Mutex<usize>,
+    upload_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    upload_gate_reached: AtomicBool,
 }
 
 impl RecordingState {
@@ -111,6 +119,9 @@ impl RecordingState {
             delete_interference: Mutex::new(None),
             pool: Mutex::new(None),
             remove_node_on_upload: AtomicBool::new(false),
+            release_failures: Mutex::new(0),
+            upload_gate: Mutex::new(None),
+            upload_gate_reached: AtomicBool::new(false),
         }
     }
 
@@ -324,6 +335,11 @@ impl MutationService for RecordingMutations {
             UploadMode::SuccessWithoutFinish => {}
             UploadMode::InsufficientStorage => unreachable!(),
         }
+        let gate = self.state.upload_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.state.upload_gate_reached.store(true, Ordering::SeqCst);
+            gate.notified().await;
+        }
         Ok(result)
     }
 
@@ -375,7 +391,20 @@ impl MutationService for RecordingMutations {
         }
         let mode = *self.state.delete_mode.lock().unwrap();
         match mode {
-            DeleteMode::Success | DeleteMode::CleanupNotConfirmed | DeleteMode::CleanupAbsent => {
+            DeleteMode::Success
+            | DeleteMode::CleanupNotConfirmed
+            | DeleteMode::CleanupAbsent
+            | DeleteMode::RemovedWithInvalidResult => {
+                if mode == DeleteMode::RemovedWithInvalidResult {
+                    return Ok(ImageDeleteResult {
+                        image_id: "img-other".to_string(),
+                        node_id: spec.node_id.clone(),
+                        existed: true,
+                        deleted: true,
+                        replayed: false,
+                        absolute_path: format!("/var/lib/chv/stord/images/{}.qcow2", spec.image_id),
+                    });
+                }
                 let (existed, deleted) = match mode {
                     DeleteMode::Success => (true, true),
                     DeleteMode::CleanupNotConfirmed => (true, false),
@@ -391,6 +420,16 @@ impl MutationService for RecordingMutations {
                     absolute_path: format!("/var/lib/chv/stord/images/{}.qcow2", spec.image_id),
                 })
             }
+            DeleteMode::NodeUnavailable => Err(BffError::ClusterApi {
+                status: 503,
+                code: "NODE_UNAVAILABLE".to_string(),
+                message: "node unavailable during image artifact delete".to_string(),
+            }),
+            DeleteMode::OutcomeUnknown => Err(BffError::ClusterApi {
+                status: 502,
+                code: "OUTCOME_UNKNOWN".to_string(),
+                message: "image artifact delete outcome unknown".to_string(),
+            }),
             DeleteMode::CleanupMismatchedIdentity => Ok(ImageDeleteResult {
                 image_id: "img-other".to_string(),
                 node_id: spec.node_id.clone(),
@@ -423,6 +462,13 @@ impl MutationService for RecordingMutations {
             .lock()
             .unwrap()
             .push(operation_id.to_string());
+        let mut failures = self.state.release_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BffError::Internal(
+                "simulated upload reservation release failure".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -703,6 +749,74 @@ async fn seed_image(
     .execute(&state.pool)
     .await
     .expect("seed image");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_delete_recovery_state(
+    state: &AppState,
+    operation_id: &str,
+    idempotency_key_suffix: Option<&str>,
+    image_id: &str,
+    node_id: &str,
+    source_url: &str,
+    display_name: &str,
+    previous_status: &str,
+    phase: &str,
+    lease_unix_ms: i64,
+    artifact_deleted: Option<bool>,
+    artifact_existed: Option<bool>,
+    artifact_replayed: Option<bool>,
+    artifact_path: Option<&str>,
+) {
+    chv_webui_bff::handlers::images::ensure_image_recovery_schema(&state.pool)
+        .await
+        .expect("ensure recovery schema");
+    let store_key = idempotency_key_suffix.map(|key| format!("image-delete:{key}"));
+    let now = chv_common::now_unix_ms();
+    if let Some(store_key) = store_key.as_deref() {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, correlation_id, requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'image', ?, 'ImageDelete', 'Running', 'u-op', ?, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(store_key)
+        .bind(image_id)
+        .bind(image_id)
+        .execute(&state.pool)
+        .await
+        .expect("seed image delete operation claim");
+    }
+    sqlx::query(
+        "INSERT INTO image_delete_recovery \
+         (operation_id, idempotency_store_key, image_id, node_id, source_url, display_name, \
+          requested_by, previous_status, phase, artifact_deleted, artifact_existed, \
+          artifact_replayed, artifact_path, last_error, lease_unix_ms, created_unix_ms, \
+          updated_unix_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, 'u-op', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(store_key.as_deref())
+    .bind(image_id)
+    .bind(node_id)
+    .bind(source_url)
+    .bind(display_name)
+    .bind(previous_status)
+    .bind(phase)
+    .bind(artifact_deleted.map(i64::from))
+    .bind(artifact_existed.map(i64::from))
+    .bind(artifact_replayed.map(i64::from))
+    .bind(artifact_path)
+    .bind(lease_unix_ms)
+    .bind(now)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .expect("seed image delete recovery row");
 }
 
 fn qcow2_bytes() -> Vec<u8> {
@@ -2052,10 +2166,14 @@ async fn upload_handler_early_error_reclaims_artifact_if_cp_published_anyway() {
 }
 
 #[tokio::test]
-async fn delete_invalid_cp_result_rolls_back_claim_and_preserves_row() {
+async fn delete_invalid_cp_result_retains_deleting_claim_and_converges_by_replay() {
     for (label, mode) in [
         ("mismatched-identity", DeleteMode::CleanupMismatchedIdentity),
         ("mismatched-path", DeleteMode::CleanupMismatchedPath),
+        (
+            "removed-with-invalid-result",
+            DeleteMode::RemovedWithInvalidResult,
+        ),
     ] {
         let (state, recording) = build_env().await;
         let token = seed_operator(&state).await;
@@ -2090,36 +2208,110 @@ async fn delete_invalid_cp_result_rolls_back_claim_and_preserves_row() {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(stored_status, "available", "{label}: row must be restored");
-        let claim_rows: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM operations WHERE idempotency_key = 'image-delete:delete-bad-result'",
+        assert_eq!(
+            stored_status, "deleting",
+            "{label}: post-dispatch invalid result must never restore available"
+        );
+        let (operation_id, op_status): (String, String) = sqlx::query_as(
+            "SELECT operation_id, status FROM operations \
+             WHERE idempotency_key = 'image-delete:delete-bad-result'",
         )
         .fetch_one(&state.pool)
         .await
         .unwrap();
+        assert_eq!(op_status, "Running", "{label}: durable claim must remain");
+        let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT phase, last_error FROM image_delete_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "dispatched", "{label}: recovery claim must remain");
+        assert!(
+            last_error.is_some(),
+            "{label}: retry error must be recorded"
+        );
         assert_eq!(
-            claim_rows, 0,
-            "{label}: failed delete must release key claim"
+            count(&state, "audit_outbox WHERE payload LIKE '%image.delete%'").await,
+            0,
+            "{label}: failed finalize commits no delete audit"
+        );
+
+        // CP removed the artifact before returning the invalid result; the
+        // idempotent replay must converge to `deleted` while never exposing
+        // `available` with a missing artifact.
+        *recording.delete_mode.lock().unwrap() = DeleteMode::Success;
+        let (status, replay) = send_json_with_headers(
+            state.clone(),
+            "/v1/images/delete",
+            &token,
+            r#"{"image_id":"img-bad-delete"}"#,
+            &[("idempotency-key", "delete-bad-result")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {replay}");
+        assert_eq!(replay["replayed"], true, "{label}: {replay}");
+        assert_eq!(
+            replay["operation_id"].as_str(),
+            Some(operation_id.as_str()),
+            "{label}"
+        );
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-bad-delete'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleted", "{label}");
+        let (op_status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (op_status.as_str(), error_code.as_deref()),
+            ("Succeeded", None),
+            "{label}"
+        );
+        let (phase, deleted, existed): (String, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT phase, artifact_deleted, artifact_existed \
+             FROM image_delete_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (phase.as_str(), deleted, existed),
+            ("completed", Some(1), Some(1)),
+            "{label}"
+        );
+        let deletes = recording.deletes();
+        assert!(deletes.len() >= 2, "{label}: recovery must re-drive delete");
+        assert!(
+            deletes
+                .iter()
+                .all(|delete| delete.operation_id == operation_id),
+            "{label}: every re-drive must reuse the original operation id"
         );
     }
 }
 
 #[tokio::test]
-async fn delete_revalidates_row_and_references_after_cp_call_and_rolls_back_claim() {
-    for (label, interference, expected_status, expected_code, expect_available) in [
+async fn delete_revalidates_row_and_references_after_cp_call_and_keeps_durable_state() {
+    for (label, interference, expected_status, expected_code) in [
         (
             "vm-reference-added",
             DeleteInterference::AddVmRef,
             StatusCode::CONFLICT,
             "IMAGE_IN_USE",
-            true,
         ),
         (
             "row-renamed",
             DeleteInterference::ChangeDisplayName,
             StatusCode::CONFLICT,
             "CONFLICT",
-            true,
         ),
     ] {
         let (state, recording) = build_env().await;
@@ -2136,11 +2328,13 @@ async fn delete_revalidates_row_and_references_after_cp_call_and_rolls_back_clai
         )
         .await;
         *recording.delete_interference.lock().unwrap() = Some(interference);
-        let (status, response) = send_json(
+        let header_key = format!("delete-race-{label}");
+        let (status, response) = send_json_with_headers(
             state.clone(),
             "/v1/images/delete",
             &token,
             r#"{"image_id":"img-race"}"#,
+            &[("idempotency-key", &header_key)],
         )
         .await;
         assert_eq!(status, expected_status, "{label}: {response}");
@@ -2151,17 +2345,432 @@ async fn delete_revalidates_row_and_references_after_cp_call_and_rolls_back_clai
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        if expect_available {
-            assert_eq!(
-                stored_status, "available",
-                "{label}: claim must be rolled back"
-            );
-        }
+        assert_eq!(
+            stored_status, "deleting",
+            "{label}: CP side effect already happened; never restore available"
+        );
+        let store_key = format!("image-delete:{header_key}");
+        let (op_status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE idempotency_key = ?")
+                .bind(store_key)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (op_status.as_str(), error_code.as_deref()),
+            ("Failed", Some("IMAGE_DELETE_NEEDS_ATTENTION")),
+            "{label}: durable failure must be visible on the operation"
+        );
+        let phase: String = sqlx::query_scalar(
+            "SELECT phase FROM image_delete_recovery WHERE image_id = 'img-race'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "needs_attention", "{label}");
+        // Neither periodic nor startup recovery ever resurrects a row whose
+        // artifact may already be gone.
+        let _ = chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await;
+        let _ = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await;
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-race'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleting", "{label}");
         assert_eq!(
             count(&state, "audit_outbox WHERE payload LIKE '%image.delete%'").await,
             0
         );
     }
+}
+
+#[tokio::test]
+async fn delete_ambiguous_cp_failure_retains_claim_and_redrives_same_operation_id() {
+    for (label, mode, expected_status, expected_code) in [
+        (
+            "node-unavailable",
+            DeleteMode::NodeUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NODE_UNAVAILABLE",
+        ),
+        (
+            "outcome-unknown",
+            DeleteMode::OutcomeUnknown,
+            StatusCode::BAD_GATEWAY,
+            "OUTCOME_UNKNOWN",
+        ),
+    ] {
+        // Keyed: an immediate replay drives the stale durable claim with the
+        // original operation id before replaying.
+        let (state, recording) = build_env().await;
+        let token = seed_operator(&state).await;
+        seed_node(&state, "n-1").await;
+        seed_image(
+            &state,
+            "img-keyed-ambig",
+            "keyed-ambig",
+            Some("/var/lib/chv/stord/images/img-keyed-ambig.qcow2"),
+            Some("n-1"),
+            "available",
+            0,
+        )
+        .await;
+        *recording.delete_mode.lock().unwrap() = mode;
+        let (status, response) = send_json_with_headers(
+            state.clone(),
+            "/v1/images/delete",
+            &token,
+            r#"{"image_id":"img-keyed-ambig"}"#,
+            &[("idempotency-key", "ambig-key")],
+        )
+        .await;
+        assert_eq!(status, expected_status, "{label}: {response}");
+        assert_eq!(response["code"], expected_code, "{label}: {response}");
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-keyed-ambig'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleting", "{label}");
+        let operation_id: String = sqlx::query_scalar(
+            "SELECT operation_id FROM operations \
+             WHERE idempotency_key = 'image-delete:ambig-key' AND status = 'Running'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let (phase, lease): (String, i64) = sqlx::query_as(
+            "SELECT phase, lease_unix_ms FROM image_delete_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "dispatched", "{label}");
+        assert!(
+            lease <= chv_common::now_unix_ms(),
+            "{label}: retryable failure must be immediately eligible"
+        );
+        assert_eq!(recording.deletes().len(), 1, "{label}");
+        assert_eq!(recording.deletes()[0].operation_id, operation_id);
+
+        *recording.delete_mode.lock().unwrap() = DeleteMode::Success;
+        let (status, replay) = send_json_with_headers(
+            state.clone(),
+            "/v1/images/delete",
+            &token,
+            r#"{"image_id":"img-keyed-ambig"}"#,
+            &[("idempotency-key", "ambig-key")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {replay}");
+        assert_eq!(replay["replayed"], true, "{label}: {replay}");
+        assert_eq!(replay["operation_id"].as_str(), Some(operation_id.as_str()));
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-keyed-ambig'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleted", "{label}");
+        let deletes = recording.deletes();
+        assert!(deletes.len() >= 2, "{label}");
+        assert!(deletes.iter().all(|d| d.operation_id == operation_id));
+
+        // Unkeyed: durable recovery re-drives the idempotent CP delete and
+        // finalizes metadata by itself.
+        let (state, recording) = build_env().await;
+        let token = seed_operator(&state).await;
+        seed_node(&state, "n-1").await;
+        seed_image(
+            &state,
+            "img-unkeyed-ambig",
+            "unkeyed-ambig",
+            Some("/var/lib/chv/stord/images/img-unkeyed-ambig.qcow2"),
+            Some("n-1"),
+            "available",
+            0,
+        )
+        .await;
+        *recording.delete_mode.lock().unwrap() = mode;
+        let (status, response) = send_json(
+            state.clone(),
+            "/v1/images/delete",
+            &token,
+            r#"{"image_id":"img-unkeyed-ambig"}"#,
+        )
+        .await;
+        assert_eq!(status, expected_status, "{label} unkeyed: {response}");
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-unkeyed-ambig'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleting", "{label} unkeyed");
+        let operation_id: String = sqlx::query_scalar(
+            "SELECT operation_id FROM image_delete_recovery WHERE image_id = 'img-unkeyed-ambig'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        *recording.delete_mode.lock().unwrap() = DeleteMode::Success;
+        let processed = chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await;
+        assert_eq!(processed, 1, "{label} unkeyed");
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-unkeyed-ambig'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, "deleted", "{label} unkeyed");
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM image_delete_recovery WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "completed", "{label} unkeyed");
+        let deletes = recording.deletes();
+        assert_eq!(deletes.len(), 2, "{label} unkeyed");
+        assert!(deletes.iter().all(|d| d.operation_id == operation_id));
+    }
+}
+
+#[tokio::test]
+async fn delete_crash_recovery_startup_handles_claimed_dispatched_and_finalize_pending() {
+    // 1. Crash after durable claim commit, before any CP dispatch: safe
+    // rollback restores `available` and removes the keyed claim.
+    let (state, recording) = build_env().await;
+    seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-claimed",
+        "claimed",
+        Some("/var/lib/chv/stord/images/img-claimed.qcow2"),
+        Some("n-1"),
+        "deleting",
+        0,
+    )
+    .await;
+    let future = chv_common::now_unix_ms() + 600_000;
+    seed_delete_recovery_state(
+        &state,
+        "op-claimed",
+        Some("claimed-key"),
+        "img-claimed",
+        "n-1",
+        "/var/lib/chv/stord/images/img-claimed.qcow2",
+        "claimed",
+        "available",
+        "claimed",
+        future,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let processed = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await;
+    assert_eq!(processed, 1);
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-claimed'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "available");
+    assert_eq!(
+        count(
+            &state,
+            "operations WHERE idempotency_key = 'image-delete:claimed-key'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &state,
+            "image_delete_recovery WHERE operation_id = 'op-claimed'"
+        )
+        .await,
+        0
+    );
+    assert!(recording.deletes().is_empty());
+
+    // 2. Crash after CP dispatch (fresh lease means only startup recovery may
+    // process it): re-drive idempotent CP delete with the original operation
+    // id, then finalize metadata and the keyed operation.
+    let (state, recording) = build_env().await;
+    seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-dispatched",
+        "dispatched",
+        Some("/var/lib/chv/stord/images/img-dispatched.qcow2"),
+        Some("n-1"),
+        "deleting",
+        0,
+    )
+    .await;
+    seed_delete_recovery_state(
+        &state,
+        "op-dispatched",
+        Some("dispatched-key"),
+        "img-dispatched",
+        "n-1",
+        "/var/lib/chv/stord/images/img-dispatched.qcow2",
+        "dispatched",
+        "available",
+        "dispatched",
+        future,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await,
+        0,
+        "fresh lease is not stale for the periodic sweep"
+    );
+    let processed = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await;
+    assert_eq!(processed, 1);
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-dispatched'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "deleted");
+    let (op_status, error_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations \
+         WHERE idempotency_key = 'image-delete:dispatched-key'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (op_status.as_str(), error_code.as_deref()),
+        ("Succeeded", None)
+    );
+    let deletes = recording.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].operation_id, "op-dispatched");
+    let phase: String = sqlx::query_scalar(
+        "SELECT phase FROM image_delete_recovery WHERE operation_id = 'op-dispatched'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "completed");
+
+    // 3. Crash after CP confirmed artifact removal but before metadata
+    // finalize: startup finalizes without re-calling CP.
+    let (state, recording) = build_env().await;
+    seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-finalize",
+        "finalize",
+        Some("/var/lib/chv/stord/images/img-finalize.qcow2"),
+        Some("n-1"),
+        "deleting",
+        0,
+    )
+    .await;
+    seed_delete_recovery_state(
+        &state,
+        "op-finalize",
+        Some("finalize-key"),
+        "img-finalize",
+        "n-1",
+        "/var/lib/chv/stord/images/img-finalize.qcow2",
+        "finalize",
+        "available",
+        "finalize_pending",
+        future,
+        Some(true),
+        Some(true),
+        Some(false),
+        Some("/var/lib/chv/stord/images/img-finalize.qcow2"),
+    )
+    .await;
+    let processed = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await;
+    assert_eq!(processed, 1);
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-finalize'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "deleted");
+    assert!(
+        recording.deletes().is_empty(),
+        "finalize_pending already observed artifact removal; no second CP call"
+    );
+    let op_status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE idempotency_key = 'image-delete:finalize-key'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(op_status, "Succeeded");
+}
+
+#[tokio::test]
+async fn delete_replay_recovers_expired_claim_before_reporting_in_progress() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-stale-replay",
+        "stale-replay",
+        Some("/var/lib/chv/stord/images/img-stale-replay.qcow2"),
+        Some("n-1"),
+        "deleting",
+        0,
+    )
+    .await;
+    seed_delete_recovery_state(
+        &state,
+        "op-stale-replay",
+        Some("stale-replay"),
+        "img-stale-replay",
+        "n-1",
+        "/var/lib/chv/stord/images/img-stale-replay.qcow2",
+        "stale-replay",
+        "available",
+        "dispatched",
+        0,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (status, response) = send_json_with_headers(
+        state.clone(),
+        "/v1/images/delete",
+        &token,
+        r#"{"image_id":"img-stale-replay"}"#,
+        &[("idempotency-key", "stale-replay")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["replayed"], true);
+    assert_eq!(response["operation_id"], "op-stale-replay");
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-stale-replay'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "deleted");
+    let deletes = recording.deletes();
+    assert!(deletes.len() >= 2);
+    assert!(deletes
+        .iter()
+        .all(|delete| delete.operation_id == "op-stale-replay"));
 }
 
 #[tokio::test]
@@ -2719,4 +3328,200 @@ async fn delete_failure_rolls_back_claim_and_allows_same_key_retry() {
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["replayed"], false);
+}
+
+#[tokio::test]
+async fn upload_cancellation_after_cp_success_cleans_artifact_and_releases_reservation() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *recording.upload_gate.lock().unwrap() = Some(gate.clone());
+    let file = qcow2_bytes();
+    let boundary = "cancel-post-cp-boundary";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/upload")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-csrf-token", "upload-csrf")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(req).await });
+    for _ in 0..200 {
+        let uploads = recording.uploads();
+        if uploads.first().is_some_and(|upload| upload.completed)
+            && recording.upload_gate_reached.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let uploads = recording.uploads();
+    assert_eq!(uploads.len(), 1);
+    assert!(
+        uploads[0].completed,
+        "CP upload must have received Finish before cancellation"
+    );
+    let operation_id = uploads[0].spec.operation_id.clone();
+    let image_id = uploads[0].spec.image_id.clone();
+
+    // Cancel the HTTP future after the CP has accepted the full artifact but
+    // before the BFF metadata transaction commits.
+    request_task.abort();
+    let _ = request_task.await;
+    gate.notify_one();
+
+    let mut deletes = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..200 {
+        deletes = recording.deletes();
+        releases = recording.releases();
+        if !deletes.is_empty() && !releases.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(deletes.len(), 1, "cancellation guard must reclaim artifact");
+    assert_eq!(deletes[0].image_id, image_id);
+    assert_eq!(deletes[0].node_id, "n-1");
+    assert_eq!(deletes[0].operation_id, operation_id);
+    assert_eq!(releases, vec![operation_id.clone()]);
+    assert_eq!(count(&state, "images").await, 0);
+    let (phase, stored_image, stored_node): (String, String, String) = sqlx::query_as(
+        "SELECT phase, image_id, node_id FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "released");
+    assert_eq!(stored_image, image_id);
+    assert_eq!(stored_node, "n-1");
+}
+
+#[tokio::test]
+async fn upload_release_failure_is_durable_and_retried_by_recovery() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    *recording.release_failures.lock().unwrap() = 1;
+    let file = qcow2_bytes();
+    let boundary = "release-failure-boundary";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let (status, response) = send_multipart(
+        state.clone(),
+        "/v1/images/upload",
+        Some(&token),
+        Some("upload-csrf"),
+        boundary,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let operation_id = response["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(count(&state, "images").await, 1);
+    assert_eq!(recording.releases(), vec![operation_id.clone()]);
+    let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, last_error FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        phase, "committed",
+        "failed release must be durably recorded, not only logged"
+    );
+    assert!(last_error.is_some());
+
+    let processed = chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await;
+    assert_eq!(processed, 1);
+    assert_eq!(
+        recording.releases(),
+        vec![operation_id.clone(), operation_id.clone()]
+    );
+    let phase: String =
+        sqlx::query_scalar("SELECT phase FROM image_upload_recovery WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "released");
+    let stored_status: String = sqlx::query_scalar("SELECT status FROM images WHERE image_id = ?")
+        .bind(response["image_id"].as_str().unwrap())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_status, "available");
+}
+
+#[tokio::test]
+async fn upload_recovery_lease_expiry_reconciles_crashed_upload_operation_state() {
+    let (state, recording) = build_env().await;
+    chv_webui_bff::handlers::images::ensure_image_recovery_schema(&state.pool)
+        .await
+        .unwrap();
+    let now = chv_common::now_unix_ms();
+    let future = now + 600_000;
+    for (operation_id, image_id, phase, lease) in [
+        ("op-stale-upload", "img-stale-upload", "uploading", future),
+        (
+            "op-committed-upload",
+            "img-committed-upload",
+            "committed",
+            future,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO image_upload_recovery \
+             (operation_id, image_id, node_id, idempotency_store_key, requested_by, \
+              expected_size_bytes, phase, last_error, lease_unix_ms, created_unix_ms, \
+              updated_unix_ms) \
+             VALUES (?, ?, 'n-1', NULL, 'u-op', 32, ?, NULL, ?, ?, ?)",
+        )
+        .bind(operation_id)
+        .bind(image_id)
+        .bind(phase)
+        .bind(lease)
+        .bind(now)
+        .bind(now)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    // Fresh leases are not eligible for the periodic stale sweep.
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+        0
+    );
+    assert!(recording.deletes().is_empty());
+    assert!(recording.releases().is_empty());
+
+    // Expire the leases: the uploading row must reclaim+release with its
+    // original operation id; the committed row only retries release.
+    sqlx::query("UPDATE image_upload_recovery SET lease_unix_ms = 0")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let processed = chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await;
+    assert_eq!(processed, 2);
+    let deletes = recording.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].image_id, "img-stale-upload");
+    assert_eq!(deletes[0].operation_id, "op-stale-upload");
+    let mut releases = recording.releases();
+    releases.sort();
+    assert_eq!(releases, vec!["op-committed-upload", "op-stale-upload"]);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM image_upload_recovery WHERE phase != 'released'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
 }

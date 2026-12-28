@@ -119,6 +119,10 @@ pub struct ImageDeleteClaimRecord {
     pub image_id: String,
     pub final_path: String,
     pub existed: bool,
+    /// Durable removal intent recorded before the unlink side effect, with
+    /// the observed `existed` value. A crash after this marker can complete
+    /// the unlink/replay without losing the truthful existence outcome.
+    pub artifact_intent: bool,
     /// Intermediate crash marker: the unlink side effect completed and its
     /// truthful outcome was durably recorded, but the final committed state
     /// transition has not completed yet.
@@ -356,6 +360,7 @@ impl SessionStore {
                 image_id TEXT NOT NULL,
                 final_path TEXT NOT NULL DEFAULT '',
                 existed INTEGER NOT NULL DEFAULT 0,
+                artifact_intent INTEGER NOT NULL DEFAULT 0,
                 artifact_removed INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
                 created_unix_ms INTEGER NOT NULL,
@@ -370,6 +375,12 @@ impl SessionStore {
         // artifact-removed marker existed. Ignore duplicate-column errors.
         let _ = conn.execute(
             "ALTER TABLE image_delete_claims ADD COLUMN artifact_removed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Additive in-place upgrade for DBs created before the durable
+        // pre-unlink intent marker existed. Ignore duplicate-column errors.
+        let _ = conn.execute(
+            "ALTER TABLE image_delete_claims ADD COLUMN artifact_intent INTEGER NOT NULL DEFAULT 0",
             [],
         );
         // #946: `CREATE TABLE IF NOT EXISTS` leaves a DB created before the
@@ -946,15 +957,15 @@ impl SessionStore {
             tx.execute(
                 "DELETE FROM image_delete_claims WHERE \
                  (state = 'committed' AND updated_unix_ms < ?1) OR \
-                 (state = 'pending' AND updated_unix_ms < ?2)",
+                 (state = 'pending' AND updated_unix_ms < ?2 AND artifact_intent = 0)",
                 params![committed_cutoff, pending_cutoff],
             )
             .map_err(|e| ChvError::Internal {
                 reason: format!("sqlite image delete claim prune failed: {e}"),
             })?;
-            let existing: Option<(String, String, i64, String, i64)> = tx
+            let existing: Option<(String, String, i64, String, i64, i64)> = tx
                 .query_row(
-                    "SELECT image_id, final_path, existed, state, artifact_removed \
+                    "SELECT image_id, final_path, existed, state, artifact_intent, artifact_removed \
                      FROM image_delete_claims WHERE operation_id = ?1",
                     params![&operation_id],
                     |row| {
@@ -964,6 +975,7 @@ impl SessionStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
@@ -971,7 +983,15 @@ impl SessionStore {
                 .map_err(|e| ChvError::Internal {
                     reason: format!("sqlite image delete claim lookup failed: {e}"),
                 })?;
-            if let Some((existing_image, final_path, existed, state, artifact_removed)) = existing {
+            if let Some((
+                existing_image,
+                final_path,
+                existed,
+                state,
+                artifact_intent,
+                artifact_removed,
+            )) = existing
+            {
                 if existing_image != image_id {
                     return Err(ChvError::Conflict {
                         resource: "image delete operation".to_string(),
@@ -985,6 +1005,7 @@ impl SessionStore {
                     image_id: existing_image,
                     final_path,
                     existed: existed != 0,
+                    artifact_intent: artifact_intent != 0,
                     artifact_removed: artifact_removed != 0,
                 };
                 return Ok(if state == "committed" {
@@ -995,9 +1016,9 @@ impl SessionStore {
             }
             tx.execute(
                 "INSERT INTO image_delete_claims \
-                 (operation_id, image_id, final_path, existed, artifact_removed, state, \
+                 (operation_id, image_id, final_path, existed, artifact_intent, artifact_removed, state, \
                   created_unix_ms, updated_unix_ms) \
-                 VALUES (?1, ?2, '', 0, 0, 'pending', ?3, ?3)",
+                 VALUES (?1, ?2, '', 0, 0, 0, 'pending', ?3, ?3)",
                 params![&operation_id, &image_id, now],
             )
             .map_err(|e| ChvError::Internal {
@@ -1007,6 +1028,64 @@ impl SessionStore {
                 reason: format!("sqlite image delete claim commit failed: {e}"),
             })?;
             Ok(ImageDeleteClaimOutcome::Started)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: durably record the removal intent and observed artifact
+    /// existence *before* unlinking. A crash after the unlink but before the
+    /// `artifact_removed` marker/commit can then replay truthfully without
+    /// losing the original `existed` observation.
+    pub async fn record_image_delete_intent(
+        &self,
+        operation_id: &str,
+        final_path: &str,
+        existed: bool,
+    ) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let final_path = final_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE image_delete_claims SET final_path = ?2, existed = ?3, \
+                     artifact_intent = 1, updated_unix_ms = ?4 \
+                     WHERE operation_id = ?1 AND state = 'pending' AND artifact_removed = 0",
+                    params![
+                        &operation_id,
+                        &final_path,
+                        if existed { 1_i64 } else { 0_i64 },
+                        now
+                    ],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image delete intent marker failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM image_delete_claims WHERE operation_id = ?1",
+                        params![&operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite image delete intent recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "image delete operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot record artifact removal intent from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
         })
         .await
         .map_err(|e| ChvError::Internal {

@@ -1,7 +1,7 @@
 # Issue #1208 implementation plan: streamed image upload and reclaim
 
 **Status:** bounded implementation plan for Wave 8 Lane L8 (approved D1–D8).
-**Baseline:** rebased onto `origin/main@85b1e98d`, worktree
+**Baseline:** rebased onto `origin/main@1aa037fc`, worktree
 `/tmp/opencode/chv-wave8-1208`, branch `feat/1208-streamed-image-upload`.
 **Relates to:** #1193, #1050.
 
@@ -143,15 +143,28 @@ proto tests/checks are the available gate.
   Both BFF->CP and CP/agent relays drain the request stream to end-of-stream
   after `Finish` and reject/record any trailing message or post-Finish stream
   error (CP and agent also emit a duplicate-Finish sentinel so stord refuses
-  the stream). An upload task guard reconciles an early handler error or
-  cancellation by reclaiming a control-plane-published artifact and releasing
-  the reservation only after confirmed absence.
+  the stream). The upload path persists a code-initialized durable
+  `image_upload_recovery` row before spawning the CP upload task (phase
+  `uploading`, 60 s lease refreshed every 20 s). Its drop-safe task guard stays
+  armed until the image metadata/audit commit atomically marks the row
+  `committed` (and disarms the guard), or until validated CP delete cleanup
+  confirms artifact absence. Early handler errors/cancellation reclaim through
+  the upload operation id, mark `cleanup_confirmed`, release the reservation,
+  and mark `released`; unconfirmed cleanup stays `cleanup_pending`, and failed
+  release is recorded durably (`committed`/`cleanup_confirmed` + error) rather
+  than logged only. Startup recovery processes all non-released upload rows;
+  the 30 s periodic worker retries expired leases. BFF code initializes both
+  recovery tables (`image_delete_recovery`, `image_upload_recovery`); no CP
+  migration is added.
 - The CP in-flight budget reservation stays counted across the BFF metadata
   commit window after a successful upload result and is released through the
   default trait method `release_image_upload` only after the BFF commits its
   metadata/audit transaction, or after validated cleanup confirms the artifact
   is absent (`deleted || !existed`). Pre-result errors and invalid CP results
-  release immediately. Both BFF and CP validate result identity, format, exact
+  release immediately. CP accounting holds a shared `image_budget_gate` across
+  the committed-sum read and in-flight insertion, and explicit release also
+  takes the gate, so concurrent commit/release interleavings cannot overcommit
+  or leak reservations. Both BFF and CP validate result identity, format, exact
   size, canonical lowercase `sha256:<64 hex>`, expected digest, and a safe
   absolute runtime path ending `<image_id>.qcow2` (delete results validate
   identity/path too).
@@ -159,16 +172,35 @@ proto tests/checks are the available gate.
   pre-publish failure, cancellation, or dropped future; a publish disarm keeps
   pending evidence only for the genuine post-publish crash window. Pending
   import/delete claims bounded older than 24 h are pruned alongside committed
-  retention so abandoned rows cannot poison ids forever.
+  retention so abandoned rows cannot poison ids forever; pending delete claims
+  carrying a removal intent are excluded from stale pruning.
 - Delete snapshots and claims the image in a short SQLite write transaction
-  (`status='deleting'`, optional durable `Running` idempotency row), releases
-  the lock for the CP RPC, then re-reads identity/status/references under a
-  second short transaction before soft-delete and audit commit; failures roll
-  back status and delete only that operation's Running claim. VM and template
-  creation re-read image status/node inside their own write transactions and
-  refuse `deleted`/`deleting` rows. stord delete durably records an
-  `artifact_removed` marker before the final claim commit so crash replay
-  reports truthful deletion without unlinking again.
+  (`status='deleting'`, optional durable `Running` idempotency row, durable
+  `image_delete_recovery` row in phase `claimed` with a 60 s lease), then
+  crosses a durable `dispatched` phase transition before the CP delete call.
+  Only before dispatch, or on definitively pre-side-effect failures
+  (`BadRequest`, CP 400, or 501 `FEATURE_UNAVAILABLE`), does the handler roll
+  back the previous status, the Running claim, and the recovery row. After
+  dispatch, every failure (ambiguous timeout/loss, 5xx/503, invalid result) or
+  post-CP validation conflict retains `deleting` + durable recovery state and
+  re-drives the idempotent CP/stord delete with the original operation id.
+  Successful finalize atomically commits soft-delete, operation `Succeeded`,
+  recovery `completed`, and audit; post-CP reference/row race validation
+  failures mark `needs_attention` + operation Failed
+  `IMAGE_DELETE_NEEDS_ATTENTION` while leaving the image `deleting` (never
+  restoring `available` when the artifact may be gone). Startup recovery
+  processes every non-terminal delete row; the 30 s periodic sweep and
+  replay-time handler call recover expired leases (`claimed` safely rolls
+  back; `dispatched` re-drives idempotent CP/stord delete; `finalize_pending`
+  finalizes). VM/template creation and boot preparation re-read image status
+  inside their own write transactions and refuse `deleted`/`deleting` rows;
+  boot preparation refuses `deleting` at initial lookup and revalidates status
+  inside both finalize paths before inserting boot sets or updating capability.
+  stord delete durably records an `artifact_intent` marker with the target path
+  and observed `existed` before unlinking, then records `artifact_removed` and
+  commits; crash/restart replay verifies the path/unlink and retains the
+  original `existed` outcome (refusing to delete a newly recreated artifact when
+  `existed=false`).
 - Optional caller idempotency keys are 1–128 ASCII `[A-Za-z0-9._-]`, excluding
   `.`/`..`; header and field must agree. Upload rows are namespaced
   `image-upload:<key>` with a request fingerprint and replay committed metadata;
@@ -226,8 +258,16 @@ upload/delete UX; report these as shared if L7 also changes them.
   mappings; JSON import compatibility preserved; D2 VM and template placement
   mismatch refusal plus in-transaction `deleted`/`deleting` refusal; reference-
   protected delete including NULL/empty VM/template refs; delete revalidation
-  race rollback; delete invalid CP result path/identity rollback; delete
-  artifact reclaim/refusal; audit rows success/failure/role denial.
+  race keeping `deleting`/needs-attention; delete invalid CP result path/
+  identity retaining durable claim and converging on idempotent replay;
+  ambiguous CP failure preserving the claim and re-driving the original
+  operation id (keyed and unkeyed); delete crash/restart recovery for
+  `claimed`/`dispatched`/`finalize_pending` plus expired-lease replay recovery;
+  upload post-CP-success cancellation cleanup+release, durable failed-release
+  retry, and lease-expiry reconciliation; stord delete intent crash/replay and
+  recreated-artifact refusal; boot-prep delete-race rejection (existing and new
+  boot-set finalize paths); delete artifact reclaim/refusal; audit rows
+  success/failure/role denial.
 - UI: upload helper FormData/headers/progress/abort/error parsing and
   idempotency header/field ordering; delete key header/body; modal/node
   selector/local upload progress/cancel/disabled/error/stable retry key states;
@@ -269,70 +309,122 @@ no closure of #1050/legacy authority work.
 ## 8. Implementation evidence (2026-12-28)
 
 Bounded lane evidence collected in `/tmp/opencode/chv-wave8-1208` on branch
-`feat/1208-streamed-image-upload` (rebased onto `origin/main@85b1e98d`,
-uncommitted fix round until the signed commit):
+`feat/1208-streamed-image-upload` (rebased onto `origin/main@1aa037fc`;
+original implementation/review-hardening commit `aa38a3d9` plus a signed
+review-fix commit `Refs #1208`, not pushed). #1208 stays open.
 
 - **Proto:** additive edits only at file tails; workspace build regenerated
   Rust. `buf 1.76.0` `lint` exit 0 and
-  `breaking proto --against '.git#branch=main,subdir=proto'` exit 0.
-- **stord (`chv-stord-core`):** `image::tests` 15/15 passed covering valid
-  upload/mode/digest/replay/conflicts, unsafe ids/traversal/parameters,
-  message/chunk/trailing-message violations, magic/size/SHA-256 mismatch,
-  pre-publish claim abort and retry, dropped-future claim abort, stale pending
-  import/delete expiry, ambiguous post-publish adoption rules, local-backend/
-  claim-store requirements, delete idempotence/restart convergence/absent
-  no-op/crash between unlink and commit-marker replay/symlink refusal, headroom
-  boundary and write-error mapping.
-- **agent (`chv-agent-core`):** 6 targeted image tests passed: wrong-message/
-  wrong-node/target-mismatch refusal, non-local backend/bad format in-band
-  refusal, delete target/wrong-node refusal, typed stord error preservation
-  (including old-stord `Unimplemented`), exact deadline routes, and the relay
-  drain/trailing chunk/duplicate Finish/trailing Start test.
-- **CP (`chv-controlplane-service`):** 5 relay tests passed (well-formed,
+  `breaking proto --against '.git#branch=main,subdir=proto'` exit 0 (unchanged
+  in the review-fix round).
+- **stord (`chv-stord-core`):** `cargo test -p chv-stord-core --lib
+  image::tests` 17/17 passed, including the new durable pre-unlink intent
+  failpoint test (`delete_crash_after_unlink_before_removed_marker_replays_with_recorded_existence`)
+  and `delete_intent_replay_preserves_existed_false_and_refuses_recreated_artifact`.
+  Coverage includes valid upload/mode/digest/replay/conflicts, unsafe
+  ids/traversal/parameters, message/chunk/trailing-message violations,
+  magic/size/SHA-256 mismatch, pre-publish claim abort and retry,
+  dropped-future claim abort, stale pending import/delete expiry (pending
+  intent claims excluded), ambiguous post-publish adoption rules, local-
+  backend/claim-store requirements, delete idempotence/restart convergence/
+  absent no-op/crash between unlink and commit-marker replay/symlink refusal,
+  headroom boundary and write-error mapping.
+- **agent (`chv-agent-core`):** unchanged in the review-fix round; prior 6
+  targeted image tests passed (wrong-message/wrong-node/target-mismatch
+  refusal, non-local backend/bad format in-band refusal, delete target/wrong-
+  node refusal, typed stord error preservation including old-stord
+  `Unimplemented`, exact deadline routes, relay drain/trailing chunk/duplicate
+  Finish/trailing Start).
+- **CP (`chv-controlplane-service`):** `cargo test -p
+  chv-controlplane-service --lib image_` 18/18 passed, including the new
+  `image_budget_serializes_reservation_with_metadata_commit_and_release`
+  interleaving test proving committed-sum read + reservation insertion are
+  serialized with explicit release. Prior relay tests passed (well-formed,
   trailing chunk, duplicate Finish, upstream error after Finish sentinel,
-  stream end before Finish); 6 `bff_mutations::tests::image*` plus result
-  validation mapping tests passed for budget/in-flight accounting, 409
-  `IMAGE_UPLOAD_IN_FLIGHT`, 507 `INSUFFICIENT_STORAGE`, reservation retained
-  across BFF window until explicit release, pre-result error/invalid result
-  release, old-node upload/delete -> 501 `FEATURE_UNAVAILABLE`, bad-spec
-  refusal, service error mapping, and unsafe/mismatched delete result path
-  refusal.
-- **BFF (`chv-webui-bff`):** `tests/image_upload_routes.rs` 25/25 passed:
-  authenticated multipart streaming (over 2 MiB in body-limit test), malicious
-  filename ignored, DB metadata and adopted audit evidence, CSRF/auth ordering,
-  metadata/node/format/digest/ordering/bounds validation before dispatch,
-  over/under size mismatch refusal without finish/publish, old-adapter 501, CP
-  storage refusal propagation, node-removal race refusal plus cleanup
-  reconciliation, all reference-protected delete refusals (`usage_count`,
-  active VM `image_ref`, template, boot set) and NULL/empty refs, uploaded
-  artifact reclaim vs metadata-only JSON import delete, delete failure
-  preserving the row/rolling back claim, D2 VM/template placement mismatch plus
-  in-transaction `deleted`/`deleting` refusal, concurrent upload/delete race
-  rollback, invalid CP upload/delete result cleanup/release rules, early-error
-  handler drop-monitor reclaim/release, and idempotency replay/conflict/
-  in-progress/header-field agreement including concurrent same-key upload loser
-  reclaim. Existing JSON import compatibility tests passed in workspace gates.
-- **UI:** `npm run check` exit 0 (Svelte size guard passed with 349 components,
-  svelte-check 0 errors/0 warnings); `npm test` exit 0 (198 files / 1858 tests,
-  including upload/delete idempotency header/field ordering, stable upload
-  retry key reuse, delete key header/body, modal upload states, and existing
-  coverage); `npm run build` exit 0.
+  stream end before Finish); `bff_mutations` image tests cover budget/
+  in-flight accounting, 409 `IMAGE_UPLOAD_IN_FLIGHT`, 507
+  `INSUFFICIENT_STORAGE`, reservation retained across the BFF window until
+  explicit release, pre-result error/invalid result release, old-node upload/
+  delete -> 501 `FEATURE_UNAVAILABLE`, bad-spec refusal, service error
+  mapping, and unsafe/mismatched delete result path refusal.
+- **BFF (`chv-webui-bff`):** `cargo test -p chv-webui-bff --test
+  image_upload_routes --test image_prepare_boot` passed 31/31 route tests and
+  8/8 prepare-boot tests. New review-fix coverage:
+  - `delete_invalid_cp_result_retains_deleting_claim_and_converges_by_replay`
+    covers mismatched identity/path and CP-removed-file-with-invalid-result;
+    asserts the row stays `deleting`, recovery stays `dispatched`, no delete
+    audit is committed, and idempotent replay with the original operation id
+    converges to `deleted`/`Succeeded`/`completed` without ever exposing
+    `available` with a missing artifact.
+  - `delete_revalidates_row_and_references_after_cp_call_and_keeps_durable_state`
+    covers post-CP VM-reference and row-rename conflicts: `deleting` is
+    retained, operation becomes Failed `IMAGE_DELETE_NEEDS_ATTENTION`, recovery
+    becomes `needs_attention`, and neither stale nor startup recovery
+    resurrects the row.
+  - `delete_ambiguous_cp_failure_retains_claim_and_redrives_same_operation_id`
+    covers 503/502 ambiguous failures for keyed replay and unkeyed recovery,
+    re-driving the idempotent CP delete with the original operation id.
+  - `delete_crash_recovery_startup_handles_claimed_dispatched_and_finalize_pending`
+    and `delete_replay_recovers_expired_claim_before_reporting_in_progress`
+    prove crash/restart recovery across all durable phases and replay-time
+    lease-expiry recovery.
+  - `delete_failure_rolls_back_claim_and_allows_same_key_retry` preserves
+    safe rollback only for definitively pre-side-effect 501 refusal.
+  - `upload_cancellation_after_cp_success_cleans_artifact_and_releases_reservation`
+    aborts the HTTP future after CP Finish and before metadata commit, proving
+    the guard reclaims via the upload operation id and releases the
+    reservation with recovery phase `released`.
+  - `upload_release_failure_is_durable_and_retried_by_recovery` proves failed
+    release is recorded on the durable row (`committed` + error) and retried
+    by recovery to `released`.
+  - `upload_recovery_lease_expiry_reconciles_crashed_upload_operation_state`
+    proves fresh leases are skipped and expired `uploading`/`committed` rows
+    are reconciled with original operation ids.
+  - `prepare_boot_rejects_image_claimed_deleting_or_deleted` plus finalize
+    helper race tests cover rejecting `deleting`/`deleted` at initial lookup
+    and inside both existing-boot-set and new-boot-set finalize transactions.
+  Existing route coverage remains: authenticated multipart streaming (over
+  2 MiB body), malicious filename ignored, DB metadata/audit evidence,
+  CSRF/auth ordering, metadata/node/format/digest/ordering/bounds validation
+  before dispatch, over/under size mismatch refusal without finish/publish,
+  old-adapter 501, CP storage refusal propagation, node-removal race refusal
+  plus cleanup, all reference-protected delete refusals including NULL/empty
+  refs, uploaded artifact reclaim vs metadata-only JSON import delete, D2 VM/
+  template placement mismatch plus in-transaction `deleted`/`deleting`
+  refusal, concurrent upload/delete race rollback, invalid CP upload result
+  cleanup/release rules, early-error handler drop-monitor reclaim/release, and
+  idempotency replay/conflict/in-progress/header-field agreement including
+  concurrent same-key upload loser reclaim.
+- **UI:** UI files unchanged in the review-fix round; re-ran on the current
+  tree: `npm run check` exit 0 (349 components, svelte-check 0 errors/0
+  warnings), `npm test` exit 0 (198 files / 1858 tests), and `npm run build`
+  exit 0.
 - **Docs:** `make docs-check` exit 0 (43 release-status unit tests,
-  release-status check, 56 ADR identifiers/12 redirects, and docs-link checks).
-- **Workspace gates:** `cargo fmt --all -- --check` exit 0;
-  `cargo test --workspace --doc` exit 0; `cargo clippy --workspace --all-targets
-  -- -D warnings` exit 0; `cargo build --workspace` exit 0.
-- **`cargo nextest run --workspace --no-fail-fast`:** 7684 tests run, 7670
-  passed, 33 skipped, 14 failed; every failure is in unrelated
-  `chv-agent-runtime-ch` `linux_observation::tests`/`process::tests` due to the
-  package-cwd temp-dir world-writable `/tmp` ancestor check or `SUN_LEN` on the
-  long `/tmp/opencode/chv-wave8-1208/...` path. Re-running the built
+  release-status check, 57 canonical ADR identifiers/12 redirects, and docs
+  link checks).
+- **Workspace gates:** `cargo fmt --all -- --check` exit 0; `cargo test
+  --workspace --doc` exit 0; `cargo clippy --workspace --all-targets -- -D
+  warnings` exit 0; `cargo build --workspace` exit 0. `cargo nextest run
+  --workspace --no-fail-fast`: 7713 tests run, 7699 passed, 33 skipped, 14
+  failed; every failure is in unrelated `chv-agent-runtime-ch`
+  `linux_observation::tests`/`process::tests` due to the package-cwd
+  temp-dir/world-writable `/tmp` ancestor check or `SUN_LEN` on the long
+  `/tmp/opencode/chv-wave8-1208/...` path. Re-running the built
   `chv-agent-runtime-ch` unit test binary from `/root` passed 555/555 with 0
-  failed. No #1208 test failed in nextest (including the 25 BFF route tests,
-  15 stord image tests, 6 agent image tests, 5 CP relay tests, 6 CP image
-  mutation tests, and 2 CP typed-error mapping tests).
-- **Exact gap / status:** no live full-stack/preflight run (real CP + agent +
-  stord + WebUI over mTLS and KVM) was executed in this lane. Therefore #1208
-  must stay open for bounded full-stack evidence before readiness is claimed.
-  No capability-token enablement/advertisement, release-status change, or
-  migration was made.
+  failed. No #1208 test failed in nextest (including the 31 BFF route tests,
+  8 BFF prepare-boot tests, 17 stord image tests, 18 CP image-filtered tests,
+  and BFF unit prepare-race tests).
+- **Exact gap / residual limits:** no live full-stack/preflight run (real CP +
+  agent + stord + WebUI over mTLS and KVM) was executed in this lane, so #1208
+  remains open for bounded full-stack evidence before readiness is claimed.
+  Additional residual limits disclosed for this review-fix round: recovery
+  tables are BFF code-initialized (no CP migration); delete recovery is
+  bounded by leases and idempotent re-drive of the original operation id, and
+  rows marked `needs_attention` after post-CP metadata/reference conflicts
+  require operator follow-up rather than automatic resurrection; upload
+  recovery retries cleanup/release every 30 s and keeps reservations counted
+  on unconfirmed cleanup/failed release (fail-closed, never silently leaks);
+  stord intent claims are not stale-pruned and a recreated artifact observed
+  after `existed=false` is refused with `IMAGE_DELETE_REPLAY_CONFLICT` to
+  avoid deleting new data. No capability-token enablement/advertisement,
+  release-status change, or migration was made.

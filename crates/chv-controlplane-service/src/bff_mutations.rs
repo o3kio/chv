@@ -89,10 +89,19 @@ pub struct ControlPlaneMutationService {
     online_nic_attach_enabled: bool,
     /// #1208 cluster-scoped committed + in-flight image byte budget.
     image_budget_bytes: u64,
-    /// #1208 in-flight upload reservations keyed by operation id. Guarded by
-    /// a std mutex because the critical section performs no awaits.
+    /// #1208 in-flight upload reservations keyed by operation id. The map
+    /// lock is held only for non-awaiting accounting; `image_budget_gate`
+    /// serializes the committed-sum read + reservation insertion with each
+    /// other and with explicit release (which runs after BFF metadata commit
+    /// or confirmed artifact cleanup).
     image_inflight: Arc<Mutex<HashMap<String, u64>>>,
+    image_budget_gate: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    image_budget_probe: Arc<Mutex<Option<ImageBudgetProbe>>>,
 }
+
+#[cfg(test)]
+type ImageBudgetProbe = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 /// #1208: RAII in-flight reservation; dropping an armed reservation releases
 /// the reserved bytes on every refusal, cancellation, or panic path. A
@@ -192,6 +201,9 @@ impl ControlPlaneMutationService {
             online_nic_attach_enabled: false,
             image_budget_bytes: 1024 * 1024 * 1024 * 1024,
             image_inflight: Arc::new(Mutex::new(HashMap::new())),
+            image_budget_gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            image_budget_probe: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -229,6 +241,12 @@ impl ControlPlaneMutationService {
         operation_id: &str,
         expected_size_bytes: u64,
     ) -> Result<ImageUploadReservation, BffError> {
+        // Hold the async gate across the committed-sum read and insertion so
+        // two concurrent reservations cannot both observe the same committed
+        // sum and jointly overcommit, and so explicit release (which happens
+        // only after metadata commit or confirmed cleanup) is serialized with
+        // this transaction. No blocking std lock is held across the await.
+        let _gate = self.image_budget_gate.lock().await;
         let committed: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0) FROM images WHERE status != 'deleted'",
         )
@@ -238,6 +256,18 @@ impl ControlPlaneMutationService {
             BffError::Internal(format!("failed to compute image storage budget: {error}"))
         })?;
         let committed = u64::try_from(committed).unwrap_or(0);
+        #[cfg(test)]
+        {
+            let probe = self
+                .image_budget_probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some((entered, release)) = probe {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
         let mut inflight = self
             .image_inflight
             .lock()
@@ -267,6 +297,7 @@ impl ControlPlaneMutationService {
         }
         inflight.insert(operation_id.to_string(), expected_size_bytes);
         drop(inflight);
+        drop(_gate);
         Ok(ImageUploadReservation {
             inflight: self.image_inflight.clone(),
             key: operation_id.to_string(),
@@ -2933,6 +2964,7 @@ impl MutationService for ControlPlaneMutationService {
                 "operation_id must not be empty".to_string(),
             ));
         }
+        let _gate = self.image_budget_gate.lock().await;
         self.image_inflight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -11848,6 +11880,72 @@ mod tests {
                 "{label}: invalid result must release reservation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn image_budget_serializes_reservation_with_metadata_commit_and_release() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(empty_recording_lifecycle()),
+        )
+        .with_image_storage_budget_bytes(100);
+
+        // Existing reservation op-b holds 60 bytes while no image row is
+        // committed yet.
+        let existing = service.reserve_image_upload("op-b", 60).await.unwrap();
+        assert_eq!(
+            service.image_inflight.lock().unwrap().get("op-b"),
+            Some(&60)
+        );
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        *service.image_budget_probe.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let service_a = service.clone();
+        let reserve_a =
+            tokio::spawn(async move { service_a.reserve_image_upload("op-a", 60).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("reservation reaches committed-sum read");
+
+        // Interleave the BFF metadata commit (inserting the 60-byte image
+        // row) and the post-commit release of op-b while op-a is between the
+        // committed read and reservation insertion. The gate must keep
+        // release blocked so op-a still sees op-b's in-flight reservation and
+        // refuses instead of using a stale zero committed sum to overcommit.
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name, size_bytes, status) \
+             VALUES ('img-b', 'img-b', 60, 'available')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service_release = service.clone();
+        let release_task =
+            tokio::spawn(async move { service_release.release_image_upload("op-b").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !release_task.is_finished(),
+            "explicit release must serialize with reserve accounting"
+        );
+        release.notify_one();
+        *service.image_budget_probe.lock().unwrap() = None;
+        match reserve_a.await.unwrap() {
+            Err(BffError::ClusterApi { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (507, "INSUFFICIENT_STORAGE"));
+            }
+            other => panic!("expected budget refusal, got {other:?}"),
+        }
+        release_task.await.unwrap().unwrap();
+        assert!(service.image_inflight.lock().unwrap().is_empty());
+        drop(existing);
+
+        // Now committed=60 and in-flight is empty, leaving exactly 40 bytes.
+        let fits = service.reserve_image_upload("op-c", 40).await.unwrap();
+        assert!(service.reserve_image_upload("op-d", 1).await.is_err());
+        drop(fits);
+        assert!(service.image_inflight.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -865,6 +865,9 @@ pub async fn build_service(
         }
     };
 
+    // #1208: keep a clone for the durable image upload/delete recovery worker;
+    // it only needs the shared pool + mutation service and cache handle.
+    let image_recovery_state = bff_state.clone();
     let router = chv_controlplane_service::api::router::admin_router_with_guest_agents_and_tls(
         bff_state,
         convergence_metrics.clone(),
@@ -1071,6 +1074,61 @@ pub async fn build_service(
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+
+    // #1208: code-initialized durable image upload/delete recovery. Startup
+    // processes every non-terminal row from a prior process; the periodic
+    // loop sweeps rows whose lease expired (crashed/abandoned requests) and
+    // re-drives idempotent stord/CP delete or durable upload cleanup/release.
+    if let Err(error) =
+        chv_webui_bff::handlers::images::ensure_image_recovery_schema(&image_recovery_state.pool)
+            .await
+    {
+        tracing::warn!(?error, "failed to initialize image recovery schema");
+    }
+    let mut image_recovery_shutdown = shutdown_rx.clone();
+    let image_recovery_handle = tokio::spawn(async move {
+        let mut first_pass = true;
+        loop {
+            if first_pass {
+                first_pass = false;
+                let restored = chv_webui_bff::handlers::images::recover_image_uploads_on_startup(
+                    &image_recovery_state,
+                )
+                .await;
+                let deletes = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(
+                    &image_recovery_state,
+                )
+                .await;
+                if restored > 0 || deletes > 0 {
+                    tracing::info!(
+                        recovered_upload_rows = restored,
+                        recovered_delete_rows = deletes,
+                        "startup recovered durable image operations"
+                    );
+                }
+            } else {
+                let uploads = chv_webui_bff::handlers::images::recover_stale_image_uploads(
+                    &image_recovery_state,
+                )
+                .await;
+                let deletes = chv_webui_bff::handlers::images::recover_stale_image_deletes(
+                    &image_recovery_state,
+                )
+                .await;
+                if uploads > 0 || deletes > 0 {
+                    tracing::info!(
+                        recovered_upload_rows = uploads,
+                        recovered_delete_rows = deletes,
+                        "periodic recovery processed durable image operations"
+                    );
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                _ = image_recovery_shutdown.changed() => break,
+            }
+        }
+    });
 
     let runtime = ControlPlaneRuntime::new(
         config.grpc_bind,
@@ -1575,6 +1633,7 @@ pub async fn build_service(
             monitoring_exporter_handle,
             audit_retention_handle,
             audit_outbox_handle,
+            image_recovery_handle,
         ],
     ))
 }

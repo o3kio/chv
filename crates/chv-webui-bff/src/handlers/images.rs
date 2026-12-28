@@ -674,43 +674,658 @@ async fn replay_image_delete_operation(
     })))
 }
 
+const IMAGE_DELETE_RECOVERY_LEASE_MS: i64 = 60_000;
+const IMAGE_DELETE_RECOVERY_BATCH_LIMIT: i64 = 32;
+
+async fn ensure_image_delete_recovery_schema(pool: &sqlx::SqlitePool) -> Result<(), BffError> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS image_delete_recovery (
+            operation_id TEXT PRIMARY KEY,
+            idempotency_store_key TEXT,
+            image_id TEXT NOT NULL,
+            node_id TEXT,
+            source_url TEXT,
+            display_name TEXT,
+            requested_by TEXT NOT NULL,
+            previous_status TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK (phase IN (
+                'claimed', 'dispatched', 'finalize_pending', 'needs_attention', 'completed'
+            )),
+            artifact_deleted INTEGER,
+            artifact_existed INTEGER,
+            artifact_replayed INTEGER,
+            artifact_path TEXT,
+            last_error TEXT,
+            lease_unix_ms INTEGER NOT NULL,
+            created_unix_ms INTEGER NOT NULL,
+            updated_unix_ms INTEGER NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!(
+            "failed to initialize image delete recovery table: {error}"
+        ))
+    })?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS image_delete_recovery_phase_lease_idx \
+         ON image_delete_recovery (phase, lease_unix_ms)",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!(
+            "failed to initialize image delete recovery index: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn bounded_recovery_error(error: &BffError) -> String {
+    let text = format!("{error:?}");
+    text.chars().take(512).collect()
+}
+
+fn definitive_pre_side_effect_delete_failure(error: &BffError) -> bool {
+    match error {
+        BffError::BadRequest(_) => true,
+        BffError::ClusterApi {
+            status,
+            code,
+            message: _,
+        } => *status == 400 || (*status == 501 && code == "FEATURE_UNAVAILABLE"),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ImageDeleteRecoveryRow {
+    operation_id: String,
+    idempotency_store_key: Option<String>,
+    image_id: String,
+    node_id: Option<String>,
+    source_url: Option<String>,
+    display_name: Option<String>,
+    requested_by: String,
+    previous_status: String,
+    phase: String,
+    artifact_deleted: Option<i64>,
+    artifact_existed: Option<i64>,
+    artifact_replayed: Option<i64>,
+    artifact_path: Option<String>,
+}
+
+struct ImageDeleteFinalize<'a> {
+    operation_id: &'a str,
+    idempotency_store_key: Option<&'a str>,
+    image_id: &'a str,
+    node_id: Option<&'a str>,
+    source_url: Option<&'a str>,
+    display_name: Option<&'a str>,
+    artifact_deleted: bool,
+    artifact_existed: bool,
+    artifact_replayed: bool,
+    artifact_path: Option<&'a str>,
+}
+
+enum FinalizeImageDeleteError {
+    Validation(BffError),
+    Internal(BffError),
+}
+
 async fn rollback_image_delete_claim(
     state: &AppState,
+    operation_id: &str,
     image_id: &str,
     previous_status: &str,
-    operation_id: &str,
     had_idempotency_claim: bool,
-) {
-    let rollback = async {
-        let mut tx = state
-            .pool
-            .begin_with("BEGIN IMMEDIATE;")
+) -> Result<(), BffError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|error| BffError::Internal(format!("begin cleanup tx: {error}")))?;
+    sqlx::query(
+        "UPDATE images SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE image_id = ? AND status = 'deleting'",
+    )
+    .bind(previous_status)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| BffError::Internal(format!("restore image status: {error}")))?;
+    if had_idempotency_claim {
+        sqlx::query("DELETE FROM operations WHERE operation_id = ? AND status = 'Running'")
+            .bind(operation_id)
+            .execute(&mut *tx)
             .await
-            .map_err(|error| BffError::Internal(format!("begin cleanup tx: {error}")))?;
-        sqlx::query(
-            "UPDATE images SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
-             WHERE image_id = ? AND status = 'deleting'",
-        )
-        .bind(previous_status)
-        .bind(image_id)
+            .map_err(|error| BffError::Internal(format!("remove delete claim: {error}")))?;
+    }
+    sqlx::query("DELETE FROM image_delete_recovery WHERE operation_id = ?")
+        .bind(operation_id)
         .execute(&mut *tx)
         .await
-        .map_err(|error| BffError::Internal(format!("restore image status: {error}")))?;
-        if had_idempotency_claim {
-            sqlx::query("DELETE FROM operations WHERE operation_id = ? AND status = 'Running'")
-                .bind(operation_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| BffError::Internal(format!("remove delete claim: {error}")))?;
+        .map_err(|error| BffError::Internal(format!("remove delete recovery row: {error}")))?;
+    tx.commit()
+        .await
+        .map_err(|error| BffError::Internal(format!("commit cleanup tx: {error}")))
+}
+
+async fn record_image_delete_retry_error(
+    state: &AppState,
+    operation_id: &str,
+    phase: &str,
+    error: &BffError,
+) {
+    let now = chv_common::now_unix_ms();
+    if let Err(db_error) = sqlx::query(
+        "UPDATE image_delete_recovery \
+         SET last_error = ?, lease_unix_ms = ?, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase = ? AND phase NOT IN ('needs_attention', 'completed')",
+    )
+    .bind(bounded_recovery_error(error))
+    .bind(now)
+    .bind(now)
+    .bind(operation_id)
+    .bind(phase)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(
+            %operation_id,
+            error = %db_error,
+            "failed to record image delete retryable recovery error"
+        );
+    }
+}
+
+async fn mark_image_delete_needs_attention(
+    state: &AppState,
+    operation_id: &str,
+    error: &BffError,
+) -> Result<(), BffError> {
+    let now = chv_common::now_unix_ms();
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|db_error| {
+            BffError::Internal(format!("begin delete needs-attention tx: {db_error}"))
+        })?;
+    sqlx::query(
+        "UPDATE image_delete_recovery \
+         SET phase = 'needs_attention', last_error = ?, lease_unix_ms = 0, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase != 'completed'",
+    )
+    .bind(bounded_recovery_error(error))
+    .bind(now)
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|db_error| {
+        BffError::Internal(format!("record delete needs-attention phase: {db_error}"))
+    })?;
+    sqlx::query(
+        "UPDATE operations \
+         SET status = 'Failed', error_code = 'IMAGE_DELETE_NEEDS_ATTENTION', error_message = ?, \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE operation_id = ? AND status = 'Running'",
+    )
+    .bind(bounded_recovery_error(error))
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|db_error| {
+        BffError::Internal(format!("record delete operation failure: {db_error}"))
+    })?;
+    tx.commit().await.map_err(|db_error| {
+        BffError::Internal(format!("commit delete needs-attention tx: {db_error}"))
+    })
+}
+
+async fn finalize_image_delete_metadata(
+    state: &AppState,
+    ticket: Option<&AuditTicket>,
+    finalize: &ImageDeleteFinalize<'_>,
+) -> Result<i64, FinalizeImageDeleteError> {
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| {
+            FinalizeImageDeleteError::Internal(BffError::Internal(format!(
+                "failed to begin transaction: {e}"
+            )))
+        })?;
+    let row: Option<ImageDeleteSnapshotRow> = sqlx::query_as(
+        "SELECT node_id, source_url, display_name, usage_count, status FROM images \
+         WHERE image_id = ?",
+    )
+    .bind(finalize.image_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        FinalizeImageDeleteError::Internal(BffError::Internal(format!("db error: {e}")))
+    })?;
+    let Some((
+        current_node_id,
+        current_source_url,
+        current_display_name,
+        current_usage,
+        current_status,
+    )) = row
+    else {
+        return Err(FinalizeImageDeleteError::Validation(BffError::NotFound(
+            format!("image {} not found", finalize.image_id),
+        )));
+    };
+    let current_uploaded_node = current_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if current_status != "deleting"
+        || current_uploaded_node != finalize.node_id
+        || current_source_url.as_deref() != finalize.source_url
+        || current_display_name.as_deref() != finalize.display_name
+    {
+        return Err(FinalizeImageDeleteError::Validation(BffError::Conflict(
+            format!(
+                "image {} changed while its artifact delete was in flight",
+                finalize.image_id
+            ),
+        )));
+    }
+    let (vds_refs, template_refs, boot_set_refs) = count_image_references_on(
+        &mut tx,
+        finalize.image_id,
+        finalize.source_url,
+        finalize.display_name,
+    )
+    .await
+    .map_err(|e| {
+        FinalizeImageDeleteError::Internal(BffError::Internal(format!("db error: {e}")))
+    })?;
+    if current_usage > 0 || vds_refs > 0 || template_refs > 0 || boot_set_refs > 0 {
+        return Err(FinalizeImageDeleteError::Validation(image_in_use_error(
+            finalize.image_id,
+            current_usage,
+            vds_refs,
+            template_refs,
+            boot_set_refs,
+        )));
+    }
+    sqlx::query(
+        "UPDATE images SET status = 'deleted', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE image_id = ? AND status = 'deleting'",
+    )
+    .bind(finalize.image_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        FinalizeImageDeleteError::Internal(BffError::Internal(format!(
+            "failed to delete image: {e}"
+        )))
+    })?;
+    if let Some(store_key) = finalize.idempotency_store_key {
+        let updated = sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE operation_id = ? AND idempotency_key = ? AND status = 'Running'",
+        )
+        .bind(finalize.operation_id)
+        .bind(store_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            FinalizeImageDeleteError::Internal(BffError::Internal(format!(
+                "failed to record image delete idempotency operation: {error}"
+            )))
+        })?;
+        if updated.rows_affected() != 1 {
+            return Err(FinalizeImageDeleteError::Internal(BffError::Internal(
+                "image delete idempotency claim disappeared before commit".to_string(),
+            )));
         }
-        tx.commit()
+    }
+    let now = chv_common::now_unix_ms();
+    let recovery_updated = sqlx::query(
+        "UPDATE image_delete_recovery \
+         SET phase = 'completed', artifact_deleted = ?, artifact_existed = ?, \
+             artifact_replayed = ?, artifact_path = ?, last_error = NULL, \
+             lease_unix_ms = 0, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase IN ('claimed', 'dispatched', 'finalize_pending')",
+    )
+    .bind(if finalize.artifact_deleted {
+        1_i64
+    } else {
+        0_i64
+    })
+    .bind(if finalize.artifact_existed {
+        1_i64
+    } else {
+        0_i64
+    })
+    .bind(if finalize.artifact_replayed {
+        1_i64
+    } else {
+        0_i64
+    })
+    .bind(finalize.artifact_path)
+    .bind(now)
+    .bind(finalize.operation_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| {
+        FinalizeImageDeleteError::Internal(BffError::Internal(format!(
+            "failed to record image delete recovery completion: {error}"
+        )))
+    })?;
+    if recovery_updated.rows_affected() != 1 {
+        return Err(FinalizeImageDeleteError::Internal(BffError::Internal(
+            "image delete recovery claim disappeared before commit".to_string(),
+        )));
+    }
+    commit_adopted_mutation(tx, ticket.and_then(|t| t.as_ref()))
+        .await
+        .map_err(FinalizeImageDeleteError::Internal)?;
+    Ok(current_usage)
+}
+
+async fn recover_image_delete_row(
+    state: &AppState,
+    row: &ImageDeleteRecoveryRow,
+) -> Result<(), BffError> {
+    match row.phase.as_str() {
+        "claimed" => {
+            // No side effect was dispatched: rolling the claim back is safe.
+            rollback_image_delete_claim(
+                state,
+                &row.operation_id,
+                &row.image_id,
+                &row.previous_status,
+                row.idempotency_store_key.is_some(),
+            )
             .await
-            .map_err(|error| BffError::Internal(format!("commit cleanup tx: {error}")))
+        }
+        "dispatched" => {
+            let Some(node_id) = row.node_id.as_deref().filter(|value| !value.is_empty()) else {
+                return rollback_image_delete_claim(
+                    state,
+                    &row.operation_id,
+                    &row.image_id,
+                    &row.previous_status,
+                    row.idempotency_store_key.is_some(),
+                )
+                .await;
+            };
+            if !chv_common::is_safe_id(node_id) {
+                let error = BffError::Internal(format!(
+                    "image delete recovery row for {} carries an unsafe node_id",
+                    row.operation_id
+                ));
+                mark_image_delete_needs_attention(state, &row.operation_id, &error).await?;
+                return Ok(());
+            }
+            let result = match state
+                .mutations
+                .delete_image(
+                    crate::mutations::ImageDeleteSpec {
+                        image_id: row.image_id.clone(),
+                        operation_id: row.operation_id.clone(),
+                        node_id: node_id.to_string(),
+                        requested_by: row.requested_by.clone(),
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if definitive_pre_side_effect_delete_failure(&error) => {
+                    return rollback_image_delete_claim(
+                        state,
+                        &row.operation_id,
+                        &row.image_id,
+                        &row.previous_status,
+                        row.idempotency_store_key.is_some(),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    record_image_delete_retry_error(state, &row.operation_id, "dispatched", &error)
+                        .await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = validate_image_delete_result(&result, &row.image_id, node_id) {
+                record_image_delete_retry_error(state, &row.operation_id, "dispatched", &error)
+                    .await;
+                return Err(error);
+            }
+            let now = chv_common::now_unix_ms();
+            let updated = sqlx::query(
+                "UPDATE image_delete_recovery \
+                 SET phase = 'finalize_pending', artifact_deleted = ?, artifact_existed = ?, \
+                     artifact_replayed = ?, artifact_path = ?, last_error = NULL, \
+                     lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = 'dispatched'",
+            )
+            .bind(if result.deleted { 1_i64 } else { 0_i64 })
+            .bind(if result.existed { 1_i64 } else { 0_i64 })
+            .bind(if result.replayed { 1_i64 } else { 0_i64 })
+            .bind(&result.absolute_path)
+            .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&row.operation_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| {
+                BffError::Internal(format!(
+                    "failed to persist recovered image delete result: {error}"
+                ))
+            })?;
+            if updated.rows_affected() != 1 {
+                return Err(BffError::Internal(
+                    "image delete recovery claim disappeared while recording result".to_string(),
+                ));
+            }
+            let pending = ImageDeleteFinalize {
+                operation_id: &row.operation_id,
+                idempotency_store_key: row.idempotency_store_key.as_deref(),
+                image_id: &row.image_id,
+                node_id: Some(node_id),
+                source_url: row.source_url.as_deref(),
+                display_name: row.display_name.as_deref(),
+                artifact_deleted: result.deleted,
+                artifact_existed: result.existed,
+                artifact_replayed: result.replayed,
+                artifact_path: Some(result.absolute_path.as_str()),
+            };
+            finalize_recovered_image_delete(state, &pending).await
+        }
+        "finalize_pending" => {
+            let finalize = ImageDeleteFinalize {
+                operation_id: &row.operation_id,
+                idempotency_store_key: row.idempotency_store_key.as_deref(),
+                image_id: &row.image_id,
+                node_id: row.node_id.as_deref(),
+                source_url: row.source_url.as_deref(),
+                display_name: row.display_name.as_deref(),
+                artifact_deleted: row.artifact_deleted.unwrap_or(0) != 0,
+                artifact_existed: row.artifact_existed.unwrap_or(0) != 0,
+                artifact_replayed: row.artifact_replayed.unwrap_or(0) != 0,
+                artifact_path: row.artifact_path.as_deref(),
+            };
+            finalize_recovered_image_delete(state, &finalize).await
+        }
+        "needs_attention" | "completed" => Ok(()),
+        other => Err(BffError::Internal(format!(
+            "image delete recovery row {} has unknown phase {other}",
+            row.operation_id
+        ))),
     }
-    .await;
-    if let Err(error) = rollback {
-        tracing::warn!(%image_id, %operation_id, ?error, "failed to roll back image delete claim");
+}
+
+async fn finalize_recovered_image_delete(
+    state: &AppState,
+    finalize: &ImageDeleteFinalize<'_>,
+) -> Result<(), BffError> {
+    match finalize_image_delete_metadata(state, None, finalize).await {
+        Ok(_) => {
+            state.cache.invalidate("overview").await;
+            Ok(())
+        }
+        Err(FinalizeImageDeleteError::Validation(error)) => {
+            mark_image_delete_needs_attention(state, finalize.operation_id, &error).await?;
+            tracing::error!(
+                operation_id = %finalize.operation_id,
+                image_id = %finalize.image_id,
+                error = ?error,
+                "image delete recovery requires operator attention after artifact-side-effect boundary"
+            );
+            Ok(())
+        }
+        Err(FinalizeImageDeleteError::Internal(error)) => {
+            record_image_delete_retry_error(
+                state,
+                finalize.operation_id,
+                "finalize_pending",
+                &error,
+            )
+            .await;
+            Err(error)
+        }
     }
+}
+
+/// #1208: sweep stale durable image-delete recovery rows. `claimed` rows are
+/// safely rolled back (no CP dispatch happened); `dispatched` and
+/// `finalize_pending` rows re-drive the idempotent CP/stord delete with the
+/// original operation id and finalize metadata, or retain durable
+/// retryable/needs-attention state without ever restoring a missing artifact
+/// to `available`.
+async fn recover_image_deletes_internal(state: &AppState, include_fresh: bool) -> usize {
+    if let Err(error) = ensure_image_delete_recovery_schema(&state.pool).await {
+        tracing::warn!(?error, "failed to ensure image delete recovery schema");
+        return 0;
+    }
+    let now = chv_common::now_unix_ms();
+    let rows = if include_fresh {
+        sqlx::query_as::<_, ImageDeleteRecoveryRow>(
+            "SELECT operation_id, idempotency_store_key, image_id, node_id, source_url, \
+                    display_name, requested_by, previous_status, phase, artifact_deleted, \
+                    artifact_existed, artifact_replayed, artifact_path \
+             FROM image_delete_recovery \
+             WHERE phase IN ('claimed', 'dispatched', 'finalize_pending') \
+             ORDER BY updated_unix_ms ASC LIMIT ?",
+        )
+        .bind(IMAGE_DELETE_RECOVERY_BATCH_LIMIT)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        sqlx::query_as::<_, ImageDeleteRecoveryRow>(
+            "SELECT operation_id, idempotency_store_key, image_id, node_id, source_url, \
+                    display_name, requested_by, previous_status, phase, artifact_deleted, \
+                    artifact_existed, artifact_replayed, artifact_path \
+             FROM image_delete_recovery \
+             WHERE phase IN ('claimed', 'dispatched', 'finalize_pending') AND lease_unix_ms <= ? \
+             ORDER BY updated_unix_ms ASC LIMIT ?",
+        )
+        .bind(now)
+        .bind(IMAGE_DELETE_RECOVERY_BATCH_LIMIT)
+        .fetch_all(&state.pool)
+        .await
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(?error, "failed to query stale image delete recovery rows");
+            return 0;
+        }
+    };
+    let mut processed = 0usize;
+    for row in rows {
+        let acquired = if include_fresh {
+            sqlx::query(
+                "UPDATE image_delete_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = ? \
+                   AND phase IN ('claimed', 'dispatched', 'finalize_pending')",
+            )
+            .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&row.operation_id)
+            .bind(&row.phase)
+            .execute(&state.pool)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE image_delete_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = ? AND lease_unix_ms <= ?",
+            )
+            .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&row.operation_id)
+            .bind(&row.phase)
+            .bind(now)
+            .execute(&state.pool)
+            .await
+        };
+        match acquired {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    ?error,
+                    "failed to acquire image delete recovery lease"
+                );
+                continue;
+            }
+        }
+        match recover_image_delete_row(state, &row).await {
+            Ok(()) => processed += 1,
+            Err(error) => {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    image_id = %row.image_id,
+                    phase = %row.phase,
+                    ?error,
+                    "image delete recovery attempt failed; retry remains durable"
+                );
+                // Release the short recovery lease on transient failure so the
+                // next sweep/replay can retry without waiting the full lease.
+                let _ = sqlx::query(
+                    "UPDATE image_delete_recovery SET lease_unix_ms = ? \
+                     WHERE operation_id = ? AND phase IN ('claimed', 'dispatched', 'finalize_pending')",
+                )
+                .bind(now)
+                .bind(&row.operation_id)
+                .execute(&state.pool)
+                .await;
+            }
+        }
+    }
+    processed
+}
+
+/// #1208: sweep stale durable image-delete recovery rows. `claimed` rows are
+/// safely rolled back (no CP dispatch happened); `dispatched` and
+/// `finalize_pending` rows re-drive the idempotent CP/stord delete with the
+/// original operation id and finalize metadata, or retain durable
+/// retryable/needs-attention state without ever restoring a missing artifact
+/// to `available`.
+pub async fn recover_stale_image_deletes(state: &AppState) -> usize {
+    recover_image_deletes_internal(state, false).await
+}
+
+/// #1208: startup recovery processes every non-terminal delete row because no
+/// in-process request from a previous process can still own it, even if its
+/// lease has not expired.
+pub async fn recover_image_deletes_on_startup(state: &AppState) -> usize {
+    recover_image_deletes_internal(state, true).await
 }
 
 pub async fn delete_image(
@@ -751,6 +1366,11 @@ pub async fn delete_image(
         .as_deref()
         .map(|key| format!("{IMAGE_DELETE_IDEMPOTENCY_PREFIX}{key}"));
     ticket.set_resource(Some("image"), Some(&image_id));
+    ensure_image_delete_recovery_schema(&state.pool).await?;
+    // Replay-time/startup-equivalent recovery: recover any stale durable delete
+    // rows before evaluating the new request, so a keyed or unkeyed retry
+    // converges from a crashed/failed prior attempt.
+    let _ = recover_stale_image_deletes(&state).await;
 
     if let Some(store_key) = idempotency_store_key.as_deref() {
         let mut conn = state.pool.acquire().await.map_err(|error| {
@@ -773,9 +1393,9 @@ pub async fn delete_image(
 
     // Claim the image for deletion in a short write transaction: re-check
     // references, mark status='deleting' so VM/template create transactions
-    // refuse it, and record a durable Running idempotency row when a caller
-    // key was supplied. The SQLite write lock is released before the CP RPC.
-    let (node_id, source_url, display_name, uploaded_node_id, previous_status) = {
+    // refuse it, record a durable Running idempotency row when a caller key was
+    // supplied, and persist the durable recovery/lease row before any CP call.
+    let (source_url, display_name, uploaded_node_id, previous_status) = {
         let mut tx = state
             .pool
             .begin_with("BEGIN IMMEDIATE;")
@@ -887,22 +1507,63 @@ pub async fn delete_image(
                 ))
             })?;
         }
+        let now = chv_common::now_unix_ms();
+        sqlx::query(
+            "INSERT INTO image_delete_recovery \
+             (operation_id, idempotency_store_key, image_id, node_id, source_url, display_name, \
+              requested_by, previous_status, phase, lease_unix_ms, created_unix_ms, updated_unix_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
+        )
+        .bind(&operation_id)
+        .bind(idempotency_store_key.as_deref())
+        .bind(&image_id)
+        .bind(uploaded_node_id.as_deref())
+        .bind(source_url.as_deref())
+        .bind(display_name.as_deref())
+        .bind(&claims.sub)
+        .bind(&previous_status)
+        .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            BffError::Internal(format!(
+                "failed to record image delete recovery claim: {error}"
+            ))
+        })?;
         tx.commit()
             .await
             .map_err(|e| BffError::Internal(format!("failed to commit image delete claim: {e}")))?;
-        (
-            node_id,
-            source_url,
-            display_name,
-            uploaded_node_id,
-            previous_status,
-        )
+        (source_url, display_name, uploaded_node_id, previous_status)
     };
     let had_idempotency_claim = idempotency_store_key.is_some();
 
     let (artifact_deleted, artifact_existed, artifact_replayed, artifact_path) =
         match uploaded_node_id.as_deref() {
             Some(node_id) => {
+                // Crossing this durable phase transition is the side-effect
+                // boundary: from here on failures retain `deleting` and the
+                // recovery claim rather than restoring `available`.
+                let now = chv_common::now_unix_ms();
+                let dispatched = sqlx::query(
+                    "UPDATE image_delete_recovery \
+                     SET phase = 'dispatched', lease_unix_ms = ?, updated_unix_ms = ? \
+                     WHERE operation_id = ? AND phase = 'claimed'",
+                )
+                .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+                .bind(now)
+                .bind(&operation_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to record image delete dispatch: {e}"))
+                })?;
+                if dispatched.rows_affected() != 1 {
+                    return Err(BffError::Internal(
+                        "image delete recovery claim disappeared before dispatch".to_string(),
+                    ));
+                }
                 let result = match state
                     .mutations
                     .delete_image(
@@ -918,27 +1579,69 @@ pub async fn delete_image(
                 {
                     Ok(result) => result,
                     Err(error) => {
-                        rollback_image_delete_claim(
-                            &state,
-                            &image_id,
-                            &previous_status,
-                            &operation_id,
-                            had_idempotency_claim,
-                        )
-                        .await;
+                        if definitive_pre_side_effect_delete_failure(&error) {
+                            if let Err(rollback_error) = rollback_image_delete_claim(
+                                &state,
+                                &operation_id,
+                                &image_id,
+                                &previous_status,
+                                had_idempotency_claim,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    %image_id,
+                                    %operation_id,
+                                    ?rollback_error,
+                                    "failed to roll back definitively pre-side-effect image delete claim"
+                                );
+                            }
+                        } else {
+                            record_image_delete_retry_error(
+                                &state,
+                                &operation_id,
+                                "dispatched",
+                                &error,
+                            )
+                            .await;
+                        }
                         return Err(error);
                     }
                 };
                 if let Err(error) = validate_image_delete_result(&result, &image_id, node_id) {
-                    rollback_image_delete_claim(
-                        &state,
-                        &image_id,
-                        &previous_status,
-                        &operation_id,
-                        had_idempotency_claim,
-                    )
-                    .await;
+                    // The CP call may have side-effected the artifact despite an
+                    // invalid result shape: keep the durable retryable state.
+                    record_image_delete_retry_error(&state, &operation_id, "dispatched", &error)
+                        .await;
                     return Err(error);
+                }
+                let now = chv_common::now_unix_ms();
+                let persisted = sqlx::query(
+                    "UPDATE image_delete_recovery \
+                     SET phase = 'finalize_pending', artifact_deleted = ?, artifact_existed = ?, \
+                         artifact_replayed = ?, artifact_path = ?, last_error = NULL, \
+                         lease_unix_ms = ?, updated_unix_ms = ? \
+                     WHERE operation_id = ? AND phase = 'dispatched'",
+                )
+                .bind(if result.deleted { 1_i64 } else { 0_i64 })
+                .bind(if result.existed { 1_i64 } else { 0_i64 })
+                .bind(if result.replayed { 1_i64 } else { 0_i64 })
+                .bind(&result.absolute_path)
+                .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+                .bind(now)
+                .bind(&operation_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to persist image delete recovery result: {e}"
+                    ))
+                })?;
+                if persisted.rows_affected() != 1 {
+                    return Err(BffError::Internal(
+                        "image delete recovery claim disappeared while recording result"
+                            .to_string(),
+                    ));
                 }
                 (
                     result.deleted,
@@ -947,125 +1650,99 @@ pub async fn delete_image(
                     Some(result.absolute_path),
                 )
             }
-            None => (false, false, false, None),
+            None => {
+                let now = chv_common::now_unix_ms();
+                sqlx::query(
+                    "UPDATE image_delete_recovery \
+                     SET phase = 'finalize_pending', artifact_deleted = 0, artifact_existed = 0, \
+                         artifact_replayed = 0, artifact_path = NULL, lease_unix_ms = ?, \
+                         updated_unix_ms = ? \
+                     WHERE operation_id = ? AND phase = 'claimed'",
+                )
+                .bind(now + IMAGE_DELETE_RECOVERY_LEASE_MS)
+                .bind(now)
+                .bind(&operation_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to mark metadata-only image delete pending finalize: {e}"
+                    ))
+                })?;
+                (false, false, false, None)
+            }
         };
 
-    // Finalize in a second short write transaction: re-read the row and
-    // references under the lock, soft-delete metadata, finish the idempotency
-    // row, and commit the adopted audit evidence atomically. If any check
-    // fails, restore the prior status and drop only our Running claim.
-    let finalize_result: Result<Json<Value>, BffError> = async {
-        let mut tx = state
-            .pool
-            .begin_with("BEGIN IMMEDIATE;")
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
-        let row: Option<ImageDeleteSnapshotRow> = sqlx::query_as(
-            "SELECT node_id, source_url, display_name, usage_count, status FROM images \
-             WHERE image_id = ?",
-        )
-        .bind(&image_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
-        let Some((
-            current_node_id,
-            current_source_url,
-            current_display_name,
-            current_usage,
-            current_status,
-        )) = row
-        else {
-            return Err(BffError::NotFound(format!("image {} not found", image_id)));
-        };
-        if current_status != "deleting"
-            || current_node_id != node_id
-            || current_source_url != source_url
-            || current_display_name != display_name
-        {
-            return Err(BffError::Conflict(format!(
-                "image {image_id} changed while its artifact delete was in flight"
-            )));
-        }
-        let (vds_refs, template_refs, boot_set_refs) = count_image_references_on(
-            &mut tx,
-            &image_id,
-            source_url.as_deref(),
-            display_name.as_deref(),
-        )
-        .await
-        .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
-        if current_usage > 0 || vds_refs > 0 || template_refs > 0 || boot_set_refs > 0 {
-            return Err(image_in_use_error(
-                &image_id,
-                current_usage,
-                vds_refs,
-                template_refs,
-                boot_set_refs,
-            ));
-        }
-        let usage = current_usage;
-        sqlx::query(
-            "UPDATE images SET status = 'deleted', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
-             WHERE image_id = ? AND status = 'deleting'",
-        )
-        .bind(&image_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to delete image: {}", e)))?;
-        if let Some(store_key) = idempotency_store_key.as_deref() {
-            let updated = sqlx::query(
-                "UPDATE operations SET status = 'Succeeded', completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
-                 WHERE operation_id = ? AND idempotency_key = ? AND status = 'Running'",
-            )
-            .bind(&operation_id)
-            .bind(store_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| {
-                BffError::Internal(format!(
-                    "failed to record image delete idempotency operation: {error}"
-                ))
-            })?;
-            if updated.rows_affected() != 1 {
-                return Err(BffError::Internal(
-                    "image delete idempotency claim disappeared before commit".to_string(),
-                ));
-            }
-        }
-        commit_adopted_mutation(tx, ticket.as_ref()).await?;
-        Ok(Json(json!({
-            "deleted": true,
-            "image_id": image_id,
-            "was_in_use": false,
-            "usage_count": usage,
-            "node_id": uploaded_node_id,
-            "metadata_only": uploaded_node_id.is_none(),
-            "artifact_deleted": artifact_deleted,
-            "artifact_existed": artifact_existed,
-            "artifact_replayed": artifact_replayed,
-            "artifact_path": artifact_path,
-            "operation_id": operation_id,
-            "replayed": false,
-            "idempotency_key": idempotency_key,
-        })))
-    }
-    .await;
-    match finalize_result {
-        Ok(response) => {
+    let finalize = ImageDeleteFinalize {
+        operation_id: &operation_id,
+        idempotency_store_key: idempotency_store_key.as_deref(),
+        image_id: &image_id,
+        node_id: uploaded_node_id.as_deref(),
+        source_url: source_url.as_deref(),
+        display_name: display_name.as_deref(),
+        artifact_deleted,
+        artifact_existed,
+        artifact_replayed,
+        artifact_path: artifact_path.as_deref(),
+    };
+    match finalize_image_delete_metadata(&state, Some(&ticket), &finalize).await {
+        Ok(usage) => {
             state.cache.invalidate("overview").await;
-            Ok(response)
+            Ok(Json(json!({
+                "deleted": true,
+                "image_id": image_id,
+                "was_in_use": false,
+                "usage_count": usage,
+                "node_id": uploaded_node_id,
+                "metadata_only": uploaded_node_id.is_none(),
+                "artifact_deleted": artifact_deleted,
+                "artifact_existed": artifact_existed,
+                "artifact_replayed": artifact_replayed,
+                "artifact_path": artifact_path,
+                "operation_id": operation_id,
+                "replayed": false,
+                "idempotency_key": idempotency_key,
+            })))
         }
-        Err(error) => {
-            rollback_image_delete_claim(
-                &state,
-                &image_id,
-                &previous_status,
-                &operation_id,
-                had_idempotency_claim,
-            )
-            .await;
+        Err(FinalizeImageDeleteError::Validation(error)) => {
+            if uploaded_node_id.is_none() {
+                // Metadata-only delete never dispatched an artifact side effect.
+                if let Err(rollback_error) = rollback_image_delete_claim(
+                    &state,
+                    &operation_id,
+                    &image_id,
+                    &previous_status,
+                    had_idempotency_claim,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        %image_id,
+                        %operation_id,
+                        ?rollback_error,
+                        "failed to roll back metadata-only image delete claim"
+                    );
+                }
+            } else {
+                // Artifact side effect may already have happened: never restore
+                // `available` and never drop the durable claim. Mark durable
+                // needs-attention/failure for operator visibility.
+                if let Err(mark_error) =
+                    mark_image_delete_needs_attention(&state, &operation_id, &error).await
+                {
+                    tracing::warn!(
+                        %image_id,
+                        %operation_id,
+                        ?mark_error,
+                        "failed to persist image delete needs-attention state"
+                    );
+                }
+            }
+            Err(error)
+        }
+        Err(FinalizeImageDeleteError::Internal(error)) => {
+            record_image_delete_retry_error(&state, &operation_id, "finalize_pending", &error)
+                .await;
             Err(error)
         }
     }
@@ -1096,30 +1773,41 @@ struct ImageUploadMeta {
 
 /// #1208: cleanup context kept beside the spawned upload task. If the HTTP
 /// handler is cancelled or returns early after the control plane may already
-/// have published an artifact, the drop monitor waits for the task outcome
-/// (closing the request stream first) and reclaims/releases only when the
-/// control plane actually reported success.
+/// have published an artifact, the drop monitor either waits for the task
+/// outcome and drives durable cleanup/release, or the durable recovery row
+/// already recorded by an explicit error path owns the retry.
 struct UploadReclaimContext {
     mutations: std::sync::Arc<dyn crate::mutations::MutationService>,
-    image_id: String,
-    node_id: String,
+    pool: sqlx::SqlitePool,
     operation_id: String,
-    requested_by: String,
 }
 
 struct UploadTaskGuard {
     handle: Option<tokio::task::JoinHandle<Result<crate::mutations::ImageUploadResult, BffError>>>,
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
     reclaim: Option<UploadReclaimContext>,
+    published_artifact: bool,
+    failure_reconciled: bool,
 }
 
 impl UploadTaskGuard {
     fn new(
         handle: tokio::task::JoinHandle<Result<crate::mutations::ImageUploadResult, BffError>>,
+        heartbeat: tokio::task::JoinHandle<()>,
         reclaim: UploadReclaimContext,
     ) -> Self {
         Self {
             handle: Some(handle),
+            heartbeat: Some(heartbeat),
             reclaim: Some(reclaim),
+            published_artifact: false,
+            failure_reconciled: false,
+        }
+    }
+
+    fn abort_heartbeat(&mut self) {
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.abort();
         }
     }
 
@@ -1141,39 +1829,116 @@ impl UploadTaskGuard {
             }
         };
         self.handle = None;
-        self.reclaim = None;
+        match &result {
+            Ok(_) => {
+                // Keep the cleanup guard armed until the caller commits image
+                // metadata or confirms artifact cleanup.
+                self.published_artifact = true;
+            }
+            Err(error) => {
+                self.abort_heartbeat();
+                if let Some(ctx) = self.reclaim.as_ref() {
+                    if let Err(db_error) = mark_upload_cleanup_pending(
+                        &ctx.pool,
+                        &ctx.operation_id,
+                        &bounded_recovery_error(error),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            operation_id = %ctx.operation_id,
+                            ?db_error,
+                            "failed to record image upload cleanup opportunity after task error"
+                        );
+                    }
+                }
+                // Durable recovery owns any later cleanup/release retry.
+                self.failure_reconciled = true;
+            }
+        }
         result
+    }
+
+    fn metadata_committed(&mut self) {
+        self.abort_heartbeat();
+        self.published_artifact = true;
+        self.reclaim = None;
+        self.failure_reconciled = false;
+    }
+
+    fn note_failure_reconciled(&mut self, confirmed_cleanup: bool) {
+        self.abort_heartbeat();
+        if confirmed_cleanup {
+            self.reclaim = None;
+            self.failure_reconciled = false;
+        } else {
+            // The durable recovery row now carries the unconfirmed cleanup and
+            // reservation; keep the guard from issuing a duplicate immediate
+            // cleanup on drop while retaining its context until return.
+            self.failure_reconciled = true;
+        }
     }
 }
 
 impl Drop for UploadTaskGuard {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.abort();
+        }
+        let handle = self.handle.take();
         let Some(ctx) = self.reclaim.take() else {
-            handle.abort();
+            if let Some(handle) = handle {
+                handle.abort();
+            }
             return;
         };
+        if self.failure_reconciled {
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            handle.abort();
+            if let Some(handle) = handle {
+                handle.abort();
+            }
             return;
         };
+        let published_artifact = self.published_artifact;
         runtime.spawn(async move {
-            let mut handle = handle;
-            match tokio::time::timeout(Duration::from_secs(60), &mut handle).await {
-                Ok(Ok(Ok(_result))) => {
-                    let _ = reclaim_failed_upload_artifact_with(
-                        &ctx.mutations,
-                        &ctx.image_id,
-                        &ctx.node_id,
-                        &ctx.operation_id,
-                        &ctx.requested_by,
-                    )
-                    .await;
+            match handle {
+                Some(mut handle) => {
+                    match tokio::time::timeout(Duration::from_secs(60), &mut handle).await {
+                        Ok(Ok(Ok(_result))) => {
+                            let _ = recover_upload_operation_by_id(
+                                &ctx.pool,
+                                &ctx.mutations,
+                                &ctx.operation_id,
+                            )
+                            .await;
+                        }
+                        Ok(Ok(Err(error))) => {
+                            let _ = mark_upload_cleanup_pending(
+                                &ctx.pool,
+                                &ctx.operation_id,
+                                &bounded_recovery_error(&error),
+                            )
+                            .await;
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => handle.abort(),
+                    }
                 }
-                Ok(_) => {}
-                Err(_) => handle.abort(),
+                None => {
+                    if published_artifact {
+                        let _ = recover_upload_operation_by_id(
+                            &ctx.pool,
+                            &ctx.mutations,
+                            &ctx.operation_id,
+                        )
+                        .await;
+                    }
+                }
             }
         });
     }
@@ -1392,11 +2157,219 @@ fn validate_upload_result(
     Ok(())
 }
 
-/// #1208: after a CP upload result exists, every BFF-side failure must reclaim
-/// the published node artifact. Releasing the CP in-flight budget reservation
-/// is safe only when that cleanup confirms the artifact is gone (`deleted` or
-/// never `existed`); otherwise keep it counted and surface the original error.
-async fn reclaim_failed_upload_artifact_with(
+const IMAGE_UPLOAD_RECOVERY_LEASE_MS: i64 = 60_000;
+const IMAGE_UPLOAD_RECOVERY_BATCH_LIMIT: i64 = 32;
+
+async fn ensure_image_upload_recovery_schema(pool: &sqlx::SqlitePool) -> Result<(), BffError> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS image_upload_recovery (
+            operation_id TEXT PRIMARY KEY,
+            image_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            idempotency_store_key TEXT,
+            requested_by TEXT NOT NULL,
+            expected_size_bytes INTEGER NOT NULL,
+            phase TEXT NOT NULL CHECK (phase IN (
+                'uploading', 'committed', 'cleanup_pending',
+                'cleanup_confirmed', 'released'
+            )),
+            last_error TEXT,
+            lease_unix_ms INTEGER NOT NULL,
+            created_unix_ms INTEGER NOT NULL,
+            updated_unix_ms INTEGER NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!(
+            "failed to initialize image upload recovery table: {error}"
+        ))
+    })?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS image_upload_recovery_phase_lease_idx \
+         ON image_upload_recovery (phase, lease_unix_ms)",
+    )
+    .execute(pool)
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!(
+            "failed to initialize image upload recovery index: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// #1208: ensure the code-initialized BFF recovery tables exist. No control
+/// plane migration is required or modified.
+pub async fn ensure_image_recovery_schema(pool: &sqlx::SqlitePool) -> Result<(), BffError> {
+    ensure_image_delete_recovery_schema(pool).await?;
+    ensure_image_upload_recovery_schema(pool).await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ImageUploadRecoveryRow {
+    operation_id: String,
+    image_id: String,
+    node_id: String,
+    requested_by: String,
+    phase: String,
+}
+
+async fn record_upload_recovery_row(
+    pool: &sqlx::SqlitePool,
+    operation_id: &str,
+    image_id: &str,
+    node_id: &str,
+    idempotency_store_key: Option<&str>,
+    requested_by: &str,
+    expected_size_bytes: u64,
+) -> Result<(), BffError> {
+    let now = chv_common::now_unix_ms();
+    let expected_size = i64::try_from(expected_size_bytes).map_err(|_| {
+        BffError::Internal("upload size does not fit in durable recovery state".to_string())
+    })?;
+    sqlx::query(
+        "INSERT INTO image_upload_recovery \
+         (operation_id, image_id, node_id, idempotency_store_key, requested_by, \
+          expected_size_bytes, phase, lease_unix_ms, created_unix_ms, updated_unix_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(image_id)
+    .bind(node_id)
+    .bind(idempotency_store_key)
+    .bind(requested_by)
+    .bind(expected_size)
+    .bind(now + IMAGE_UPLOAD_RECOVERY_LEASE_MS)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|error| {
+        BffError::Internal(format!(
+            "failed to record durable image upload recovery state: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn spawn_upload_recovery_heartbeat(
+    pool: sqlx::SqlitePool,
+    operation_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = std::time::Duration::from_millis(
+            u64::try_from(IMAGE_UPLOAD_RECOVERY_LEASE_MS / 3).unwrap_or(20_000),
+        );
+        let mut ticker = tokio::time::interval(interval);
+        // Consume the immediate first tick; the row was just inserted with a
+        // full lease.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now = chv_common::now_unix_ms();
+            if let Err(error) = sqlx::query(
+                "UPDATE image_upload_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = 'uploading'",
+            )
+            .bind(now + IMAGE_UPLOAD_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            {
+                tracing::warn!(
+                    %operation_id,
+                    ?error,
+                    "failed to refresh image upload recovery lease"
+                );
+            }
+        }
+    })
+}
+
+async fn mark_upload_cleanup_pending(
+    pool: &sqlx::SqlitePool,
+    operation_id: &str,
+    error: &str,
+) -> Result<(), BffError> {
+    let now = chv_common::now_unix_ms();
+    sqlx::query(
+        "UPDATE image_upload_recovery \
+         SET phase = 'cleanup_pending', last_error = ?, lease_unix_ms = ?, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase IN ('uploading', 'cleanup_pending')",
+    )
+    .bind(error.chars().take(512).collect::<String>())
+    .bind(now)
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .map_err(|db_error| {
+        BffError::Internal(format!(
+            "failed to record upload cleanup pending: {db_error}"
+        ))
+    })?;
+    Ok(())
+}
+
+async fn mark_upload_released(pool: &sqlx::SqlitePool, operation_id: &str) -> Result<(), BffError> {
+    let now = chv_common::now_unix_ms();
+    sqlx::query(
+        "UPDATE image_upload_recovery \
+         SET phase = 'released', last_error = NULL, lease_unix_ms = 0, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase IN ('committed', 'cleanup_confirmed')",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .map_err(|db_error| {
+        BffError::Internal(format!(
+            "failed to record upload reservation release: {db_error}"
+        ))
+    })?;
+    Ok(())
+}
+
+async fn record_upload_release_error(
+    pool: &sqlx::SqlitePool,
+    operation_id: &str,
+    phase: &str,
+    error: &BffError,
+) {
+    let now = chv_common::now_unix_ms();
+    if let Err(db_error) = sqlx::query(
+        "UPDATE image_upload_recovery \
+         SET last_error = ?, lease_unix_ms = ?, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase = ?",
+    )
+    .bind(bounded_recovery_error(error))
+    .bind(now)
+    .bind(now)
+    .bind(operation_id)
+    .bind(phase)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            %operation_id,
+            error = %db_error,
+            "failed to record upload release retry state"
+        );
+    }
+}
+
+/// #1208: assume every post-result BFF failure must reclaim the published node
+/// artifact. The cleanup/release outcome is recorded durably before returning:
+/// confirmed absence releases the CP reservation (retaining `cleanup_confirmed`
+/// for retry if the release RPC fails); unconfirmed cleanup stays
+/// `cleanup_pending` and never releases the reservation.
+async fn cleanup_and_release_upload_durable(
+    pool: &sqlx::SqlitePool,
     mutations: &std::sync::Arc<dyn crate::mutations::MutationService>,
     image_id: &str,
     node_id: &str,
@@ -1407,90 +2380,326 @@ async fn reclaim_failed_upload_artifact_with(
         .delete_image(
             crate::mutations::ImageDeleteSpec {
                 image_id: image_id.to_string(),
-                operation_id: chv_common::gen_resource_id(),
+                // Reuse the upload operation id so repeated recovery drives the
+                // same idempotent CP/stord delete claim.
+                operation_id: operation_id.to_string(),
                 node_id: node_id.to_string(),
                 requested_by: requested_by.to_string(),
             },
             None,
         )
         .await;
-    let confirmed = match cleanup {
+    let (confirmed, error_text) = match cleanup {
         Ok(result) => match validate_image_delete_result(&result, image_id, node_id) {
             Ok(()) => {
                 let absent = result.deleted || !result.existed;
-                if !absent {
+                let detail = if absent {
+                    None
+                } else {
+                    Some(
+                        "image cleanup did not confirm artifact deletion; retaining upload reservation"
+                            .to_string(),
+                    )
+                };
+                (absent, detail)
+            }
+            Err(error) => (
+                false,
+                Some(format!(
+                    "image cleanup returned an invalid result; retaining upload reservation: {error:?}"
+                )),
+            ),
+        },
+        Err(cleanup_error) => (
+            false,
+            Some(format!(
+                "failed to reclaim image artifact after upload failure; retaining upload reservation: {cleanup_error:?}"
+            )),
+        ),
+    };
+    if confirmed {
+        let now = chv_common::now_unix_ms();
+        if let Err(db_error) = sqlx::query(
+            "UPDATE image_upload_recovery \
+             SET phase = 'cleanup_confirmed', last_error = NULL, lease_unix_ms = 0, \
+                 updated_unix_ms = ? \
+             WHERE operation_id = ? AND phase IN ('uploading', 'cleanup_pending')",
+        )
+        .bind(now)
+        .bind(operation_id)
+        .execute(pool)
+        .await
+        {
+            tracing::warn!(
+                %image_id,
+                %operation_id,
+                error = %db_error,
+                "confirmed image cleanup but failed to record cleanup_confirmed"
+            );
+        }
+        match mutations.release_image_upload(operation_id).await {
+            Ok(()) => {
+                if let Err(db_error) = mark_upload_released(pool, operation_id).await {
                     tracing::warn!(
                         %image_id,
-                        %node_id,
                         %operation_id,
-                        "image cleanup did not confirm artifact deletion; retaining upload reservation"
+                        error = ?db_error,
+                        "released upload reservation but failed to mark recovery row released"
                     );
                 }
-                absent
             }
             Err(error) => {
                 tracing::warn!(
                     %image_id,
-                    %node_id,
                     %operation_id,
                     ?error,
-                    "image cleanup returned an invalid result; retaining upload reservation"
+                    "confirmed image cleanup but failed to release upload reservation; durable retry retained"
                 );
-                false
+                record_upload_release_error(pool, operation_id, "cleanup_confirmed", &error).await;
             }
-        },
-        Err(cleanup_error) => {
-            tracing::warn!(
-                %image_id,
-                %node_id,
-                %operation_id,
-                error = ?cleanup_error,
-                "failed to reclaim image artifact after upload failure; retaining upload reservation"
-            );
-            false
         }
-    };
-    if confirmed {
-        if let Err(error) = mutations.release_image_upload(operation_id).await {
+        true
+    } else {
+        let detail = error_text.unwrap_or_else(|| {
+            "image cleanup did not confirm artifact deletion; retaining upload reservation"
+                .to_string()
+        });
+        if let Err(db_error) =
+            mark_upload_cleanup_pending(pool, operation_id, detail.as_str()).await
+        {
             tracing::warn!(
                 %image_id,
                 %operation_id,
-                error = ?error,
-                "confirmed image cleanup but failed to release upload reservation"
+                error = ?db_error,
+                "failed to record unconfirmed upload cleanup state"
             );
         }
+        false
     }
-    confirmed
-}
-
-async fn reclaim_failed_upload_artifact(
-    state: &AppState,
-    image_id: &str,
-    node_id: &str,
-    operation_id: &str,
-    requested_by: &str,
-) -> bool {
-    reclaim_failed_upload_artifact_with(
-        &state.mutations,
-        image_id,
-        node_id,
-        operation_id,
-        requested_by,
-    )
-    .await
 }
 
 async fn reconcile_failed_image_upload(
     state: &AppState,
+    guard: &mut UploadTaskGuard,
     image_id: &str,
     node_id: &str,
     operation_id: &str,
     requested_by: &str,
     original: BffError,
 ) -> BffError {
-    let _ =
-        reclaim_failed_upload_artifact(state, image_id, node_id, operation_id, requested_by).await;
+    let confirmed = cleanup_and_release_upload_durable(
+        &state.pool,
+        &state.mutations,
+        image_id,
+        node_id,
+        operation_id,
+        requested_by,
+    )
+    .await;
+    guard.note_failure_reconciled(confirmed);
     original
+}
+
+async fn process_upload_recovery_row(
+    pool: &sqlx::SqlitePool,
+    mutations: &std::sync::Arc<dyn crate::mutations::MutationService>,
+    row: &ImageUploadRecoveryRow,
+) -> Result<(), BffError> {
+    match row.phase.as_str() {
+        "uploading" | "cleanup_pending" => {
+            let confirmed = cleanup_and_release_upload_durable(
+                pool,
+                mutations,
+                &row.image_id,
+                &row.node_id,
+                &row.operation_id,
+                &row.requested_by,
+            )
+            .await;
+            if confirmed {
+                Ok(())
+            } else {
+                Err(BffError::Internal(
+                    "durable image upload cleanup not confirmed; retry retained".to_string(),
+                ))
+            }
+        }
+        "committed" | "cleanup_confirmed" => {
+            match mutations.release_image_upload(&row.operation_id).await {
+                Ok(()) => mark_upload_released(pool, &row.operation_id).await,
+                Err(error) => {
+                    record_upload_release_error(pool, &row.operation_id, &row.phase, &error).await;
+                    Err(error)
+                }
+            }
+        }
+        "released" => Ok(()),
+        other => Err(BffError::Internal(format!(
+            "image upload recovery row {} has unknown phase {other}",
+            row.operation_id
+        ))),
+    }
+}
+
+async fn recover_image_uploads_internal(
+    pool: &sqlx::SqlitePool,
+    mutations: &std::sync::Arc<dyn crate::mutations::MutationService>,
+    include_fresh: bool,
+) -> usize {
+    if let Err(error) = ensure_image_upload_recovery_schema(pool).await {
+        tracing::warn!(?error, "failed to ensure image upload recovery schema");
+        return 0;
+    }
+    let now = chv_common::now_unix_ms();
+    let rows = if include_fresh {
+        sqlx::query_as::<_, ImageUploadRecoveryRow>(
+            "SELECT operation_id, image_id, node_id, requested_by, phase \
+             FROM image_upload_recovery \
+             WHERE phase != 'released' ORDER BY updated_unix_ms ASC LIMIT ?",
+        )
+        .bind(IMAGE_UPLOAD_RECOVERY_BATCH_LIMIT)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as::<_, ImageUploadRecoveryRow>(
+            "SELECT operation_id, image_id, node_id, requested_by, phase \
+             FROM image_upload_recovery \
+             WHERE phase != 'released' AND lease_unix_ms <= ? \
+             ORDER BY updated_unix_ms ASC LIMIT ?",
+        )
+        .bind(now)
+        .bind(IMAGE_UPLOAD_RECOVERY_BATCH_LIMIT)
+        .fetch_all(pool)
+        .await
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(?error, "failed to query image upload recovery rows");
+            return 0;
+        }
+    };
+    let mut processed = 0usize;
+    for row in rows {
+        let acquired = if include_fresh {
+            sqlx::query(
+                "UPDATE image_upload_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = ? AND phase != 'released'",
+            )
+            .bind(now + IMAGE_UPLOAD_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&row.operation_id)
+            .bind(&row.phase)
+            .execute(pool)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE image_upload_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = ? AND lease_unix_ms <= ?",
+            )
+            .bind(now + IMAGE_UPLOAD_RECOVERY_LEASE_MS)
+            .bind(now)
+            .bind(&row.operation_id)
+            .bind(&row.phase)
+            .bind(now)
+            .execute(pool)
+            .await
+        };
+        match acquired {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    ?error,
+                    "failed to acquire image upload recovery lease"
+                );
+                continue;
+            }
+        }
+        match process_upload_recovery_row(pool, mutations, &row).await {
+            Ok(()) => processed += 1,
+            Err(error) => {
+                tracing::warn!(
+                    operation_id = %row.operation_id,
+                    image_id = %row.image_id,
+                    phase = %row.phase,
+                    ?error,
+                    "image upload recovery attempt failed; retry remains durable"
+                );
+                let _ = sqlx::query(
+                    "UPDATE image_upload_recovery SET lease_unix_ms = ? \
+                     WHERE operation_id = ? AND phase != 'released'",
+                )
+                .bind(now)
+                .bind(&row.operation_id)
+                .execute(pool)
+                .await;
+            }
+        }
+    }
+    processed
+}
+
+async fn recover_upload_operation_by_id(
+    pool: &sqlx::SqlitePool,
+    mutations: &std::sync::Arc<dyn crate::mutations::MutationService>,
+    operation_id: &str,
+) -> Result<(), BffError> {
+    ensure_image_upload_recovery_schema(pool).await?;
+    let row = sqlx::query_as::<_, ImageUploadRecoveryRow>(
+        "SELECT operation_id, image_id, node_id, requested_by, phase \
+         FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| BffError::Internal(format!("failed to load upload recovery row: {error}")))?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    if row.phase == "released" {
+        return Ok(());
+    }
+    let now = chv_common::now_unix_ms();
+    let acquired = sqlx::query(
+        "UPDATE image_upload_recovery SET lease_unix_ms = ?, updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase = ?",
+    )
+    .bind(now + IMAGE_UPLOAD_RECOVERY_LEASE_MS)
+    .bind(now)
+    .bind(&row.operation_id)
+    .bind(&row.phase)
+    .execute(pool)
+    .await
+    .map_err(|error| BffError::Internal(format!("failed to lease upload recovery row: {error}")))?;
+    if acquired.rows_affected() != 1 {
+        return Ok(());
+    }
+    if let Err(error) = process_upload_recovery_row(pool, mutations, &row).await {
+        let _ = sqlx::query(
+            "UPDATE image_upload_recovery SET lease_unix_ms = ? \
+             WHERE operation_id = ? AND phase != 'released'",
+        )
+        .bind(now)
+        .bind(operation_id)
+        .execute(pool)
+        .await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// #1208: periodic stale upload recovery: retries durable cleanup/release for
+/// timed-out or delegated rows whose lease has expired.
+pub async fn recover_stale_image_uploads(state: &AppState) -> usize {
+    recover_image_uploads_internal(&state.pool, &state.mutations, false).await
+}
+
+/// #1208: startup recovery may process every non-released row because no
+/// in-process upload from a previous process can still own it.
+pub async fn recover_image_uploads_on_startup(state: &AppState) -> usize {
+    recover_image_uploads_internal(&state.pool, &state.mutations, true).await
 }
 
 pub async fn upload_image(
@@ -1631,6 +2840,18 @@ pub async fn upload_image(
         };
         let (tx, rx) =
             tokio::sync::mpsc::channel::<Result<crate::mutations::ImageUploadChunk, String>>(4);
+        ensure_image_upload_recovery_schema(&state.pool).await?;
+        record_upload_recovery_row(
+            &state.pool,
+            &operation_id,
+            &image_id,
+            &meta.node_id,
+            idempotency_store_key.as_deref(),
+            &claims.sub,
+            meta.expected_size_bytes,
+        )
+        .await?;
+        let heartbeat = spawn_upload_recovery_heartbeat(state.pool.clone(), operation_id.clone());
         let mutations = state.mutations.clone();
         let ticket_owned = ticket.as_ref().cloned();
         let mut upload_guard = UploadTaskGuard::new(
@@ -1639,12 +2860,11 @@ pub async fn upload_image(
                     .upload_image(spec, rx, ticket_owned.as_ref())
                     .await
             }),
+            heartbeat,
             UploadReclaimContext {
                 mutations: state.mutations.clone(),
-                image_id: image_id.clone(),
-                node_id: meta.node_id.clone(),
+                pool: state.pool.clone(),
                 operation_id: operation_id.clone(),
-                requested_by: claims.sub.clone(),
             },
         );
 
@@ -1713,6 +2933,7 @@ pub async fn upload_image(
                 Err(error) => Err(error),
                 Ok(_) => Err(reconcile_failed_image_upload(
                     &state,
+                    &mut upload_guard,
                     &image_id,
                     &meta.node_id,
                     &operation_id,
@@ -1776,6 +2997,7 @@ pub async fn upload_image(
         ) {
             return Err(reconcile_failed_image_upload(
                 &state,
+                &mut upload_guard,
                 &image_id,
                 &meta.node_id,
                 &operation_id,
@@ -1789,6 +3011,7 @@ pub async fn upload_image(
             Err(_) => {
                 return Err(reconcile_failed_image_upload(
                     &state,
+                    &mut upload_guard,
                     &image_id,
                     &meta.node_id,
                     &operation_id,
@@ -1879,6 +3102,27 @@ pub async fn upload_image(
                     ))
                 })?;
             }
+            let now = chv_common::now_unix_ms();
+            let recovery_updated = sqlx::query(
+                "UPDATE image_upload_recovery \
+                 SET phase = 'committed', last_error = NULL, lease_unix_ms = ?, updated_unix_ms = ? \
+                 WHERE operation_id = ? AND phase = 'uploading'",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(&operation_id)
+            .execute(&mut *tx_db)
+            .await
+            .map_err(|error| {
+                BffError::Internal(format!(
+                    "failed to record committed image upload recovery state: {error}"
+                ))
+            })?;
+            if recovery_updated.rows_affected() != 1 {
+                return Err(BffError::Internal(
+                    "image upload recovery claim disappeared before metadata commit".to_string(),
+                ));
+            }
             commit_adopted_mutation(tx_db, ticket.as_ref()).await?;
             Ok(UploadCommitOutcome::Committed)
         }
@@ -1886,14 +3130,16 @@ pub async fn upload_image(
         match commit_result {
             Ok(UploadCommitOutcome::Committed) => {}
             Ok(UploadCommitOutcome::Replay(record)) => {
-                let _ = reclaim_failed_upload_artifact(
-                    &state,
+                let confirmed = cleanup_and_release_upload_durable(
+                    &state.pool,
+                    &state.mutations,
                     &image_id,
                     &meta.node_id,
                     &operation_id,
                     &claims.sub,
                 )
                 .await;
+                upload_guard.note_failure_reconciled(confirmed);
                 return replay_image_upload_operation(
                     &state,
                     &record,
@@ -1905,6 +3151,7 @@ pub async fn upload_image(
             Err(error) => {
                 return Err(reconcile_failed_image_upload(
                     &state,
+                    &mut upload_guard,
                     &image_id,
                     &meta.node_id,
                     &operation_id,
@@ -1914,13 +3161,29 @@ pub async fn upload_image(
                 .await);
             }
         }
-        if let Err(error) = state.mutations.release_image_upload(&operation_id).await {
-            tracing::warn!(
-                %image_id,
-                %operation_id,
-                error = ?error,
-                "image metadata committed but failed to release upload reservation"
-            );
+        upload_guard.metadata_committed();
+        match state.mutations.release_image_upload(&operation_id).await {
+            Ok(()) => {
+                if let Err(error) = mark_upload_released(&state.pool, &operation_id).await {
+                    tracing::warn!(
+                        %image_id,
+                        %operation_id,
+                        ?error,
+                        "released upload reservation but failed to mark recovery row released"
+                    );
+                }
+            }
+            Err(error) => {
+                // Durable phase `committed` + expired lease lets the recovery
+                // worker retry release; never silently leak the reservation.
+                record_upload_release_error(&state.pool, &operation_id, "committed", &error).await;
+                tracing::warn!(
+                    %image_id,
+                    %operation_id,
+                    ?error,
+                    "image metadata committed but failed to release upload reservation; durable retry retained"
+                );
+            }
         }
         state.cache.invalidate("overview").await;
         return Ok(Json(json!({
@@ -2415,6 +3678,7 @@ struct ImagePrepareRow {
     format: Option<String>,
     version: Option<String>,
     checksum: Option<String>,
+    status: String,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -2422,6 +3686,137 @@ struct ExistingBootSetRow {
     boot_set_digest: String,
     kernel_release: String,
     initramfs_digest: Option<String>,
+}
+
+fn prepare_image_status_error(image_id: &str, status: Option<&str>) -> Option<BffError> {
+    match status
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("deleted") => Some(BffError::NotFound(format!("image {image_id} not found"))),
+        Some("deleting") => Some(BffError::ClusterApi {
+            status: 409,
+            code: "IMAGE_DELETE_IN_PROGRESS".to_string(),
+            message: format!("image {image_id} is being deleted"),
+        }),
+        _ => None,
+    }
+}
+
+/// Re-read the image status inside the finalize transaction so a delete claim
+/// committed after the handler's initial lookup cannot be raced into writing a
+/// boot set or marking a deleting/deleted image boot-capable.
+async fn revalidate_prepare_image_active(
+    conn: &mut sqlx::SqliteConnection,
+    image_id: &str,
+) -> Result<(), BffError> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM images WHERE image_id = ?")
+        .bind(image_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to revalidate image status: {e}")))?;
+    if let Some(err) = prepare_image_status_error(image_id, status.as_deref()) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn finalize_prepare_image_boot_existing(
+    pool: &sqlx::SqlitePool,
+    cache: &crate::BffCache,
+    ticket: &AuditTicket,
+    image_id: &str,
+    source_digest: &str,
+    existing: &ExistingBootSetRow,
+    target_arch: &str,
+) -> Result<Json<Value>, BffError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    revalidate_prepare_image_active(&mut tx, image_id).await?;
+    sqlx::query(
+        "UPDATE images SET boot_direct_kernel_capable = 1, \
+         checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
+         updated_at = datetime('now') WHERE image_id = ?",
+    )
+    .bind(source_digest)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update image capability: {e}")))?;
+    ticket.set_resource(Some("image"), Some(image_id));
+    crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
+    cache.invalidate("overview").await;
+    Ok(Json(json!({
+        "image_id": image_id,
+        "boot_mode": "direct_kernel",
+        "boot_set_digest": existing.boot_set_digest,
+        "kernel_release": existing.kernel_release,
+        "architecture": target_arch,
+        "initramfs_present": existing.initramfs_digest.is_some(),
+        "created": false,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_prepare_image_boot_new(
+    pool: &sqlx::SqlitePool,
+    cache: &crate::BffCache,
+    ticket: &AuditTicket,
+    image_id: &str,
+    source_digest: &str,
+    boot_set_digest: &str,
+    target_arch: &str,
+    kernel_release: &str,
+    kernel_digest: &str,
+    initramfs_digest: Option<&str>,
+) -> Result<Json<Value>, BffError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    revalidate_prepare_image_active(&mut tx, image_id).await?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO image_boot_sets
+            (image_id, boot_set_digest, architecture, kernel_release,
+             source_image_digest, kernel_digest, initramfs_digest, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        "#,
+    )
+    .bind(image_id)
+    .bind(boot_set_digest)
+    .bind(target_arch)
+    .bind(kernel_release)
+    .bind(source_digest)
+    .bind(kernel_digest)
+    .bind(initramfs_digest)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to store image boot set: {e}")))?;
+    sqlx::query(
+        "UPDATE images SET boot_direct_kernel_capable = 1, \
+         checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
+         updated_at = datetime('now') WHERE image_id = ?",
+    )
+    .bind(source_digest)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to update image capability: {e}")))?;
+    ticket.set_resource(Some("image"), Some(image_id));
+    crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
+    cache.invalidate("overview").await;
+    Ok(Json(json!({
+        "image_id": image_id,
+        "boot_mode": "direct_kernel",
+        "boot_set_digest": boot_set_digest,
+        "kernel_release": kernel_release,
+        "architecture": target_arch,
+        "initramfs_present": initramfs_digest.is_some(),
+        "created": inserted.rows_affected() > 0,
+    })))
 }
 
 pub async fn prepare_image_boot(
@@ -2443,7 +3838,7 @@ pub async fn prepare_image_boot(
         .map(normalize_architecture_token)
         .filter(|v| !v.is_empty());
     let image = sqlx::query_as::<_, ImagePrepareRow>(
-        "SELECT image_id, source_url, format, version, checksum FROM images WHERE image_id = ? AND status != 'deleted'",
+        "SELECT image_id, source_url, format, version, checksum, status FROM images WHERE image_id = ? AND status != 'deleted'",
     )
     .bind(image_ref)
     .fetch_optional(&state.pool)
@@ -2452,7 +3847,7 @@ pub async fn prepare_image_boot(
     let image = match image {
         Some(row) => row,
         None => sqlx::query_as::<_, ImagePrepareRow>(
-            "SELECT image_id, source_url, format, version, checksum FROM images WHERE display_name = ? AND status != 'deleted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            "SELECT image_id, source_url, format, version, checksum, status FROM images WHERE display_name = ? AND status != 'deleted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
         )
         .bind(image_ref)
         .fetch_optional(&state.pool)
@@ -2460,6 +3855,9 @@ pub async fn prepare_image_boot(
         .map_err(|e| BffError::Internal(format!("failed to look up image by name: {e}")))?
         .ok_or_else(|| BffError::NotFound(format!("image {image_ref} not found")))?,
     };
+    if let Some(err) = prepare_image_status_error(&image.image_id, Some(&image.status)) {
+        return Err(err);
+    }
     let source_url = image
         .source_url
         .as_deref()
@@ -2575,35 +3973,16 @@ pub async fn prepare_image_boot(
             .await
             .map_err(|e| BffError::Internal(format!("boot set verification task failed: {e}")))?;
             if verified.is_ok() {
-                let mut tx = state
-                    .pool
-                    .begin_with("BEGIN IMMEDIATE;")
-                    .await
-                    .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
-                sqlx::query(
-                    "UPDATE images SET boot_direct_kernel_capable = 1, \
-                     checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
-                     updated_at = datetime('now') WHERE image_id = ?",
+                return finalize_prepare_image_boot_existing(
+                    &state.pool,
+                    &state.cache,
+                    &ticket,
+                    &image.image_id,
+                    &source_digest,
+                    &existing,
+                    &target_arch,
                 )
-                .bind(&source_digest)
-                .bind(&image.image_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    BffError::Internal(format!("failed to update image capability: {e}"))
-                })?;
-                ticket.set_resource(Some("image"), Some(&image.image_id));
-                crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
-                state.cache.invalidate("overview").await;
-                return Ok(Json(json!({
-                    "image_id": image.image_id,
-                    "boot_mode": "direct_kernel",
-                    "boot_set_digest": existing.boot_set_digest,
-                    "kernel_release": existing.kernel_release,
-                    "architecture": target_arch,
-                    "initramfs_present": existing.initramfs_digest.is_some(),
-                    "created": false,
-                })));
+                .await;
             }
         }
     }
@@ -2697,53 +4076,19 @@ pub async fn prepare_image_boot(
 
     let kernel_ref = manifest.kernel;
     let initramfs_digest = manifest.initramfs.map(|artifact| artifact.digest);
-
-    let mut tx = state
-        .pool
-        .begin_with("BEGIN IMMEDIATE;")
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
-    let inserted = sqlx::query(
-        r#"
-        INSERT OR IGNORE INTO image_boot_sets
-            (image_id, boot_set_digest, architecture, kernel_release,
-             source_image_digest, kernel_digest, initramfs_digest, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
-        "#,
+    finalize_prepare_image_boot_new(
+        &state.pool,
+        &state.cache,
+        &ticket,
+        &image.image_id,
+        &source_digest,
+        &set_ref.digest,
+        &target_arch,
+        &kernel_release,
+        &kernel_ref.digest,
+        initramfs_digest.as_deref(),
     )
-    .bind(&image.image_id)
-    .bind(&set_ref.digest)
-    .bind(&target_arch)
-    .bind(&kernel_release)
-    .bind(&source_digest)
-    .bind(&kernel_ref.digest)
-    .bind(&initramfs_digest)
-    .execute(&mut *tx)
     .await
-    .map_err(|e| BffError::Internal(format!("failed to store image boot set: {e}")))?;
-    sqlx::query(
-        "UPDATE images SET boot_direct_kernel_capable = 1, \
-         checksum = CASE WHEN checksum IS NULL OR TRIM(checksum) = '' THEN ? ELSE checksum END, \
-         updated_at = datetime('now') WHERE image_id = ?",
-    )
-    .bind(&source_digest)
-    .bind(&image.image_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to update image capability: {e}")))?;
-    ticket.set_resource(Some("image"), Some(&image.image_id));
-    crate::audit::commit_adopted_mutation(tx, ticket.as_ref()).await?;
-    state.cache.invalidate("overview").await;
-
-    Ok(Json(json!({
-        "image_id": image.image_id,
-        "boot_mode": "direct_kernel",
-        "boot_set_digest": set_ref.digest,
-        "kernel_release": kernel_release,
-        "architecture": target_arch,
-        "initramfs_present": initrd_target.is_some(),
-        "created": inserted.rows_affected() > 0,
-    })))
 }
 
 #[derive(sqlx::FromRow)]
@@ -2867,5 +4212,129 @@ mod tests {
             !dest.exists(),
             "no private copy should be created for a FIFO"
         );
+    }
+
+    async fn prepare_race_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        chv_controlplane_store::run_migrations(&pool, None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name, format, source_url, version, status) \
+             VALUES ('img-race', 'img-race', 'raw', '/tmp/source.raw', ?, 'available')",
+        )
+        .bind(std::env::consts::ARCH)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn expect_delete_in_progress(err: BffError) {
+        match err {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "IMAGE_DELETE_IN_PROGRESS");
+            }
+            other => panic!("expected IMAGE_DELETE_IN_PROGRESS, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_boot_existing_boot_set_fast_path_rejects_race_with_delete_claim() {
+        let pool = prepare_race_pool().await;
+        // Initial lookup observed `available`.
+        let initial_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-race'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(initial_status, "available");
+        // A concurrent delete claims the image between lookup and finalization.
+        sqlx::query("UPDATE images SET status = 'deleting' WHERE image_id = 'img-race'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cache = crate::BffCache::new(5);
+        let ticket = super::AuditTicket::default();
+        let existing = super::ExistingBootSetRow {
+            boot_set_digest: "sha256:existing".to_string(),
+            kernel_release: "6.8.0-test".to_string(),
+            initramfs_digest: None,
+        };
+        let err = super::finalize_prepare_image_boot_existing(
+            &pool,
+            &cache,
+            &ticket,
+            "img-race",
+            "sha256:source",
+            &existing,
+            std::env::consts::ARCH,
+        )
+        .await
+        .unwrap_err();
+        expect_delete_in_progress(err);
+        let (status, capability, checksum): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT status, boot_direct_kernel_capable, checksum FROM images WHERE image_id = 'img-race'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "deleting");
+        assert_eq!(capability, 0);
+        assert_eq!(checksum, None);
+    }
+
+    #[tokio::test]
+    async fn prepare_boot_new_boot_set_path_rejects_race_with_delete_claim() {
+        let pool = prepare_race_pool().await;
+        let initial_status: String =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-race'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(initial_status, "available");
+        sqlx::query("UPDATE images SET status = 'deleting' WHERE image_id = 'img-race'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cache = crate::BffCache::new(5);
+        let ticket = super::AuditTicket::default();
+        let err = super::finalize_prepare_image_boot_new(
+            &pool,
+            &cache,
+            &ticket,
+            "img-race",
+            "sha256:source",
+            "sha256:boot-set",
+            std::env::consts::ARCH,
+            "6.8.0-test",
+            "sha256:kernel",
+            None,
+        )
+        .await
+        .unwrap_err();
+        expect_delete_in_progress(err);
+        let (status, capability, checksum): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT status, boot_direct_kernel_capable, checksum FROM images WHERE image_id = 'img-race'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "deleting");
+        assert_eq!(capability, 0);
+        assert_eq!(checksum, None);
+        let sets: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM image_boot_sets WHERE image_id = 'img-race'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(sets, 0);
     }
 }

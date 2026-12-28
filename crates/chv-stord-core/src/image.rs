@@ -916,13 +916,26 @@ pub async fn delete_image(
                 absolute_path: record.final_path,
             })
         }
-        ImageDeleteClaimOutcome::Pending(_) | ImageDeleteClaimOutcome::Started => {
-            let existed = match tokio::fs::symlink_metadata(&final_path).await {
+        ImageDeleteClaimOutcome::Pending(record) if record.artifact_intent => {
+            let recorded_path = PathBuf::from(&record.final_path);
+            if record.final_path.is_empty() || recorded_path != final_path {
+                return Err(precondition(
+                    "IMAGE_DELETE_REPLAY_CONFLICT",
+                    "pending image delete intent carries an unexpected final path",
+                ));
+            }
+            let materialized = match tokio::fs::symlink_metadata(&final_path).await {
                 Ok(metadata) => {
                     if metadata.file_type().is_symlink() || !metadata.is_file() {
                         return Err(precondition(
                             "IMAGE_ARTIFACT_UNSAFE",
                             "image artifact path is not a regular file; refusing delete",
+                        ));
+                    }
+                    if !record.existed {
+                        return Err(precondition(
+                            "IMAGE_DELETE_REPLAY_CONFLICT",
+                            "image delete replay found an artifact re-created after recording existed=false; refusing to delete it",
                         ));
                     }
                     match tokio::fs::remove_file(&final_path).await {
@@ -944,8 +957,68 @@ pub async fn delete_image(
                     )))
                 }
             };
-            let dir = images_dir(runtime_dir);
-            let _ = tokio::task::spawn_blocking(move || fsync_dir_best_effort(&dir)).await;
+            if materialized {
+                let dir = images_dir(runtime_dir);
+                let _ = tokio::task::spawn_blocking(move || fsync_dir_best_effort(&dir)).await;
+            }
+            // Retain the observed `existed` recorded before the unlink, even
+            // if the artifact is now absent because an earlier attempt crashed
+            // between unlink and the removal marker.
+            store
+                .record_image_delete_removed(&meta.operation_id, &final_path_str, record.existed)
+                .await?;
+            store
+                .commit_image_delete(&meta.operation_id, &final_path_str, record.existed)
+                .await?;
+            Ok(DeletedImage {
+                image_id: image_id.to_string(),
+                existed: record.existed,
+                deleted: record.existed,
+                replayed: true,
+                absolute_path: final_path_str,
+            })
+        }
+        ImageDeleteClaimOutcome::Pending(_) | ImageDeleteClaimOutcome::Started => {
+            let existed = match tokio::fs::symlink_metadata(&final_path).await {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(precondition(
+                            "IMAGE_ARTIFACT_UNSAFE",
+                            "image artifact path is not a regular file; refusing delete",
+                        ));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(local_io(format!(
+                        "failed to inspect image artifact {}: {e}",
+                        final_path.display()
+                    )))
+                }
+            };
+            // Persist the path and observed existence before the unlink side
+            // effect so a crash after `remove_file` cannot lose the truthful
+            // `existed` outcome or target the wrong path on replay.
+            store
+                .record_image_delete_intent(&meta.operation_id, &final_path_str, existed)
+                .await?;
+            if existed {
+                match tokio::fs::remove_file(&final_path).await {
+                    Ok(()) => {}
+                    // Raced with another remover after the intent marker; the
+                    // recorded `existed=true` remains the truthful outcome.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(local_io(format!(
+                            "failed to delete image artifact {}: {e}",
+                            final_path.display()
+                        )))
+                    }
+                }
+                let dir = images_dir(runtime_dir);
+                let _ = tokio::task::spawn_blocking(move || fsync_dir_best_effort(&dir)).await;
+            }
             store
                 .record_image_delete_removed(&meta.operation_id, &final_path_str, existed)
                 .await?;
@@ -2028,6 +2101,196 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_code(err), "precondition:IMAGE_DELETE_REPLAY_CONFLICT");
         std::fs::remove_file(&final_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_crash_after_unlink_before_removed_marker_replays_with_recorded_existence() {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let payload = qcow2_payload(b"delete-intent-crash");
+        import_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            stream(vec![
+                start_msg(
+                    "op-import-intent",
+                    "img-del-intent",
+                    "qcow2",
+                    payload.len() as u64,
+                    "",
+                ),
+                chunk_msg(&payload),
+                finish_msg(payload.len() as u64),
+            ]),
+        )
+        .await
+        .unwrap();
+        let final_path = dir.path().join("images").join("img-del-intent.qcow2");
+        assert!(final_path.exists());
+        let db_path = dir.path().join("stord.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_delete_removed_marker \
+                 BEFORE UPDATE OF artifact_removed ON image_delete_claims \
+                 WHEN NEW.artifact_removed = 1 \
+                 BEGIN SELECT RAISE(ABORT, 'injected removed marker failure'); END;",
+            )
+            .unwrap();
+        }
+
+        // The intent marker is durable, `remove_file` succeeds, and then the
+        // process "crashes" before recording `artifact_removed`.
+        let err = delete_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            meta("op-del-intent").as_ref(),
+            "img-del-intent",
+        )
+        .await
+        .unwrap_err();
+        assert!(err_code(err).starts_with("other:"), "unexpected error");
+        assert!(!final_path.exists(), "artifact was unlinked");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let (state, intent, removed, existed, recorded_path): (String, i64, i64, i64, String) =
+                conn.query_row(
+                    "SELECT state, artifact_intent, artifact_removed, existed, final_path \
+                     FROM image_delete_claims WHERE operation_id = 'op-del-intent'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(state, "pending");
+            assert_eq!(intent, 1);
+            assert_eq!(removed, 0);
+            assert_eq!(existed, 1);
+            assert_eq!(recorded_path, final_path.to_string_lossy());
+            conn.execute_batch("DROP TRIGGER fail_delete_removed_marker;")
+                .unwrap();
+        }
+
+        // Restart and replay: verify the unlink and retain the original
+        // `existed=true` observation instead of reporting a fresh deletion.
+        drop(store);
+        let store = open_store(&dir);
+        let replay = delete_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            meta("op-del-intent").as_ref(),
+            "img-del-intent",
+        )
+        .await
+        .unwrap();
+        assert!(replay.replayed);
+        assert!(replay.existed);
+        assert!(replay.deleted);
+        assert_eq!(replay.absolute_path, final_path.to_string_lossy());
+        let state: String = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT state FROM image_delete_claims WHERE operation_id = 'op-del-intent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "committed");
+    }
+
+    #[tokio::test]
+    async fn delete_intent_replay_preserves_existed_false_and_refuses_recreated_artifact() {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let final_path = dir.path().join("images").join("img-del-absent.qcow2");
+        let _ = prepare_images_dir(dir.path()).unwrap();
+        assert!(!final_path.exists());
+        let db_path = dir.path().join("stord.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_absent_removed_marker \
+                 BEFORE UPDATE OF artifact_removed ON image_delete_claims \
+                 WHEN NEW.artifact_removed = 1 \
+                 BEGIN SELECT RAISE(ABORT, 'injected removed marker failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let err = delete_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            meta("op-del-absent").as_ref(),
+            "img-del-absent",
+        )
+        .await
+        .unwrap_err();
+        assert!(err_code(err).starts_with("other:"), "unexpected error");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let (intent, removed, existed): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT artifact_intent, artifact_removed, existed \
+                     FROM image_delete_claims WHERE operation_id = 'op-del-absent'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(intent, 1);
+            assert_eq!(removed, 0);
+            assert_eq!(existed, 0);
+            conn.execute_batch("DROP TRIGGER fail_absent_removed_marker;")
+                .unwrap();
+        }
+
+        // An artifact re-created after `existed=false` is not ours to delete.
+        std::fs::write(&final_path, b"recreated").unwrap();
+        let err = delete_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            meta("op-del-absent").as_ref(),
+            "img-del-absent",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_code(err), "precondition:IMAGE_DELETE_REPLAY_CONFLICT");
+        assert!(final_path.exists(), "recreated artifact must be preserved");
+        let state: String = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT state FROM image_delete_claims WHERE operation_id = 'op-del-absent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "pending");
+
+        std::fs::remove_file(&final_path).unwrap();
+        let replay = delete_image(
+            "local",
+            dir.path(),
+            Some(&store),
+            meta("op-del-absent").as_ref(),
+            "img-del-absent",
+        )
+        .await
+        .unwrap();
+        assert!(replay.replayed);
+        assert!(!replay.existed);
+        assert!(!replay.deleted);
+        assert_eq!(replay.absolute_path, final_path.to_string_lossy());
     }
 
     #[tokio::test]
