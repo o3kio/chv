@@ -1651,6 +1651,29 @@ fn core_inject_nmi_refusal_code(error: &ChvError) -> Option<String> {
     }
 }
 
+/// Typed deterministic pre-execution refusals for a Core-managed volume resize.
+///
+/// These error classes mean the request was rejected by validation or conflict
+/// admission before the Core executor could create a journal row (or create a
+/// storage claim). They are deterministic for the offered operation; retrying
+/// the identical request can never succeed. The partial-resize marker is a
+/// contract state, not a pre-execution refusal, so it is deliberately excluded
+/// and keeps the same-operation device-retry path.
+fn deterministic_resize_pre_execution_refusal(error: &ChvError) -> Option<(String, String)> {
+    match error {
+        ChvError::InvalidArgument { .. }
+        | ChvError::BadRequest { .. }
+        | ChvError::Conflict { .. }
+        | ChvError::AlreadyExists { .. } => {
+            Some((error.error_code().to_string(), error.to_string()))
+        }
+        ChvError::Precondition { code, .. } if code != RESIZE_STORAGE_GROWN_DEVICE_PENDING_CODE => {
+            Some((code.clone(), error.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -2975,6 +2998,62 @@ impl Orchestrator {
                         InjectNmiRecoveryAction::Terminal(status_update),
                     );
                     return Err(error);
+                }
+                return Ok(());
+            }
+        }
+
+        // Wave 8 L2 / #1203: a typed validation/conflict refusal on a
+        // Core-managed ResizeVolume is deterministic. A local pre-send refusal
+        // on the operation's first dispatch provably never reached the agent
+        // or created a Core journal row; terminalise it Failed with the
+        // truthful typed code and release the owner-guarded resize marker
+        // (capacity is left unchanged) instead of scheduling retries. If an
+        // earlier dispatch attempt exists, prove the Core journal positively
+        // reports no row (NotFound) before terminalising; otherwise keep the
+        // fail-closed observation path so an unreadable/live prior execution is
+        // never overwritten or blindly retried.
+        if is_core_managed_resize_row(row) {
+            if let Some((code, message)) = deterministic_resize_pre_execution_refusal(e) {
+                let had_prior_dispatch_attempt = match sqlx::query_scalar::<_, i64>(
+                    "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
+                )
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                {
+                    // The current dispatch attempt was recorded before the
+                    // local validation ran; a count of one (or a missing row,
+                    // which is impossible for a claimed operation) has no
+                    // earlier attempt. Fail closed on a read error.
+                    Ok(Some(attempts)) => attempts > 1,
+                    Ok(None) | Err(_) => true,
+                };
+                let provably_unobserved = if had_prior_dispatch_attempt {
+                    matches!(
+                        self.observe_core_operation_status(row).await,
+                        Some(CoreOperationObservation::NotFound)
+                    )
+                } else {
+                    true
+                };
+                if provably_unobserved {
+                    self.terminalise_resize_pre_execution_refusal(row, code, message)
+                        .await?;
+                    return Ok(());
+                }
+                let observation_message = "core-managed resize refusal follows an earlier \
+                                           dispatch; keeping its execution state observed";
+                if let Err(poll_err) = self
+                    .poll_core_operation_execution(row, observation_message)
+                    .await
+                {
+                    error!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        error = %poll_err,
+                        "failed to keep observing a core-managed resize after a prior dispatch refusal"
+                    );
                 }
                 return Ok(());
             }
@@ -7266,10 +7345,11 @@ impl Orchestrator {
                             // file — the #522 delete's DP4 destroy targets
                             // the carrier locator exactly.
                             row.volume_kind.as_deref(),
-                            // #984: a non-nfs `volumes.image_type = 'qcow2'`
-                            // row carries its declared format to the agent (the
-                            // nfs block already carries its own). Raw rows omit
-                            // the key, keeping the pre-#984 bytes.
+                            // #984 / Wave 8 L2: a non-nfs row with a known
+                            // raw/qcow2 declaration carries its effective format
+                            // to the agent (the nfs block already carries its
+                            // own); an absent/unknown declaration omits the key
+                            // to preserve the historical wire bytes.
                             row.volume_image_type.as_deref(),
                             nfs_spec.as_ref(),
                             attach_qos.as_ref(),
@@ -9887,6 +9967,28 @@ impl Orchestrator {
                         }
                     }
                 }
+                // Wave 8 L2 / #1203: a typed validation/conflict refusal
+                // returned by the agent for a Core-managed ResizeVolume is a
+                // deterministic pre-execution refusal: the Core authority
+                // rejected admission before journaling a row or claiming the
+                // backing artifact. Prove that no Core journal row exists
+                // (positive NotFound) before terminalising Failed with the
+                // typed code/message. If the journal cannot be read, or any
+                // non-terminal/terminal/inspect-required row exists, fall
+                // through to the unchanged fail-closed observation path.
+                if is_core_managed_resize_row(row) {
+                    if let Some((code, message)) = deterministic_resize_pre_execution_refusal(e) {
+                        if matches!(
+                            self.observe_core_operation_status(row).await,
+                            Some(CoreOperationObservation::NotFound)
+                        ) {
+                            self.terminalise_resize_pre_execution_refusal(row, code, message)
+                                .await
+                                .map_err(DispatchAckError::Store)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
                 // — the agent may have journaled and started the copy before
@@ -10411,6 +10513,45 @@ impl Orchestrator {
         }
 
         Ok(true)
+    }
+
+    /// Wave 8 L2 / #1203: terminalise a deterministic pre-execution refusal on
+    /// a Core-managed ResizeVolume through the same guarded terminal outcome
+    /// used for agent acks and observed terminal journal rows. For a failed
+    /// resize `apply_terminal_ack_outcome` releases the owner-guarded resize
+    /// marker without changing capacity; the write is guarded `ActiveOnly`, so
+    /// a concurrent terminal writer wins once and no side effect repeats.
+    async fn terminalise_resize_pre_execution_refusal(
+        &self,
+        row: &AcceptedOperationRow,
+        code: String,
+        message: String,
+    ) -> Result<bool, ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(code.clone()),
+            error_message: Some(message),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self.apply_terminal_ack_outcome(row, &status_update).await?;
+        metrics::counter!("orchestrator_core_resize_pre_execution_refusal_terminal_total")
+            .increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            volume_id = %row.resource_id,
+            error_code = %code,
+            applied,
+            "deterministic pre-execution resize refusal terminalised Failed without retry"
+        );
+        Ok(applied)
     }
 
     /// #947: terminalise a CP operation from a positively identified terminal
@@ -12278,9 +12419,11 @@ impl Orchestrator {
                     field: "qos".to_string(),
                     reason: format!("volume {} disk QoS is invalid: {reason}", v.volume_id),
                 })?;
-                // #984: declare the format for a non-nfs qcow2 volume. The
-                // nfs block below already carries its own, and a
-                // raw/undeclared row keeps the pre-#984 wire bytes.
+                // #984 / Wave 8 L2: declare the effective format for a known
+                // non-nfs raw/qcow2 volume so local raw disks never fall back
+                // to Cloud Hypervisor autodetect. The nfs block below carries
+                // its own format, and an absent/unknown declaration omits the
+                // key to preserve the historical wire bytes.
                 let image_type = crate::node_client::declared_spec_image_type(
                     v.storage_class.as_deref(),
                     Some(v.image_type.as_str()),
@@ -17828,13 +17971,13 @@ mod tests {
         };
         assert_eq!(
             spec_json_for("vol-clone-dst"),
-            br#"{"backend_class":"lvm"}"#.to_vec(),
-            "a class-carrying volume's attach must carry exactly the class key"
+            br#"{"backend_class":"lvm","image_type":"raw"}"#.to_vec(),
+            "a class-carrying volume's attach must carry the class and its known raw format"
         );
         assert_eq!(
             spec_json_for("vol-bare"),
-            b"{}".to_vec(),
-            "a NULL-class volume's attach must carry the empty JSON object (PR 3 correction: parseable, key-free, defaults at the agent)"
+            br#"{"image_type":"raw"}"#.to_vec(),
+            "a NULL-class local raw volume's attach must carry its known effective format without materializing a class"
         );
 
         // Both ops converged on the OK ack.
@@ -19535,18 +19678,18 @@ mod tests {
         };
         assert_eq!(
             spec_json_for("vol-std"),
-            br#"{"locator":"vol-std.img"}"#.to_vec(),
-            "a standalone NULL-class volume's attach must carry the create carrier's relative locator — exactly that key"
+            br#"{"image_type":"raw","locator":"vol-std.img"}"#.to_vec(),
+            "a standalone NULL-class raw volume's attach carries the known effective format and the create carrier's relative locator"
         );
         assert_eq!(
             spec_json_for("vol-std-lvm"),
-            br#"{"backend_class":"lvm"}"#.to_vec(),
-            "a standalone LVM volume's attach keeps the class-only shape (the agent's LVM default IS the carrier locator)"
+            br#"{"backend_class":"lvm","image_type":"raw"}"#.to_vec(),
+            "a standalone LVM raw volume's attach keeps the class and explicit format shape (the agent's LVM default IS the carrier locator)"
         );
         assert_eq!(
             spec_json_for("vol-emb"),
-            b"{}".to_vec(),
-            "an embedded (NULL-kind) volume's attach keeps the pre-#533 key-free bytes"
+            br#"{"image_type":"raw"}"#.to_vec(),
+            "an embedded (NULL-kind) raw volume's attach keeps the no-class/no-locator shape plus its known effective format"
         );
 
         // All three ops converged on the OK ack.
@@ -19653,8 +19796,8 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .volume_spec_json,
-            br#"{"backend_class":"lvm","size_bytes":1073741824}"#.to_vec(),
-            "a class-carrying volume's create must carry exactly the class and size keys"
+            br#"{"backend_class":"lvm","image_type":"raw","size_bytes":1073741824}"#.to_vec(),
+            "a class-carrying raw volume's create must carry the class, known format, and size"
         );
         assert_eq!(
             call_for("vol-cr-bare")
@@ -19662,8 +19805,8 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .volume_spec_json,
-            br#"{"size_bytes":536870912}"#.to_vec(),
-            "a NULL-class volume's create must carry the size only — no materialized \"local\""
+            br#"{"image_type":"raw","size_bytes":536870912}"#.to_vec(),
+            "a NULL-class raw volume's create must carry the size and known format — no materialized \"local\""
         );
         // The dispatch targets the volume's node and leaves the unused
         // vm_id empty (DP4: standalone volumes have no VM).
@@ -20134,10 +20277,9 @@ mod tests {
                 assert_eq!(spec["size_bytes"], 2048);
                 assert_eq!(spec["migratable"], false);
             }
-            // The legacy wire compatibility helper only materializes qcow2;
-            // raw is the implicit format selected by the local backend. CP
-            // still validates the durable row is raw (qcow2 refused above).
-            assert!(spec.get("image_type").is_none());
+            // A known local raw declaration rides the carrier explicitly so
+            // neither stord nor Cloud Hypervisor falls back to autodetect.
+            assert_eq!(spec["image_type"], "raw");
         }
         for op_id in ["op-cr-core", "op-cr-core-bare"] {
             let status: String =
@@ -20148,6 +20290,112 @@ mod tests {
                     .expect("op status");
             assert_eq!(status, "Succeeded", "{op_id}");
         }
+    }
+
+    /// Wave 8 L2 / #1203 review: a typed agent `ALREADY_EXISTS` on a
+    /// non-resize Core-managed operation (here CreateVolume) must retain its
+    /// historical Core-journal observation path. It must not match the
+    /// generic `Conflict` pre-send refusal predicate and enter bounded
+    /// RetryPending/AGENT_REJECTED/DISPATCH_FAILED retries.
+    #[tokio::test]
+    async fn core_managed_create_volume_already_exists_keeps_core_journal_observation() {
+        let pool = create_test_pool().await;
+        let node = "node-cr-ne-exists";
+        let volume = "vol-cr-ne-exists";
+        let operation_id = "op-cr-ne-exists";
+        seed_node(&pool, node).await;
+        seed_node_tenant_ready(&pool, node).await;
+        set_node_authority(&pool, node, "core-managed").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, \
+              storage_class, image_type, migratable) \
+             VALUES (?, ?, 'Core Vol', 'u-owner', 4096, 'data', 'local', 'raw', 1)",
+        )
+        .bind(volume)
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("seed core volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at, correlation_id) \
+             VALUES (?, 'idem-op-cr-ne-exists', 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+              'volume-create-authority=core-managed')",
+        )
+        .bind(operation_id)
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .expect("seed core create op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            create_status: tonic::Status::already_exists(
+                "CREATE_VOLUME_CONFLICT: volume already exists",
+            ),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        orchestrator.tick().await.expect("first observation tick");
+        assert_eq!(agent.create_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "AlreadyExists on a non-resize Core operation must be observed in the Core journal"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(
+            error_code, None,
+            "observation must not record bounded AGENT_REJECTED retries"
+        );
+        assert_eq!(retry_count, 0, "observation consumes no retry budget");
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution state is unknown"),
+            "unexpected observation message: {error_message:?}"
+        );
+
+        // Further polls keep observing instead of exhausting into
+        // Failed/DISPATCH_FAILED.
+        for _ in 0..3 {
+            backdate_next_retry_at(&pool, operation_id).await;
+            orchestrator.tick().await.expect("observation retry tick");
+        }
+        assert_eq!(agent.create_calls.lock().unwrap().len(), 4);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            4,
+            "every re-dispatch must continue the Core-journal observation"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
     }
 
     /// Row 1: dispatch refuses explicit unknown/core-native authority and a
@@ -24812,6 +25060,34 @@ mod tests {
             if let Some(ack) = self.ack_override("resize_volume") {
                 if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
                     return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+                if ack.status == "__transport_error__" {
+                    return Err(tonic::Status::unavailable(ack.human_summary));
+                }
+                if ack.status == "__unimplemented__" {
+                    return Err(tonic::Status::unimplemented(ack.human_summary));
+                }
+                if ack.status == "__failed_precondition__" {
+                    let mut status = tonic::Status::failed_precondition(format!(
+                        "{}: {}",
+                        ack.error_code, ack.human_summary
+                    ));
+                    if !ack.error_code.is_empty() {
+                        if let Ok(value) =
+                            tonic::metadata::MetadataValue::try_from(ack.error_code.as_str())
+                        {
+                            status
+                                .metadata_mut()
+                                .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+                        }
+                    }
+                    return Err(status);
+                }
+                if ack.status == "__invalid_argument__" {
+                    return Err(tonic::Status::invalid_argument(ack.human_summary));
+                }
+                if ack.status == "__already_exists__" {
+                    return Err(tonic::Status::already_exists(ack.human_summary));
                 }
                 if ack.omit_result {
                     return Ok(tonic::Response::new(proto::AckResponse { result: None }));
@@ -41537,8 +41813,13 @@ mod tests {
                 agent.resize_calls.lock().unwrap().is_empty(),
                 "case {idx}: non-stopped VM must not reach stord"
             );
-            let (status, _, error_message, _, _, _) = op_row(&pool, &accepted).await;
-            assert_eq!(status, "RetryPending", "case {idx}");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &accepted).await;
+            assert_eq!(
+                status, "Failed",
+                "case {idx}: a deterministic pre-execution refusal terminalises"
+            );
+            assert_eq!(error_code.as_deref(), Some(expected_code), "case {idx}");
             assert!(
                 error_message
                     .as_deref()
@@ -41546,6 +41827,9 @@ mod tests {
                     .contains(expected_code),
                 "case {idx}: expected {expected_code} in {error_message:?}"
             );
+            assert_eq!(retry_count, 0, "case {idx}: no retry budget consumed");
+            assert_eq!(next_retry_at, None, "case {idx}: no retry scheduled");
+            assert!(completed_at.is_some(), "case {idx}");
             let capacity: i64 = sqlx::query_scalar(
                 "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-attached-run'",
             )
@@ -41553,6 +41837,26 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(capacity, 1024, "case {idx}: refusal must not grow capacity");
+            let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-orch-attached-run'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(resize_to_bytes, None, "case {idx}: marker released");
+            assert_eq!(resize_owner, None, "case {idx}: owner released");
+            // A later tick must not resurrect or re-dispatch the terminal row.
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("post-terminal tick");
+            assert!(
+                agent.resize_calls.lock().unwrap().is_empty(),
+                "case {idx}: terminal refusal must never be retried"
+            );
+            let (status_after, _, _, _, _, _) = op_row(&pool, &accepted).await;
+            assert_eq!(status_after, "Failed", "case {idx}: terminal stays Failed");
         }
     }
 
@@ -41767,6 +42071,594 @@ mod tests {
         assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
     }
 
+    /// Wave 8 L2 / #1203: a wrong attachment id is refused by Core/stord
+    /// admission before any Core operation journal row exists. It arrives at
+    /// the CP as a typed precondition refusal; once the CP positively proves
+    /// no journal row exists (NotFound), the operation must terminalise Failed
+    /// with the truthful typed code/message, release the owner-guarded resize
+    /// marker, leave capacity unchanged, and never loop in RetryPending.
+    #[tokio::test]
+    async fn core_online_resize_wrong_attachment_id_terminalises_failed_without_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-wrong-attach";
+        let volume = "vol-orch-wrong-attach";
+        let vm = "vm-orch-wrong-attach";
+        seed_core_orch_online_resize_volume(&pool, node, volume, vm).await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            node,
+            volume,
+            "op-orch-wrong-attach",
+            1,
+            2048,
+            vm,
+            "attachment-wrong",
+        )
+        .await;
+        let desired_generation_before: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "__failed_precondition__",
+            "RESIZE_ATTACHMENT_ID_MISMATCH",
+            "online resize attachment_id 'attachment-wrong' does not match active session handle 'attachment-right'",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("wrong-id refusal tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one dispatch, no retry loop: {calls:?}");
+        assert_eq!(calls[0].volume_id, volume);
+        assert_eq!(calls[0].attachment_id, "attachment-wrong");
+        assert!(calls[0].online);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "terminalisation requires a positive journal NotFound proof"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("RESIZE_ATTACHMENT_ID_MISMATCH"),
+            "the typed refusal code must reach the row unchanged"
+        );
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("RESIZE_ATTACHMENT_ID_MISMATCH")
+                && message.contains("active session handle"),
+            "unexpected refusal message: {message:?}"
+        );
+        assert_eq!(retry_count, 0, "deterministic refusal consumes no retry");
+        assert_eq!(next_retry_at, None, "no retry scheduled");
+        assert!(completed_at.is_some());
+        assert_eq!(
+            dispatch_attempts(&pool, &operation_id).await,
+            1,
+            "failed terminal row must never accrue unbounded dispatch attempts"
+        );
+
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "refusal must not grow backing capacity");
+        let (resize_to_bytes, resize_owner, desired_generation): (
+            Option<i64>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, None, "owner-guarded marker released");
+        assert_eq!(resize_owner, None);
+        assert_eq!(
+            desired_generation, desired_generation_before,
+            "failed refusal must not advance desired generation again"
+        );
+
+        // Terminal replay/idempotence: a later tick never claims or re-sends
+        // the Failed operation, and its terminal row/code stay unchanged even
+        // if its retry timestamp is in the past.
+        backdate_next_retry_at(&pool, &operation_id).await;
+        let (_, _, _, _, next_retry_before, _) = op_row(&pool, &operation_id).await;
+        orchestrator.tick().await.expect("terminal replay tick");
+        assert_eq!(
+            agent.resize_calls.lock().unwrap().len(),
+            1,
+            "terminal Failed operation must not be re-dispatched"
+        );
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        let (status_after, error_code_after, _, retry_count_after, next_retry_after, _) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status_after, "Failed");
+        assert_eq!(
+            error_code_after.as_deref(),
+            Some("RESIZE_ATTACHMENT_ID_MISMATCH")
+        );
+        assert_eq!(retry_count_after, 0);
+        assert_eq!(
+            next_retry_after, next_retry_before,
+            "terminal replay must not reschedule a retry"
+        );
+    }
+
+    /// Wave 8 L2 / #1203 review: a typed agent `ALREADY_EXISTS` refusal on a
+    /// Core-managed ResizeVolume is still classified as a deterministic
+    /// pre-execution refusal through its typed error class (no message
+    /// matching). Once no Core journal row exists, it terminalises Failed with
+    /// the truthful `ALREADY_EXISTS` code/message and no retry loop.
+    #[tokio::test]
+    async fn core_online_resize_already_exists_refusal_terminalises_with_typed_code() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-already-exists";
+        let volume = "vol-orch-already-exists";
+        let vm = "vm-orch-already-exists";
+        seed_core_orch_online_resize_volume(&pool, node, volume, vm).await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            node,
+            volume,
+            "op-orch-already-exists",
+            1,
+            2048,
+            vm,
+            "attachment-already-exists",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "__already_exists__",
+            "RESIZE_OPERATION_CONFLICT",
+            "RESIZE_OPERATION_CONFLICT: volume already has a resize operation in flight",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("already-exists refusal tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one dispatch, no retry loop: {calls:?}");
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "terminalisation requires a positive journal NotFound proof"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("ALREADY_EXISTS"),
+            "the truthful typed code must reach the row"
+        );
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("already exists: resize_volume")
+                && message.contains("RESIZE_OPERATION_CONFLICT"),
+            "unexpected refusal message: {message:?}"
+        );
+        assert_eq!(retry_count, 0, "deterministic refusal consumes no retry");
+        assert!(next_retry_at.is_none(), "no retry scheduled");
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "refusal must not grow backing capacity");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, None, "owner-guarded marker released");
+        assert_eq!(resize_owner, None);
+    }
+
+    /// Wave 8 L2 / #1203: a typed refusal may only terminalise when the CP
+    /// positively proves no Core journal row exists. If the journal read is
+    /// unreadable (transport failure / unavailable), the operation stays
+    /// non-terminal and observed; only a later positive NotFound permits the
+    /// terminal Failed transition.
+    #[tokio::test]
+    async fn core_online_resize_typed_refusal_with_unreadable_journal_stays_observed() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-unreadable-journal";
+        let volume = "vol-orch-unreadable-journal";
+        let vm = "vm-orch-unreadable-journal";
+        seed_core_orch_online_resize_volume(&pool, node, volume, vm).await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            node,
+            volume,
+            "op-orch-unreadable-journal",
+            1,
+            2048,
+            vm,
+            "attachment-unreadable",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "__failed_precondition__",
+            "RESIZE_ATTACHMENT_ID_MISMATCH",
+            "attachment mismatch refused",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            error: Some(tonic::Status::unavailable("journal store unavailable")),
+            ..Default::default()
+        });
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("unreadable journal tick");
+        assert_eq!(agent.resize_calls.lock().unwrap().len(), 1);
+        let (status, _, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(
+            status, "RetryPending",
+            "unreadable journal cannot prove absence of a Core row"
+        );
+        assert_eq!(retry_count, 0, "observation must not consume retry budget");
+        assert!(next_retry_at.is_some(), "observation retry is scheduled");
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution state is unknown")
+                || error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("keeping its execution state observed"),
+            "unexpected observation message: {error_message:?}"
+        );
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "ambiguous refusal must not mutate storage");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            resize_to_bytes,
+            Some(2048),
+            "marker retained while ambiguous"
+        );
+        assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
+
+        // Once the journal read becomes positively NotFound, the same refusal
+        // can terminalise truthfully instead of looping forever.
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        backdate_next_retry_at(&pool, &operation_id).await;
+        orchestrator.tick().await.expect("proven absence tick");
+        assert_eq!(
+            agent.resize_calls.lock().unwrap().len(),
+            2,
+            "observed operation replays the same operation id"
+        );
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("RESIZE_ATTACHMENT_ID_MISMATCH"));
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+    }
+
+    /// Wave 8 L2 / #1203: genuinely ambiguous dispatch outcomes (lost reply /
+    /// transport failure) must stay non-terminal and observed. A journal that
+    /// is NotFound or InspectRequired is never converted into a terminal
+    /// failure or a false success, and the desired resize marker is retained.
+    #[tokio::test]
+    async fn core_online_resize_ambiguous_transport_failure_stays_observed() {
+        for (case, tag, operation_status, expected_message) in [
+            (
+                "lost-reply-journal-not-found",
+                "lr-nf",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                },
+                "execution state is unknown",
+            ),
+            (
+                "lost-reply-inspect-required",
+                "lr-ir",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "restart interrupted device resize".to_string(),
+                    ..Default::default()
+                },
+                crate::orchestrator::CORE_OPERATION_INSPECT_REQUIRED_MESSAGE,
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-{tag}");
+            let volume = format!("vol-{tag}");
+            let vm = format!("vm-{tag}");
+            seed_core_orch_online_resize_volume(&pool, &node, &volume, &vm).await;
+            let operation_id = accept_core_orch_online_resize(
+                &pool,
+                &node,
+                &volume,
+                &format!("op-{tag}"),
+                1,
+                2048,
+                &vm,
+                "attachment-ambiguous",
+            )
+            .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent {
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                ..MockLifecycleAgent::default()
+            };
+            agent.set_ack(
+                "resize_volume",
+                "__transport_error__",
+                "",
+                "reply lost after stord request",
+            );
+            agent.set_operation_status(operation_status);
+            spawn_mock_core_resize_services(
+                &pattern,
+                &node,
+                agent.clone(),
+                MockReconcileAgent::default(),
+            );
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("ambiguous tick");
+            assert_eq!(agent.resize_calls.lock().unwrap().len(), 1, "{case}");
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                1,
+                "{case}: ambiguity is observed through the Core journal"
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(status, "RetryPending", "{case}");
+            assert_eq!(error_code, None, "{case}: no terminal error code");
+            assert_eq!(retry_count, 0, "{case}: observation burns no retries");
+            assert!(next_retry_at.is_some(), "{case}");
+            assert_eq!(completed_at, None, "{case}: never false success/failure");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected_message),
+                "{case}: expected {expected_message:?} in {error_message:?}"
+            );
+            let capacity: i64 =
+                sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                    .bind(&volume)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(capacity, 1024, "{case}: ambiguity must not claim growth");
+            let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id \
+                     FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(&volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(resize_to_bytes, Some(2048), "{case}");
+            assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
+        }
+    }
+
+    /// Wave 8 L2 / #1203: the partial storage-grown/device-pending state is a
+    /// non-terminal contract state even when it arrives as a typed gRPC
+    /// precondition refusal; it must keep the same-operation retry path and
+    /// marker, then succeed on replay of the same operation id.
+    #[tokio::test]
+    async fn core_online_resize_partial_typed_refusal_keeps_same_operation_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-partial-typed";
+        let volume = "vol-orch-partial-typed";
+        let vm = "vm-orch-partial-typed";
+        seed_core_orch_online_resize_volume(&pool, node, volume, vm).await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            node,
+            volume,
+            "op-orch-partial-typed",
+            1,
+            2048,
+            vm,
+            "attachment-partial-typed",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "__failed_precondition__",
+            "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+            "storage grown and device resize pending",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Failed,
+            error_code: "RESIZE_STORAGE_GROWN_DEVICE_PENDING".into(),
+            error_message: "storage grown and device resize pending".into(),
+            ..Default::default()
+        });
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("partial typed tick");
+        assert_eq!(agent.resize_calls.lock().unwrap().len(), 1);
+        assert_eq!(agent.operation_status_requests.lock().unwrap().len(), 1);
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some(crate::orchestrator::CORE_OPERATION_PARTIAL_RESIZE_MESSAGE)
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, Some(2048));
+        assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
+
+        agent.set_ack("resize_volume", "ok", "", "resize accepted");
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        backdate_next_retry_at(&pool, &operation_id).await;
+        orchestrator.tick().await.expect("partial replay tick");
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].meta.as_ref().unwrap().operation_id,
+            calls[1].meta.as_ref().unwrap().operation_id,
+            "partial retry replays only the same operation id"
+        );
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 2048);
+    }
+
     #[tokio::test]
     async fn core_online_resize_dispatch_refuses_legacy_authority_without_fallback() {
         let pool = create_test_pool().await;
@@ -41816,9 +42708,19 @@ mod tests {
             agent.resize_calls.lock().unwrap().is_empty(),
             "online resize must never fall back to legacy dispatch"
         );
-        let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
-        assert_eq!(status, "RetryPending");
-        assert!(completed_at.is_none());
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(
+            status, "Failed",
+            "a deterministic authority refusal terminalises"
+        );
+        assert_eq!(
+            error_code.as_deref(),
+            Some("RESIZE_ONLINE_AUTHORITY_REFUSED")
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
         assert!(
             error_message
                 .as_deref()
@@ -41880,9 +42782,16 @@ mod tests {
             agent.resize_calls.lock().unwrap().is_empty(),
             "withdrawn capability must not dispatch or fall back to legacy"
         );
-        let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
-        assert_eq!(status, "RetryPending");
-        assert!(completed_at.is_none());
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(
+            status, "Failed",
+            "a withdrawn-capability refusal terminalises"
+        );
+        assert_eq!(error_code.as_deref(), Some("FEATURE_UNAVAILABLE"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
         assert!(
             error_message
                 .as_deref()
@@ -42075,23 +42984,23 @@ mod tests {
 
     #[tokio::test]
     async fn core_resize_volume_dispatch_refuses_authority_mode_changes() {
-        for (idx, mode, expected_status, needle) in [
+        for (idx, mode, expected_code, needle) in [
             (
                 0usize,
                 Some("legacy"),
-                "RetryPending",
+                "VOLUME_RESIZE_AUTHORITY_MISMATCH",
                 "VOLUME_RESIZE_AUTHORITY_MISMATCH",
             ),
             (
                 1usize,
                 None,
-                "RetryPending",
+                "VOLUME_RESIZE_AUTHORITY_MISMATCH",
                 "VOLUME_RESIZE_AUTHORITY_MISMATCH",
             ),
             (
                 2usize,
                 Some("core-native"),
-                "RetryPending",
+                "INVALID_ARGUMENT",
                 "requires 'legacy' or 'core-managed'",
             ),
         ] {
@@ -42149,8 +43058,13 @@ mod tests {
                 agent.resize_calls.lock().unwrap().is_empty(),
                 "mode {mode:?} must not reach the agent"
             );
-            let (status, _, error_message, _, _, _) = op_row(&pool, &operation_id).await;
-            assert_eq!(status, expected_status, "mode {mode:?}");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(status, "Failed", "mode {mode:?}");
+            assert_eq!(error_code.as_deref(), Some(expected_code), "mode {mode:?}");
+            assert_eq!(retry_count, 0, "mode {mode:?}");
+            assert_eq!(next_retry_at, None, "mode {mode:?}");
+            assert!(completed_at.is_some(), "mode {mode:?}");
             assert!(
                 error_message
                     .as_deref()
@@ -42237,6 +43151,7 @@ mod tests {
             name: &'static str,
             setup: Option<&'static str>,
             mutation: &'static str,
+            expected_code: &'static str,
             needle: &'static str,
         }
         let cases = [
@@ -42245,12 +43160,14 @@ mod tests {
                 setup: Some("INSERT INTO vms (vm_id, display_name) VALUES ('vm-orch-q', 'vm')"),
                 mutation: "UPDATE volume_desired_state SET attached_vm_id = 'vm-orch-q' \
                            WHERE volume_id = 'vol-orch-q'",
+                expected_code: "RESIZE_ATTACHMENT_MISMATCH",
                 needle: "attachment evidence changed since accept",
             },
             DispatchCase {
                 name: "class changed to lvm",
                 setup: None,
                 mutation: "UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "only qualifies backend class 'local'",
             },
             DispatchCase {
@@ -42258,36 +43175,42 @@ mod tests {
                 setup: None,
                 mutation:
                     "UPDATE volumes SET export_ref = 'exp-orch-q' WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "must not carry an NFS export_ref",
             },
             DispatchCase {
                 name: "image changed to qcow2",
                 setup: None,
                 mutation: "UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "only qualifies image_type 'raw'",
             },
             DispatchCase {
                 name: "owner unsafe",
                 setup: None,
                 mutation: "UPDATE volumes SET owner_id = '../bad' WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "no safe owner_id provenance",
             },
             DispatchCase {
                 name: "kind changed to boot",
                 setup: None,
                 mutation: "UPDATE volumes SET volume_kind = 'boot' WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "targets volume_kind",
             },
             DispatchCase {
                 name: "capacity grew past request",
                 setup: None,
                 mutation: "UPDATE volumes SET capacity_bytes = 2048 WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "growth-only",
             },
             DispatchCase {
                 name: "capacity zero",
                 setup: None,
                 mutation: "UPDATE volumes SET capacity_bytes = 0 WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "requires positive durable capacity_bytes",
             },
             DispatchCase {
@@ -42296,6 +43219,7 @@ mod tests {
                 mutation: "UPDATE volume_desired_state \
                            SET resize_to_bytes = 2048, resize_operation_id = 'op-other' \
                            WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "does not own the durable resize marker",
             },
             DispatchCase {
@@ -42303,6 +43227,7 @@ mod tests {
                 setup: None,
                 mutation: "UPDATE volume_desired_state SET resize_to_bytes = 4096 \
                            WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "does not own the durable resize marker",
             },
             DispatchCase {
@@ -42311,12 +43236,14 @@ mod tests {
                 mutation: "UPDATE volume_desired_state \
                            SET desired_generation = desired_generation + 1 \
                            WHERE volume_id = 'vol-orch-q'",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "does not match the durable volume desired generation",
             },
             DispatchCase {
                 name: "expected generation cleared",
                 setup: None,
                 mutation: "",
+                expected_code: "INVALID_ARGUMENT",
                 needle: "requires a positive journaled expected_generation",
             },
         ];
@@ -42368,12 +43295,22 @@ mod tests {
                 "{}: must not reach the agent",
                 case.name
             );
-            let (status, _, error_message, _, _, _) = op_row(&pool, &operation_id).await;
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
             assert_eq!(
-                status, "RetryPending",
-                "{}: dispatch refusal status",
+                status, "Failed",
+                "{}: deterministic pre-execution refusal must terminalise",
                 case.name
             );
+            assert_eq!(
+                error_code.as_deref(),
+                Some(case.expected_code),
+                "{}: truthful typed refusal code",
+                case.name
+            );
+            assert_eq!(retry_count, 0, "{}: no retry", case.name);
+            assert_eq!(next_retry_at, None, "{}: no retry schedule", case.name);
+            assert!(completed_at.is_some(), "{}", case.name);
             assert!(
                 error_message
                     .as_deref()
@@ -44103,9 +45040,10 @@ mod tests {
             spec["locator"],
             serde_json::json!("vol-orch-att-online.img")
         );
-        assert!(
-            spec.get("image_type").is_none(),
-            "raw defaults must not materialize a non-canonical image_type: {spec}"
+        assert_eq!(
+            spec["image_type"],
+            serde_json::json!("raw"),
+            "a known local raw attachment carries the explicit effective type: {spec}"
         );
         let meta = call.meta.as_ref().expect("dispatch meta");
         assert_eq!(meta.operation_id, operation_id);

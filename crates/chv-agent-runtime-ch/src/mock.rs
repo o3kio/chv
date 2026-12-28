@@ -149,6 +149,9 @@ pub struct MockHostResourceController {
     /// read_only)`, in call order, so tests can pin that the Core
     /// definition's read-only intent reached the resource seam (E07).
     pub open_read_only: Arc<Mutex<Vec<(String, bool)>>>,
+    /// `(volume_id, attachment_id)` passed to `open_volume_with_attachment`
+    /// with an explicit durable attachment identity, in call order.
+    pub open_attachment_ids: Arc<Mutex<Vec<(String, String)>>>,
     /// Live stord sessions the controller can resolve (#711). Empty by
     /// default; tests add sessions explicitly to model a restart where the
     /// cache handle died but stord's durable session row survived.
@@ -254,6 +257,7 @@ impl Default for MockHostResourceController {
             open_options: Arc::new(Mutex::new(Vec::new())),
             open_locators: Arc::new(Mutex::new(Vec::new())),
             open_read_only: Arc::new(Mutex::new(Vec::new())),
+            open_attachment_ids: Arc::new(Mutex::new(Vec::new())),
             volume_sessions: Arc::new(Mutex::new(Vec::new())),
             snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             clone_calls: Arc::new(Mutex::new(Vec::new())),
@@ -630,6 +634,10 @@ impl HostResourceController for MockHostResourceController {
                 .lock()
                 .unwrap()
                 .push((volume_id.to_string(), read_only));
+            self.open_attachment_ids
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), handle.to_string()));
             let returned_handle = self
                 .next_open_attachment_handle
                 .lock()

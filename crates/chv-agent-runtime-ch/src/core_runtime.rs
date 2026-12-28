@@ -2082,8 +2082,19 @@ impl CloudHypervisorCoreRuntime {
         let serial =
             chv_hypervisor_api::virtio_blk_serial_for_volume_id(storage.storage_ref.as_str())
                 .map_err(Self::map_err)?;
+        // Bind the stord session to the durable Core attachment identity
+        // (the projected disk id) rather than letting stord derive a local
+        // backend handle; stord keeps that protocol handle separate from the
+        // actual backend handle, so later online operations match the same
+        // identity.
         let (handle, export_path) = self
-            .open_and_attach_volume_handle(&normalized, vm_dir, vm_id, op_id, None)
+            .open_and_attach_volume_handle(
+                &normalized,
+                vm_dir,
+                vm_id,
+                op_id,
+                Some(normalized.attachment_id.as_str()),
+            )
             .await?;
         opened.push((storage.storage_ref.clone(), handle, true));
         disks.push(VmDiskConfig {
@@ -2556,8 +2567,20 @@ impl CloudHypervisorCoreRuntime {
                 }
             }
         }
+        // Stopped/offline attach must bind stord's protocol attachment handle
+        // to the same durable Core attachment identity the projected disk and
+        // later online operations use. Stord records the explicit id as
+        // `attachment_handle` while keeping the backend-derived handle
+        // separate, so online resize/session validation matches instead of
+        // seeing the backend handle as the session identity.
         let (handle, export_path) = match self
-            .open_and_attach_volume_handle(&attachment, &vm_dir, vm_id, op_id, None)
+            .open_and_attach_volume_handle(
+                &attachment,
+                &vm_dir,
+                vm_id,
+                op_id,
+                Some(attachment.attachment_id.as_str()),
+            )
             .await
         {
             Ok(value) => value,

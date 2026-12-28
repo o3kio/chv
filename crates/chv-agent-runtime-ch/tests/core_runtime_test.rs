@@ -9826,10 +9826,10 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
         backend_class: Some("local".to_string()),
         nfs_mount_path: None,
         nfs_fsid: None,
-        image_type: None,
+        image_type: Some("raw".to_string()),
         migratable: None,
         direct: Some(true),
-        locator: None,
+        locator: Some("vol-stopped.img".to_string()),
         qos: None,
     };
     let result = h
@@ -9848,7 +9848,23 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     assert!(result.is_ok(), "stopped attach must succeed: {result:?}");
 
     // The stord session was opened and bound to the VM (next boot's lease),
-    // but no hot-plug was attempted against the absent VMM.
+    // with the durable Core attachment identity as the protocol handle and
+    // the declared raw format carried to stord, but no hot-plug was attempted
+    // against the absent VMM.
+    assert_eq!(
+        h.controller.open_attachment_ids.lock().unwrap().clone(),
+        vec![("vol-stopped".to_string(), "attach-stopped".to_string())],
+        "offline attach must request stord's protocol handle by the durable attachment id"
+    );
+    let open_options = h.controller.open_options.lock().unwrap().clone();
+    assert_eq!(
+        open_options
+            .last()
+            .and_then(|(_, _, options)| options.get("image_type"))
+            .map(String::as_str),
+        Some("raw"),
+        "the declared local raw format must reach stord: {open_options:?}"
+    );
     let log = calls(&h.controller);
     assert!(
         is_subsequence(&log, &["open:vol-stopped", "attach:vol-stopped"]),
@@ -9887,6 +9903,11 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
         disks[0].get("direct").and_then(|v| v.as_bool()),
         Some(true),
         "the O_DIRECT intent must survive into the next boot"
+    );
+    assert_eq!(
+        disks[0].get("image_type").and_then(|v| v.as_str()),
+        Some("Raw"),
+        "the explicit raw format must persist so Cloud Hypervisor does not autodetect and disable sector-0 writes"
     );
     let expected_serial =
         chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-stopped").unwrap();
@@ -9939,10 +9960,10 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
         backend_class: Some("local".to_string()),
         nfs_mount_path: None,
         nfs_fsid: None,
-        image_type: None,
+        image_type: Some("raw".to_string()),
         migratable: None,
         direct: Some(true),
-        locator: None,
+        locator: Some("vol-shutdown.img".to_string()),
         qos: None,
     };
     let result = h
@@ -9969,6 +9990,276 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
         "the disk must reach the live VMM's device manager for the in-place boot"
     );
     assert!(params[0].direct, "O_DIRECT must survive the stopped attach");
+    assert_eq!(
+        params[0].image_type.as_deref(),
+        Some("raw"),
+        "the explicit raw format must reach the add-disk payload instead of path autodetect"
+    );
+    assert_eq!(
+        h.controller.open_attachment_ids.lock().unwrap().clone(),
+        vec![("vol-shutdown".to_string(), "vol-shutdown".to_string())],
+        "the stopped live-VMM branch binds stord's protocol handle to the durable attachment id"
+    );
+}
+
+/// Wave 8 L2: a stopped/offline attach binds stord's protocol session handle
+/// to the durable Core attachment id (with the explicit raw format), and a
+/// later online resize carrying that same identity matches the session and
+/// grows the carrier. This is the full offline-attach -> online-resize chain
+/// that previously failed with a backend-handle/session mismatch.
+#[tokio::test]
+async fn offline_raw_attach_explicit_identity_chain_matches_online_resize() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            ONLINE_RESIZE_VM,
+            "op-offline-chain-create",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(ONLINE_RESIZE_VM, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create chain VM");
+
+    // Model an absent VMM process and a persisted next-boot payload.
+    let vm_dir = vm_dir_path(&h, ONLINE_RESIZE_VM);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(
+        vm_config_file(&vm_dir),
+        serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 1024},
+            "disks": []
+        })
+        .to_string(),
+    )
+    .expect("persisted payload");
+    h.adapter.vms.lock().unwrap().remove(ONLINE_RESIZE_VM);
+
+    let attachment = StorageAttachmentRef {
+        attachment_id: ONLINE_RESIZE_ATTACHMENT.to_string(),
+        storage_ref: ONLINE_RESIZE_VOLUME.to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: Some("local".to_string()),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: Some("raw".to_string()),
+        migratable: None,
+        direct: Some(true),
+        locator: Some(format!("{ONLINE_RESIZE_VOLUME}.img")),
+        qos: None,
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            ONLINE_RESIZE_VM,
+            "op-offline-chain-attach",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(ONLINE_RESIZE_VM).unwrap(),
+                attachment,
+                online: false,
+            }),
+        ))
+        .await
+        .expect("offline raw attach succeeds");
+
+    let opened = h.controller.open_attachment_ids.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        vec![(
+            ONLINE_RESIZE_VOLUME.to_string(),
+            ONLINE_RESIZE_ATTACHMENT.to_string()
+        )],
+        "offline attach must open stord by the durable attachment id, not a backend-derived handle"
+    );
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_config_file(&vm_dir)).expect("payload readable"),
+    )
+    .expect("payload parses");
+    assert_eq!(persisted["disks"][0]["id"], ONLINE_RESIZE_ATTACHMENT);
+    assert_eq!(
+        persisted["disks"][0]["image_type"], "Raw",
+        "the next-boot payload must carry the explicit raw format"
+    );
+
+    // The durable stord session is keyed by the explicit protocol id recorded
+    // above; the subsequent online resize uses that same identity.
+    let session_handle = opened[0].1.clone();
+    h.controller
+        .add_volume_session(ONLINE_RESIZE_VOLUME, ONLINE_RESIZE_VM, &session_handle);
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let (operation_id, _token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command,
+        "op-offline-chain-resize",
+        "offline-chain-resize-key",
+        "attempt-offline-chain-resize",
+    )
+    .await;
+    let result = h
+        .runtime
+        .execute(entry)
+        .await
+        .expect("online resize matching the offline attachment identity succeeds")
+        .expect("online resize result metadata");
+    assert_eq!(result["capacity_bytes"], serde_json::json!(8192));
+    assert_eq!(
+        result["attachment_id"],
+        serde_json::json!(ONLINE_RESIZE_ATTACHMENT)
+    );
+    let resize_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(resize_calls.len(), 1);
+    assert!(resize_calls[0].online);
+    assert_eq!(
+        resize_calls[0].attachment_id.as_deref(),
+        Some(ONLINE_RESIZE_ATTACHMENT)
+    );
+    assert_eq!(
+        resize_calls[0].attached_vm_id.as_deref(),
+        Some(ONLINE_RESIZE_VM)
+    );
+    assert_eq!(resize_calls[0].expected_old_size_bytes, 4096);
+    assert_eq!(resize_calls[0].new_size_bytes, 8192);
+    assert_eq!(
+        h.adapter.resize_disk_calls.lock().unwrap().clone(),
+        vec![(
+            ONLINE_RESIZE_VM.to_owned(),
+            ONLINE_RESIZE_ATTACHMENT.to_owned(),
+            8192,
+            Some(operation_id.as_str().to_owned()),
+        )]
+    );
+    fixture.finish().await;
+}
+
+/// Wave 8 L2: the offline-attach identity fix must not weaken fail-closed
+/// matching; a resize naming an attachment id whose stord session is bound to
+/// a different identity is still refused before any resize side effect.
+#[tokio::test]
+async fn offline_attach_identity_mismatch_still_refuses_online_resize() {
+    let fixture = OnlineAuthority::running().await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            ONLINE_RESIZE_VM,
+            "op-offline-mismatch-create",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(ONLINE_RESIZE_VM, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create mismatch VM");
+    let vm_dir = vm_dir_path(&h, ONLINE_RESIZE_VM);
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::write(
+        vm_config_file(&vm_dir),
+        serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 1024},
+            "disks": []
+        })
+        .to_string(),
+    )
+    .expect("persisted payload");
+    h.adapter.vms.lock().unwrap().remove(ONLINE_RESIZE_VM);
+
+    let offline_attachment_id = "disk-offline-other";
+    h.runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            ONLINE_RESIZE_VM,
+            "op-offline-mismatch-attach",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(ONLINE_RESIZE_VM).unwrap(),
+                attachment: StorageAttachmentRef {
+                    attachment_id: offline_attachment_id.to_string(),
+                    storage_ref: ONLINE_RESIZE_VOLUME.to_string(),
+                    read_only: false,
+                    size_bytes: None,
+                    seed_from: None,
+                    backend_class: Some("local".to_string()),
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: Some("raw".to_string()),
+                    migratable: None,
+                    direct: Some(true),
+                    locator: Some(format!("{ONLINE_RESIZE_VOLUME}.img")),
+                    qos: None,
+                },
+                online: false,
+            }),
+        ))
+        .await
+        .expect("offline attach succeeds");
+    let opened = h.controller.open_attachment_ids.lock().unwrap().clone();
+    assert_eq!(opened[0].1, offline_attachment_id);
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        offline_attachment_id,
+    );
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let (_operation_id, _token, entry) = submit_and_claim_online(
+        &fixture.authority,
+        command,
+        "op-offline-mismatch-resize",
+        "offline-mismatch-resize-key",
+        "attempt-offline-mismatch-resize",
+    )
+    .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "an attachment identity that does not match the active stord session must fail closed: {result:?}"
+    );
+    let resize_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(
+        resize_calls.len(),
+        1,
+        "the mismatch reached stord admission"
+    );
+    assert_eq!(
+        resize_calls[0].attachment_id.as_deref(),
+        Some(ONLINE_RESIZE_ATTACHMENT)
+    );
+    assert!(
+        h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+        "mismatched session must never touch the device path"
+    );
+    fixture.finish().await;
 }
 
 fn create_volume_command(volume_id: &str) -> MutationCommand {

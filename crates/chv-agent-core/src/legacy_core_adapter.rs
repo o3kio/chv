@@ -5056,6 +5056,25 @@ mod tests {
         assert!(convert_attach_spec("volume-d", partial.as_bytes()).is_err());
     }
 
+    #[test]
+    fn offline_raw_attach_derives_consistent_attachment_identity_and_format() {
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "backend_class": "local",
+            "image_type": "raw",
+        }))
+        .unwrap();
+        let attachment = convert_attach_spec("volume-local-raw", &raw).unwrap();
+        assert_eq!(attachment.attachment_id, "volume-local-raw");
+        assert_eq!(attachment.storage_ref, "volume-local-raw");
+        assert_eq!(attachment.backend_class.as_deref(), Some("local"));
+        assert_eq!(attachment.image_type.as_deref(), Some("raw"));
+
+        let bare = convert_attach_spec("volume-local-bare", &[]).unwrap();
+        assert_eq!(bare.attachment_id, "volume-local-bare");
+        assert_eq!(bare.storage_ref, "volume-local-bare");
+        assert_eq!(bare.image_type, None);
+    }
+
     /// ADR-053 O2b: online attach conversion requires an explicit safe
     /// attachment id distinct from the volume id and a strict local raw
     /// canonical carrier. Offline conversion keeps the derived id and

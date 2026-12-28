@@ -247,6 +247,19 @@ where
                     field: method.to_string(),
                     reason: format!("{method} failed: {e}"),
                 },
+                // Preserve a deterministic already-exists admission refusal as
+                // its own typed error instead of flattening into an ambiguous
+                // Internal outcome. Keep the historical `AlreadyExists` class
+                // (not `Conflict`) so non-resize Core-managed operations do not
+                // accidentally match existing `Conflict` pre-send predicates
+                // and enter the generic bounded-retry arm; ResizeVolume
+                // explicitly classifies `AlreadyExists` as a deterministic
+                // pre-execution refusal. Unrelated unmarked preconditions keep
+                // their historical flattening below.
+                tonic::Code::AlreadyExists => ChvError::AlreadyExists {
+                    resource: method.to_string(),
+                    id: e.message().to_string(),
+                },
                 // #951: the agent accepted the mutation into the Core
                 // journal but the operation was still non-terminal at its
                 // bounded wait. This is neither a rejection nor a generic
@@ -3788,16 +3801,17 @@ fn now_unix_ms() -> i64 {
     chv_common::now_unix_ms()
 }
 
-/// The top-level `image_type` a legacy volume spec JSON may carry (#984).
-///
-/// The declaration is emitted only for a non-`nfs` volume whose
-/// `volumes.image_type` is `qcow2`:
+/// The top-level `image_type` a legacy volume spec JSON carries for a
+/// known non-`nfs` declaration.
 ///
 /// - an `nfs` volume already carries its format inside the export block, so
-///   emitting it twice would only churn the wire shape;
-/// - `raw` (the column default) and undeclared rows emit NO key at all, so
-///   every pre-#984 create/attach payload stays byte-identical and an older
-///   agent keeps Cloud Hypervisor autodetect.
+///   it stays absent at the top level;
+/// - a known `raw` or `qcow2` row emits its normalized declaration so stord,
+///   the Core attachment projection, and Cloud Hypervisor use the effective
+///   format explicitly (in particular raw local disks must not fall back to
+///   Cloud Hypervisor autodetection, which disables sector-0 writes);
+/// - an absent/unknown declaration emits NO key, never guessing a type, so
+///   legacy callers retain the absent-field payload shape.
 ///
 /// The agent normalises a value it does receive; this producer never guesses
 /// at an unrecognised row value.
@@ -3809,7 +3823,8 @@ pub(crate) fn declared_spec_image_type<'a>(
         return None;
     }
     match image_type {
-        Some("qcow2") => Some("qcow2"),
+        Some(value) if value.eq_ignore_ascii_case("raw") => Some("raw"),
+        Some(value) if value.eq_ignore_ascii_case("qcow2") => Some("qcow2"),
         _ => None,
     }
 }
@@ -4676,6 +4691,34 @@ mod tests {
             "a marked contract refusal must keep its code, got {err:?}"
         );
     }
+    /// Wave 8 L2 / #1203 review: a typed agent `ALREADY_EXISTS` refusal keeps
+    /// its own typed class instead of flattening into an ambiguous `Internal`
+    /// or a generic `Conflict`. ResizeVolume terminalises it through its
+    /// explicit refusal classification, while non-resize Core-managed
+    /// operations retain their historical Core-journal observation path.
+    /// Unrelated unmarked preconditions keep their historical flattening.
+    #[tokio::test]
+    async fn with_timeout_preserves_already_exists_as_typed_already_exists() {
+        let conflict = tonic::Status::already_exists(
+            "RESIZE_OPERATION_CONFLICT: volume already has a resize operation in flight",
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(conflict) },
+            "agent",
+            "resize_volume",
+        )
+        .await
+        .expect_err("the refusal must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::AlreadyExists { resource, id }
+                    if resource == "resize_volume" && id.contains("RESIZE_OPERATION_CONFLICT")
+            ),
+            "a typed AlreadyExists refusal must stay AlreadyExists, got {err:?}"
+        );
+    }
+
     /// The reaper parks a cancel that the agent rejects as `InvalidArgument`
     /// instead of retrying it forever. That branch is only reachable if
     /// `with_timeout` preserves the tonic code through the real client stack.
@@ -4844,8 +4887,9 @@ mod tests {
     }
 
     /// Row 1: Core-managed local create materializes the durable class and
-    /// `migratable` fact in the wire spec while keeping raw implicit; legacy
-    /// callers keep the byte-identical pre-row-1 payload.
+    /// `migratable` fact in the wire spec plus the explicit effective format
+    /// for a known declaration; an undeclared/NULL/unknown shape still omits
+    /// `image_type` and keeps the historical bytes.
     #[test]
     fn core_managed_create_spec_carries_local_class_and_migratable_fact() {
         assert_eq!(
@@ -4856,7 +4900,7 @@ mod tests {
                 None,
                 Some(true),
             ),
-            br#"{"backend_class":"local","migratable":true,"size_bytes":1073741824}"#.to_vec()
+            br#"{"backend_class":"local","image_type":"raw","migratable":true,"size_bytes":1073741824}"#.to_vec()
         );
         assert_eq!(
             volume_create_spec_json_with_migratable(
@@ -4866,26 +4910,31 @@ mod tests {
                 None,
                 Some(false),
             ),
-            br#"{"backend_class":"local","migratable":false,"size_bytes":1073741824}"#.to_vec()
+            br#"{"backend_class":"local","image_type":"raw","migratable":false,"size_bytes":1073741824}"#.to_vec()
         );
         assert_eq!(
-            volume_create_spec_json(1073741824, Some("local"), Some("raw"), None),
+            volume_create_spec_json(1073741824, Some("local"), None, None),
             br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
-            "legacy helper must remain unchanged"
+            "an undeclared format must not materialize an image_type key"
         );
     }
 
-    /// #984: the top-level `image_type` is emitted only for a non-`nfs`
-    /// `volumes.image_type = 'qcow2'` row. `raw` (the column default) and
-    /// an `nfs` row (whose export block already carries the format) stay
-    /// byte-identical to the pre-#984 payload, so an older agent keeps
-    /// Cloud Hypervisor autodetect.
+    /// #984 / Wave 8 L2: the top-level `image_type` is emitted for a
+    /// non-`nfs` row with a known `raw`/`qcow2` declaration so local disks
+    /// (including raw) never fall back to Cloud Hypervisor path autodetect.
+    /// An `nfs` row carries its format inside the export block only, and an
+    /// absent/unknown declaration emits no key at all.
     #[test]
-    fn volume_spec_json_carries_only_a_non_nfs_declared_qcow2() {
+    fn volume_spec_json_carries_known_non_nfs_declared_image_type() {
         assert_eq!(
             volume_create_spec_json(1073741824, Some("local"), Some("raw"), None),
-            br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
-            "a raw row must not materialize an image_type key"
+            br#"{"backend_class":"local","image_type":"raw","size_bytes":1073741824}"#.to_vec(),
+            "a known raw row carries the explicit effective type"
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), Some("RAW"), None),
+            br#"{"backend_class":"local","image_type":"raw","size_bytes":1073741824}"#.to_vec(),
+            "a known raw declaration is normalized case-insensitively"
         );
         assert_eq!(
             volume_create_spec_json(1073741824, Some("local"), Some("qcow2"), None),
@@ -4896,6 +4945,16 @@ mod tests {
             volume_create_spec_json(1073741824, None, Some("qcow2"), None),
             br#"{"image_type":"qcow2","size_bytes":1073741824}"#.to_vec(),
             "a NULL-class qcow2 create carries the declared type without materializing \"local\""
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), Some("unknown"), None),
+            br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
+            "an unknown declaration must not invent an image_type"
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), None, None),
+            br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
+            "an absent declaration must preserve the absent-field payload"
         );
 
         let nfs = NfsSpec {
@@ -4912,13 +4971,18 @@ mod tests {
 
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("local"), None, Some("raw"), None),
-            br#"{"backend_class":"local"}"#.to_vec(),
-            "a raw attach must not materialize an image_type key"
+            br#"{"backend_class":"local","image_type":"raw"}"#.to_vec(),
+            "a known raw attach carries the explicit effective type"
         );
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("local"), None, Some("qcow2"), None),
             br#"{"backend_class":"local","image_type":"qcow2"}"#.to_vec(),
             "a non-nfs qcow2 attach carries the declared type"
+        );
+        assert_eq!(
+            volume_attach_spec_json("vol-x", Some("local"), None, Some("unknown"), None),
+            br#"{"backend_class":"local"}"#.to_vec(),
+            "an unknown attach declaration must not invent an image_type"
         );
     }
 

@@ -4818,18 +4818,18 @@ mod tests {
         };
         assert_eq!(
             spec_json_for("vol-a9-lvm"),
-            br#"{"backend_class":"lvm"}"#.to_vec(),
-            "the attach mutation must carry the parsed class (A9)"
+            br#"{"backend_class":"lvm","image_type":"raw"}"#.to_vec(),
+            "the attach mutation must carry the parsed class and known raw format (A9)"
         );
         assert_eq!(
             spec_json_for("vol-a9-null"),
-            b"{}".to_vec(),
-            "a NULL-class volume must carry the empty JSON object (PR 3 correction: parseable at A4, key-free)"
+            br#"{"image_type":"raw"}"#.to_vec(),
+            "a NULL-class local raw volume must carry its known effective format without a class key"
         );
         assert_eq!(
             spec_json_for("vol-a9-std"),
-            br#"{"locator":"vol-a9-std.img"}"#.to_vec(),
-            "a standalone ('data') volume's attach mutation must carry the create carrier's relative locator (#533)"
+            br#"{"image_type":"raw","locator":"vol-a9-std.img"}"#.to_vec(),
+            "a standalone ('data') raw volume's attach mutation must carry the known format and the create carrier's relative locator (#533)"
         );
     }
 
