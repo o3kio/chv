@@ -1733,6 +1733,34 @@ fn deterministic_start_vm_pre_execution_refusal(error: &ChvError) -> Option<(Str
     }
 }
 
+/// #1256 Wave 8 L5 follow-up: typed deterministic pre-execution refusals for a
+/// Core-managed `RestoreSnapshot`.
+///
+/// These classes mean the Core authority rejected admission (hugepage
+/// capacity/inventory/size, restore validation, conflict) before creating an
+/// operation row or any VM/marker/staging/VMM effect. They are deterministic
+/// for the offered operation; retrying the identical request can never succeed.
+/// Ambiguous transport/timeout/lost-reply classes and unmarked internal
+/// outcomes stay non-terminal and fail closed. Authority-mode mismatches are
+/// deliberately excluded: a node whose authority is legacy/unset/NULL/
+/// core-native/unknown (or downgraded after accept) has no Core journal row and
+/// keeps the historical bounded-retry contract instead of terminalising.
+fn deterministic_restore_snapshot_pre_execution_refusal(
+    error: &ChvError,
+) -> Option<(String, String)> {
+    match error {
+        ChvError::InvalidArgument { field, .. } if field == "authority_mode" => None,
+        ChvError::InvalidArgument { .. }
+        | ChvError::BadRequest { .. }
+        | ChvError::Conflict { .. }
+        | ChvError::AlreadyExists { .. } => {
+            Some((error.error_code().to_string(), error.to_string()))
+        }
+        ChvError::Precondition { code, .. } => Some((code.clone(), error.to_string())),
+        _ => None,
+    }
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -10322,6 +10350,31 @@ impl Orchestrator {
                         }
                     }
                 }
+                // #1256 Wave 8 L5 follow-up: a typed deterministic refusal
+                // returned by the agent for a Core-managed RestoreSnapshot
+                // (for example Core huge-page capacity/inventory admission)
+                // proves that no Core journal row exists only when the node
+                // positively reports NotFound. Unreadable journals and every
+                // non-NotFound observation fall through to the fail-closed
+                // observation path below; local pre-send payload/authority
+                // refusals never reach this post-RPC handler.
+                if is_core_managed_restore_snapshot_row(row) {
+                    if let Some((code, message)) =
+                        deterministic_restore_snapshot_pre_execution_refusal(e)
+                    {
+                        if matches!(
+                            self.observe_core_operation_status(row).await,
+                            Some(CoreOperationObservation::NotFound)
+                        ) {
+                            self.terminalise_restore_snapshot_pre_execution_refusal(
+                                row, code, message,
+                            )
+                            .await
+                            .map_err(DispatchAckError::Store)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
                 // — the agent may have journaled and started the copy before
@@ -10921,6 +10974,46 @@ impl Orchestrator {
             error_code = %code,
             applied,
             "deterministic pre-execution start refusal terminalised Failed without retry"
+        );
+        Ok(applied)
+    }
+
+    /// #1256 Wave 8 L5 follow-up: terminalise a deterministic pre-execution
+    /// refusal on a Core-managed RestoreSnapshot through the same guarded
+    /// terminal outcome used for agent acks and observed terminal journal
+    /// rows. The write is guarded `ActiveOnly`, so a concurrent terminal writer
+    /// wins once and no side effect repeats; the typed code/message are kept.
+    async fn terminalise_restore_snapshot_pre_execution_refusal(
+        &self,
+        row: &AcceptedOperationRow,
+        code: String,
+        message: String,
+    ) -> Result<bool, ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(code.clone()),
+            error_message: Some(message),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self.apply_terminal_ack_outcome(row, &status_update).await?;
+        metrics::counter!(
+            "orchestrator_core_restore_snapshot_pre_execution_refusal_terminal_total"
+        )
+        .increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            vm_id = %row.resource_id,
+            error_code = %code,
+            applied,
+            "deterministic pre-execution restore snapshot refusal terminalised Failed without retry"
         );
         Ok(applied)
     }
@@ -25992,8 +26085,42 @@ mod tests {
             if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
                 return Err(stale_generation_refusal_status(&ack.human_summary));
             }
-            if ack.status == "__transport_error__" {
-                return Err(tonic::Status::unavailable(ack.human_summary));
+            match ack.status.as_str() {
+                "__transport_error__" => {
+                    return Err(tonic::Status::unavailable(ack.human_summary));
+                }
+                "__unimplemented__" => {
+                    return Err(tonic::Status::unimplemented(ack.human_summary));
+                }
+                "__failed_precondition__" => {
+                    let mut status = tonic::Status::failed_precondition(format!(
+                        "{}: {}",
+                        ack.error_code, ack.human_summary
+                    ));
+                    if !ack.error_code.is_empty() {
+                        if let Ok(value) =
+                            tonic::metadata::MetadataValue::try_from(ack.error_code.as_str())
+                        {
+                            status
+                                .metadata_mut()
+                                .insert(chv_errors::REFUSAL_CODE_METADATA_KEY, value);
+                        }
+                    }
+                    return Err(status);
+                }
+                "__invalid_argument__" => {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "{}: {}",
+                        ack.error_code, ack.human_summary
+                    )));
+                }
+                "__already_exists__" => {
+                    return Err(tonic::Status::already_exists(format!(
+                        "{}: {}",
+                        ack.error_code, ack.human_summary
+                    )));
+                }
+                _ => {}
             }
             if ack.omit_result {
                 return Ok(tonic::Response::new(proto::AckResponse { result: None }));
@@ -31849,7 +31976,12 @@ mod tests {
             "",
             "must not be called",
         );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
         let calls = agent.restore_snapshot_calls.clone();
+        let status_requests = agent.operation_status_requests.clone();
         spawn_mock_lifecycle_agent(&pattern, node, agent);
 
         test_orchestrator(&pool, &pattern)
@@ -31859,6 +31991,10 @@ mod tests {
         assert!(
             calls.lock().unwrap().is_empty(),
             "a Core row must never be downgraded into a legacy restore RPC"
+        );
+        assert!(
+            status_requests.lock().unwrap().is_empty(),
+            "an authority downgrade refusal must not enter Core-journal observation"
         );
         let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
             op_row(&pool, op_id).await;
@@ -31912,7 +32048,12 @@ mod tests {
             "",
             "must not be called",
         );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
         let calls = agent.restore_snapshot_calls.clone();
+        let status_requests = agent.operation_status_requests.clone();
         spawn_mock_lifecycle_agent(&pattern, node, agent);
 
         test_orchestrator(&pool, &pattern)
@@ -31922,6 +32063,10 @@ mod tests {
         assert!(
             calls.lock().unwrap().is_empty(),
             "a legacy row must not be replayed as a Core restore"
+        );
+        assert!(
+            status_requests.lock().unwrap().is_empty(),
+            "a legacy/Core authority mismatch must not enter Core-journal observation"
         );
         let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
             op_row(&pool, op_id).await;
@@ -32018,7 +32163,12 @@ mod tests {
                 "",
                 "must not be called",
             );
+            agent.set_operation_status(MockOperationStatus {
+                state: proto::CoreOperationState::NotFound,
+                ..Default::default()
+            });
             let calls = agent.restore_snapshot_calls.clone();
+            let status_requests = agent.operation_status_requests.clone();
             spawn_mock_lifecycle_agent(&pattern, node, agent);
 
             test_orchestrator(&pool, &pattern)
@@ -32028,6 +32178,10 @@ mod tests {
             assert!(
                 calls.lock().unwrap().is_empty(),
                 "{case}: a refused Core restore must not issue a mutating RPC"
+            );
+            assert!(
+                status_requests.lock().unwrap().is_empty(),
+                "{case}: a pre-send refusal must not enter Core-journal observation"
             );
             let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
                 op_row(&pool, op_id).await;
@@ -32047,6 +32201,957 @@ mod tests {
                 "{case}: expected {expected_fragment:?}, got {message:?}"
             );
         }
+    }
+
+    /// #1256 Wave 8 L5 follow-up: a deterministic pre-execution refusal on a
+    /// Core-managed RestoreSnapshot (hugepage capacity/inventory/size
+    /// admission, validation, or conflict) terminalises Failed with the typed
+    /// code and message once the node's Core journal positively reports
+    /// NotFound. It never enters the RetryPending observation loop, consumes no
+    /// retry budget, mutates no VM desired state, and is never re-dispatched.
+    #[tokio::test]
+    async fn core_restore_snapshot_deterministic_refusal_terminalises_failed_with_typed_code() {
+        struct Case {
+            label: &'static str,
+            ack_status: &'static str,
+            error_code: &'static str,
+            summary: &'static str,
+            expected_code: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "hugepage-capacity",
+                ack_status: "__failed_precondition__",
+                error_code: "HUGE_PAGE_CAPACITY_EXHAUSTED",
+                summary: "host hugepage pool has no free 2 MiB pages",
+                expected_code: "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            },
+            Case {
+                label: "hugepage-inventory",
+                ack_status: "__failed_precondition__",
+                error_code: "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+                summary: "host hugepage probe is unavailable at Core admission",
+                expected_code: "HUGE_PAGE_INVENTORY_UNAVAILABLE",
+            },
+            Case {
+                label: "hugepage-size",
+                ack_status: "__failed_precondition__",
+                error_code: "HUGE_PAGE_SIZE_UNSUPPORTED",
+                summary: "host has no hugepage pool for size 2097152 bytes",
+                expected_code: "HUGE_PAGE_SIZE_UNSUPPORTED",
+            },
+            Case {
+                label: "invalid-argument",
+                ack_status: "__invalid_argument__",
+                error_code: "RESTORE_SNAPSHOT_INVALID_ARGUMENT",
+                summary: "restore request rejected before execution",
+                expected_code: "INVALID_ARGUMENT",
+            },
+            Case {
+                label: "already-exists",
+                ack_status: "__already_exists__",
+                error_code: "RESTORE_SNAPSHOT_CONFLICT",
+                summary: "restore admission conflicted before journaling",
+                expected_code: "ALREADY_EXISTS",
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-rs-deterministic-{}", case.label);
+            let vm_id = format!("vm-rs-deterministic-{}", case.label);
+            let op_id = format!("op-rs-deterministic-{}", case.label);
+            seed_core_restore_snapshot_dispatch_op(
+                &pool,
+                &node,
+                &node,
+                &vm_id,
+                &op_id,
+                3,
+                7,
+                "snap-vm-core",
+            )
+            .await;
+            let state_before: (i64, Option<String>) = sqlx::query_as(
+                "SELECT desired_generation, desired_power_state \
+                 FROM vm_desired_state WHERE vm_id = ?",
+            )
+            .bind(&vm_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read seeded VM desired state");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                case.ack_status,
+                case.error_code,
+                case.summary,
+            );
+            agent.set_operation_status(MockOperationStatus {
+                state: proto::CoreOperationState::NotFound,
+                ..Default::default()
+            });
+            let calls = agent.restore_snapshot_calls.clone();
+            let status_requests = agent.operation_status_requests.clone();
+            spawn_mock_lifecycle_agent(&pattern, &node, agent);
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("deterministic refusal tick");
+
+            assert_eq!(
+                calls.lock().unwrap().len(),
+                1,
+                "{}: one dispatch, no retry loop",
+                case.label
+            );
+            let captured = calls.lock().unwrap().clone();
+            let request = captured.first().expect("captured restore snapshot request");
+            assert_eq!(
+                request.meta.as_ref().map(|m| m.operation_id.as_str()),
+                Some(op_id.as_str()),
+                "{}: the operation id is preserved",
+                case.label
+            );
+            assert_eq!(
+                status_requests.lock().unwrap().len(),
+                1,
+                "{}: terminalisation requires one positive journal NotFound proof",
+                case.label
+            );
+            let observed = status_requests.lock().unwrap()[0].clone();
+            assert_eq!(
+                observed.kind,
+                proto::CoreOperationKind::RestoreSnapshot as i32,
+                "{}",
+                case.label
+            );
+            assert_eq!(observed.subject_id, vm_id, "{}", case.label);
+            assert_eq!(observed.generation, 7, "{}", case.label);
+            assert_eq!(
+                observed.meta.as_ref().map(|m| m.operation_id.as_str()),
+                Some(op_id.as_str()),
+                "{}",
+                case.label
+            );
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(status, "Failed", "{}", case.label);
+            assert_eq!(
+                error_code.as_deref(),
+                Some(case.expected_code),
+                "{}: the typed refusal code must reach the row unchanged",
+                case.label
+            );
+            let message = error_message.unwrap_or_default();
+            assert!(
+                message.contains(case.summary),
+                "{}: the refusal reason must be preserved: {message:?}",
+                case.label
+            );
+            if case.ack_status == "__failed_precondition__" {
+                assert!(
+                    message.contains(case.error_code),
+                    "{}: the typed precondition code must be preserved: {message:?}",
+                    case.label
+                );
+            }
+            assert_eq!(retry_count, 0, "{}: refusal consumes no retry", case.label);
+            assert_eq!(
+                next_retry_at, None,
+                "{}: no observation retry is scheduled",
+                case.label
+            );
+            assert!(
+                completed_at.is_some(),
+                "{}: the terminal row is completed",
+                case.label
+            );
+            assert_eq!(
+                dispatch_attempts(&pool, &op_id).await,
+                1,
+                "{}: terminal Failed row must not accrue dispatch attempts",
+                case.label
+            );
+            let (desired_generation, desired_power_state): (i64, Option<String>) = sqlx::query_as(
+                "SELECT desired_generation, desired_power_state \
+                 FROM vm_desired_state WHERE vm_id = ?",
+            )
+            .bind(&vm_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read VM desired state after refusal");
+            assert_eq!(
+                (desired_generation, desired_power_state),
+                state_before,
+                "{}: a refused restore must not mutate VM desired state",
+                case.label
+            );
+            let operation_rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE resource_id = ?")
+                    .bind(&vm_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count operation rows");
+            assert_eq!(
+                operation_rows, 1,
+                "{}: refusal adds no operation/journal side effect",
+                case.label
+            );
+
+            // Terminal replay/idempotence: a later tick never claims or
+            // re-sends the Failed row, and its typed cause stays exact.
+            orchestrator.tick().await.expect("terminal replay tick");
+            assert_eq!(
+                calls.lock().unwrap().len(),
+                1,
+                "{}: terminal Failed restore must not be re-dispatched",
+                case.label
+            );
+            assert_eq!(
+                status_requests.lock().unwrap().len(),
+                1,
+                "{}: terminal replay performs no further journal read",
+                case.label
+            );
+            let (status_after, code_after, message_after, retry_after, next_after, _) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(status_after, "Failed", "{}", case.label);
+            assert_eq!(
+                code_after.as_deref(),
+                Some(case.expected_code),
+                "{}",
+                case.label
+            );
+            assert!(
+                message_after
+                    .as_deref()
+                    .is_some_and(|value| value.contains(case.summary)),
+                "{}",
+                case.label
+            );
+            assert_eq!(retry_after, 0, "{}", case.label);
+            assert_eq!(next_after, None, "{}", case.label);
+            assert_eq!(dispatch_attempts(&pool, &op_id).await, 1, "{}", case.label);
+        }
+    }
+
+    /// #1256 Wave 8 L5 follow-up: a deterministic RestoreSnapshot refusal only
+    /// terminalises when the Core journal positively reports NotFound. Every
+    /// non-NotFound, unreadable, old-agent, or identity-mismatched observation
+    /// keeps the fail-closed observation path non-terminal; once a later poll
+    /// proves absence with NotFound, the same typed refusal terminalises.
+    #[tokio::test]
+    async fn core_restore_snapshot_deterministic_refusal_requires_positive_journal_not_found() {
+        struct Case {
+            label: &'static str,
+            status: Option<MockOperationStatus>,
+            expect_status_request: bool,
+        }
+        let cases = [
+            Case {
+                label: "accepted",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Accepted,
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "running",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "inspect-required",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "restart interrupted restore".into(),
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "identity-mismatch-state",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::IdentityMismatch,
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "observation-unsupported",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::ObservationUnsupported,
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "unspecified",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Unspecified,
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "unavailable-journal",
+                status: Some(MockOperationStatus {
+                    error: Some(tonic::Status::unavailable("journal store unavailable")),
+                    ..Default::default()
+                }),
+                expect_status_request: false,
+            },
+            Case {
+                label: "pre-947-agent",
+                status: None,
+                expect_status_request: false,
+            },
+            Case {
+                label: "echoed-external-id-mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    external_operation_id: Some("op-different".into()),
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+            Case {
+                label: "echoed-generation-mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    generation: Some(99),
+                    ..Default::default()
+                }),
+                expect_status_request: true,
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-rs-refusal-proof-{}", case.label);
+            let vm_id = format!("vm-rs-refusal-proof-{}", case.label);
+            let op_id = format!("op-rs-refusal-proof-{}", case.label);
+            seed_core_restore_snapshot_dispatch_op(
+                &pool,
+                &node,
+                &node,
+                &vm_id,
+                &op_id,
+                3,
+                7,
+                "snap-vm-core",
+            )
+            .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                "__failed_precondition__",
+                "HUGE_PAGE_CAPACITY_EXHAUSTED",
+                "host hugepage pool has no free 2 MiB pages",
+            );
+            if let Some(status) = case.status.clone() {
+                agent.set_operation_status(status);
+            }
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("non-NotFound refusal tick");
+
+            assert_eq!(calls.lock().unwrap().len(), 1, "{}", case.label);
+            let expected_status_requests = if case.expect_status_request { 2 } else { 0 };
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                expected_status_requests,
+                "{}: readable observations are checked for proof and then polled; unreadable ones never prove absence",
+                case.label
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: non-NotFound observation must stay non-terminal",
+                case.label
+            );
+            assert_eq!(
+                error_code, None,
+                "{}: refusal code must not be written without proof",
+                case.label
+            );
+            assert_eq!(retry_count, 0, "{}", case.label);
+            assert!(next_retry_at.is_some(), "{}", case.label);
+            assert_eq!(completed_at, None, "{}", case.label);
+            assert_eq!(dispatch_attempts(&pool, &op_id).await, 1, "{}", case.label);
+            let expected_message = if case.label == "inspect-required" {
+                CORE_OPERATION_INSPECT_REQUIRED_MESSAGE
+            } else {
+                "core-managed operation execution state is unknown after a dispatch error"
+            };
+            assert_eq!(
+                error_message.as_deref(),
+                Some(expected_message),
+                "{}",
+                case.label
+            );
+        }
+
+        // A later observation of NotFound proves absence and terminalises the
+        // same typed refusal without a RetryPending loop.
+        let pool = create_test_pool().await;
+        let node = "node-rs-refusal-eventual-not-found";
+        let vm_id = "vm-rs-refusal-eventual-not-found";
+        let op_id = "op-rs-refusal-eventual-not-found";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            "__failed_precondition__",
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "host hugepage pool has no free 2 MiB pages",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            error: Some(tonic::Status::unavailable("journal store unavailable")),
+            ..Default::default()
+        });
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("unreadable journal tick");
+        let (status, _, _, retry_count, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(retry_count, 0);
+        assert_eq!(completed_at, None);
+
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        backdate_next_retry_at(&pool, op_id).await;
+        orchestrator.tick().await.expect("proven absence tick");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "the same operation id is replayed until proven absent"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("HUGE_PAGE_CAPACITY_EXHAUSTED"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("host hugepage pool has no free 2 MiB pages"),
+            "unexpected refusal message: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        let _ = next_retry_at;
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, op_id).await, 2);
+    }
+
+    /// #1256 Wave 8 L5 follow-up: an existing Core journal row always wins
+    /// over an agent refusal. Positive terminal journal state terminalises
+    /// with the journal's own code/reason, never the refusal code, and a
+    /// non-terminal row stays observed.
+    #[tokio::test]
+    async fn core_restore_snapshot_deterministic_refusal_defers_to_existing_journal_row() {
+        let pool = create_test_pool().await;
+        let node = "node-rs-refusal-existing-journal";
+        let vm_id = "vm-rs-refusal-existing-journal";
+        let op_id = "op-rs-refusal-existing-journal";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            "__failed_precondition__",
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "host hugepage pool has no free 2 MiB pages",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Failed,
+            error_code: "RESTORE_JOURNAL_FAILURE".to_string(),
+            error_message: "journal already recorded a restore failure".to_string(),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("existing journal row tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("RESTORE_JOURNAL_FAILURE"),
+            "an existing journal row's outcome must win over the agent refusal"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("journal already recorded a restore failure"),
+            "unexpected journal message: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+    }
+
+    /// #1256 Wave 8 L5 follow-up: after a terminal huge-page refusal the
+    /// capacity holder can release and the caller can retry the same request.
+    /// Re-accepting the same idempotent operation id re-dispatches it with its
+    /// original identity, succeeds truthfully, and clears the stale refusal.
+    #[tokio::test]
+    async fn core_restore_snapshot_failed_refusal_retry_reuses_operation_id_after_reaccept() {
+        let pool = create_test_pool().await;
+        let node = "node-rs-refusal-retry-reaccept";
+        let vm_id = "vm-rs-refusal-retry-reaccept";
+        let op_id = "op-rs-refusal-retry-reaccept";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            "__failed_precondition__",
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "host hugepage pool has no free 2 MiB pages",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("capacity refusal tick");
+        let (status, error_code, _, retry_count, _, _) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("HUGE_PAGE_CAPACITY_EXHAUSTED"));
+        assert_eq!(retry_count, 0);
+
+        // Capacity is released; the same request re-accepts the same Failed
+        // operation id (the lifecycle replay path) and now succeeds.
+        agent.set_ack(
+            "restore_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "restore accepted",
+        );
+        let accepted = OperationRepository::new(pool.clone())
+            .accept_if_pending(&OperationId::new(op_id).unwrap(), now_unix_ms())
+            .await
+            .expect("re-accept the failed operation for retry");
+        assert!(accepted, "a non-NODE_REMOVED Failed row is re-acceptable");
+        orchestrator.tick().await.expect("fresh retry tick");
+
+        let captured = calls.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2, "exactly one fresh retry dispatch");
+        for request in &captured {
+            let meta = request.meta.as_ref().expect("request meta");
+            assert_eq!(meta.operation_id, op_id, "idempotent operation id reused");
+            assert_eq!(meta.desired_state_version, "7");
+            assert_eq!(request.vm_id, vm_id);
+            assert_eq!(request.source, "snap-vm-core");
+            assert_eq!(request.expected_generation, 3);
+        }
+        let operation_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE resource_id = ?")
+                .bind(vm_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count operation rows");
+        assert_eq!(operation_rows, 1, "retry reuses the same operation row");
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None, "no stale refusal code survives success");
+        assert_eq!(error_message, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            dispatch_attempts(&pool, op_id).await,
+            2,
+            "the retry truthfully records a second dispatch attempt"
+        );
+        let (desired_generation, desired_power_state): (i64, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state \
+             FROM vm_desired_state WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read VM desired state");
+        assert_eq!(
+            (desired_generation, desired_power_state),
+            (7, Some("Stopped".to_string()))
+        );
+    }
+
+    /// #1256 Wave 8 L5 follow-up: ambiguous transport/lost-reply and empty-ack
+    /// outcomes on a Core-managed RestoreSnapshot never terminalise, even when
+    /// the journal reports NotFound; only a typed deterministic refusal does.
+    #[tokio::test]
+    async fn core_restore_snapshot_ambiguous_dispatch_stays_nonterminal_even_on_not_found() {
+        struct Case {
+            label: &'static str,
+            empty_ack: bool,
+            status: MockOperationStatus,
+        }
+        let cases = [
+            Case {
+                label: "transport-running",
+                empty_ack: false,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "transport-not-found",
+                empty_ack: false,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "transport-inspect-required",
+                empty_ack: false,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "restart interrupted restore".into(),
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "transport-identity-mismatch",
+                empty_ack: false,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::IdentityMismatch,
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "transport-unavailable-journal",
+                empty_ack: false,
+                status: MockOperationStatus {
+                    error: Some(tonic::Status::unavailable("journal unavailable")),
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "empty-ack-not-found",
+                empty_ack: true,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                },
+            },
+            Case {
+                label: "empty-ack-running",
+                empty_ack: true,
+                status: MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = format!("node-rs-ambiguous-{}", case.label);
+            let vm_id = format!("vm-rs-ambiguous-{}", case.label);
+            let op_id = format!("op-rs-ambiguous-{}", case.label);
+            seed_core_restore_snapshot_dispatch_op(
+                &pool,
+                &node,
+                &node,
+                &vm_id,
+                &op_id,
+                3,
+                7,
+                "snap-vm-core",
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            if case.empty_ack {
+                agent.set_empty_ack("restore_snapshot");
+            } else {
+                agent.set_ack(
+                    "restore_snapshot",
+                    "__transport_error__",
+                    "",
+                    "reply lost after restore_snapshot",
+                );
+            }
+            let expect_status_request = case.status.error.is_none();
+            agent.set_operation_status(case.status);
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("ambiguous dispatch tick");
+
+            assert_eq!(calls.lock().unwrap().len(), 1, "{}", case.label);
+            assert_eq!(
+                agent.operation_status_requests.lock().unwrap().len(),
+                usize::from(expect_status_request),
+                "{}: ambiguity observes the Core journal",
+                case.label
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: ambiguous outcome must not terminalise",
+                case.label
+            );
+            assert_eq!(error_code, None, "{}: no terminal failure code", case.label);
+            assert_eq!(retry_count, 0, "{}", case.label);
+            assert!(next_retry_at.is_some(), "{}", case.label);
+            assert_eq!(completed_at, None, "{}", case.label);
+            assert_eq!(dispatch_attempts(&pool, &op_id).await, 1, "{}", case.label);
+            let expected_message = if case.label.ends_with("inspect-required") {
+                CORE_OPERATION_INSPECT_REQUIRED_MESSAGE
+            } else if case.empty_ack {
+                "core-managed operation dispatch failed; execution state is unknown"
+            } else {
+                "core-managed operation execution state is unknown after a dispatch error"
+            };
+            assert_eq!(
+                error_message.as_deref(),
+                Some(expected_message),
+                "{}",
+                case.label
+            );
+        }
+    }
+
+    /// #1256 Wave 8 L5 follow-up: an unmarked FAILED_PRECONDITION flattens to
+    /// an ambiguous Internal outcome and must stay observed fail-closed; only
+    /// categorized refusal codes are deterministic pre-execution refusals.
+    #[tokio::test]
+    async fn core_restore_snapshot_unmarked_precondition_stays_observed_fail_closed() {
+        let pool = create_test_pool().await;
+        let node = "node-rs-unmarked-precondition";
+        let vm_id = "vm-rs-unmarked-precondition";
+        let op_id = "op-rs-unmarked-precondition";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            "__failed_precondition__",
+            "",
+            "transient in-flight admission precondition",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("unmarked precondition tick");
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "the unmarked precondition enters the fail-closed poll"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert_eq!(
+            error_message.as_deref(),
+            Some("core-managed operation execution state is unknown after a dispatch error")
+        );
+    }
+
+    /// #1256 Wave 8 L5 follow-up: a legacy E = NULL RestoreSnapshot row with a
+    /// typed RPC refusal stays on the historical bounded-retry arm: it
+    /// increments the retry budget, exhausts to Failed/DISPATCH_FAILED, and
+    /// never reads the Core journal.
+    #[tokio::test]
+    async fn legacy_restore_snapshot_typed_refusal_retries_bounded_without_core_journal_poll() {
+        let pool = create_test_pool().await;
+        let node = "node-rs-legacy-typed-refusal";
+        let vm_id = "vm-rs-legacy-typed-refusal";
+        let op_id = "op-rs-legacy-typed-refusal";
+        seed_legacy_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            vm_id,
+            op_id,
+            Some("snap-legacy"),
+            false,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            "__failed_precondition__",
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "host hugepage pool has no free 2 MiB pages",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        for attempt in 1..=3 {
+            backdate_next_retry_at(&pool, op_id).await;
+            orchestrator
+                .tick()
+                .await
+                .expect("legacy typed refusal tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op_id).await;
+            assert_eq!(status, "RetryPending", "attempt {attempt}");
+            assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+            assert_eq!(retry_count, attempt);
+            assert!(next_retry_at.is_some());
+            assert_eq!(completed_at, None);
+            assert_eq!(calls.lock().unwrap().len(), attempt as usize);
+            assert!(
+                agent.operation_status_requests.lock().unwrap().is_empty(),
+                "legacy rows must never enter Core-journal polling"
+            );
+        }
+
+        backdate_next_retry_at(&pool, op_id).await;
+        orchestrator.tick().await.expect("legacy exhaustion tick");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert_eq!(retry_count, 3);
+        let _ = next_retry_at;
+        assert!(completed_at.is_some());
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert!(agent.operation_status_requests.lock().unwrap().is_empty());
     }
 
     /// Row 4: a store read failure resolving Core dispatch authority is a
@@ -32077,7 +33182,12 @@ mod tests {
             .unwrap()
             .to_string();
         let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
         let calls = agent.restore_snapshot_calls.clone();
+        let status_requests = agent.operation_status_requests.clone();
         spawn_mock_lifecycle_agent(&pattern, node, agent);
         sqlx::query("DROP TABLE node_inventory")
             .execute(&pool)
@@ -32091,6 +33201,10 @@ mod tests {
         assert!(
             calls.lock().unwrap().is_empty(),
             "a store read failure must not reach the agent"
+        );
+        assert!(
+            status_requests.lock().unwrap().is_empty(),
+            "a store read failure must not enter Core-journal observation"
         );
         let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
             op_row(&pool, op_id).await;

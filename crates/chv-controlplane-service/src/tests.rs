@@ -17420,7 +17420,8 @@ async fn restore_snapshot_core_retry_failed_reuses_journal_identity() {
         .await
         .unwrap();
         sqlx::query(
-            "UPDATE operations SET status = 'Failed', error_code = 'AGENT_UNAVAILABLE' \
+            "UPDATE operations SET status = 'Failed', error_code = 'HUGE_PAGE_CAPACITY_EXHAUSTED', \
+             error_message = 'host hugepage pool has no free 2 MiB pages' \
              WHERE operation_id = ?",
         )
         .bind(&operation_id)
