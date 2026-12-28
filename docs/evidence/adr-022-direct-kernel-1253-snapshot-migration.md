@@ -457,8 +457,19 @@ remains **CODE-SUPPORTED, UNQUALIFIED**.
 
 **Scope disclosure:** This was a docs/evidence-only lane on branch
 `evidence/1253-snapshot-restore-requal` in worktree
-`/tmp/opencode/chv-1253-snap-requal`, based on `origin/main` at
-`79e5b8792cd28ed3602a788e1c6c133b895a9d67` (includes merged L2 PR `#1302`).
+`/tmp/opencode/chv-1253-snap-requal`.
+**Qualification candidate/baseline:** `79e5b8792cd28ed3602a788e1c6c133b895a9d67`
+(`origin/main` merge PR `#1302`, includes the merged L2 fixes). The staged
+release binaries and all live run artifacts in this addendum were produced
+against this candidate commit.
+**Evidence commits:** original evidence addendum commit
+`8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; signed merge commit
+`e168efa8352345b60b2e7382443c8391c03ca099` integrates
+`origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` (docs-only evidence
+merges `#1303`/`#1304`); later clarifications live in follow-up signed
+commit(s) on this branch. Those integration/clarification commits are
+docs/evidence-only, occurred after the candidate baseline, and do not change
+the candidate binaries, the live run, or this qualification result.
 It changed no production code, migrations, proto/generated files, CLI/UI,
 capability token, or release configuration, and committed no harness. The
 harness and live qualification roots were external under
@@ -473,7 +484,8 @@ restarted, or mutated; see host isolation and guard evidence below.
 
 | Item | Value |
 |------|-------|
-| Candidate commit | `79e5b8792cd28ed3602a788e1c6c133b895a9d67`; branch `evidence/1253-snapshot-restore-requal` |
+| Qualification candidate/baseline commit | `79e5b8792cd28ed3602a788e1c6c133b895a9d67` (`origin/main` merge `#1302`); branch `evidence/1253-snapshot-restore-requal`; live binaries and run artifacts produced against this commit |
+| Evidence addendum commit | `8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; later integration merge `e168efa8352345b60b2e7382443c8391c03ca099` signed into `origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` (docs-only `#1303`/`#1304` evidence merges), plus any follow-up docs/evidence-only clarification commit(s) on this branch; none changes the candidate or qualification result |
 | Release binaries staged in isolated qualification root | `chv-controlplane` `e80a034149ef9936fc49b4e83d9426eee930f931c2b4800a7f7982c701bedebd`; `chv-agent` `efd7ecaf20946db442285f39bdb2a69b3f621869c9a83bfbb545d346ed488845`; `chv-stord` `6f8ed072a1c06986db09fb338d671000e169a0be8631edaf0082501afc0d49cf`; `chv-nwd` `0031bcd1cd22579a947ca49e1ecacf5ed867dc9e7fde0c63147e9b6287aefcc0`; `chvctl` `bbfa402256928889a64143efe3a681a06a45a33b76f6664fb436ab0e359b5634` |
 | Host vs guest kernel | Host `6.8.0-155-generic`; nested guest / managed kernel `6.8.0-147-generic` (`x86_64`) |
 | Hypervisor | `/usr/local/bin/cloud-hypervisor`, `cloud-hypervisor v53.0`, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`, `/dev/kvm` present |
