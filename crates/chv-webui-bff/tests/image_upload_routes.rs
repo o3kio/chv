@@ -106,6 +106,8 @@ struct RecordingState {
     release_failures: Mutex<usize>,
     upload_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     upload_gate_reached: AtomicBool,
+    delete_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    delete_gate_reached: AtomicBool,
 }
 
 impl RecordingState {
@@ -122,6 +124,8 @@ impl RecordingState {
             release_failures: Mutex::new(0),
             upload_gate: Mutex::new(None),
             upload_gate_reached: AtomicBool::new(false),
+            delete_gate: Mutex::new(None),
+            delete_gate_reached: AtomicBool::new(false),
         }
     }
 
@@ -388,6 +392,11 @@ impl MutationService for RecordingMutations {
                     .await
                     .expect("soft delete image during delete");
             }
+        }
+        let delete_gate = self.state.delete_gate.lock().unwrap().clone();
+        if let Some(delete_gate) = delete_gate {
+            self.state.delete_gate_reached.store(true, Ordering::SeqCst);
+            delete_gate.notified().await;
         }
         let mode = *self.state.delete_mode.lock().unwrap();
         match mode {
@@ -2715,6 +2724,30 @@ async fn delete_crash_recovery_startup_handles_claimed_dispatched_and_finalize_p
     .await
     .unwrap();
     assert_eq!(op_status, "Succeeded");
+    // Recovered finalize commits system-attributed audit evidence atomically
+    // with the mutation, preserving the original operation id and requester.
+    let outbox = audit_outbox_payloads(&state).await;
+    assert_eq!(
+        outbox.len(),
+        1,
+        "recovered finalize must enqueue one audit row"
+    );
+    let audit = &outbox[0];
+    assert_eq!(audit["action"], "image.delete");
+    assert_eq!(audit["method"], "POST");
+    assert_eq!(audit["path"], "/v1/images/delete");
+    assert_eq!(audit["actor_id"], "system:image-delete-recovery");
+    assert_eq!(audit["actor_username"], "u-op");
+    assert_eq!(audit["actor_role"], "system");
+    assert_eq!(audit["resource_kind"], "image");
+    assert_eq!(audit["resource_id"], "img-finalize");
+    assert_eq!(audit["outcome"], "success");
+    assert_eq!(audit["status_code"], 200);
+    assert_eq!(audit["operation_id"], "op-finalize");
+    let metadata: serde_json::Value =
+        serde_json::from_str(audit["metadata"].as_str().expect("metadata string")).unwrap();
+    assert_eq!(metadata["auth_source"], "system_recovery");
+    assert_eq!(metadata["requested_by"], "u-op");
 }
 
 #[tokio::test]
@@ -3524,4 +3557,571 @@ async fn upload_recovery_lease_expiry_reconciles_crashed_upload_operation_state(
             .await
             .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn startup_recovery_skips_live_upload_request_until_terminal() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *recording.upload_gate.lock().unwrap() = Some(gate.clone());
+    let file = qcow2_bytes();
+    let boundary = "startup-live-upload-boundary";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/upload")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-csrf-token", "upload-csrf")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(req).await });
+    for _ in 0..200 {
+        if recording.upload_gate_reached.load(Ordering::SeqCst) && !recording.uploads().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(recording.upload_gate_reached.load(Ordering::SeqCst));
+    let operation_id = recording.uploads()[0].spec.operation_id.clone();
+
+    // Simulate startup recovery running while the in-process HTTP request is
+    // still live. The active registration must prevent adoption/cleanup even
+    // though startup recovery normally processes fresh rows.
+    let processed = chv_webui_bff::handlers::images::recover_image_uploads_on_startup(&state).await;
+    assert_eq!(
+        processed, 0,
+        "live upload must not be adopted by startup recovery"
+    );
+    assert!(recording.deletes().is_empty());
+    assert!(recording.releases().is_empty());
+    let (phase, owner): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, lease_owner FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "uploading");
+    assert!(owner.is_some());
+
+    gate.notify_one();
+    let response = request_task.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(count(&state, "images").await, 1);
+    assert_eq!(recording.releases(), vec![operation_id.clone()]);
+    let (phase, owner): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, lease_owner FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!((phase.as_str(), owner.as_deref()), ("released", None));
+}
+
+#[tokio::test]
+async fn startup_recovery_skips_live_delete_request_and_preserves_owner() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-live-delete",
+        "live-delete",
+        Some("/var/lib/chv/stord/images/img-live-delete.qcow2"),
+        Some("n-1"),
+        "available",
+        0,
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *recording.delete_gate.lock().unwrap() = Some(gate.clone());
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/delete")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "delete-live-startup")
+        .body(Body::from(r#"{"image_id":"img-live-delete"}"#))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(req).await });
+    for _ in 0..200 {
+        if recording.delete_gate_reached.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(recording.delete_gate_reached.load(Ordering::SeqCst));
+    let (operation_id, phase, owner, generation): (String, String, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT operation_id, phase, lease_owner, lease_generation \
+             FROM image_delete_recovery WHERE image_id = 'img-live-delete'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(phase, "dispatched");
+    assert!(owner.is_some());
+
+    let processed = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await;
+    assert_eq!(
+        processed, 0,
+        "live delete must not be adopted by startup recovery"
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await,
+        0
+    );
+    let (phase_after, owner_after, generation_after): (String, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT phase, lease_owner, lease_generation \
+             FROM image_delete_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (phase_after, owner_after, generation_after),
+        (phase, owner, generation)
+    );
+    assert_eq!(recording.deletes().len(), 1);
+
+    gate.notify_one();
+    let response = request_task.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-live-delete'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "deleted");
+    let phase: String =
+        sqlx::query_scalar("SELECT phase FROM image_delete_recovery WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "completed");
+    assert_eq!(recording.deletes().len(), 1);
+}
+
+#[tokio::test]
+async fn upload_cancellation_lease_expiry_race_cannot_cleanup_before_task_terminates() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *recording.upload_gate.lock().unwrap() = Some(gate.clone());
+    let file = qcow2_bytes();
+    let boundary = "cancel-lease-race-boundary";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/upload")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-csrf-token", "upload-csrf")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(req).await });
+    for _ in 0..200 {
+        if recording.upload_gate_reached.load(Ordering::SeqCst)
+            && recording
+                .uploads()
+                .first()
+                .is_some_and(|upload| upload.completed)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let uploads = recording.uploads();
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].completed);
+    let operation_id = uploads[0].spec.operation_id.clone();
+    let image_id = uploads[0].spec.image_id.clone();
+
+    // Cancel the handler while the spawned upload task is still resolving.
+    // Then simulate the durable lease expiring before the task returns.
+    request_task.abort();
+    let _ = request_task.await;
+    sqlx::query("UPDATE image_upload_recovery SET lease_unix_ms = 0 WHERE operation_id = ?")
+        .bind(&operation_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let processed = chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await;
+    assert_eq!(
+        processed, 0,
+        "recovery must not reclaim while the cancelled upload task can still publish"
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_image_uploads_on_startup(&state).await,
+        0
+    );
+    assert!(
+        recording.deletes().is_empty(),
+        "cleanup must not confirm absence while the live upload task can publish"
+    );
+    assert!(recording.releases().is_empty());
+
+    // Let the upload task resolve: the guard monitor must reclaim and release
+    // exactly once, leaving no orphan artifact, reservation, or active row.
+    gate.notify_one();
+    let mut deletes = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..200 {
+        deletes = recording.deletes();
+        releases = recording.releases();
+        if !deletes.is_empty() && !releases.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        deletes.len(),
+        1,
+        "cancelled upload artifact must be reclaimed"
+    );
+    assert_eq!(deletes[0].image_id, image_id);
+    assert_eq!(deletes[0].operation_id, operation_id);
+    assert_eq!(releases, vec![operation_id.clone()]);
+    assert_eq!(count(&state, "images").await, 0);
+    let (phase, owner, generation): (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT phase, lease_owner, lease_generation \
+         FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (phase.as_str(), owner.as_deref(), generation),
+        ("released", None, 0)
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+        0,
+        "terminal release must not be replayed"
+    );
+    assert_eq!(recording.deletes().len(), 1);
+    assert_eq!(recording.releases().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_handler_after_metadata_commit_releases_without_deleting_artifact() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *recording.upload_gate.lock().unwrap() = Some(gate.clone());
+    let file = qcow2_bytes();
+    let boundary = "cancel-committed-phase-boundary";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/upload")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-csrf-token", "upload-csrf")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(req).await });
+    for _ in 0..200 {
+        if recording.upload_gate_reached.load(Ordering::SeqCst) && !recording.uploads().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let operation_id = recording.uploads()[0].spec.operation_id.clone();
+
+    // Force the durable phase to `committed` (the state achieved inside the
+    // metadata transaction) and cancel the handler while the spawned upload
+    // task is still resolving. The guard must observe the durable phase and
+    // release the reservation without deleting the committed artifact.
+    sqlx::query("UPDATE image_upload_recovery SET phase = 'committed' WHERE operation_id = ?")
+        .bind(&operation_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    request_task.abort();
+    let _ = request_task.await;
+    gate.notify_one();
+    let mut releases = Vec::new();
+    for _ in 0..200 {
+        releases = recording.releases();
+        if !releases.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        recording.deletes().is_empty(),
+        "committed image artifact must never be reclaimed by cancellation"
+    );
+    assert_eq!(releases, vec![operation_id.clone()]);
+    let (phase, owner): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, lease_owner FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!((phase.as_str(), owner.as_deref()), ("released", None));
+}
+
+#[tokio::test]
+async fn upload_recovery_by_id_respects_existing_lease_and_fences_generation() {
+    let (state, recording) = build_env().await;
+    chv_webui_bff::handlers::images::ensure_image_recovery_schema(&state.pool)
+        .await
+        .unwrap();
+    let now = chv_common::now_unix_ms();
+    let future = now + 600_000;
+    sqlx::query(
+        "INSERT INTO image_upload_recovery \
+         (operation_id, image_id, node_id, idempotency_store_key, requested_by, \
+          expected_size_bytes, phase, last_error, lease_unix_ms, lease_owner, \
+          lease_generation, created_unix_ms, updated_unix_ms) \
+         VALUES ('op-live-lease', 'img-live-lease', 'n-1', NULL, 'u-op', 32, \
+                 'uploading', NULL, ?, 'owner-live', 7, ?, ?)",
+    )
+    .bind(future)
+    .bind(now)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    chv_webui_bff::handlers::images::recover_upload_operation_by_id(
+        &state.pool,
+        &state.mutations,
+        "op-live-lease",
+    )
+    .await
+    .unwrap();
+    assert!(recording.deletes().is_empty());
+    assert!(recording.releases().is_empty());
+    let (phase, owner, generation, lease): (String, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT phase, lease_owner, lease_generation, lease_unix_ms \
+         FROM image_upload_recovery WHERE operation_id = 'op-live-lease'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (phase.as_str(), owner.as_deref(), generation, lease),
+        ("uploading", Some("owner-live"), 7, future),
+        "by-id recovery must not steal a live lease"
+    );
+
+    sqlx::query(
+        "UPDATE image_upload_recovery SET lease_unix_ms = 0 WHERE operation_id = 'op-live-lease'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    chv_webui_bff::handlers::images::recover_upload_operation_by_id(
+        &state.pool,
+        &state.mutations,
+        "op-live-lease",
+    )
+    .await
+    .unwrap();
+    assert_eq!(recording.deletes().len(), 1);
+    assert_eq!(recording.releases(), vec!["op-live-lease".to_string()]);
+    let (phase, owner, generation): (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT phase, lease_owner, lease_generation \
+         FROM image_upload_recovery WHERE operation_id = 'op-live-lease'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (phase.as_str(), owner.as_deref(), generation),
+        ("released", None, 8),
+        "expired lease acquisition must advance the fencing generation"
+    );
+}
+
+#[tokio::test]
+async fn image_recovery_prunes_bounded_terminal_rows_and_preserves_active_or_attention() {
+    let (state, _recording) = build_env().await;
+    chv_webui_bff::handlers::images::ensure_image_recovery_schema(&state.pool)
+        .await
+        .unwrap();
+    let now = chv_common::now_unix_ms();
+    let old = now - (8 * 24 * 60 * 60 * 1000);
+    let future = now + 600_000;
+
+    for index in 0..130 {
+        sqlx::query(
+            "INSERT INTO image_delete_recovery \
+             (operation_id, idempotency_store_key, image_id, node_id, source_url, display_name, \
+              requested_by, previous_status, phase, artifact_deleted, artifact_existed, \
+              artifact_replayed, artifact_path, last_error, lease_unix_ms, lease_owner, \
+              lease_generation, created_unix_ms, updated_unix_ms) \
+             VALUES (?, NULL, ?, 'n-1', NULL, 'old-completed', 'u-op', 'available', \
+                     'completed', 1, 1, 0, '/old', NULL, 0, NULL, 0, ?, ?)",
+        )
+        .bind(format!("op-old-completed-{index}"))
+        .bind(format!("img-old-completed-{index}"))
+        .bind(old)
+        .bind(old)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    for (operation_id, image_id, phase, updated, lease) in [
+        (
+            "op-recent-completed",
+            "img-recent-completed",
+            "completed",
+            now,
+            0,
+        ),
+        (
+            "op-old-attention",
+            "img-old-attention",
+            "needs_attention",
+            old,
+            0,
+        ),
+        ("op-old-claimed", "img-old-claimed", "claimed", old, future),
+    ] {
+        sqlx::query(
+            "INSERT INTO image_delete_recovery \
+             (operation_id, idempotency_store_key, image_id, node_id, source_url, display_name, \
+              requested_by, previous_status, phase, lease_unix_ms, lease_owner, \
+              lease_generation, created_unix_ms, updated_unix_ms) \
+             VALUES (?, NULL, ?, 'n-1', NULL, 'keep-delete', 'u-op', 'available', \
+                     ?, ?, 'owner-live', 3, ?, ?)",
+        )
+        .bind(operation_id)
+        .bind(image_id)
+        .bind(phase)
+        .bind(lease)
+        .bind(old)
+        .bind(updated)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    for (operation_id, image_id, phase, updated, lease) in [
+        ("op-old-released", "img-old-released", "released", old, 0),
+        (
+            "op-recent-released",
+            "img-recent-released",
+            "released",
+            now,
+            0,
+        ),
+        (
+            "op-old-uploading",
+            "img-old-uploading",
+            "uploading",
+            old,
+            future,
+        ),
+        (
+            "op-old-committed",
+            "img-old-committed",
+            "committed",
+            old,
+            future,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO image_upload_recovery \
+             (operation_id, image_id, node_id, idempotency_store_key, requested_by, \
+              expected_size_bytes, phase, last_error, lease_unix_ms, lease_owner, \
+              lease_generation, created_unix_ms, updated_unix_ms) \
+             VALUES (?, ?, 'n-1', NULL, 'u-op', 32, ?, NULL, ?, 'owner-live', 2, ?, ?)",
+        )
+        .bind(operation_id)
+        .bind(image_id)
+        .bind(phase)
+        .bind(lease)
+        .bind(old)
+        .bind(updated)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await,
+        0,
+        "future-leased active delete must not be processed"
+    );
+    let remaining_old_completed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM image_delete_recovery \
+         WHERE operation_id LIKE 'op-old-completed-%'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_old_completed, 2,
+        "pruning must be bounded to the per-sweep batch limit (128 of 130)"
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await,
+        0
+    );
+    let remaining_old_completed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM image_delete_recovery \
+         WHERE operation_id LIKE 'op-old-completed-%'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_old_completed, 0);
+    for operation_id in ["op-recent-completed", "op-old-attention", "op-old-claimed"] {
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM image_delete_recovery WHERE operation_id = ?")
+                .bind(operation_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(exists, 1, "delete row {operation_id} must be preserved");
+    }
+
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+        0,
+        "future-leased active upload rows must not be processed"
+    );
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT operation_id FROM image_upload_recovery ORDER BY operation_id")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec![
+            "op-old-committed".to_string(),
+            "op-old-uploading".to_string(),
+            "op-recent-released".to_string(),
+        ],
+        "old released upload rows are pruned; active and recent terminal rows remain"
+    );
 }

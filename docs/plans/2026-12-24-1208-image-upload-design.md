@@ -143,19 +143,34 @@ proto tests/checks are the available gate.
   Both BFF->CP and CP/agent relays drain the request stream to end-of-stream
   after `Finish` and reject/record any trailing message or post-Finish stream
   error (CP and agent also emit a duplicate-Finish sentinel so stord refuses
-  the stream). The upload path persists a code-initialized durable
-  `image_upload_recovery` row before spawning the CP upload task (phase
-  `uploading`, 60 s lease refreshed every 20 s). Its drop-safe task guard stays
-  armed until the image metadata/audit commit atomically marks the row
-  `committed` (and disarms the guard), or until validated CP delete cleanup
-  confirms artifact absence. Early handler errors/cancellation reclaim through
-  the upload operation id, mark `cleanup_confirmed`, release the reservation,
-  and mark `released`; unconfirmed cleanup stays `cleanup_pending`, and failed
-  release is recorded durably (`committed`/`cleanup_confirmed` + error) rather
-  than logged only. Startup recovery processes all non-released upload rows;
-  the 30 s periodic worker retries expired leases. BFF code initializes both
-  recovery tables (`image_delete_recovery`, `image_upload_recovery`); no CP
-  migration is added.
+  the stream). The upload path registers an in-process active-operation marker
+  and persists a code-initialized durable `image_upload_recovery` row before
+  spawning the CP upload task (phase `uploading`, 60 s lease refreshed every
+  20 s). Both recovery tables carry code-initialized durable lease ownership
+  columns (`lease_owner`, `lease_generation`) minted on insert/acquisition; the
+  handler heartbeat, metadata `committed` transition, cleanup/release
+  transitions, error recording and recovery sweeps all name the exact
+  owner/generation token, so a stale actor cannot mutate another actor's row.
+  Its drop-safe task guard stays armed until the image metadata/audit commit
+  atomically marks the row `committed` (and disarms the guard), or until
+  validated CP delete cleanup confirms artifact absence. On early handler
+  error/cancellation the drop monitor keeps the recovery lease heartbeat and
+  in-process active marker alive until the spawned upload task is definitively
+  terminal (bounded wait, then cancel and await completion), and recovery
+  sweeps never adopt active in-process uploads or confirm artifact absence
+  while a live upload task could still publish. The durable phase is
+  authoritative after task termination: `uploading`/`cleanup_pending` reclaim
+  through the upload operation id, mark `cleanup_confirmed`, release the
+  reservation, and mark `released`; `committed`/`cleanup_confirmed` release
+  only and never delete a committed image artifact. Unconfirmed cleanup stays
+  `cleanup_pending`, and failed release is recorded durably
+  (`committed`/`cleanup_confirmed` + error) rather than logged only. Startup
+  recovery processes all non-released upload rows synchronously before the
+  HTTP listener begins serving; the 30 s periodic worker retries expired
+  leases. Terminal `released` upload rows older than 7 days are pruned in
+  bounded batches (128 per sweep), preserving active rows. BFF code initializes
+  both recovery tables (`image_delete_recovery`, `image_upload_recovery`) and
+  their indexes; no CP migration is added.
 - The CP in-flight budget reservation stays counted across the BFF metadata
   commit window after a successful upload result and is released through the
   default trait method `release_image_upload` only after the BFF commits its
@@ -176,23 +191,35 @@ proto tests/checks are the available gate.
   carrying a removal intent are excluded from stale pruning.
 - Delete snapshots and claims the image in a short SQLite write transaction
   (`status='deleting'`, optional durable `Running` idempotency row, durable
-  `image_delete_recovery` row in phase `claimed` with a 60 s lease), then
-  crosses a durable `dispatched` phase transition before the CP delete call.
-  Only before dispatch, or on definitively pre-side-effect failures
-  (`BadRequest`, CP 400, or 501 `FEATURE_UNAVAILABLE`), does the handler roll
-  back the previous status, the Running claim, and the recovery row. After
-  dispatch, every failure (ambiguous timeout/loss, 5xx/503, invalid result) or
-  post-CP validation conflict retains `deleting` + durable recovery state and
-  re-drives the idempotent CP/stord delete with the original operation id.
-  Successful finalize atomically commits soft-delete, operation `Succeeded`,
-  recovery `completed`, and audit; post-CP reference/row race validation
-  failures mark `needs_attention` + operation Failed
-  `IMAGE_DELETE_NEEDS_ATTENTION` while leaving the image `deleting` (never
-  restoring `available` when the artifact may be gone). Startup recovery
-  processes every non-terminal delete row; the 30 s periodic sweep and
-  replay-time handler call recover expired leases (`claimed` safely rolls
-  back; `dispatched` re-drives idempotent CP/stord delete; `finalize_pending`
-  finalizes). VM/template creation and boot preparation re-read image status
+  `image_delete_recovery` row in phase `claimed` with a 60 s lease and
+  owner/generation token), then crosses a durable `dispatched` phase transition
+  (fenced by the same owner/generation) before the CP delete call. Only before
+  dispatch, or on definitively pre-side-effect failures (`BadRequest`, CP 400,
+  or 501 `FEATURE_UNAVAILABLE`), does the handler roll back the previous
+  status, the Running claim, and the recovery row; rollback re-reads the row
+  inside the same `BEGIN IMMEDIATE` transaction and requires the expected phase
+  plus exact lease owner/generation before restoring anything. Every handler
+  and recovery phase transition, rollback, completion and retry-error update
+  is fenced by owner/generation, and recovery skips in-process active delete
+  operations. After dispatch, every failure (ambiguous timeout/loss, 5xx/503,
+  invalid result) or post-CP validation conflict retains `deleting` + durable
+  recovery state and re-drives the idempotent CP/stord delete with the original
+  operation id. Successful finalize atomically commits soft-delete, operation
+  `Succeeded`, recovery `completed`, and audit; recovery finalize enqueues a
+  system-attributed audit-outbox row (`actor_role='system'`, actor
+  `system:image-delete-recovery`, original `operation_id` and `requested_by` in
+  the row/metadata, same action/method/path/resource/outcome as online delete)
+  in that same transaction rather than dropping audit evidence. Post-CP
+  reference/row race validation failures mark `needs_attention` + operation
+  Failed `IMAGE_DELETE_NEEDS_ATTENTION` while leaving the image `deleting`
+  (never restoring `available` when the artifact may be gone). Startup
+  recovery processes every non-terminal delete row synchronously before the
+  HTTP listener begins serving; the 30 s periodic sweep and replay-time handler
+  call recover expired leases (`claimed` safely rolls back; `dispatched`
+  re-drives idempotent CP/stord delete; `finalize_pending` finalizes).
+  Terminal `completed` delete rows older than 7 days are pruned in bounded
+  batches (128 per sweep), preserving `needs_attention` and active rows.
+  VM/template creation and boot preparation re-read image status
   inside their own write transactions and refuse `deleted`/`deleting` rows;
   boot preparation refuses `deleting` at initial lookup and revalidates status
   inside both finalize paths before inserting boot sets or updating capability.
@@ -348,8 +375,9 @@ review-fix commit `Refs #1208`, not pushed). #1208 stays open.
   delete -> 501 `FEATURE_UNAVAILABLE`, bad-spec refusal, service error
   mapping, and unsafe/mismatched delete result path refusal.
 - **BFF (`chv-webui-bff`):** `cargo test -p chv-webui-bff --test
-  image_upload_routes --test image_prepare_boot` passed 31/31 route tests and
-  8/8 prepare-boot tests. New review-fix coverage:
+  image_upload_routes --test image_prepare_boot` passed 37/37 route tests and
+  8/8 prepare-boot tests; `cargo test -p chv-webui-bff --lib
+  image_recovery_fencing_tests` passed 3/3 unit tests. New review-fix coverage:
   - `delete_invalid_cp_result_retains_deleting_claim_and_converges_by_replay`
     covers mismatched identity/path and CP-removed-file-with-invalid-result;
     asserts the row stays `deleting`, recovery stays `dispatched`, no delete
@@ -380,9 +408,44 @@ review-fix commit `Refs #1208`, not pushed). #1208 stays open.
   - `upload_recovery_lease_expiry_reconciles_crashed_upload_operation_state`
     proves fresh leases are skipped and expired `uploading`/`committed` rows
     are reconciled with original operation ids.
+  - `startup_recovery_skips_live_upload_request_until_terminal` and
+    `startup_recovery_skips_live_delete_request_and_preserves_owner` invoke
+    startup/periodic recovery while an in-process HTTP request is live and
+    prove active rows are skipped with owner/generation preserved and no
+    duplicate side effects.
+  - `upload_cancellation_lease_expiry_race_cannot_cleanup_before_task_terminates`
+    cancels the handler while the upload task is gated, expires the durable
+    lease, and proves recovery cannot confirm absence or release while the
+    task can still publish; after the task resolves the monitor reclaims and
+    releases exactly once with no orphan artifact/row/reservation.
+  - `cancelled_handler_after_metadata_commit_releases_without_deleting_artifact`
+    proves the post-cancellation monitor treats durable `committed` as
+    authoritative and releases without deleting the committed artifact.
+  - `upload_recovery_by_id_respects_existing_lease_and_fences_generation`
+    proves by-id recovery does not steal a live lease and advances the fencing
+    generation when acquiring an expired lease.
+  - `image_recovery_prunes_bounded_terminal_rows_and_preserves_active_or_attention`
+    proves 7-day terminal pruning is bounded to 128 rows per sweep for delete
+    `completed` and upload `released` rows while preserving `needs_attention`,
+    active leased, committed, and recent terminal rows.
+  - `delete_crash_recovery_startup_handles_claimed_dispatched_and_finalize_pending`
+    additionally asserts recovered `finalize_pending` commits exactly one
+    system-attributed audit/outbox row with the original `operation_id`,
+    `requested_by` metadata, action/method/path/resource/outcome/status.
+  - Unit tests in `image_recovery_fencing_tests` prove stale upload
+    owners/generations cannot transition/release/record errors, stale delete
+    owners/generations cannot roll back/finalize/record attention/errors, and
+    the rollback-vs-dispatch race re-reads phase plus owner/generation inside
+    the `BEGIN IMMEDIATE` transaction so a stale or phase-mismatched rollback
+    is a safe no-op.
   - `prepare_boot_rejects_image_claimed_deleting_or_deleted` plus finalize
     helper race tests cover rejecting `deleting`/`deleted` at initial lookup
     and inside both existing-boot-set and new-boot-set finalize transactions.
+  - `cargo test -p chv-controlplane
+    image_startup_recovery_precedes` (bootstrap unit test) pins that both
+    image startup recovery calls precede HTTP listener bind/serve and the
+    periodic sweep worker starts after listener setup and owns only
+    `recover_stale_image_*`.
   Existing route coverage remains: authenticated multipart streaming (over
   2 MiB body), malicious filename ignored, DB metadata/audit evidence,
   CSRF/auth ordering, metadata/node/format/digest/ordering/bounds validation
@@ -395,36 +458,51 @@ review-fix commit `Refs #1208`, not pushed). #1208 stays open.
   cleanup/release rules, early-error handler drop-monitor reclaim/release, and
   idempotency replay/conflict/in-progress/header-field agreement including
   concurrent same-key upload loser reclaim.
-- **UI:** UI files unchanged in the review-fix round; re-ran on the current
-  tree: `npm run check` exit 0 (349 components, svelte-check 0 errors/0
-  warnings), `npm test` exit 0 (198 files / 1858 tests), and `npm run build`
-  exit 0.
+- **UI:** Restored the import modal's accessible name to `Import image` after
+  #1208 renamed it to `Add image`, keeping the palette command (`/images?import=1`
+  via `RouteIntentHandler`), `/images` action, and dialog naming aligned while
+  retaining the default streamed qcow2 upload tab and the truthfully labelled
+  advanced/admin metadata-only registration tab. Verified with Node 22.17:
+  `npm run check` exit 0 (349 components, svelte-check 0 errors/0 warnings);
+  `npx vitest run src/lib/components/storage/ImportImageModal.test.ts
+  src/lib/shell/route-intent.test.ts src/lib/stores/search.test.ts` passed
+  3 files / 23 tests; `npx playwright test
+  tests/e2e/unified-search-commands.spec.ts --reporter=line` passed 10/10,
+  including `create and import commands open real forms without submitting
+  mutations`.
 - **Docs:** `make docs-check` exit 0 (43 release-status unit tests,
   release-status check, 57 canonical ADR identifiers/12 redirects, and docs
   link checks).
-- **Workspace gates:** `cargo fmt --all -- --check` exit 0; `cargo test
-  --workspace --doc` exit 0; `cargo clippy --workspace --all-targets -- -D
-  warnings` exit 0; `cargo build --workspace` exit 0. `cargo nextest run
-  --workspace --no-fail-fast`: 7713 tests run, 7699 passed, 33 skipped, 14
-  failed; every failure is in unrelated `chv-agent-runtime-ch`
-  `linux_observation::tests`/`process::tests` due to the package-cwd
-  temp-dir/world-writable `/tmp` ancestor check or `SUN_LEN` on the long
-  `/tmp/opencode/chv-wave8-1208/...` path. Re-running the built
-  `chv-agent-runtime-ch` unit test binary from `/root` passed 555/555 with 0
-  failed. No #1208 test failed in nextest (including the 31 BFF route tests,
-  8 BFF prepare-boot tests, 17 stord image tests, 18 CP image-filtered tests,
-  and BFF unit prepare-race tests).
+- **Workspace gates (this review-fix round):** `cargo fmt --all -- --check`
+  exit 0; `cargo test --workspace --doc` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo build --workspace` exit 0. The
+  targeted `image_recovery_fencing_tests` 3/3, route tests 37/37,
+  prepare-boot 8/8, and bootstrap startup-order test 1/1 all passed. A full
+  `cargo nextest run --workspace --no-fail-fast` gate from a trusted short-path
+  copy (`/root/git/chv-wave8-gate`, identical tree) passed 7723 tests with 33
+  skipped and 0 failed (139.4 s); that gate covered the Rust changes before the
+  UI-only dialog-name amend, which changes no Rust source.
 - **Exact gap / residual limits:** no live full-stack/preflight run (real CP +
   agent + stord + WebUI over mTLS and KVM) was executed in this lane, so #1208
   remains open for bounded full-stack evidence before readiness is claimed.
   Additional residual limits disclosed for this review-fix round: recovery
-  tables are BFF code-initialized (no CP migration); delete recovery is
-  bounded by leases and idempotent re-drive of the original operation id, and
-  rows marked `needs_attention` after post-CP metadata/reference conflicts
-  require operator follow-up rather than automatic resurrection; upload
-  recovery retries cleanup/release every 30 s and keeps reservations counted
-  on unconfirmed cleanup/failed release (fail-closed, never silently leaks);
-  stord intent claims are not stale-pruned and a recreated artifact observed
-  after `existed=false` is refused with `IMAGE_DELETE_REPLAY_CONFLICT` to
-  avoid deleting new data. No capability-token enablement/advertisement,
-  release-status change, or migration was made.
+  tables and their owner/generation/retention columns/indexes are BFF
+  code-initialized with `ensure_sqlite_column` upgrades (no CP migration);
+  delete recovery is bounded by leases, owner/generation fencing, and
+  idempotent re-drive of the original operation id, and rows marked
+  `needs_attention` after post-CP metadata/reference conflicts require
+  operator follow-up rather than automatic resurrection; upload recovery
+  retries cleanup/release every 30 s and keeps reservations counted on
+  unconfirmed cleanup/failed release (fail-closed, never silently leaks);
+  upload cancellation/drop monitoring keeps the heartbeat alive until the
+  spawned task is terminal (bounded 60 s wait then abort+await) and the
+  committed phase wins over optimistic cleanup; recovered delete finalize
+  writes system-attributed audit evidence in the mutation transaction;
+  terminal delete `completed`/upload `released` rows are retained 7 days and
+  pruned in bounded batches; startup recovery runs synchronously before HTTP
+  serving, so startup latency includes any outstanding idempotent recovery
+  re-drive; stord intent claims are not stale-pruned and a recreated artifact
+  observed after `existed=false` is refused with
+  `IMAGE_DELETE_REPLAY_CONFLICT` to avoid deleting new data. No
+  capability-token enablement/advertisement, release-status change, or
+  migration was made.

@@ -35,7 +35,7 @@
 	});
 </script>
 
-<Modal bind:open title="Add image" closeDisabled={busy} onClose={() => reset()}>
+<Modal bind:open title="Import image" closeDisabled={busy} onClose={() => reset()}>
 	{#snippet children()}
 		<div class="tabs flex border-b border-line mb-4" role="tablist" aria-label="Image registration method">
 			<button

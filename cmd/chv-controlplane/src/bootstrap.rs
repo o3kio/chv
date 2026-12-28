@@ -883,6 +883,33 @@ pub async fn build_service(
         config.http_tls.is_some(),
     );
 
+    // #1208: code-initialized durable image upload/delete recovery. Startup
+    // processes every non-terminal row from a prior process SYNCHRONOUSLY
+    // before any listener can serve HTTP, so no fresh live request can race
+    // startup recovery or have its lease/row adopted as a crashed operation.
+    // The periodic loop below then sweeps rows whose lease expired
+    // (crashed/abandoned requests) and re-drives idempotent stord/CP delete or
+    // durable upload cleanup/release.
+    if let Err(error) =
+        chv_webui_bff::handlers::images::ensure_image_recovery_schema(&image_recovery_state.pool)
+            .await
+    {
+        tracing::warn!(?error, "failed to initialize image recovery schema");
+    }
+    let startup_restored =
+        chv_webui_bff::handlers::images::recover_image_uploads_on_startup(&image_recovery_state)
+            .await;
+    let startup_deletes =
+        chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&image_recovery_state)
+            .await;
+    if startup_restored > 0 || startup_deletes > 0 {
+        tracing::info!(
+            recovered_upload_rows = startup_restored,
+            recovered_delete_rows = startup_deletes,
+            "startup recovered durable image operations"
+        );
+    }
+
     // HTTPS on the HTTP listener when [http_tls] is configured. The
     // client CA for optional agent-certificate verification is the
     // guest agent CA (only present when guest ingestion is enabled);
@@ -1075,57 +1102,29 @@ pub async fn build_service(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
 
-    // #1208: code-initialized durable image upload/delete recovery. Startup
-    // processes every non-terminal row from a prior process; the periodic
-    // loop sweeps rows whose lease expired (crashed/abandoned requests) and
+    // #1208: periodic image recovery loop. Startup recovery already ran
+    // synchronously before the HTTP listener began serving; this worker only
+    // sweeps rows whose lease expired (crashed/abandoned requests) and
     // re-drives idempotent stord/CP delete or durable upload cleanup/release.
-    if let Err(error) =
-        chv_webui_bff::handlers::images::ensure_image_recovery_schema(&image_recovery_state.pool)
-            .await
-    {
-        tracing::warn!(?error, "failed to initialize image recovery schema");
-    }
     let mut image_recovery_shutdown = shutdown_rx.clone();
     let image_recovery_handle = tokio::spawn(async move {
-        let mut first_pass = true;
         loop {
-            if first_pass {
-                first_pass = false;
-                let restored = chv_webui_bff::handlers::images::recover_image_uploads_on_startup(
-                    &image_recovery_state,
-                )
-                .await;
-                let deletes = chv_webui_bff::handlers::images::recover_image_deletes_on_startup(
-                    &image_recovery_state,
-                )
-                .await;
-                if restored > 0 || deletes > 0 {
-                    tracing::info!(
-                        recovered_upload_rows = restored,
-                        recovered_delete_rows = deletes,
-                        "startup recovered durable image operations"
-                    );
-                }
-            } else {
-                let uploads = chv_webui_bff::handlers::images::recover_stale_image_uploads(
-                    &image_recovery_state,
-                )
-                .await;
-                let deletes = chv_webui_bff::handlers::images::recover_stale_image_deletes(
-                    &image_recovery_state,
-                )
-                .await;
-                if uploads > 0 || deletes > 0 {
-                    tracing::info!(
-                        recovered_upload_rows = uploads,
-                        recovered_delete_rows = deletes,
-                        "periodic recovery processed durable image operations"
-                    );
-                }
-            }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
                 _ = image_recovery_shutdown.changed() => break,
+            }
+            let uploads =
+                chv_webui_bff::handlers::images::recover_stale_image_uploads(&image_recovery_state)
+                    .await;
+            let deletes =
+                chv_webui_bff::handlers::images::recover_stale_image_deletes(&image_recovery_state)
+                    .await;
+            if uploads > 0 || deletes > 0 {
+                tracing::info!(
+                    recovered_upload_rows = uploads,
+                    recovered_delete_rows = deletes,
+                    "periodic recovery processed durable image operations"
+                );
             }
         }
     });
@@ -2055,6 +2054,65 @@ max_version = "999.0.0"
         assert!(
             rehome_service < orchestrator_wiring_pos && rehome_service < reaper_run,
             "NodeRehomeService::new must precede the orchestrator/reaper wiring"
+        );
+    }
+
+    /// Pin #1208 ordering: durable image startup recovery runs synchronously
+    /// before the HTTP listener can serve requests; the periodic sweep worker
+    /// starts later and only processes expired leases.
+    #[test]
+    fn image_startup_recovery_precedes_http_listener_and_periodic_worker() {
+        let source = include_str!("bootstrap.rs");
+        let uploads_marker = concat!("recover_image_uploads_", "on_startup(");
+        let deletes_marker = concat!("recover_image_deletes_", "on_startup(");
+        let periodic_uploads = concat!("recover_stale_image_", "uploads(");
+        let periodic_deletes = concat!("recover_stale_image_", "deletes(");
+        let listener_marker = concat!(
+            "let http_listener = tokio::net::TcpListener::bind(",
+            "config.http_bind)"
+        );
+        let worker_marker = concat!("let image_recovery_handle = ", "tokio::spawn(async move {");
+        for marker in [
+            uploads_marker,
+            deletes_marker,
+            periodic_uploads,
+            periodic_deletes,
+            listener_marker,
+            worker_marker,
+        ] {
+            assert_eq!(
+                source.matches(marker).count(),
+                1,
+                "image recovery ordering marker {marker:?} must appear exactly once"
+            );
+        }
+        let uploads = source
+            .find(uploads_marker)
+            .expect("startup upload recovery");
+        let deletes = source
+            .find(deletes_marker)
+            .expect("startup delete recovery");
+        let listener = source.find(listener_marker).expect("HTTP listener bind");
+        let worker = source
+            .find(worker_marker)
+            .expect("periodic recovery worker");
+        let periodic_uploads = source
+            .find(periodic_uploads)
+            .expect("periodic upload sweep");
+        let periodic_deletes = source
+            .find(periodic_deletes)
+            .expect("periodic delete sweep");
+        assert!(
+            uploads < listener && deletes < listener,
+            "image startup recovery must complete before the HTTP listener binds"
+        );
+        assert!(
+            listener < worker,
+            "periodic image recovery worker must be spawned after listener setup"
+        );
+        assert!(
+            worker < periodic_uploads && worker < periodic_deletes,
+            "periodic sweeps must live inside the periodic recovery worker, not before startup"
         );
     }
 

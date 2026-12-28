@@ -120,6 +120,9 @@ describe('ImportImageModal (#1208)', () => {
 	it('defaults to real qcow2 upload and labels JSON import as advanced/admin metadata registration', async () => {
 		render(ImportImageModal, { props: { open: true } });
 		await waitFor(() => expect(listNodes).toHaveBeenCalled());
+		// The palette command and /images button both say "Import image"; keep
+		// the dialog's accessible name aligned with those operators' entry points.
+		expect(screen.getByRole('dialog', { name: 'Import image' })).toBeTruthy();
 		expect(screen.getByRole('tab', { name: 'Upload qcow2' }).getAttribute('aria-selected')).toBe(
 			'true'
 		);
