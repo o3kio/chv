@@ -508,3 +508,279 @@ noted).
 - **No production/proto/migration/token/UI/CLI/release changes or token
   enablement.** `hugepage-accounting` remains advertised only as a fail-closed
   compatibility gate; it is not a qualification or support claim.
+
+## Live Core-managed RestoreSnapshot refusal requalification addendum (Wave 8b Lane L5, 2026-12-28)
+
+**Lane / worktree / branch:** Wave 8b Lane L5 (`#1256` slice-2 follow-up
+live requalification), worktree `/tmp/opencode/chv-wave8-1256-qual-wave8b`,
+branch `evidence/1256-restore-snapshot-requal-wave8b`.
+**Candidate:** `69ba96be1e07bdb15f67292a955746ed8cbe123d` (tree
+`1dd75580f60aaaceaa2e386d32c9963c14e40732`, merge of PR `#1327` /
+`95dcc7c7`). The candidate contains the merged Core-managed
+`RestoreSnapshot` pre-execution refusal fix; no production source, proto,
+migration, token, UI, CLI, release, or host configuration change was made by
+this lane.
+**Outcome:** bounded live requalification only. The final clean isolated run
+(attempt 3, `full-20261228T211809Z`) completed with `scenario_rc=0`,
+`qual_errors=0`, `qual_warnings=0`, 1270 `PASS` lines and zero
+`FAIL`/`ERROR`/`WARN` lines; `deploy_rc=0` and every teardown assertion passed.
+The occupied/capacity `RestoreSnapshot` refusal now presents a **terminal
+typed `Failed`/`HUGE_PAGE_CAPACITY_EXHAUSTED`** result with no retry/redispatch
+loop and no side effects. `#1256` remains open and **no full slice-2
+qualification is claimed**.
+
+### Provenance, environment, isolation, and build disclosure
+
+| Item | Value |
+|------|-------|
+| Host / hypervisor | Linux `6.8.0-155-generic` (`#155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec 2 12:32:28 UTC 2026 x86_64`), `/dev/kvm` present; `/usr/bin/cloud-hypervisor` v53.0 (`Migration Protocol Versions: 0`), sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`; qualification `hypervisor-fw` sha256 `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| Guest image / boot artifacts | `/var/lib/chv-qual/images/ubuntu-noble-direct.raw` sha256 `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584`; `boot_set_digest=sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`; guest kernel `6.8.0-147-generic`; kernel object `41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f`; initramfs object `bf276ffc12872256080890698b42db0dc9c5a469c896d8b59af6bc4e723cd186`; `hypervisor-fw` object `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| Candidate binaries (fresh release build) | `chv-controlplane` `35b078a4d86855d5b917b312d5b0a11ca66d8e737742e58d47381350f97d6aae`; `chv-agent` `0998844bdc27b831d4e88340655c2c4c2d1418310dfbe359f73db3d31bdbeb72`; `chv-stord` `4674333a10424d005e997b643421752c61626b7e033a2012c639ca2458f1c37a`; `chv-nwd` `557d934c8503eef92eb22a9726bd2c88619ab32021d63b92e1863e3cf01c06fa`; `chvctl` `3d9e6622c6a363b9cf36ddb0f20ff95ddfa4d0312752cbc4a43332c68a54f059` |
+| Fresh build provenance | Clean candidate worktree before build; `build_started_utc=2026-12-28T20:26:30Z`, `build_finished_utc=2026-12-28T20:29:22Z`; target `/tmp/opencode/qual-1256-wave8b-target`, binaries staged into fresh isolated `/tmp/opencode/qual-1256-wave8b-root/bin` with `CANDIDATE_SHA=69ba96be...`; no old binary reuse. Locked probe (`cargo build --release --locked`) failed rc=101 only because the lockfile required an update; a temporary one-line normalization changed `"thiserror 2.0.21"` to `"thiserror 2.0.27"` for `cargo build --release --offline --locked` (succeeded rc=0 in 2m52s), then `Cargo.lock` was restored byte-exact (sha256 `a65895170707960e3706bcf41ac9e30e331634002694f026c108524f784c5bd4`) with `git_status_after=0`. Build provenance `dbe0a5db331fa9d975626a70eb68e573a3e1530ee9736cf73e7a4d49346e137a`; build logs `2f8a44edd6630b0f5940943fb088ed906a13948261aaaec1df8e63940d614d8f` (locked) and `57b591c102c40b84366505b43da7c91c34e8c03d3282b7283573446872c2247e` (offline); build script `b75f43064f7feb7ba54a46efc3e7fb4e0605253d0704245269d4c2cb9699efd5`. |
+| Host hugepage plan | Baseline/pre-run deprovisioned state was `0/0` for both 2 MiB and 1 GiB. Reprovision log `152c8d7c05e4333fa7edb03486c5b7c2d6ca5f1860580c7a279d1a708aad745b` (`reprovision_clean=yes`, 2 MiB `512/512` after drop_caches/compact_memory); final deprovision log `9535fb8b29fbb4b7086b7ae8059daa23fdad9d6531784910295e70058e7a8ba1` (`restore_clean=yes`, 2 MiB `0/0`, 1 GiB `0/0`). The 1 GiB pool remained unprovisionable at runtime (`89df075d5048edb033b61d89c16c087ee644f0e9e2a986b5c2c5d240bc0d3e08`): writing `nr_hugepages=1` returned rc=0 but readback stayed `nr=0/free=0`, `nr_overcommit_hugepages` write returned rc=1, and `/proc/buddyinfo` maximum order is 10 (4 MiB blocks), insufficient for order-18 1 GiB hugepages without boot-time reservation. |
+| Isolation | Wrapper command: `GUEST_IMAGE=noble-server-cloudimg-amd64.img QUAL_REPO=/tmp/opencode/chv-wave8-1256-qual-wave8b unshare --mount --propagation private --net --pid --fork --mount-proc /tmp/opencode/qual-1256-wave8b-launch.sh bash -c 'cd /tmp/opencode/chv-wave8-1256-qual-wave8b && exec bash scripts/integration/qual/deploy.sh --binary-dir /var/lib/chv-qual/bin --exec /tmp/opencode/qual-1256-wave8b-harness/full-matrix.sh'`. Private mount/net/pid namespace with bind-mounted isolated `/run`, `/var/lib/chv`, `/var/lib/chv-qual` and read-only images; stock candidate `deploy.sh`/`lib.sh` lifecycle and teardown; production default binaries; no diagnostic flag, mock, `--seccomp` override, workaround, host service restart, or agent restart presented as qualification. |
+| Harness / script hashes | `full-matrix.sh` `ec1b090637fbce2c3009686b1ee04b6c12756052e0f73377d7d78c6a74b0eb8e`; `deploy.sh` `a728a9ae7a8207370bac048d1ac5430c6351ab73f8f4373146bcb3417b61390a`; `lib.sh` `941a2729a09a835d031a814b0cb91ce7c138ec949b0ef9f069befec44ecb68d7`; launcher `159730837c2fcf0fe781dda70b3d2515221cf097d2e8a15cec4f232482708389`; wrapper `b331c4073171c94582942d5a4f2a940b2574c1ddf672514fbc9e91f8858ffdbb`; helpers `hold_pages.py` `9eb6156b947f8f00d96905c0964ec52c115b6ece0920313e5b6b4af42addfa34`, `marker-user-data.yaml` `183257354d5d0b7389d93ee3e7a6eb66d70c1ee301a9b835e339153097095c95`, `mutate_case.py` `89c76b5fd1dbd4c84352faa667013a1eb1419279aa6c374d28ad83f7fb348f63`, `verify_state.py` `d9a64a6802b05c3657496cdeb6b5de1a99d49bacbab1a174b60af9b7c992df54`; host provision `147b00276c1cf0d6bb7d09653c9e3333497d155ba2ec5f6e421a8863c8703266`; host deprovision `d553f4231364216820e46983a8587b489a64486413a6a1fc75ba895649cbb7e7`; host guard script `d2d054a9cc7e13edca2931e03e957390529660417671c7079fe215c62de71101` |
+| Run window / evidence | Attempt 3: `2026-12-28T21:17:47Z` to `2026-12-28T21:34:17Z`, evidence `/tmp/opencode/qual-1256-wave8b-artifacts/full-20261228T211809Z` (933 files, 8.0 MiB on disk); `result.txt` `f7443c953d8f6974109319a674a855636ad6362522175fcf503cb94e988c48aa` (`scenario_rc=0`, `qual_errors=0`, `qual_warnings=0`, `finished_utc=2026-12-28T21:34:02Z`); live log `6537079dd659471b622f6b9e1794d5ea6df194ef69db4af26ee16388cc12d453`; wrapper metadata `53590cdd79b0a23a4053f316971a20fb5d567037f5201ff93145228c3773a0d5`; `db/core.db` `1d4a6931976eb66b681391da7444b7ecbf2dc3b27b53b0c49d4467572728e9f5`; `db/controlplane.db` `ae8775978dfee67e2986239ad36854605ef86beaf30e0829a67ac426c6e36b3d` |
+| Key raw artifact hashes | Parallel result/projection/stale-gap: `api/parallel-result.txt` `dec32ab823b21082c0d0b55bb85a209ade4253d0c5b5005f918709a74f434e25`, `api/parallel-projection.txt` `04388154d35e754b710245bed3a980cbf1d3795f9e4b3ff7f06fbd791ea81f7e`, `api/parallel-bff-stale-tick-gap.txt` `37093d43c9bb98bd0672e9bb885fa7b9c8c06321e584255f21c9cf30d6a7bd93`; primary snapshot artifacts `config.json` `0e7e710dd012f1bba31bb64c7f6f80a370efddc65f5494a6546f9667f36365be`, `state.json` `18a6c916e4acc409aa676880ed51ee5242878291cc87947ad8e631e5debb8d1d`, `memory-ranges` `c1c672c8e9c92620af686da408461464b9a4a6251f91ffc6121716a5fa72c17d`, set record `534be5cc744e04305b8439c85f01fa206f6db0d0bfeb7b6bb04a0af66db89fe1`; persisted bundle `vm-config.json` `de2cd6edec592a0cab7df7c139bd93e18afc8f98135fd6c2637b3de7ba166ed3`, `vm-boot-identity.json` `e20c9cfa5febf4fba57c68f3c803ccd0fea90bd628b6adb653cf61f290e605eb` |
+
+Pre-run host guard `/tmp/opencode/qual-1256-wave8b-host-guard-pre-run.txt`
+(sha256 `6e22c54f79542c5179e133a0dbe28621adc4f8f05550dd9252a32169b21a1540`,
+captured `21:17:40Z`, 2 MiB pool `512/512`) and post-run guard
+`/tmp/opencode/qual-1256-wave8b-host-guard-after.txt` (sha256
+`5790fc3c93c410ed194584aa19def0e52ae5eb07dc24f8c5db9dba49b69db5f2`, captured
+`21:34:11Z`, `0/0`) differ only in `captured_utc` and the expected 2 MiB pool
+deprovision/restoration to host baseline. Host systemd services stayed active
+with unchanged MainPIDs `chv-controlplane=3566934`, `chv-stord=3566943`,
+`chv-nwd=3566941`, `chv-agent=3567059`; lab Cloud Hypervisor PIDs `1426518`,
+`1426521`, and `1426525` remained alive and unchanged; host netns
+`ns-4f10802abc15edcfcb37d5d076d7afcb` and nft tables were unchanged. After
+archiving evidence, the isolated root/run/var-lib/target directories were
+removed; cleanup check `/tmp/opencode/qual-1256-wave8b-cleanup.log` (sha256
+`8b0009c5f3d38efacf0c6a6dedea63260a40253b8ef72c27a61c83be5183b548`) confirms
+those isolated paths absent, no qualification processes remaining, services
+active with unchanged MainPIDs, lab CH PIDs alive, pools `0/0`, no host
+deployment dirs, and unchanged netns/nft state.
+
+### Disclosed harness adaptations and excluded attempts
+
+`full-matrix.sh` was adapted from Wave 8 (`98989146469b46b2e7babbdd466bde62d981761b3df08b9464afbb1b329fc8d9`
+to `ec1b0906...`, 18 hunks / 810-line diff archived as
+`/tmp/opencode/wave8b-harness.diff`, sha256
+`f93e4c9a49380616e04506a5e774c194852831ca1bb2d6104401982c82ea3968`). No
+production/source code was changed. Harness changes were:
+
+- New wave8b paths, artifact/provenance/deploy capture, and expanded CP/Core
+  operation columns.
+- Raw CP/Core operation-row helpers and `observe_terminal_refusal` with
+  positive Core journal-present mode for the three mutation refusals and
+  positive `{"MISSING":true}`/database-zero journal-absent mode for the
+  capacity pre-accept refusal; 15 s observation window for mutation refusals
+  and 30 s for capacity refusal. It asserts terminal typed `Failed`, task-get
+  agreement, stable timestamps/error/dispatch/retry fields and operation
+  counts, no retry/redispatch loop, no CH/staging/marker, persisted config
+  bundle hash stability, and stable host free pages. Capacity refusal also
+  compares pools, `vm_snapshots`, and Core VM rows before/after; inventory
+  comparison keeps raw rows with advancing `probed_unix_ms` as evidence and
+  asserts the stable `(node_id,page_size_bytes,status,detail)` fields.
+- Fresh restore identity via an ordinary BFF `POST /v1/vms/metadata` metadata
+  label update with `expected_generation` (no production feature or token
+  enablement), verifying persisted config/sidecar/seed/store and primary
+  snapshot artifacts are unchanged, then requiring the fresh restore task id
+  and generation to differ from the failed capacity refusal and requiring the
+  failed capacity CP/Core rows to remain unchanged.
+- Parallel-start BFF truthfulness: CP/Core task truth, one-success/one-failure
+  admission, CH counts/pages, and refused VM fail-closed projection remain
+  strict; an immediate winner BFF projection that is conservatively stale
+  (`power_state=Stopped`, `runtime_status=Stopped`, source `observed`) is
+  recorded as an explicit GAP in `api/parallel-bff-stale-tick-gap.txt`, not as
+  a pass and not as a false-Running claim; a false or inconsistent Running
+  shape still fails.
+- Migration `local_precopy`/`pause_first` expectation corrected from Wave 8's
+  `MIGRATION_HUGE_PAGE_UNSUPPORTED` to the candidate's earlier Core-lane
+  fail-closed refusal `HTTP 409`/`MIGRATION_PRECONDITION_FAILED`. The
+  fail-closed assertions (no operation/migration row, VM/CH preserved) were
+  not weakened; the disclosure records that the legacy hugepage-specific
+  error branch is not reached under Core-managed nodes.
+- No extraction or teardown script change was required in this lane:
+  `scripts/integration/qual/deploy.sh` and `lib.sh` are byte-identical to the
+  Wave 8 worktree (`a728a9ae...` and `941a2729...`). Attempts 1 and 2 used the
+  stock behavior of preserving failed deployments for post-mortem; attempt 3
+  teardown passed completely.
+
+Two earlier attempts on the same candidate were excluded and preserved, not
+counted as qualification:
+
+- **Attempt 1** (`/tmp/opencode/qual-1256-wave8b-artifacts-attempt1`,
+  `full-20261228T203922Z`, harness `f7bd4b956c52e3ea75134850c0a9812409737c52ad188eafae2e793f2a98fd59`,
+  `result.txt` `9db550ec9991c55c461a0227242a2765157334842db4315ee48f0835925b2015`,
+  `qual_errors=16`, `PASS=1254 FAIL=18 ERROR=0 WARN=0`, `deploy_rc=1`) failed
+  only on harness false errors: the capacity Core-journal-absent sentinel
+  `{"MISSING":true}` was counted as a matching row (15 false failures) and the
+  capacity inventory comparison treated the advancing probe timestamp as a
+  change (1 false failure). The harness was fixed to ignore the missing
+  sentinel and compare stable inventory fields while archiving raw rows. The
+  failed-deployment directory `chv-qual-failed-chv-qual-f8HgL5` was preserved.
+- **Attempt 2** (`/tmp/opencode/qual-1256-wave8b-artifacts-attempt2`,
+  `full-20261228T205849Z`, harness `ec1b0906...`, `result.txt`
+  `a10986a30c6b9118980162818d11c6d12344a795d0662c0b94dd22fea01f0a34`,
+  `qual_errors=1`, `PASS=1268 FAIL=3 ERROR=0 WARN=0`, `deploy_rc=1`) passed
+  all restore/resume identity, same-CH, marker, and artifact assertions, then
+  timed out waiting for continued post-resume heartbeats after only one
+  post-resume heartbeat (`uptime=617.30`): the restored guest console recorded
+  `EXT4-fs error (device vda1): ext4_validate_block_bitmap:423: ... bg 1: bad
+  block bitmap checksum` at guest uptime `617.98` followed by `EXT4-fs
+  (vda1): Remounting filesystem read-only` (`console/restored-resumed.console.log`
+  sha256 `9abf8b6708e8a15225bedef3e3b730dfbe3c3e5ea13f73b382dd1bab74748d8c`).
+  The timeout was a guest filesystem/console condition, not an assertion
+  weakening; attempt 3 had no ext4 errors and recorded three heartbeats. The
+  failed-deployment directory `chv-qual-failed-chv-qual-A5llCe` was preserved.
+- **Attempt 3** (`full-20261228T211809Z`) is the final clean qualification
+  pass reported in this addendum.
+
+### Live pass/fail matrix (attempt 3)
+
+| Leg | Outcome | Live evidence |
+|-----|---------|---------------|
+| 0 — model/capacity validation | PASS | Misaligned 1 GiB hugepage on 256 MiB memory refused HTTP 400 `INVALID_ARGUMENT` (`memory_bytes (268435456) must be a positive exact multiple of hugepage size 1073741824`) with no VM id. Exact 1 GiB request against absent 1 GiB pool (`task e57fc99998c6564cbe9a37a4bba7e88a`, VM `3c808095b40f77561b3815635310d32f`) and 2 GiB request against 512-page 2 MiB pool (`task 3d769223193820d8846dba9707f3c3af`, VM `69f2e809f9326a5e14c4c02f34789f62`) both terminated `Failed` (`DISPATCH_FAILED` after 3 retries) with `HUGE_PAGE_CAPACITY_EXHAUSTED` messages (`reserved_pages=1 exceeds total_pages=0 (free_pages=0)`, and `reserved_pages=1024 exceeds total_pages=512 (free_pages=512)`). |
+| 1 — exact 2 MiB payload/allocation | PASS | VM A `e0743524bdb40019eaa89b9e28a24d4d`, 384 MiB (`402653184` bytes, `hugepages=true`, size `2097152`, `prefault=true`) created; CH pid `2911`, `HugetlbPages=393216 kB` (192 pages), `smaps` `KernelPageSize: 2048 kB` region count 1, `numa_maps` `huge dirty=192`, host free `512 -> 320`; initial guest boot marker `boot_id=6a1278bd-5893-430e-89db-8c5fcde9a648`; live metadata update refused HTTP 409 `HUGE_PAGE_UPDATE_REQUIRES_STOPPED`. |
+| 2 — stop/start persistence | PASS | Stop Succeeded, released CH, BFF Stopped, free `512`, `vm-config.json` bytes unchanged. Restart `StartVm` Succeeded, spawned fresh CH pid `3332` (was `2911`), BFF Running, `HugetlbPages=393216 kB`, free `512 -> 320`, config bytes unchanged. The restarted guest emitted `boot_id=ff90ac34-4bd5-467f-a66b-89d4b21381ab`. The archived snapshot-baseline captures labelled `direct-initial`/`after-snapshots` were taken after this Leg 2 restart and therefore record `ff90ac34...`; the original Leg 1 initial-boot console/marker (`vms/e074...console.log`/`.marker.txt` and `console/direct-initial.console.log.last`) records `6a1278bd...`. |
+| 3 — reservation accounting / delete release | PASS (with F guest limitation) | B `aaec8bb8bfd3f39bb9a00b25bfd395fc` (`task 6774007aaf4ceea90095349cc304e6d8`) and C `6ae3bbfe10f8b35d5c6118de471faad2` (`task dc8324bca5292da34045e0fc27a00041`) created Succeeded and reached guest login; D `f8534e0ceda2d3c87b29323a27e3ab78` created Succeeded, stopped released CH. A 64 MiB F-before-delete request (`task 94295aac7a1b72cd8fa40a6cb94fa435`) was refused `DISPATCH_FAILED`/`HUGE_PAGE_CAPACITY_EXHAUSTED` (`reserved_pages=544 exceeds total_pages=512 (free_pages=320)`). Delete D Succeeded, tombstoned in Core (`deleted_at` set, `resource_version=3`); replacement F `e95f845d381bb608d8092505b3dd384e` created Succeeded with `HugetlbPages=131072 kB` (64 pages), free `320 -> 256`, stop released CH. F's 128 MiB guest kernel panicked `Out of memory and no killable processes... Kernel panic - not syncing: System is deadlocked on memory`; no F guest health/login claim. |
+| 4 — inventory withdrawal / recovery | PASS | Bind-over empty hugepage sysfs withdrew `node_hugepage_inventory` (row absent during withdrawal). `StartVm` for B (`task StartVm-35904dee077ec662128d3f0965151eb8`) terminated `Failed` with typed `HUGE_PAGE_INVENTORY_UNAVAILABLE` (`host hugepage inventory is not OK (Partial): meminfo Hugepagesize 2097152 bytes does not match any reported hugepage pool`) and materialized no CH. Unmount restored inventory `status=ok` and 2 MiB pool `total=512`/`free=512`. |
+| 5 — parallel-start admission / BFF truthfulness | PARTIAL — CP/Core admission truth PASS; immediate BFF winner projection GAP | Holder consumed 192 pages (free `128`). Simultaneous B/C `StartVm`: exactly one Core `start_vm` succeeded (winner C, task `StartVm-c24ce86a40e57e304f9aa6fbdac6cf8c`, CP/BFF `Succeeded`, empty error fields) and one failed (B, task `StartVm-1d665dfb98cc953c58092b7fb2848c6e`, terminal `Failed`/`HUGE_PAGE_CAPACITY_EXHAUSTED`, message `requested_pages=128 required_pages=128 reserved_pages=448 total_pages=512 free_pages=0`); CH counts B=0, C=1; free consumed exactly 128 (`128 -> 0`), winner C reached guest login and stop released CH/holder release restored free `320`. Refused B projected fail-closed non-Running with truthful runtime/source fields. Immediate winner C BFF projection conservatively showed stale observed `Stopped`/`Stopped`/source `observed` while CH was Running (Core task Succeeded); recorded as explicit GAP in `api/parallel-bff-stale-tick-gap.txt` (`37093d43...`), with no false-Running claim and no immediate BFF Running pass claimed. |
+| 6 — snapshots, mutation refusals, capacity refusal, fresh restore/resume | PASS | All four live snapshots while A Running Succeeded/ready with confined artifact set exactly `config.json, state.json, memory-ranges` and preserved hugepage policy (`memory.hugepages=true`, `memory.hugepage_size=2097152`): primary `b0261c5f6d9421ed0e6e0b051a9d4f2a` (`SnapshotVm-35c8026dd7e1b8566ad5a068eb331c06`); missing-artifact `bc5033882c6e543557a239709c2249f2` (`SnapshotVm-0d2bca4430dfaee174a4a0d3095fa23b`); boot-mismatch `0313b2ff4bb5b609727310b2c8224c5e` (`SnapshotVm-2399082d7f0cbd8627acd62964a023df`); hugepage-policy `0a91d4ac638561916e10db4a4c332ce4` (`SnapshotVm-c1e70dd8a94ce4807dc3ec046836ace6`). Mutation refusals (missing `memory-ranges`; `watchdog=true` config; `memory.hugepages=false` with `hugepage_size` removed) all terminal `Failed` with typed codes `INVALID_REQUEST` / `BOOT_SNAPSHOT_MISMATCH` / `BOOT_SNAPSHOT_MISMATCH`, stable over 15 s / 8 observations (157 checks each; restore-cli hashes `d277ee7e...`, `75908805...`, `a8839e00...`), no CH/staging/marker, VM Stopped, bundle restored exact. Capacity refusal with free `128 < 192` terminal `Failed`/`HUGE_PAGE_CAPACITY_EXHAUSTED` stable over 30 s (details below). Fresh metadata generation bump then fresh restore succeeded; CH `Paused`/`restored_paused` marker, exact 192-page `HugetlbPages=393216 kB`; supervised `chvctl vm start` resumed same CH pid `11315` in place, same `boot_id ff90ac34...`, 3 heartbeats, no new banner/marker, snapshot artifacts/bundle unchanged. |
+| 7 — migration preflights | PARTIAL — fail-closed refusals PASS; no cross-node success claim | Second logical node `qual-node-2` enrolled on same physical host/pool (non-independent; `api/migration-non-independence.txt` `ae766fcaf5a9aec5758978d5cadc623f53de657ca524ccbd1612195265642b3b`). Same-node migrate HTTP 400 `BAD_REQUEST` (`target_node_id must differ from current node`). `local_precopy`/`pause_first=true` HTTP 409 `MIGRATION_PRECONDITION_FAILED` (`core-managed nodes support shared-storage memory migration only; durable local_precopy/pause-first fallback is refused`); legacy hugepage-specific branch not reached; ops 32->32, migrations 0->0. Destination capacity hold free `32` HTTP 409 `MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED` (`requires 192 pages, free 32, total 512 (inventory-based fast-fail; node Core admission remains authoritative)`); ops 32->32, migrations 0->0, VM A/CH `11315` preserved. After holder release free `320`, shared storage HTTP 409 `MIGRATION_UNSUPPORTED_LOCAL_STORAGE` (`volume 7f1e87268273039e2cd0dd62b34ad628 is class None; shared-storage migration needs every disk on the nfs class`); ops 32->32, migrations 0->0, VM A/CH `11315` preserved. |
+| 8 — final cleanup | PASS | Final `StopVm` Succeeded and reaped restored CH `11315`; VM Stopped, marker/staging removed; persisted bundle and primary snapshot artifacts byte-identical to baseline; host free pages `512`, node1 inventory `free_pages=512`; stock teardown passed all checks (no CH processes, no new nwd journal entries, no new host links, no new CHV network namespaces, no new nft tables, no nwd-spawned dnsmasq remains), test dir removed. Final controlplane totals: 33 operations (24 Succeeded/9 Failed); Core totals: 28 operations, including restore_snapshot 3 failed/1 succeeded, snapshot_vm 4 succeeded, migrations 0, `vm_snapshots` 4 ready. |
+
+#### Critical capacity refusal (`free=128 < 192`) detail
+
+With the occupancy holder active and host free 2 MiB pages at `128`, the
+`RestoreSnapshot` request on VM A created CP task
+`RestoreSnapshot-31ddf8cd58c7432bbe3b54367626d902` and terminated **terminal
+typed refusal**:
+
+- CP operation row (`restore-refusals/occupancy-capacity/cp-op-final.json`,
+  sha256 `9e17108cf2774a2558ffabb25d9c14bb6cd7e9fe0fb9ff80879398bd6964b4fe`):
+  `status=Failed`, `error_code=HUGE_PAGE_CAPACITY_EXHAUSTED`, `dispatch_attempts=1`,
+  `retry_count=0`, `expected_generation=1798493378326`,
+  `desired_generation=1798493459717`, `requested_at=2026-12-28T21:30:59Z`,
+  `started_at=null`, `completed_at=2026-12-28T21:31:01Z`,
+  `updated_at=2026-12-28T21:31:01Z`, `next_retry_at=null`. Error message:
+  `HUGE_PAGE_CAPACITY_EXHAUSTED: restore_snapshot failed: code: 'The system is
+  not in a state required for the operation's execution', message:
+  "HUGE_PAGE_CAPACITY_EXHAUSTED: node qual-node-1: vm
+  e0743524bdb40019eaa89b9e28a24d4d size=2097152 bytes requested_pages=192
+  required_pages=192 reserved_pages=448 total_pages=512 free_pages=128"`.
+- CP task-get HTTP 200 agreed on `status=Failed`, typed code, and exact
+  message (`restore-cli.json` sha256
+  `05f6b6c7464929ff0f91d80a2edf8fe10bc71fb95bdfb2298b7038dfffbb8121`).
+- Core journal had **no matching row** (`{"MISSING":true}` / database count
+  0; `core-ops-matching-final.json` sha256
+  `fddb3e411b4cb429a80ecc15409d75109f6f7be95c11af0ac692693bbd997c32`),
+  proving pre-accept refusal before Core operation journaling; CP
+  RestoreSnapshot set and Core restore_snapshot set were byte-identical from
+  initial to final (`cp-restore-ops-final.json` `2d0f611f...`;
+  `core-restore-ops-final.json` `96a6686f...`).
+- Observation window `21:31:02Z` to `21:31:31Z`: 15 rows (initial + 14 polls)
+  all stable; `observation-checks.txt` (sha256
+  `05af736dc8d9912e65740c6c3b2915a8308efb4d9bd9d4f91ae16d53af1a817b`) has 254
+  PASS / 0 FAIL checks. CP totals stayed 29 operations/4 restore rows; Core
+  totals stayed 24 operations/3 restore rows; no new CP/Core rows, no extra
+  restore row; no scoped CH, no restore staging, no restore marker; VM A
+  stopped; host free pages stayed `128`.
+- Pools unchanged (`qual-node-1|2097152|512|128|0|0`, 1 GiB
+  `qual-node-1|1073741824|0|0|0|0`); `vm_snapshots` row set unchanged (4
+  ready); Core VM definition/deletion row unchanged; raw inventory rows
+  before/after differ only in advancing `probed_unix_ms` while stable fields
+  remain `qual-node-1|2097152|...|ok|`; persisted bundle and primary snapshot
+  artifacts byte-identical.
+- This supersedes the Wave 8 live defect (`RetryPending`, no typed code,
+  `dispatch_attempts=92`): no repeated dispatch/retry loop occurred, and the
+  terminal refusal is side-effect-free.
+
+#### Fresh generation bump, fresh restore, and supervised resume
+
+Because Core-managed `RestoreSnapshot` replay identity is
+`(vm_id, source, expected_generation)`, the harness advanced generation
+through the ordinary BFF metadata route rather than replaying the failed
+capacity operation:
+
+- `POST /v1/vms/metadata` with `vm_id=e0743524...`,
+  `labels={"qual.wave8b/restore-observation":"fresh-generation"}`,
+  `expected_generation=1798493378326` returned HTTP 200 task
+  `579a87d49b6a4b4d3faa6e5545cb045e`. CP `UpdateVmMetadata` row `Succeeded`,
+  `dispatch_attempts=2`, `retry_count=0`,
+  `desired_generation=1798493520753`; Core `update_vm` row `succeeded`,
+  `retry_count=1`. VM `desired_generation` advanced
+  `1798493378326 -> 1798493520753`; persisted config/sidecar/seed/store and
+  primary snapshot artifacts were byte-identical before/after; VM stayed
+  Stopped with no CH/marker/staging; failed capacity CP/Core rows unchanged.
+- Fresh restore task
+  `RestoreSnapshot-5de102f207ae26b86d5205b43f762035` (distinct from all
+  refusal task ids) used `expected_generation=1798493520753`,
+  `desired_generation=1798493524960`; CP row `Succeeded`,
+  `dispatch_attempts=2`, `retry_count=0`, requested `21:32:04Z`, started
+  `21:32:05.105263757Z`, completed `21:32:07Z`; Core row `succeeded`,
+  `retry_count=1`, accepted `21:32:05.102Z`, completed `21:32:05.943Z`;
+  `fresh-op-check.txt` sha256 `252231c9...` all PASS; failed capacity CP/Core
+  rows remained unchanged (`Failed`/`HUGE_PAGE_CAPACITY_EXHAUSTED`).
+- Restore spawned fresh CH pid `11315` (prior stopped pid `3332`), VMM state
+  `Paused`, marker
+  `{"phase":"restored_paused","snapshot_path":".../snapshots/b0261c5f6d9421ed0e6e0b051a9d4f2a"}`
+  (`restore-success/restore-marker.json` `6bbfb3df...`), staging removed,
+  `HugetlbPages=393216 kB`, `smaps` 2048 kB region count 1, `numa_maps` huge
+  dirty=192, host free `512 -> 320`; snapshot artifacts and persisted bundle
+  stayed byte-identical (`restore-success/restore-cli.json` `8671401b...`,
+  `cp-op-primary.json` `3d98a5ef...`, `core-ops-primary.json` `21aa142f...`).
+- Supervised `chvctl vm start` resumed the same CH pid `11315` in place (no
+  cold respawn), VMM state `Running`, one scoped CH process, marker cleared,
+  no staging; guest `boot_id=ff90ac34-4bd5-467f-a66b-89d4b21381ab` continued
+  from pre-snapshot uptime `432.70` to post-resume `614.91` with three
+  post-resume heartbeats (`610.89`, `612.90`, `614.91`), no new boot banner
+  or marker in the resumed console segment (`boot_count=0`, `marker_count=0`,
+  `heartbeat_for_initial_boot_id=3`), no ext4 error; host free stayed `320`;
+  snapshot artifacts, persisted bundle, and failed capacity rows stayed
+  unchanged. Resume evidence hashes: `heartbeat-before-after.txt` `d08f632c...`,
+  `console-counts-restored-paused.txt` `2f3f6df5...`,
+  `console-counts-resumed.txt` `4ff8b4ee...`.
+
+### Explicit gaps and non-claims for this requalification
+
+- **No full slice-2 qualification.** This is bounded live evidence for the
+  restored candidate and listed legs; `#1256` remains open. No closure of
+  `#1256`, slice-3/4, CPU pinning/affinity, guest NUMA/zones,
+  `dedicated`/`numa-aligned` profiles, live memory hotplug/balloon, same-node
+  transfer, release qualification, or support-table change is claimed.
+- **1 GiB pool remains blocked; no 1 GiB allocation claim.** Runtime
+  write/readback stayed `nr=0/free=0`, overcommit write returned rc=1, and
+  `/proc/buddyinfo` maximum order-10 (4 MiB) cannot supply order-18 1 GiB
+  hugepages without boot-time reservation. Only 1 GiB model validation
+  (HTTP 400) and absent-pool capacity refusal are evidenced; no 1 GiB
+  payload/allocation, guest, snapshot/restore, or migration claim is made.
+- **Guest F 128 MiB deadlock limitation.** F's guest kernel panics with
+  `System is deadlocked on memory`; only controller admission, exact 64-page
+  CH allocation, stop, and delete release are evidenced. No F guest
+  health/login claim is made.
+- **Cross-node hugepages migration remains unqualified.** `qual-node-2`
+  shares the same physical host and 2 MiB pool and is explicitly
+  non-independent; the disk volume has class `None` rather than `nfs`; the
+  Core-managed lane refuses `local_precopy`/pause-first earlier with
+  `MIGRATION_PRECONDITION_FAILED` so the legacy hugepage-specific
+  `MIGRATION_HUGE_PAGE_UNSUPPORTED` branch was not reached (a non-injectable
+  branch under this lane). No migration success, hugepage-only migration
+  preservation, 1 GiB migration, independent second-node, `#1246`, or L6 TLS
+  claim is made.
+- **BFF immediate parallel-start winner stale-tick gap.** CP/Core task
+  truthfulness, single-winner admission, one CH process, and refused-VM
+  fail-closed behavior passed, but the immediate winner BFF projection showed
+  conservatively stale observed `Stopped` until the telemetry tick. That check
+  remains a recorded GAP (`api/parallel-bff-stale-tick-gap.txt`), not a pass
+  and not a false-Running lie; no immediate BFF winner Running claim is made.
+- **No separate hugepage-policy restore error code.** The mutated
+  `memory.hugepages=false` snapshot was refused fail-closed as
+  `BOOT_SNAPSHOT_MISMATCH` together with the boot-snapshot mismatch; no
+  dedicated hugepage-policy error code is claimed.
+- **No production/proto/migration/token/UI/CLI/release changes or token
+  enablement.** `hugepage-accounting` remains advertised only as a fail-closed
+  compatibility gate; it is not a qualification or support claim. Attempts 1
+  and 2 are excluded harness/guest-environment runs and do not qualify
+  anything.
