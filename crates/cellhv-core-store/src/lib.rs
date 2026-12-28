@@ -16158,12 +16158,16 @@ mod tests {
         let (_directory, path, mut store) = new_store();
         let original = vm("vm-restore", 1);
         store.create_vm(&original).unwrap();
+        // E is the caller-observed CP desired generation (timestamp-shaped)
+        // and is intentionally distinct from the Core VM CAS version V=1.
+        let expected_generation = 1_798_454_372_505_u64;
+        assert_ne!(expected_generation, 1);
         let request = serde_json::json!({
             "command": {
                 "command": "restore_snapshot",
                 "vm_id": "vm-restore",
                 "snapshot_path": "/var/lib/chv/runtime/vms/vm-restore/snapshots/snap-1",
-                "expected_generation": 1
+                "expected_generation": expected_generation
             },
             "expected_vm_version": 1
         });
@@ -16224,18 +16228,25 @@ mod tests {
         );
         assert_eq!(entry.operation.status, OperationStatus::Succeeded);
         assert_eq!(entry.request, request);
+        assert_eq!(
+            entry.request["command"]["expected_generation"],
+            serde_json::json!(expected_generation)
+        );
+        assert_eq!(entry.request["expected_vm_version"], serde_json::json!(1));
+        assert_eq!(reopened.get_vm(&original.id).unwrap(), original);
     }
 
     #[test]
     fn restore_snapshot_version_is_checked_at_acceptance() {
         let (_directory, _path, mut store) = new_store();
         store.create_vm(&vm("vm-1", 1)).unwrap();
+        let expected_generation = 1_798_454_372_505_u64;
         let request = serde_json::json!({
             "command": {
                 "command": "restore_snapshot",
                 "vm_id": "vm-1",
                 "snapshot_path": "snap-1",
-                "expected_generation": 2
+                "expected_generation": expected_generation
             },
             "expected_vm_version": 2,
         });
@@ -16269,6 +16280,42 @@ mod tests {
                     ..
                 }
             ),
+            "unexpected error: {error:?}"
+        );
+
+        // A timestamp E never weakens the Core VM CAS check: a missing VM is
+        // still refused before journaling.
+        let missing_request = serde_json::json!({
+            "command": {
+                "command": "restore_snapshot",
+                "vm_id": "vm-missing",
+                "snapshot_path": "snap-1",
+                "expected_generation": expected_generation
+            },
+            "expected_vm_version": 1,
+        });
+        let missing_operation = Operation {
+            id: OperationId::new("op-restore-snapshot-missing").unwrap(),
+            kind: OperationKind::RestoreSnapshot,
+            subject: OperationSubject::Vm(VmId::new("vm-missing").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&missing_request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &missing_operation,
+                request: &missing_request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "restore-snapshot-tests",
+                idempotency_key: &IdempotencyKey::new("restore-snapshot-missing").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .expect_err("a missing restore snapshot VM must be refused");
+        assert!(
+            matches!(error, StoreError::NotFound { kind: "vm", .. }),
             "unexpected error: {error:?}"
         );
     }

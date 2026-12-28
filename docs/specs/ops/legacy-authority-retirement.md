@@ -724,19 +724,22 @@ after the rc.23 cut, not in rc.22/rc.23):
   `OperationKind::RestoreSnapshot` (VM subject, never volume subject, ordinary
   running-interrupted `InspectRequired` restart policy) and journal-only
   `MutationCommand::RestoreSnapshot { vm_id, snapshot_path, expected_generation }`
-  that binds the caller-observed generation into the canonical request
-  fingerprint and journaled command, requires a positive `expected_generation`
-  ≤`i64::MAX` equal to `expected_vm_version`, and validates the same strict
-  path shape. Additive migration
+  that binds the caller-observed control-plane desired generation E into the
+  canonical request fingerprint and journaled command, requires a positive
+  `expected_generation` ≤`i64::MAX`, and validates the same strict path shape.
+  E is distinct from the Core VM CAS counter carried in
+  `expected_vm_version` (checked against the live VM `resource_version`); they
+  are not required to be equal. Additive migration
   `0013_restore_snapshot_operation.sql` preserves existing rows/order and five
   indexes and extends the kind/subject constraints with `restore_snapshot`
   (immutable-migration fixture hash updated); no standalone Core snapshot
   table is introduced. The agent handler validates target node/expected
-  generation/safe VM id, adapts to Core with a replay-stable expected version,
-  submits/waits for the terminal ack, maps `GetOperationStatus` to a VM
-  subject, and projects the operation as a journal-only VM no-op. The legacy
-  direct-CH path ignores the additive field and keeps its stale-generation
-  check.
+  generation/safe VM id, resolves the Core CAS version (journaled on replay,
+  live on first arrival) and passes E and V through separately, adapts to Core
+  with a replay-stable expected version, submits/waits for the terminal ack,
+  maps `GetOperationStatus` to a VM subject, and projects the operation as a
+  journal-only VM no-op. The legacy direct-CH path ignores the additive field
+  and keeps its stale-generation check.
 - the runtime validates and confines the snapshot artifact under
   `{runtime_dir}/vms/{vm_id}/snapshots` through pinned no-follow fds (no
   symlink ancestors/leaf, strict bounded `config.json`/`state.json` and
