@@ -3,9 +3,9 @@ use crate::error::ControlPlaneServiceError;
 use crate::media_boot::{
     ensure_boot_order_references_exist, ensure_expected_generation_matches,
     ensure_media_attachment_id_unique, ensure_media_not_referenced_by_boot_order,
-    ensure_media_registered_for_node, iso_media_attachment_from_proto, media_row_from_attachment,
-    replay_correlation_matches, validate_boot_order_ids, MediaBootCorrelation, MediaBootVmState,
-    MEDIA_BOOT_STOPPED_MESSAGE,
+    ensure_media_registered_for_node, ensure_storage_not_referenced_by_boot_order,
+    iso_media_attachment_from_proto, media_row_from_attachment, replay_correlation_matches,
+    validate_boot_order_ids, MediaBootCorrelation, MediaBootVmState, MEDIA_BOOT_STOPPED_MESSAGE,
 };
 use crate::network_attachment::{
     apply_durable_network_attachment_fields, core_validation_error, decode_correlation,
@@ -10983,6 +10983,15 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let attached_vm_id = Self::parse_vm_id(request.vm_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
+
+        // #1213: refuse detaching a storage volume still referenced by the
+        // VM's firmware boot order before journaling or clearing attachment.
+        ensure_storage_not_referenced_by_boot_order(
+            self.desired_state_repo.pool(),
+            attached_vm_id.as_str(),
+            volume_id.as_str(),
+        )
+        .await?;
 
         // #1081: detach must reach the node that actually holds the VM's
         // attachment. The BFF supplies the volume's home node as the request

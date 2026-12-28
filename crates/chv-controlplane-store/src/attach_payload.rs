@@ -101,6 +101,86 @@ fn invalid_configuration(reason: String) -> StoreError {
 /// - Missing operations, wrong operation/resource identity, malformed
 ///   correlation payloads, VM mismatches, or duplicate resolved ids fail
 ///   closed instead of guessing.
+fn resolve_storage_attachment_identity(
+    vm_id: &str,
+    volume_id: String,
+    attachment_operation_id: Option<String>,
+    operation_type: Option<String>,
+    resource_id: Option<String>,
+    correlation_id: Option<String>,
+) -> Result<String, StoreError> {
+    let explicit_operation = attachment_operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let resolved = match explicit_operation {
+        None => volume_id.clone(),
+        Some(operation_id) => {
+            let operation_type = operation_type.ok_or_else(|| {
+                invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references missing \
+                     attachment operation '{operation_id}'"
+                ))
+            })?;
+            let resource_id = resource_id.ok_or_else(|| {
+                invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     attachment operation '{operation_id}' with no resource id"
+                ))
+            })?;
+            let correlation = correlation_id.ok_or_else(|| {
+                invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     attachment operation '{operation_id}' with no correlation payload"
+                ))
+            })?;
+            if operation_type != "AttachVolume" {
+                return Err(invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     operation '{operation_id}' of type '{operation_type}', not AttachVolume"
+                )));
+            }
+            if resource_id != volume_id {
+                return Err(invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     AttachVolume operation '{operation_id}' for resource '{resource_id}'"
+                )));
+            }
+            let payload = attach_dispatch_payload(&correlation).map_err(|_| {
+                invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     AttachVolume operation '{operation_id}' with malformed correlation payload"
+                ))
+            })?;
+            if payload.vm_id != vm_id {
+                return Err(invalid_configuration(format!(
+                    "attached storage volume '{volume_id}' on vm '{vm_id}' references \
+                     AttachVolume operation '{operation_id}' targeting vm '{}'",
+                    payload.vm_id
+                )));
+            }
+            if payload.online {
+                let attachment_id = payload.attachment_id.ok_or_else(|| {
+                    invalid_configuration(format!(
+                        "online AttachVolume operation '{operation_id}' for volume \
+                         '{volume_id}' has no explicit attachment_id"
+                    ))
+                })?;
+                if attachment_id == volume_id {
+                    return Err(invalid_configuration(format!(
+                        "online AttachVolume operation '{operation_id}' for volume \
+                         '{volume_id}' reuses volume_id as attachment_id"
+                    )));
+                }
+                attachment_id.to_string()
+            } else {
+                volume_id.clone()
+            }
+        }
+    };
+    Ok(resolved)
+}
+
 pub async fn resolve_attached_storage_attachment_ids(
     pool: &StorePool,
     vm_id: &str,
@@ -126,75 +206,14 @@ pub async fn resolve_attached_storage_attachment_ids(
 
     let mut ids = BTreeSet::new();
     for (volume_id, attachment_operation_id, operation_type, resource_id, correlation_id) in rows {
-        let explicit_operation = attachment_operation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let resolved = match explicit_operation {
-            None => volume_id.clone(),
-            Some(operation_id) => {
-                let operation_type = operation_type.ok_or_else(|| {
-                    invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references missing \
-                         attachment operation '{operation_id}'"
-                    ))
-                })?;
-                let resource_id = resource_id.ok_or_else(|| {
-                    invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         attachment operation '{operation_id}' with no resource id"
-                    ))
-                })?;
-                let correlation = correlation_id.ok_or_else(|| {
-                    invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         attachment operation '{operation_id}' with no correlation payload"
-                    ))
-                })?;
-                if operation_type != "AttachVolume" {
-                    return Err(invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         operation '{operation_id}' of type '{operation_type}', not AttachVolume"
-                    )));
-                }
-                if resource_id != volume_id {
-                    return Err(invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         AttachVolume operation '{operation_id}' for resource '{resource_id}'"
-                    )));
-                }
-                let payload = attach_dispatch_payload(&correlation).map_err(|_| {
-                    invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         AttachVolume operation '{operation_id}' with malformed correlation payload"
-                    ))
-                })?;
-                if payload.vm_id != vm_id {
-                    return Err(invalid_configuration(format!(
-                        "attached storage volume '{volume_id}' on vm '{vm_id}' references \
-                         AttachVolume operation '{operation_id}' targeting vm '{}'",
-                        payload.vm_id
-                    )));
-                }
-                if payload.online {
-                    let attachment_id = payload.attachment_id.ok_or_else(|| {
-                        invalid_configuration(format!(
-                            "online AttachVolume operation '{operation_id}' for volume \
-                             '{volume_id}' has no explicit attachment_id"
-                        ))
-                    })?;
-                    if attachment_id == volume_id {
-                        return Err(invalid_configuration(format!(
-                            "online AttachVolume operation '{operation_id}' for volume \
-                             '{volume_id}' reuses volume_id as attachment_id"
-                        )));
-                    }
-                    attachment_id.to_string()
-                } else {
-                    volume_id.clone()
-                }
-            }
-        };
+        let resolved = resolve_storage_attachment_identity(
+            vm_id,
+            volume_id,
+            attachment_operation_id,
+            operation_type,
+            resource_id,
+            correlation_id,
+        )?;
         if !ids.insert(resolved.clone()) {
             return Err(invalid_configuration(format!(
                 "attached storage on vm '{vm_id}' resolves duplicate attachment_id '{resolved}'"
@@ -202,4 +221,47 @@ pub async fn resolve_attached_storage_attachment_ids(
         }
     }
     Ok(ids)
+}
+
+/// Resolve the authoritative attachment id for one storage volume currently
+/// recorded as attached to `vm_id`. Returns `Ok(None)` when no matching
+/// `volume_desired_state` row binds the volume to this VM, so callers can
+/// preserve the historical volume-id fallback for legacy rows.
+pub async fn resolve_attached_storage_attachment_id(
+    pool: &StorePool,
+    vm_id: &str,
+    volume_id: &str,
+) -> Result<Option<String>, StoreError> {
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT vds.volume_id, vds.attachment_operation_id, \
+                o.operation_type, o.resource_id, o.correlation_id \
+         FROM volume_desired_state vds \
+         LEFT JOIN operations o ON o.operation_id = vds.attachment_operation_id \
+         WHERE vds.volume_id = ? AND vds.attached_vm_id = ?",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((volume_id, attachment_operation_id, operation_type, resource_id, correlation_id)) =
+        row
+    else {
+        return Ok(None);
+    };
+    resolve_storage_attachment_identity(
+        vm_id,
+        volume_id,
+        attachment_operation_id,
+        operation_type,
+        resource_id,
+        correlation_id,
+    )
+    .map(Some)
 }

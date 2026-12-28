@@ -489,10 +489,38 @@ unadvertised). Deep-review findings were closed with regression coverage:
   non-existent ISO media attachment typed-invalid before journaling/version
   advancement while preserving exact idempotency replay; detach never deletes
   the operator-owned host media file.
+- **Ordinary storage mutation coordination:** ordinary storage disk add/update,
+  hot remove, and runtime `DetachVolume` coordinate any existing media-state
+  sidecar with the persisted config in one checked, rollback/readback-verified
+  commit. Detached disk ids are removed from `base_disk_order`; newly added
+  ids are appended; same-path disk-id replacement remaps both baseline and
+  `boot_order`; malformed, stale, or symlinked sidecars fail closed instead of
+  desynchronizing, and VMs without a sidecar never gain one from ordinary
+  storage mutation. Detaching a storage attachment still referenced by
+  `boot_order` is refused before mutation at Core operations admission, Core
+  store detach acceptance, CP admission (resolving explicit online attachment
+  ids from durable attach correlation with volume-id fallback), the runtime
+  detach preflight, and the process adapter before `/api/v1/vm.remove-device`,
+  using `STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER` and the typed runtime
+  `StorageDetachReferencedByBootOrder` failure.
+- **Create-time baseline capture:** `create_vm` captures the emitted disk-id
+  order before applying `definition.boot_order` and passes that explicit
+  baseline to initial media-state sidecar persistence, so clearing the boot
+  order later restores the original storage/media disk order rather than a
+  boot-promoted order.
+- **Regression coverage:** process tests cover sidecar-preserving ordinary disk
+  add/update/remove, boot-referenced storage refusal, stale/malformed/symlink
+  fail-closed behavior, legacy no-sidecar compatibility, and start/respawn
+  after ordinary storage detach; runtime tests cover pre-promotion baseline
+  restore, storage-detach refusal without side effects, and sidecar update plus
+  start after ordinary storage detach; Core operations/store and CP tests cover
+  refusal before journaling/version advancement and explicit online versus
+  legacy attachment-id resolution.
 
 Qualification evidence remains the earlier isolated nested-KVM run (371 PASS /
-0 FAIL / 1 root-DAC warning) with clean teardown; that evidence predates
-these deep-review hardening changes and must be rerun on the fixed branch
-before any capability enablement or qualification claim. Firmware boot-order
-behavioral proof and root-DAC bypass remain documented gaps. No capability
-enablement or qualification claim is added by these fixes.
+0 FAIL / 1 root-DAC warning) with clean teardown. That run predates both the
+initial deep-review hardening and these ordinary-storage lifecycle/create
+baseline fixes; it is historical evidence only and must be rerun on the fixed
+branch before any capability enablement or qualification claim. Firmware
+boot-order behavioral proof and root-DAC bypass remain documented gaps. No
+capability enablement or qualification claim is added by these fixes.

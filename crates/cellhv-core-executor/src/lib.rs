@@ -119,6 +119,9 @@ pub enum RuntimeFailure {
     IsoMediaVmStateUnobserved,
     /// #1213: ISO media detach refused because boot_order still references it.
     IsoMediaDetachReferencedByBootOrder,
+    /// #1213: ordinary storage disk detach refused because boot_order still
+    /// references the attachment.
+    StorageDetachReferencedByBootOrder,
     /// #1213: ISO media path/allowlist/regular-file/ISO-signature refusal.
     IsoMediaInvalid,
     /// #1213: firmware boot-order edit refused on a non-stopped VM.
@@ -320,6 +323,7 @@ impl RuntimeFailure {
             Self::IsoMediaDetachReferencedByBootOrder => {
                 "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER"
             }
+            Self::StorageDetachReferencedByBootOrder => "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER",
             Self::IsoMediaInvalid => "ISO_MEDIA_INVALID",
             Self::BootOrderVmNotStopped => "BOOT_ORDER_VM_NOT_STOPPED",
             Self::BootOrderVmStateUnobserved => "BOOT_ORDER_VM_STATE_UNOBSERVED",

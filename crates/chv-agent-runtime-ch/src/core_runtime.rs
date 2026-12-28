@@ -1397,6 +1397,9 @@ impl CloudHypervisorCoreRuntime {
             "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER" => {
                 Some(RuntimeFailure::IsoMediaDetachReferencedByBootOrder)
             }
+            "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER" => {
+                Some(RuntimeFailure::StorageDetachReferencedByBootOrder)
+            }
             "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED" => {
                 Some(RuntimeFailure::BootOrderDirectKernelUnsupported)
             }
@@ -1980,6 +1983,11 @@ impl CloudHypervisorCoreRuntime {
                 qos: None,
             });
         }
+        // Capture the emitted disk order before boot_order promotion so the
+        // media-state sidecar preserves the true baseline order for later
+        // boot-order clears.
+        let base_disk_order: Vec<String> =
+            disks.iter().filter_map(|disk| disk.id.clone()).collect();
         if !definition.boot_order.is_empty() {
             let mut ordered = Vec::with_capacity(disks.len());
             for id in &definition.boot_order {
@@ -2153,6 +2161,7 @@ impl CloudHypervisorCoreRuntime {
                     &vm_dir,
                     &canonical_media,
                     &definition.boot_order,
+                    &base_disk_order,
                     |_, _| {
                         Err(crate::process::AtomicWriteError::AfterRename(
                             std::io::Error::other("injected initial media sidecar writer failure"),
@@ -2164,6 +2173,7 @@ impl CloudHypervisorCoreRuntime {
                     &vm_dir,
                     &canonical_media,
                     &definition.boot_order,
+                    &base_disk_order,
                 )
             };
             if let Err(error) = persist_result {
@@ -2982,6 +2992,14 @@ impl CloudHypervisorCoreRuntime {
         }
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         let api_socket = vm_api_socket(&vm_dir);
+        // Runtime defense-in-depth: an existing media-state sidecar that
+        // references this storage attachment from boot_order refuses the
+        // detach before any live device or persisted state is mutated.
+        if let Err(error) =
+            crate::process::preflight_hot_remove_device(&vm_dir, attachment_id.as_str())
+        {
+            return Err(Self::map_err(error));
+        }
         // Prove absence before the CH call: a device that is already gone
         // must not turn a retried detach into a failure. Only a live VMM that
         // positively does not list the id may skip `vm.remove-device`; an
@@ -3017,7 +3035,11 @@ impl CloudHypervisorCoreRuntime {
         if absent_before {
             // Drop it from the persisted payload too: a stale entry would
             // resurrect a volume the desired state removed on the next boot.
-            crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+            if let Err(error) =
+                crate::process::persist_hot_removed_device_checked(&vm_dir, attachment_id.as_str())
+            {
+                return Err(Self::map_err(error));
+            }
             warn!(
                 vm_id,
                 device_id = %attachment_id,
@@ -3030,13 +3052,30 @@ impl CloudHypervisorCoreRuntime {
                 .remove_device(vm_id, attachment_id.as_str(), Some(op_id))
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Keep any existing media-state sidecar in lockstep with
+                    // the persisted payload after a successful adapter
+                    // removal. ProcessCloudHypervisorAdapter already performs
+                    // this checked commit, so this is idempotent there, and it
+                    // keeps the runtime-owned invariant for every adapter.
+                    if let Err(error) = crate::process::persist_hot_removed_device_checked(
+                        &vm_dir,
+                        attachment_id.as_str(),
+                    ) {
+                        return Err(Self::map_err(error));
+                    }
+                }
                 Err(ChvError::NotFound { .. }) => {
                     // A stopped VM has no live VMM device to remove, but the
                     // attachment may have been staged into `vm-config.json` by
                     // M1's stopped-attach path. Drop it there too so the next
                     // boot does not resurrect a volume the desired state removed.
-                    crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+                    if let Err(error) = crate::process::persist_hot_removed_device_checked(
+                        &vm_dir,
+                        attachment_id.as_str(),
+                    ) {
+                        return Err(Self::map_err(error));
+                    }
                     warn!(
                         vm_id,
                         device_id = %attachment_id,
@@ -3055,10 +3094,12 @@ impl CloudHypervisorCoreRuntime {
                         .await
                     {
                         Ok(crate::process::LiveDeviceState::Absent) => {
-                            crate::process::persist_hot_removed_device(
+                            if let Err(error) = crate::process::persist_hot_removed_device_checked(
                                 &vm_dir,
                                 attachment_id.as_str(),
-                            );
+                            ) {
+                                return Err(Self::map_err(error));
+                            }
                             warn!(
                                 vm_id,
                                 device_id = %attachment_id,
@@ -15060,6 +15101,22 @@ mod tests {
         assert!(matches!(
             CloudHypervisorCoreRuntime::map_err(detach_referenced()),
             RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+        ));
+
+        let detach_storage_referenced = || ChvError::Precondition {
+            code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".into(),
+            reason: "storage attachment disk-a is still referenced by boot_order".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(
+                detach_storage_referenced(),
+                &detach
+            ),
+            RuntimeFailure::StorageDetachReferencedByBootOrder
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(detach_storage_referenced()),
+            RuntimeFailure::StorageDetachReferencedByBootOrder
         ));
 
         let attach_invalid_path = ChvError::InvalidArgument {

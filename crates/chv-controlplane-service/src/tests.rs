@@ -40982,6 +40982,168 @@ async fn iso_media_boot_order_and_collision_use_explicit_online_storage_attachme
 }
 
 #[tokio::test]
+async fn storage_detach_refuses_boot_order_reference_with_correlated_and_legacy_ids() {
+    use crate::error::ControlPlaneServiceError;
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_media_boot_node(
+        &pool,
+        MEDIA_BOOT_NODE,
+        Some("core-managed"),
+        Some(r#"["iso-media-attach","boot-order-ordering"]"#),
+    )
+    .await;
+    seed_stopped_media_boot_vm(&pool, "vm-storage-detach", MEDIA_BOOT_NODE).await;
+    seed_volume_on_node(&pool, "vol-online-detach", MEDIA_BOOT_NODE).await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, correlation_id) \
+         VALUES ('op-online-detach-attach', 'key-online-detach-attach', 'volume', 'vol-online-detach', \
+                 'AttachVolume', 'Accepted', \
+                 'vm=vm-storage-detach:attach-online=true;attachment_id=disk-online-detach;attach-authority=core-managed:prev=')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state \
+         SET attached_vm_id = 'vm-storage-detach', attachment_operation_id = 'op-online-detach-attach' \
+         WHERE volume_id = 'vol-online-detach'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_order_json = '[\"disk-online-detach\"]' \
+         WHERE vm_id = 'vm-storage-detach'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = service
+        .detach_volume(
+            dp4_detach_request(MEDIA_BOOT_NODE, "vol-online-detach", "vm-storage-detach"),
+            None,
+        )
+        .await
+        .expect_err("online storage attachment referenced by boot order must refuse detach");
+    assert!(
+        matches!(
+            &error,
+            ControlPlaneServiceError::InvalidArgument(message)
+                if message.contains("STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER")
+                    && message.contains("disk-online-detach")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        1,
+        "refused detach must journal no additional operation"
+    );
+    let (attached, attachment_op): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-online-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-storage-detach"));
+    assert_eq!(attachment_op.as_deref(), Some("op-online-detach-attach"));
+    assert_eq!(
+        boot_order_json(&pool, "vm-storage-detach").await.as_deref(),
+        Some(r#"["disk-online-detach"]"#)
+    );
+
+    // A dangling durable attachment-operation pointer fails closed before
+    // guessing the legacy volume id, without mutating desired state.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-missing-detach-attach' \
+         WHERE volume_id = 'vol-online-detach'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = service
+        .detach_volume(
+            dp4_detach_request(MEDIA_BOOT_NODE, "vol-online-detach", "vm-storage-detach"),
+            None,
+        )
+        .await
+        .expect_err("dangling attachment correlation must fail closed");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Internal(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        1,
+        "refused detach must journal no additional operation"
+    );
+    let (attached, attachment_op): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-online-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-storage-detach"));
+    assert_eq!(attachment_op.as_deref(), Some("op-missing-detach-attach"));
+
+    // Legacy attached rows without an explicit attachment operation resolve
+    // to the volume id and refuse when that id is referenced by boot order.
+    seed_stopped_media_boot_vm(&pool, "vm-storage-legacy", MEDIA_BOOT_NODE).await;
+    seed_volume_on_node(&pool, "vol-legacy-detach", MEDIA_BOOT_NODE).await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-storage-legacy' \
+         WHERE volume_id = 'vol-legacy-detach'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_desired_state SET boot_order_json = '[\"vol-legacy-detach\"]' \
+         WHERE vm_id = 'vm-storage-legacy'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = service
+        .detach_volume(
+            dp4_detach_request(MEDIA_BOOT_NODE, "vol-legacy-detach", "vm-storage-legacy"),
+            None,
+        )
+        .await
+        .expect_err("legacy volume id referenced by boot order must refuse detach");
+    assert!(
+        matches!(
+            &error,
+            ControlPlaneServiceError::InvalidArgument(message)
+                if message.contains("STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER")
+                    && message.contains("vol-legacy-detach")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        1,
+        "refused detach must journal no additional operation"
+    );
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-legacy-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-storage-legacy"));
+    assert_eq!(
+        boot_order_json(&pool, "vm-storage-legacy").await.as_deref(),
+        Some(r#"["vol-legacy-detach"]"#)
+    );
+}
+
+#[tokio::test]
 async fn core_managed_boot_order_empty_clear_allowed_on_direct_kernel_vm() {
     let (service, pool) = snapshot_family_test_service().await;
     seed_media_boot_node(

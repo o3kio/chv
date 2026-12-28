@@ -424,13 +424,10 @@ pub(crate) async fn ensure_boot_order_references_exist(
     Ok(())
 }
 
-/// Reject detaching a media attachment still referenced by the VM's current
-/// boot order until the order is edited first.
-pub(crate) async fn ensure_media_not_referenced_by_boot_order(
+async fn load_boot_order_json(
     pool: &StorePool,
     vm_id: &str,
-    attachment_id: &str,
-) -> Result<(), ControlPlaneServiceError> {
+) -> Result<Option<Vec<String>>, ControlPlaneServiceError> {
     let raw: Option<Option<String>> =
         sqlx::query_scalar("SELECT boot_order_json FROM vm_desired_state WHERE vm_id = ?")
             .bind(vm_id)
@@ -441,14 +438,24 @@ pub(crate) async fn ensure_media_not_referenced_by_boot_order(
                     "failed to read boot order for vm {vm_id}: {e}"
                 ))
             })?;
-    let order: Option<Vec<String>> = match raw.flatten() {
-        None => None,
-        Some(text) => Some(serde_json::from_str(&text).map_err(|error| {
+    match raw.flatten() {
+        None => Ok(None),
+        Some(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
             ControlPlaneServiceError::Internal(format!(
                 "stored boot_order_json for vm {vm_id} is malformed: {error}"
             ))
-        })?),
-    };
+        }),
+    }
+}
+
+/// Reject detaching a media attachment still referenced by the VM's current
+/// boot order until the order is edited first.
+pub(crate) async fn ensure_media_not_referenced_by_boot_order(
+    pool: &StorePool,
+    vm_id: &str,
+    attachment_id: &str,
+) -> Result<(), ControlPlaneServiceError> {
+    let order = load_boot_order_json(pool, vm_id).await?;
     if order
         .as_ref()
         .is_some_and(|order| order.iter().any(|id| id == attachment_id))
@@ -456,6 +463,44 @@ pub(crate) async fn ensure_media_not_referenced_by_boot_order(
         return Err(ControlPlaneServiceError::InvalidArgument(format!(
             "ISO media attachment '{attachment_id}' is still referenced by boot_order on vm \
              {vm_id}; update boot order first"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject detaching an ordinary storage volume still referenced by the VM's
+/// current firmware boot order. Resolves the authoritative attachment id
+/// (explicit online id or legacy volume id) from the durable attach
+/// correlation before comparing; an empty/absent boot order is unaffected.
+pub(crate) async fn ensure_storage_not_referenced_by_boot_order(
+    pool: &StorePool,
+    vm_id: &str,
+    volume_id: &str,
+) -> Result<(), ControlPlaneServiceError> {
+    let Some(order) = load_boot_order_json(pool, vm_id).await? else {
+        return Ok(());
+    };
+    if order.is_empty() {
+        return Ok(());
+    }
+    let attachment_id =
+        chv_controlplane_store::resolve_attached_storage_attachment_id(pool, vm_id, volume_id)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to resolve storage attachment id for volume {volume_id} on vm {vm_id} \
+             before detach admission: {e}"
+                ))
+            })?
+            .unwrap_or_else(|| volume_id.to_string());
+    let referenced = order
+        .iter()
+        .find(|id| id.as_str() == attachment_id.as_str() || id.as_str() == volume_id)
+        .cloned();
+    if let Some(referenced) = referenced {
+        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+            "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER: storage attachment '{referenced}' is still \
+             referenced by boot_order on vm {vm_id}; update boot order first"
         )));
     }
     Ok(())

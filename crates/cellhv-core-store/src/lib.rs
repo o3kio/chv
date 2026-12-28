@@ -7714,6 +7714,85 @@ fn parse_iso_media_command(
     })
 }
 
+fn validate_storage_detach_boot_order_conn(
+    conn: &Connection,
+    vm_id: &VmId,
+    desired: &VmDefinition,
+    request: &serde_json::Value,
+) -> Result<()> {
+    let current_text: Option<String> = conn
+        .query_row(
+            "SELECT definition_json FROM vms WHERE vm_id=?1 AND deleted_at IS NULL",
+            [vm_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current: Option<VmDefinition> = match current_text {
+        Some(text) => Some(serde_json::from_str(&text).map_err(|error| {
+            StoreError::InvalidDomain(format!(
+                "current VM definition for {vm_id} is unparseable: {error}"
+            ))
+        })?),
+        None => None,
+    };
+    let boot_order_contains = |id: &str| {
+        desired.boot_order.iter().any(|entry| entry == id)
+            || current
+                .as_ref()
+                .is_some_and(|vm| vm.boot_order.iter().any(|entry| entry == id))
+    };
+    if let Some(current) = &current {
+        for removed in current.storage.iter().filter(|old| {
+            !desired
+                .storage
+                .iter()
+                .any(|new| new.attachment_id == old.attachment_id)
+        }) {
+            if boot_order_contains(&removed.attachment_id) {
+                return Err(StoreError::InvalidDomain(format!(
+                    "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER: storage attachment {} is still referenced by boot_order on vm {vm_id}",
+                    removed.attachment_id
+                )));
+            }
+        }
+        if let Some(command) = request
+            .get("command")
+            .and_then(serde_json::Value::as_object)
+        {
+            if command.get("command").and_then(serde_json::Value::as_str) == Some("detach_volume") {
+                if let Some(attachment_id) = command
+                    .get("attachment_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if boot_order_contains(attachment_id) {
+                        return Err(StoreError::InvalidDomain(format!(
+                            "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER: storage attachment {attachment_id} is still referenced by boot_order on vm {vm_id}"
+                        )));
+                    }
+                }
+                if let Some(storage_ref) = command
+                    .get("storage_ref")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if let Some(resolved) = current
+                        .storage
+                        .iter()
+                        .find(|item| item.storage_ref == storage_ref)
+                    {
+                        if boot_order_contains(&resolved.attachment_id) {
+                            return Err(StoreError::InvalidDomain(format!(
+                                "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER: storage attachment {} is still referenced by boot_order on vm {vm_id}",
+                                resolved.attachment_id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_iso_media_boot_order_stopped_conn(
     conn: &Connection,
     vm_id: &VmId,
@@ -7952,6 +8031,15 @@ fn persist_accepted_desired_state(
                     "desired VM state must carry expected resource version + 1".to_owned(),
                 ));
             }
+            // #1213 defense-in-depth: refuse a detach that drops a storage
+            // attachment still referenced by boot_order, using the current
+            // durable VM row plus any canonical detach command reference.
+            validate_storage_detach_boot_order_conn(
+                conn,
+                requested_vm_id,
+                desired,
+                request.request,
+            )?;
             let changed = conn.execute(
                 "UPDATE vms SET definition_json=?1,requested_power_state=?2,observed_power_state=?3,resource_version=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?5 AND resource_version=?6 AND deleted_at IS NULL",
                 params![serde_json::to_string(desired)?, requested_text(desired.requested_power_state), observed_text(desired.observed_power_state), version_i64(accepted)?, desired.id.as_str(), version_i64(expected)?],
@@ -12832,6 +12920,112 @@ mod tests {
             storage_attachment_rows(&store, "vm-1"),
             vec![("disk-1".to_owned(), "volume-2".to_owned())],
             "detach must delete the removed storage attachment row"
+        );
+    }
+
+    #[test]
+    fn detach_acceptance_refuses_boot_order_reference_and_keeps_legacy_requests() {
+        let (_directory, _path, mut store) = new_store();
+        let mut initial = vm("vm-1", 1);
+        initial.boot.firmware = Some("fw-ref".to_owned());
+        let disk_1 = StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "volume-2".to_owned(),
+            ..initial.storage[0].clone()
+        };
+        initial.storage.push(disk_1);
+        initial.boot_order = vec!["disk-1".to_owned()];
+        store.create_vm(&initial).unwrap();
+        let rows_before = storage_attachment_rows(&store, "vm-1");
+        assert_eq!(
+            rows_before,
+            vec![
+                ("disk-0".to_owned(), "volume-1".to_owned()),
+                ("disk-1".to_owned(), "volume-2".to_owned()),
+            ]
+        );
+
+        // Dropping a boot-referenced storage attachment is refused even when
+        // the desired boot order has already been cleared and even for the
+        // legacy malformed `{"command":"detach"}` shape.
+        for (label, request, desired_boot_order) in [
+            (
+                "canonical",
+                serde_json::json!({
+                    "command": {
+                        "command": "detach_volume",
+                        "vm_id": "vm-1",
+                        "attachment_id": "disk-1",
+                        "storage_ref": "volume-2"
+                    },
+                    "expected_vm_version": 1
+                }),
+                Vec::new(),
+            ),
+            (
+                "legacy",
+                serde_json::json!({"command": "detach"}),
+                Vec::new(),
+            ),
+        ] {
+            let mut desired = vm("vm-1", 2);
+            desired.boot.firmware = Some("fw-ref".to_owned());
+            desired.boot_order = desired_boot_order;
+            desired.storage.truncate(1);
+            let mut detach = operation(
+                &format!("op-detach-refused-{label}"),
+                &canonical_request_fingerprint(&request).unwrap(),
+            );
+            detach.kind = OperationKind::DetachVolume;
+            let key = IdempotencyKey::new(format!("detach-refused-{label}")).unwrap();
+            let error = store
+                .accept_operation(&AcceptOperation {
+                    operation: &detach,
+                    request: &request,
+                    desired_vm: Some(&desired),
+                    metadata: &test_metadata(),
+                    idempotency_scope: "caller",
+                    idempotency_key: &key,
+                    expected_vm_version: Some(version(1)),
+                })
+                .expect_err("boot-referenced storage detach must be refused");
+            assert!(
+                matches!(&error, StoreError::InvalidDomain(message) if message.contains("STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER")),
+                "{label}: {error:?}"
+            );
+            assert_eq!(store.get_vm(&initial.id).unwrap(), initial);
+            assert_eq!(storage_attachment_rows(&store, "vm-1"), rows_before);
+        }
+
+        // A legacy malformed detach request removing an unreferenced disk
+        // remains accepted; only the removed attachment is compared against
+        // the surviving boot order.
+        let legacy_request = serde_json::json!({"command": "detach"});
+        let mut desired = vm("vm-1", 2);
+        desired.boot.firmware = Some("fw-ref".to_owned());
+        desired.storage = vec![initial.storage[1].clone()];
+        desired.boot_order = vec!["disk-1".to_owned()];
+        let mut detach = operation(
+            "op-detach-legacy-accepted",
+            &canonical_request_fingerprint(&legacy_request).unwrap(),
+        );
+        detach.kind = OperationKind::DetachVolume;
+        let key = IdempotencyKey::new("detach-legacy-accepted").unwrap();
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &detach,
+                request: &legacy_request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "caller",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
+        assert_eq!(
+            storage_attachment_rows(&store, "vm-1"),
+            vec![("disk-1".to_owned(), "volume-2".to_owned())]
         );
     }
 

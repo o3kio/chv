@@ -6796,6 +6796,183 @@ fn read_persisted_media_state(vm_dir: &Path) -> Result<PersistedMediaState, ChvE
     Ok(state)
 }
 
+/// Read an already-existing media-state sidecar for an ordinary storage-disk
+/// mutation. Legacy VMs without a sidecar return `None` and must never gain
+/// one; a symlink, non-regular, or malformed sidecar fails closed before any
+/// disk mutation is persisted.
+fn read_existing_persisted_media_state(
+    vm_dir: &Path,
+) -> Result<Option<(String, PersistedMediaState)>, ChvError> {
+    let path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(media_state_invalid(format!(
+            "persisted media state {} must not be a symlink",
+            path.display()
+        ))),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(media_state_invalid(format!(
+            "persisted media state {} must be a regular file",
+            path.display()
+        ))),
+        Ok(_) => {
+            let state = read_persisted_media_state(vm_dir).map_err(|error| {
+                media_state_invalid(format!(
+                    "persisted media state {} failed validation: {error}",
+                    path.display()
+                ))
+            })?;
+            let body = std::fs::read_to_string(&path).map_err(|error| {
+                media_state_invalid(format!(
+                    "persisted media state {} is unreadable: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some((body, state)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ChvError::Internal {
+            reason: format!(
+                "cannot inspect persisted media state {}: {error}",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// Reconcile an existing media-state sidecar across an ordinary storage-disk
+/// add, update, rename/replacement, or removal. `base_disk_order` keeps the
+/// previous baseline positions for retained disks, follows any same-path id
+/// change defensively, drops detached ids, and appends newly added disk ids in
+/// emitted order. A removal of a disk still referenced by `boot_order` is
+/// refused with the exact storage-detach refusal code.
+fn reconcile_media_state_for_disk_payload(
+    state_path: &Path,
+    old_state: &PersistedMediaState,
+    old_payload: &serde_json::Value,
+    new_payload: &serde_json::Value,
+) -> Result<PersistedMediaState, ChvError> {
+    validate_persisted_media_boot_state_structure(state_path, old_state, old_payload)?;
+    let old_disks = old_payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
+            ))
+        })?;
+    let new_disks = new_payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
+            ))
+        })?;
+    let old_ids = disk_ids_in_order(old_disks);
+    let new_ids = disk_ids_in_order(new_disks);
+    let old_id_set: HashSet<&str> = old_ids.iter().map(String::as_str).collect();
+    let new_id_set: HashSet<&str> = new_ids.iter().map(String::as_str).collect();
+    // Defensive rename/replacement map: when an old id disappears but the new
+    // payload carries a different id at exactly the same disk path, follow the
+    // identity so the baseline and boot order do not carry a dangling id.
+    let mut remapped_ids: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for old_disk in old_disks {
+        let Some(old_id) = old_disk.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if new_id_set.contains(old_id) {
+            continue;
+        }
+        let Some(old_path) = old_disk.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let replacements: Vec<&str> = new_disks
+            .iter()
+            .filter(|disk| {
+                disk.get("path").and_then(serde_json::Value::as_str) == Some(old_path)
+                    && disk
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|new_id| new_id != old_id && !old_id_set.contains(new_id))
+            })
+            .filter_map(|disk| disk.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        if let [new_id] = replacements.as_slice() {
+            remapped_ids.insert(old_id, *new_id);
+        }
+    }
+    let map_id = |id: &str| -> Option<String> {
+        if new_id_set.contains(id) {
+            Some(id.to_string())
+        } else {
+            remapped_ids.get(id).map(|value| (*value).to_string())
+        }
+    };
+    let mut new_state = old_state.clone();
+    let old_base = if old_state.base_disk_order.is_empty() {
+        old_ids.clone()
+    } else {
+        old_state.base_disk_order.clone()
+    };
+    let mut new_base = Vec::new();
+    let mut seen_base = HashSet::new();
+    for id in old_base {
+        let Some(mapped) = map_id(&id) else {
+            continue;
+        };
+        if seen_base.insert(mapped.clone()) {
+            new_base.push(mapped);
+        }
+    }
+    for id in &new_ids {
+        if !old_id_set.contains(id.as_str()) && seen_base.insert(id.clone()) {
+            new_base.push(id.clone());
+        }
+    }
+    new_state.base_disk_order = new_base;
+
+    let mut new_boot_order = Vec::with_capacity(old_state.boot_order.len());
+    for id in &old_state.boot_order {
+        let Some(mapped) = map_id(id) else {
+            return Err(ChvError::Precondition {
+                code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".to_string(),
+                reason: format!(
+                    "storage attachment {id} is still referenced by boot_order; update boot_order before detaching it"
+                ),
+            });
+        };
+        new_boot_order.push(mapped);
+    }
+    new_state.boot_order = new_boot_order;
+
+    for media in &new_state.media {
+        if new_disks.iter().any(|disk| {
+            disk.get("path").and_then(serde_json::Value::as_str) == Some(media.source_path.as_str())
+                && !disk_entry_id_matches(disk, &media.attachment_id)
+        }) {
+            return Err(media_state_invalid(format!(
+                "ordinary storage disk collides with persisted ISO media attachment {}",
+                media.attachment_id
+            )));
+        }
+        if new_disks.iter().any(|disk| {
+            disk_entry_id_matches(disk, &media.attachment_id)
+                && (disk.get("path").and_then(serde_json::Value::as_str)
+                    != Some(media.source_path.as_str())
+                    || disk.get("readonly").and_then(serde_json::Value::as_bool) != Some(true)
+                    || disk.get("image_type").and_then(serde_json::Value::as_str) != Some("Raw"))
+        }) {
+            return Err(media_state_invalid(format!(
+                "ordinary storage disk collides with persisted ISO media attachment {}",
+                media.attachment_id
+            )));
+        }
+    }
+    validate_persisted_media_boot_state_structure(state_path, &new_state, new_payload)?;
+    Ok(new_state)
+}
+
 fn read_persisted_vm_config_object(vm_dir: &Path) -> Result<(String, serde_json::Value), ChvError> {
     let path = vm_config_file(vm_dir);
     let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
@@ -6935,6 +7112,29 @@ fn validate_persisted_media_boot_state_with_payload(
             state_path.display()
         ))
     })?;
+    for media in &state.media {
+        let canonical = validate_iso_media_source(media_roots, media)?;
+        if canonical != media.source_path {
+            return Err(media_state_invalid(format!(
+                "persisted media attachment {} source {} is not canonical (resolved {})",
+                media.attachment_id, media.source_path, canonical
+            )));
+        }
+    }
+    validate_persisted_media_boot_state_structure(&state_path, &state, payload)?;
+    Ok(Some(state))
+}
+
+/// Validate a parsed media-state sidecar against a persisted vm-config
+/// payload without consulting node-local media roots. This is shared by boot
+/// validation (which additionally checks each ISO source under the allowlist)
+/// and ordinary storage-disk persistence (which must keep an existing sidecar
+/// in lockstep without ever creating one for legacy VMs).
+fn validate_persisted_media_boot_state_structure(
+    state_path: &Path,
+    state: &PersistedMediaState,
+    payload: &serde_json::Value,
+) -> Result<(), ChvError> {
     let mut seen_boot_order_ids = HashSet::new();
     for id in &state.boot_order {
         cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
@@ -6965,22 +7165,13 @@ fn validate_persisted_media_boot_state_with_payload(
             )));
         }
     }
-    for media in &state.media {
-        let canonical = validate_iso_media_source(media_roots, media)?;
-        if canonical != media.source_path {
-            return Err(media_state_invalid(format!(
-                "persisted media attachment {} source {} is not canonical (resolved {})",
-                media.attachment_id, media.source_path, canonical
-            )));
-        }
-    }
     let disks = payload
         .get("disks")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
             media_state_invalid(format!(
-                "persisted vm-config for {} has no disks array",
-                vm_dir.display()
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
             ))
         })?;
     for media in &state.media {
@@ -7004,6 +7195,15 @@ fn validate_persisted_media_boot_state_with_payload(
         {
             return Err(media_state_invalid(format!(
                 "persisted vm-config disk entry for persisted ISO media attachment {} does not match its canonical read-only Raw media source",
+                media.attachment_id
+            )));
+        }
+        if disks.iter().any(|disk| {
+            disk.get("path").and_then(serde_json::Value::as_str) == Some(media.source_path.as_str())
+                && !disk_entry_id_matches(disk, &media.attachment_id)
+        }) {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config carries a non-media disk colliding with persisted ISO media attachment {}",
                 media.attachment_id
             )));
         }
@@ -7061,7 +7261,7 @@ fn validate_persisted_media_boot_state_with_payload(
         }
         last_base_index = Some(index);
     }
-    Ok(Some(state))
+    Ok(())
 }
 
 pub(crate) fn validate_persisted_media_boot_state(
@@ -7682,14 +7882,22 @@ pub(crate) fn persist_initial_media_state(
     vm_dir: &Path,
     media: &[cellhv_core_types::IsoMediaAttachmentRef],
     boot_order: &[String],
+    base_disk_order: &[String],
 ) -> Result<(), ChvError> {
-    persist_initial_media_state_with_writer(vm_dir, media, boot_order, write_vm_config_atomically)
+    persist_initial_media_state_with_writer(
+        vm_dir,
+        media,
+        boot_order,
+        base_disk_order,
+        write_vm_config_atomically,
+    )
 }
 
 pub(crate) fn persist_initial_media_state_with_writer<W>(
     vm_dir: &Path,
     media: &[cellhv_core_types::IsoMediaAttachmentRef],
     boot_order: &[String],
+    base_disk_order: &[String],
     mut write: W,
 ) -> Result<(), ChvError>
 where
@@ -7727,17 +7935,25 @@ where
         }
     }
     let (_, payload) = read_persisted_vm_config_object(vm_dir)?;
-    let disks = payload
+    if payload
         .get("disks")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| ChvError::Internal {
+        .is_none()
+    {
+        return Err(ChvError::Internal {
             reason: "persisted vm-config has no disks array for initial media state".to_string(),
-        })?;
+        });
+    }
     let state = PersistedMediaState {
         media: media.to_vec(),
         boot_order: boot_order.to_vec(),
-        base_disk_order: disk_ids_in_order(disks),
+        // The caller captured the pre-boot-promotion baseline disk order
+        // from the create definition; the persisted payload is already
+        // reordered for boot_order, so deriving the baseline from it would
+        // lose the original order.
+        base_disk_order: base_disk_order.to_vec(),
     };
+    validate_persisted_media_boot_state_structure(&state_path, &state, &payload)?;
     // Verify the freshly persisted config agrees with the initial sidecar
     // before writing: every media attachment is exactly one read-only Raw
     // disk with the canonical path, and a non-empty boot order is honored.
@@ -11433,6 +11649,135 @@ where
     })
 }
 
+/// Commit an ordinary disk mutation to `vm-config.json` and an existing
+/// media-state sidecar with rollback/readback semantics. Only called when the
+/// sidecar already existed; legacy VMs without a sidecar use the historical
+/// single-file path unchanged.
+#[allow(clippy::too_many_arguments)]
+fn commit_config_and_existing_media_sidecar_with_writer<W>(
+    path: &Path,
+    state_path: &Path,
+    old_config_body: &str,
+    new_config_body: &str,
+    old_state_body: &str,
+    new_state_body: &str,
+    operation_label: &str,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let restore = |write_config: &mut W| -> Result<(), String> {
+        write_config(path, old_config_body)
+            .map_err(|error| format!("restore {} failed: {error}", path.display()))?;
+        write_config(state_path, old_state_body)
+            .map_err(|error| format!("restore {} failed: {error}", state_path.display()))?;
+        let restored_config = std::fs::read_to_string(path)
+            .map_err(|error| format!("readback {} failed: {error}", path.display()))?;
+        if restored_config != old_config_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                path.display()
+            ));
+        }
+        let restored_state = std::fs::read_to_string(state_path)
+            .map_err(|error| format!("readback {} failed: {error}", state_path.display()))?;
+        if restored_state != old_state_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    };
+    match write_config(path, new_config_body) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed before rename: {error}",
+                    path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            let rollback = restore(&mut write_config);
+            return Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "persisted vm-config {} was renamed but durability is uncertain: {error}; {}",
+                    path.display(),
+                    match rollback {
+                        Ok(()) => "restored previous config and media state".to_string(),
+                        Err(rollback_error) =>
+                            format!("restoring previous config failed: {rollback_error}"),
+                    }
+                ),
+            });
+        }
+    }
+    if let Err(error) = write_config(state_path, new_state_body) {
+        let rollback = restore(&mut write_config);
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed: {error}; rolled back persisted vm-config",
+                    state_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed: {error}; rollback incomplete: {rollback_error}",
+                    state_path.display()
+                ),
+            }),
+        };
+    }
+    let readback = (|| -> Result<(), String> {
+        let persisted_config = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "persisted vm-config {} readback failed: {error}",
+                path.display()
+            )
+        })?;
+        if persisted_config != new_config_body {
+            return Err(format!(
+                "persisted vm-config {} readback did not converge",
+                path.display()
+            ));
+        }
+        let persisted_state = std::fs::read_to_string(state_path).map_err(|error| {
+            format!(
+                "persisted media state {} readback failed: {error}",
+                state_path.display()
+            )
+        })?;
+        if persisted_state != new_state_body {
+            return Err(format!(
+                "persisted media state {} readback did not converge",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        let rollback = restore(&mut write_config);
+        return Err(ChvError::OutcomeUnknown {
+            operation: operation_label.to_string(),
+            reason: format!(
+                "persisted disk/media state readback failed: {error}; {}",
+                match rollback {
+                    Ok(()) => "restored the pre-write payload".to_string(),
+                    Err(rollback_error) =>
+                        format!("restoring the pre-write payload failed: {rollback_error}"),
+                }
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn persist_disk_for_next_boot_with_writer<W>(
     vm_dir: &Path,
     params: &AddDiskParams,
@@ -11456,6 +11801,11 @@ where
                 path.display()
             ),
         })?;
+    let old_payload = payload.clone();
+    let old_media_state = read_existing_persisted_media_state(vm_dir)?;
+    if let Some((_, state)) = &old_media_state {
+        validate_persisted_media_boot_state_structure(&media_state_file(vm_dir), state, &payload)?;
+    }
     let expected_queues = derive_persisted_device_queues(&payload, &path)?.disk;
     let Some(object) = payload.as_object_mut() else {
         return Err(ChvError::Internal {
@@ -11576,6 +11926,33 @@ where
         disks.push(serde_json::Value::Object(disk_obj));
     }
     verify_persisted_disk(&payload, &path, params, expected_queues)?;
+    if let Some((old_state_body, old_state)) = old_media_state {
+        // Ordinary storage-disk mutations must keep an already-existing media
+        // sidecar in lockstep. Legacy VMs without a sidecar keep the exact
+        // historical single-file write path and never gain a sidecar.
+        let state_path = media_state_file(vm_dir);
+        let new_state = reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &payload,
+        )?;
+        let new_state_body =
+            serde_json::to_string(&new_state).map_err(|error| ChvError::Internal {
+                reason: format!("cannot serialize updated media state: {error}"),
+            })?;
+        let new_payload = payload.to_string();
+        return commit_config_and_existing_media_sidecar_with_writer(
+            &path,
+            &state_path,
+            &body,
+            &new_payload,
+            &old_state_body,
+            &new_state_body,
+            "vm.disk.persist",
+            &mut write_config,
+        );
+    }
     let payload = payload.to_string();
     match write_config(&path, &payload) {
         Ok(()) => {}
@@ -13544,25 +13921,228 @@ fn verify_persisted_network_change(
     Ok(())
 }
 
-/// Remove a hot-removed device from the persisted `vm.create` payload.
-/// Best effort, same rationale as [`persist_hot_added_disk`].
-pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
-    let Ok(mut payload) = restore_marker::read_vm_config_json(vm_dir) else {
-        return;
+/// Refuse a hot storage-device removal before any live/persisted mutation
+/// when an existing media-state sidecar references it from `boot_order`.
+/// Legacy VMs without a sidecar are unaffected; malformed or stale sidecars
+/// fail closed.
+pub(crate) fn preflight_hot_remove_device(vm_dir: &Path, device_id: &str) -> Result<(), ChvError> {
+    let Some((_, state)) = read_existing_persisted_media_state(vm_dir)? else {
+        return Ok(());
     };
+    let state_path = media_state_file(vm_dir);
+    let payload = read_persisted_vm_config_object(vm_dir)
+        .map(|(_, payload)| payload)
+        .map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} cannot be validated because vm-config.json is unavailable: {error}",
+                state_path.display()
+            ))
+        })?;
+    validate_persisted_media_boot_state_structure(&state_path, &state, &payload)?;
+    if state.boot_order.iter().any(|id| id == device_id) {
+        return Err(ChvError::Precondition {
+            code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".to_string(),
+            reason: format!(
+                "storage attachment {device_id} is still referenced by boot_order; update boot_order before detaching it"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn write_vm_media_state_file_confined(vm_dir: &Path, body: &str) -> Result<(), String> {
+    let confined = restore_marker::ConfinedVmDir::open(vm_dir)?;
+    confined
+        .write_file_atomic(VM_MEDIA_STATE_FILE_NAME, body.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn commit_confined_config_and_media_state(
+    vm_dir: &Path,
+    old_config_body: &str,
+    new_config_body: &str,
+    old_state_body: &str,
+    new_state_body: &str,
+) -> Result<(), ChvError> {
+    let config_path = vm_config_file(vm_dir);
+    let state_path = media_state_file(vm_dir);
+    let restore = || -> Result<(), String> {
+        write_vm_config_file_confined(vm_dir, old_config_body)?;
+        write_vm_media_state_file_confined(vm_dir, old_state_body)?;
+        let restored_config = std::fs::read_to_string(&config_path)
+            .map_err(|error| format!("readback {} failed: {error}", config_path.display()))?;
+        if restored_config != old_config_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                config_path.display()
+            ));
+        }
+        let restored_state = std::fs::read_to_string(&state_path)
+            .map_err(|error| format!("readback {} failed: {error}", state_path.display()))?;
+        if restored_state != old_state_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    };
+    if let Err(error) = write_vm_config_file_confined(vm_dir, new_config_body) {
+        let rollback = restore();
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restored the pre-write payload",
+                    config_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: "vm.disk.hot-remove".to_string(),
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restoring the pre-write payload failed: {rollback_error}",
+                    config_path.display()
+                ),
+            }),
+        };
+    }
+    if let Err(error) = write_vm_media_state_file_confined(vm_dir, new_state_body) {
+        let rollback = restore();
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restored the pre-write payload",
+                    state_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: "vm.disk.hot-remove".to_string(),
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restoring the pre-write payload failed: {rollback_error}",
+                    state_path.display()
+                ),
+            }),
+        };
+    }
+    let readback = (|| -> Result<(), String> {
+        let persisted_config = std::fs::read_to_string(&config_path).map_err(|error| {
+            format!(
+                "persisted vm-config {} readback failed: {error}",
+                config_path.display()
+            )
+        })?;
+        if persisted_config != new_config_body {
+            return Err(format!(
+                "persisted vm-config {} readback did not converge",
+                config_path.display()
+            ));
+        }
+        let persisted_state = std::fs::read_to_string(&state_path).map_err(|error| {
+            format!(
+                "persisted media state {} readback failed: {error}",
+                state_path.display()
+            )
+        })?;
+        if persisted_state != new_state_body {
+            return Err(format!(
+                "persisted media state {} readback did not converge",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        let rollback = restore();
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.disk.hot-remove".to_string(),
+            reason: format!(
+                "persisted disk/media state readback failed: {error}; {}",
+                match rollback {
+                    Ok(()) => "restored the pre-write payload".to_string(),
+                    Err(rollback_error) =>
+                        format!("restoring the pre-write payload failed: {rollback_error}"),
+                }
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Remove a hot-removed device from the persisted `vm.create` payload and,
+/// when present, keep the media-state sidecar in lockstep. Returns a typed
+/// error on sidecar corruption, a boot-order reference, or a failed durable
+/// write so callers can refuse/report instead of silently desynchronizing.
+pub(crate) fn persist_hot_removed_device_checked(
+    vm_dir: &Path,
+    device_id: &str,
+) -> Result<(), ChvError> {
+    preflight_hot_remove_device(vm_dir, device_id)?;
+    let existing_media_state = read_existing_persisted_media_state(vm_dir)?;
+    let old_payload =
+        restore_marker::read_vm_config_json(vm_dir).map_err(|reason| ChvError::Internal {
+            reason: format!(
+                "cannot persist hot-removed device: {} is unavailable: {reason}",
+                vm_config_file(vm_dir).display()
+            ),
+        })?;
+    let mut payload = old_payload.clone();
     let Some(object) = payload.as_object_mut() else {
-        return;
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist hot-removed device: {} is not an object",
+                vm_config_file(vm_dir).display()
+            ),
+        });
     };
     let Some(disks) = object.get_mut("disks").and_then(|v| v.as_array_mut()) else {
-        return;
+        return Ok(());
     };
     let before = disks.len();
     disks.retain(|disk| disk.get("id").and_then(|v| v.as_str()) != Some(device_id));
     if disks.len() == before {
-        return;
+        return Ok(());
     }
-    if let Err(error) = write_vm_config_file_confined(vm_dir, &payload.to_string()) {
-        warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted: vm-config.json write failed");
+    if let Some((old_state_body, old_state)) = existing_media_state {
+        let state_path = media_state_file(vm_dir);
+        let new_state = reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &payload,
+        )?;
+        let new_state_body =
+            serde_json::to_string(&new_state).map_err(|error| ChvError::Internal {
+                reason: format!("cannot serialize updated media state: {error}"),
+            })?;
+        let old_config_body = old_payload.to_string();
+        let new_config_body = payload.to_string();
+        commit_confined_config_and_media_state(
+            vm_dir,
+            &old_config_body,
+            &new_config_body,
+            &old_state_body,
+            &new_state_body,
+        )
+    } else {
+        write_vm_config_file_confined(vm_dir, &payload.to_string()).map_err(|reason| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {reason}",
+                    vm_config_file(vm_dir).display()
+                ),
+            }
+        })
+    }
+}
+
+/// Remove a hot-removed device from the persisted `vm.create` payload.
+/// Legacy wrapper retained for callers/tests that treat hotplug persistence
+/// as best effort; production detach paths use
+/// [`persist_hot_removed_device_checked`] to propagate typed refusals and
+/// sidecar coordination failures.
+#[cfg(test)]
+pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
+    if let Err(error) = persist_hot_removed_device_checked(vm_dir, device_id) {
+        warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted");
     }
 }
 
@@ -19972,14 +20552,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, device_id = %device_id, op = operation_id.unwrap_or("-"), "hot-removing device via ch api");
 
+        // Refuse before the live removal when a media-state sidecar still
+        // references this storage device from boot_order.
+        preflight_hot_remove_device(&vm_dir, device_id)?;
         let body = serde_json::json!({"id": device_id}).to_string();
         let status =
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.remove-device", Some(&body))
                 .await?;
         Self::expect_status(status, "vm.remove-device")?;
         // Drop the device from the persisted payload so a VMM respawn does
-        // not resurrect a volume the guest no longer owns.
-        persist_hot_removed_device(&vm_dir, device_id);
+        // not resurrect a volume the guest no longer owns, coordinating any
+        // existing media-state sidecar in the same commit.
+        persist_hot_removed_device_checked(&vm_dir, device_id)?;
         Ok(())
     }
 
@@ -57425,22 +58009,32 @@ while True:
     {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
+        let baseline = ["media-a".to_string()];
 
         // Success: config already carries the media disk, sidecar is created
         // atomically and read back to equal the requested state.
         let media_root = base.join("media-success");
         let (vm_dir, attachment, _sidecar_bytes) =
             media_vm_with_media_disk_without_sidecar(&base, &media_root);
-        super::persist_initial_media_state(&vm_dir, std::slice::from_ref(&attachment), &[])
-            .unwrap();
+        super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &[],
+            &baseline,
+        )
+        .unwrap();
         let persisted = super::read_persisted_media_state(&vm_dir).unwrap();
         assert_eq!(persisted.media, vec![attachment.clone()]);
         assert!(persisted.boot_order.is_empty());
 
         // Stale pre-existing regular sidecar is refused rather than reused.
-        let stale =
-            super::persist_initial_media_state(&vm_dir, std::slice::from_ref(&attachment), &[])
-                .expect_err("stale sidecar must be rejected");
+        let stale = super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &[],
+            &baseline,
+        )
+        .expect_err("stale sidecar must be rejected");
         assert!(
             matches!(&stale, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
             "{stale:?}"
@@ -57458,6 +58052,7 @@ while True:
             &symlink_vm_dir,
             std::slice::from_ref(&symlink_attachment),
             &[],
+            &baseline,
         )
         .expect_err("symlink sidecar must be rejected");
         assert!(
@@ -57475,6 +58070,7 @@ while True:
             &non_regular_vm_dir,
             std::slice::from_ref(&non_regular_attachment),
             &[],
+            &baseline,
         )
         .expect_err("non-regular sidecar must be rejected");
         assert!(
@@ -57490,6 +58086,7 @@ while True:
             &writer_vm_dir,
             std::slice::from_ref(&writer_attachment),
             &[],
+            &baseline,
             |_path, _body| {
                 Err(super::AtomicWriteError::BeforeRename(
                     std::io::Error::other("injected initial sidecar write failure"),
@@ -57511,6 +58108,7 @@ while True:
             &readback_vm_dir,
             std::slice::from_ref(&readback_attachment),
             &[],
+            &baseline,
             |path, _body| super::write_vm_config_atomically(path, "{}"),
         )
         .expect_err("non-converging readback must be ambiguous");
@@ -57532,6 +58130,7 @@ while True:
             &mismatch_vm_dir,
             std::slice::from_ref(&mismatch_attachment),
             &[],
+            &baseline,
         )
         .is_err());
         assert!(!media_state_sidecar_path(&mismatch_vm_dir).exists());
@@ -58197,6 +58796,11 @@ while True:
             &vm_dir,
             std::slice::from_ref(&attachment),
             &["media-a".to_string(), "disk-b".to_string()],
+            &[
+                "media-a".to_string(),
+                "disk-b".to_string(),
+                "disk-a".to_string(),
+            ],
         )
         .expect("initial create-time media state must persist");
         assert!(super::validate_persisted_media_boot_state(
@@ -58214,5 +58818,319 @@ while True:
             .await
             .expect("create-time valid non-empty boot order must respawn");
         assert_eq!(observation, BootObservation::Unobservable);
+    }
+
+    fn storage_params(id: &str, path: &str) -> chv_hypervisor_api::AddDiskParams {
+        chv_hypervisor_api::AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some(id.to_string()),
+            serial: Some(format!("serial-{id}")),
+            image_type: Some("raw".to_string()),
+            direct: true,
+            qos: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_keep_existing_media_sidecar_in_sync() {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let initial = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(initial.base_disk_order, vec!["disk-a", "disk-b", "media-a"]);
+        assert!(initial.boot_order.is_empty());
+
+        // Add a new ordinary storage disk: its id is appended to the baseline
+        // while the media disk and prior storage baseline remain untouched.
+        let mut params = storage_params("vol-new", "/var/lib/chv/vol-new.raw");
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("adding an ordinary disk with an existing sidecar must succeed");
+        let after_add = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            after_add.base_disk_order,
+            vec!["disk-a", "disk-b", "media-a", "vol-new"]
+        );
+        assert_eq!(after_add.media, initial.media);
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // In-place update of an existing disk keeps its baseline position.
+        params.read_only = true;
+        params.direct = false;
+        params.serial = Some("serial-vol-new-2".to_string());
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("updating an ordinary disk with an existing sidecar must succeed");
+        let after_update = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(after_update.base_disk_order, after_add.base_disk_order);
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // Same-path disk-id rename/replacement remaps both the baseline and
+        // boot_order before structural validation.
+        let config_path = super::vm_config_file(&vm_dir);
+        let old_payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut renamed_payload = old_payload.clone();
+        for disk in renamed_payload["disks"].as_array_mut().unwrap() {
+            if disk["id"] == "disk-a" {
+                disk["id"] = serde_json::json!("disk-a-renamed");
+            }
+        }
+        let mut old_state = after_update.clone();
+        old_state.boot_order = vec!["disk-a".to_string()];
+        let state_path = media_state_sidecar_path(&vm_dir);
+        let renamed_state = super::reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &renamed_payload,
+        )
+        .expect("same-path id replacement must reconcile sidecar ids");
+        assert_eq!(
+            renamed_state.base_disk_order,
+            vec!["disk-a-renamed", "disk-b", "media-a", "vol-new"]
+        );
+        assert_eq!(renamed_state.boot_order, vec!["disk-a-renamed"]);
+        super::validate_persisted_media_boot_state_structure(
+            &state_path,
+            &renamed_state,
+            &renamed_payload,
+        )
+        .expect("remapped sidecar must validate against the renamed payload");
+
+        // Detach a non-boot-referenced ordinary storage disk: its id is
+        // removed from the baseline and the sidecar remains valid.
+        super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+            .expect("detaching a non-boot ordinary disk must succeed");
+        let after_detach = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            after_detach.base_disk_order,
+            vec!["disk-a", "media-a", "vol-new"]
+        );
+        assert!(after_detach.boot_order.is_empty());
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(config["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|disk| disk["id"] != "disk-b"));
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_do_not_create_sidecar_for_legacy_vm() {
+        let (_dir, _media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::remove_file(media_state_sidecar_path(&vm_dir)).unwrap();
+        let params = storage_params("vol-legacy", "/var/lib/chv/vol-legacy.raw");
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("legacy disk persistence without a sidecar must remain compatible");
+        assert!(
+            !media_state_sidecar_path(&vm_dir).exists(),
+            "legacy VMs must never gain a media sidecar from ordinary disk mutation"
+        );
+        super::persist_hot_removed_device_checked(&vm_dir, "vol-legacy")
+            .expect("legacy hot detach without a sidecar must remain compatible");
+        assert!(!media_state_sidecar_path(&vm_dir).exists());
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_fail_closed_on_malformed_stale_or_symlink_sidecar() {
+        for label in ["malformed", "stale", "symlink"] {
+            let (_dir, _media_root, vm_dir, _iso, _attachment) =
+                persisted_media_validation_fixture();
+            let config_path = super::vm_config_file(&vm_dir);
+            let sidecar_path = media_state_sidecar_path(&vm_dir);
+            let config_before = std::fs::read_to_string(&config_path).unwrap();
+            let sidecar_before = std::fs::read_to_string(&sidecar_path).unwrap();
+            let mut target_body = sidecar_before.clone();
+            match label {
+                "malformed" => {
+                    std::fs::write(&sidecar_path, b"{not-json").unwrap();
+                }
+                "stale" => {
+                    let mut stale: serde_json::Value =
+                        serde_json::from_str(&sidecar_before).unwrap();
+                    stale["base_disk_order"] = serde_json::json!(["disk-b", "disk-a", "media-a"]);
+                    target_body = stale.to_string();
+                    std::fs::write(&sidecar_path, &target_body).unwrap();
+                }
+                "symlink" => {
+                    let target = vm_dir.join("sidecar-target.json");
+                    std::fs::rename(&sidecar_path, &target).unwrap();
+                    std::os::unix::fs::symlink(&target, &sidecar_path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let params = storage_params("vol-blocked", "/var/lib/chv/vol-blocked.raw");
+            let add_error = super::persist_disk_for_next_boot(&vm_dir, &params)
+                .expect_err("malformed/stale/symlink sidecar must block disk add");
+            assert!(
+                matches!(&add_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {add_error:?}"
+            );
+            let remove_error = super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+                .expect_err("malformed/stale/symlink sidecar must block hot detach");
+            assert!(
+                matches!(&remove_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {remove_error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                config_before,
+                "{label}: failed disk mutation must not change vm-config"
+            );
+            if label == "symlink" {
+                let target = vm_dir.join("sidecar-target.json");
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    target_body,
+                    "symlinked sidecar target must stay untouched"
+                );
+                assert!(std::fs::symlink_metadata(&sidecar_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            }
+        }
+    }
+
+    #[test]
+    fn storage_detach_referenced_by_boot_order_is_refused_at_process_boundary() {
+        let (_dir, _media_root, vm_dir, _runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-storage-detach-refused");
+        let config_path = super::vm_config_file(&vm_dir);
+        let sidecar_path = media_state_sidecar_path(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let sidecar_before = std::fs::read_to_string(&sidecar_path).unwrap();
+        let preflight = super::preflight_hot_remove_device(&vm_dir, "disk-b")
+            .expect_err("boot-referenced storage device must fail preflight");
+        assert!(
+            matches!(&preflight, ChvError::Precondition { code, .. } if code == "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{preflight:?}"
+        );
+        let detached = super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+            .expect_err("boot-referenced storage device must fail checked detach");
+        assert!(
+            matches!(&detached, ChvError::Precondition { code, .. } if code == "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{detached:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sidecar_path).unwrap(),
+            sidecar_before
+        );
+    }
+
+    fn detach_non_boot_storage_from_positive_fixture(
+        vm_id: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (dir, media_root, vm_dir, runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture(vm_id);
+        super::persist_hot_removed_device_checked(&vm_dir, "disk-a")
+            .expect("detaching non-boot-referenced storage disk must succeed");
+        let state = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            state.base_disk_order,
+            vec!["disk-b".to_string(), "media-a".to_string()]
+        );
+        assert_eq!(
+            state.boot_order,
+            vec!["media-a".to_string(), "disk-b".to_string()]
+        );
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .expect("detached storage sidecar must validate")
+        .is_some());
+        (dir, media_root, vm_dir, runtime_root)
+    }
+
+    #[tokio::test]
+    async fn ordinary_storage_detach_keeps_media_sidecar_and_start_succeeds() {
+        let vm_id = "vm-start-after-storage-detach";
+        let (_dir, media_root, vm_dir, _runtime_root) =
+            detach_non_boot_storage_from_positive_fixture(vm_id);
+        let base = super::vm_config_file(&vm_dir)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin.clone()).with_media_roots(vec![media_root]);
+        let mut child = start_fake_shutdown_vmm(&adapter, &vm_dir, &bin, vm_id).await;
+        let observation = adapter
+            .start_vm(vm_id, Some("op-start-after-storage-detach"))
+            .await
+            .expect("start after ordinary storage detach must succeed");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "start must reach vm.boot after validating the coordinated sidecar: {requests:?}"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove(vm_id);
+    }
+
+    #[tokio::test]
+    async fn ordinary_storage_detach_keeps_media_sidecar_and_respawn_succeeds() {
+        let vm_id = "vm-respawn-after-storage-detach";
+        let (_dir, media_root, vm_dir, runtime_root) =
+            detach_non_boot_storage_from_positive_fixture(vm_id);
+        let base = runtime_root.parent().unwrap().to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-after-storage-detach"))
+            .await
+            .expect("respawn after ordinary storage detach must succeed");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "expected one vm.create: {requests:?}");
+        let create_body: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        let ids: Vec<&str> = create_body["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-a", "disk-b"]);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "respawn must reach vm.boot after validating the coordinated sidecar: {requests:?}"
+        );
     }
 }

@@ -110,7 +110,8 @@ pub use architectures::{
     VersionCreateInput, VersionRepository, ACTIVE_RUN_CONFLICT_MARKER, MAX_ATTEMPTS,
 };
 pub use attach_payload::{
-    attach_dispatch_payload, resolve_attached_storage_attachment_ids, AttachDispatchPayload,
+    attach_dispatch_payload, resolve_attached_storage_attachment_id,
+    resolve_attached_storage_attachment_ids, AttachDispatchPayload,
 };
 pub use audit_log::{
     AuditLogFilter, AuditLogInsert, AuditLogRepository, AuditLogRow, AUDIT_ANONYMOUS_ACTOR_ID,

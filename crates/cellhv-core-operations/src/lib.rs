@@ -851,6 +851,7 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "ISO_MEDIA_VM_NOT_STOPPED",
     "ISO_MEDIA_VM_STATE_UNOBSERVED",
     "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER",
+    "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER",
     "BOOT_ORDER_VM_NOT_STOPPED",
     "BOOT_ORDER_VM_STATE_UNOBSERVED",
     "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED",
@@ -2223,7 +2224,7 @@ impl OperationService {
             MutationCommand::DetachVolume {
                 vm_id,
                 attachment_id,
-                ..
+                storage_ref,
             } => {
                 // E07: a detach is the dedicated removal operation. A missing
                 // attachment converges idempotently (review major 3): a prior
@@ -2233,6 +2234,29 @@ impl OperationService {
                 // re-executing lets the runtime's own NotFound arm finish the
                 // removal/close.
                 let mut current = self.store.get_vm(vm_id)?;
+                // #1213: refuse detaching a storage disk still referenced by
+                // firmware boot_order before any topology/version mutation.
+                // Resolve both the explicit command attachment id and any
+                // current attachment bound to the requested storage_ref so an
+                // online explicit attachment id cannot be bypassed.
+                let matched_ids: Vec<&str> = current
+                    .storage
+                    .iter()
+                    .filter(|item| {
+                        item.attachment_id == *attachment_id || item.storage_ref == *storage_ref
+                    })
+                    .map(|item| item.attachment_id.as_str())
+                    .collect();
+                if let Some(referenced) = current.boot_order.iter().find(|id| {
+                    id.as_str() == attachment_id.as_str() || matched_ids.contains(&id.as_str())
+                }) {
+                    return Err(OperationServiceError::Refused {
+                        code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".to_owned(),
+                        reason: format!(
+                            "storage attachment {referenced} is referenced by vm {vm_id} boot_order; update boot_order before detaching it"
+                        ),
+                    });
+                }
                 let before = current.storage.len();
                 current
                     .storage
@@ -12719,6 +12743,97 @@ mod tests {
             service.store.get_vm(&vm_id).unwrap().resource_version.get(),
             5
         );
+    }
+
+    #[test]
+    fn storage_detach_refuses_boot_order_reference_before_version_advance() {
+        let (_dir, _path, mut service) = service();
+        let mut definition = firmware_vm("vm-storage-detach-ref");
+        definition.storage = vec![serde_json::from_value(serde_json::json!({
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+        }))
+        .unwrap()];
+        let vm_id = seed_stopped_vm(&mut service, definition, "storage-detach-ref");
+        service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: vec!["disk-0".to_string()],
+                },
+                "op-storage-detach-boot-order",
+                "key-storage-detach-boot-order",
+                1,
+            ))
+            .unwrap();
+        let before = service.store.get_vm(&vm_id).unwrap();
+        assert_eq!(before.resource_version.get(), 2);
+
+        // Both the explicit attachment id and a storage_ref that resolves to
+        // the boot-referenced attachment must refuse before journaling or
+        // advancing the desired version.
+        for (label, attachment_id, storage_ref) in [
+            ("explicit-id", "disk-0", "volume-other"),
+            ("resolved-reference", "disk-other", "volume-1"),
+        ] {
+            let operation = format!("op-storage-detach-ref-{label}");
+            let error = service
+                .submit(submission(
+                    MutationCommand::DetachVolume {
+                        vm_id: vm_id.clone(),
+                        attachment_id: attachment_id.to_string(),
+                        storage_ref: storage_ref.to_string(),
+                    },
+                    &operation,
+                    &format!("key-storage-detach-ref-{label}"),
+                    2,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    OperationServiceError::Refused { ref code, .. }
+                        if code == "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER"
+                ),
+                "{label}: {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(operation).unwrap())
+                .is_err());
+            assert_eq!(service.store.get_vm(&vm_id).unwrap(), before);
+        }
+
+        service
+            .submit(submission(
+                MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: Vec::new(),
+                },
+                "op-storage-detach-clear-order",
+                "key-storage-detach-clear-order",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(
+            service.store.get_vm(&vm_id).unwrap().resource_version.get(),
+            3
+        );
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "disk-0".to_string(),
+                    storage_ref: "volume-1".to_string(),
+                },
+                "op-storage-detach-accept",
+                "key-storage-detach-accept",
+                3,
+            ))
+            .unwrap();
+        let after = service.store.get_vm(&vm_id).unwrap();
+        assert!(after.storage.is_empty());
+        assert_eq!(after.resource_version.get(), 4);
     }
 
     #[test]
