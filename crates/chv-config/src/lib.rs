@@ -1523,6 +1523,11 @@ pub struct AgentConfig {
     /// image/seed dirs the control plane references).
     #[serde(default)]
     pub stord_path_allowlist: Vec<PathBuf>,
+    /// #1213: node-local allowlist of directories that may contain admin-
+    /// approved ISO media source files. Empty (the default) fails closed for
+    /// every ISO media attach until an operator configures at least one root.
+    #[serde(default)]
+    pub media_roots: Vec<PathBuf>,
     /// Operator's `stord.toml`, passed through verbatim when the
     /// supervisor must respawn stord (#385): the respawned daemon is
     /// exec'd with this file instead of a supervisor-generated config,
@@ -1725,6 +1730,7 @@ impl Default for AgentConfig {
             bootstrap_token_path: None,
             storage_base_dir: PathBuf::from("/var/lib/chv/storage"),
             stord_path_allowlist: vec![],
+            media_roots: vec![],
             stord_config_path: None,
             nwd_config_path: None,
             console_bind: default_console_bind(),

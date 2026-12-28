@@ -37,11 +37,12 @@ pub async fn list_images(
         .unwrap_or(50)
         .clamp(1, 200);
     let offset = (page - 1) * page_size;
-    let total_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE status != 'deleted'")
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to count images: {}", e)))?;
+    let total_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM images WHERE status != 'deleted' AND image_type != 'iso_media'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to count images: {}", e)))?;
     let total_pages = (total_count as u64).div_ceil(page_size);
 
     let rows = sqlx::query_as::<_, ImageRow>(
@@ -67,7 +68,7 @@ pub async fn list_images(
             format,
             size_bytes
         FROM images
-        WHERE status != 'deleted'
+        WHERE status != 'deleted' AND image_type != 'iso_media'
         ORDER BY updated_at DESC
         LIMIT ? OFFSET ?
         "#,

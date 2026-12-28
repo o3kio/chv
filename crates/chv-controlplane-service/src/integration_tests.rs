@@ -132,6 +132,7 @@ impl TestCluster {
                     vsock_enabled: None,
                     balloon: None,
                     platform_uuid: None,
+                    boot_order: None,
                     requested_unix_ms: 1000,
                     boot: None,
                 },
@@ -1635,6 +1636,27 @@ mod fabric_dispatch {
         async fn apply_network_policy(
             &self,
             _request: tonic::Request<proto::ApplyNetworkPolicyRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn attach_iso_media(
+            &self,
+            _request: tonic::Request<proto::AttachIsoMediaRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn detach_iso_media(
+            &self,
+            _request: tonic::Request<proto::DetachIsoMediaRequest>,
+        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn update_boot_order(
+            &self,
+            _request: tonic::Request<proto::UpdateBootOrderRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }

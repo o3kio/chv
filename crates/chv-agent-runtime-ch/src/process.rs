@@ -1300,6 +1300,10 @@ pub(crate) const VM_PID_FILE_NAME: &str = "ch.pid";
 /// Persisted creation payload leaf name under a VM runtime directory.
 pub(crate) const VM_CONFIG_FILE_NAME: &str = "vm-config.json";
 
+/// #1213: persisted ISO media/boot-order sidecar leaf name under a VM runtime
+/// directory.
+pub(crate) const VM_MEDIA_STATE_FILE_NAME: &str = "vm-media-state.json";
+
 /// Read the VMM pidfile through a pinned no-follow VM directory fd with a
 /// bounded read. Rejects symlink ancestors/leaf and oversized or non-regular
 /// files.
@@ -3069,6 +3073,10 @@ pub struct ProcessCloudHypervisorAdapter {
     /// lifecycle lock. `None` fails such cross-boundary updates closed
     /// before any nwd or config side effect.
     host_resources: std::sync::RwLock<Option<Arc<dyn HostResourceController>>>,
+    /// #1213: node-local ISO media-root allowlist used to revalidate persisted
+    /// media state immediately before VMM respawn/boot. Empty fails closed when
+    /// a persisted media sidecar exists (legacy VMs with no sidecar unaffected).
+    media_roots: Vec<PathBuf>,
     /// Test-only pause after an explicit stop removes its runtime-map
     /// entry (see `stop_vm_cancellation_after_map_removal_does_not_orphan_vmm`).
     #[cfg(test)]
@@ -3350,6 +3358,7 @@ impl ProcessCloudHypervisorAdapter {
             unobservable_liveness_warned: std::sync::Mutex::new(HashSet::new()),
             vsock_relay: None,
             host_resources: std::sync::RwLock::new(None),
+            media_roots: Vec::new(),
             #[cfg(test)]
             stop_teardown_gate: Arc::new(StopTeardownGate::default()),
             #[cfg(test)]
@@ -3368,6 +3377,14 @@ impl ProcessCloudHypervisorAdapter {
     /// wiring; production callers wire the configured value (default 60 s).
     pub fn with_boot_liveness_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.boot_liveness_timeout = timeout;
+        self
+    }
+
+    /// #1213: wire the node-local ISO media-root allowlist used to revalidate
+    /// persisted media/boot-order state immediately before `/vm.create` and
+    /// `/vm.boot`.
+    pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.media_roots = roots;
         self
     }
 
@@ -6192,6 +6209,1803 @@ fn disk_qos_rate_limiter_config(
         })
 }
 
+/// #1213: node-local ISO media state sidecar persisted beside `vm-config.json`.
+///
+/// The sidecar records which disk ids are read-only ISO media attachments
+/// (so detach can never remove an ordinary storage disk) and the firmware
+/// boot-order hint. It is intentionally separate from `vm-config.json` so the
+/// pinned Cloud Hypervisor create payload keeps only documented device fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedMediaState {
+    #[serde(default)]
+    pub media: Vec<cellhv_core_types::IsoMediaAttachmentRef>,
+    #[serde(default)]
+    pub boot_order: Vec<String>,
+    #[serde(default)]
+    pub base_disk_order: Vec<String>,
+}
+
+fn media_state_file(vm_dir: &Path) -> PathBuf {
+    vm_dir.join(VM_MEDIA_STATE_FILE_NAME)
+}
+
+fn reject_symlink_path_components(path: &Path) -> Result<(), ChvError> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => prefix.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(ChvError::InvalidArgument {
+                    field: "media.source_path".to_string(),
+                    reason: "must not contain '..' path components".to_string(),
+                });
+            }
+            std::path::Component::Normal(part) => {
+                prefix.push(part);
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(ChvError::InvalidArgument {
+                            field: "media.source_path".to_string(),
+                            reason: format!(
+                                "symlink path component is refused: {}",
+                                prefix.display()
+                            ),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ChvError::InvalidArgument {
+                            field: "media.source_path".to_string(),
+                            reason: format!("path does not exist: {}", prefix.display()),
+                        });
+                    }
+                    Err(error) => {
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "cannot inspect ISO media path component {}: {error}",
+                                prefix.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(ChvError::InvalidArgument {
+                    field: "media.source_path".to_string(),
+                    reason: "unsupported path component".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+const ISO_SECTOR_SIZE: usize = 2048;
+const ISO_VOLUME_DESCRIPTOR_START_SECTOR: u64 = 16;
+const UDF_ANCHOR_SECTOR: u64 = 256;
+
+fn iso_invalid(reason: impl Into<String>) -> ChvError {
+    ChvError::InvalidArgument {
+        field: "media.source_path".to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn read_iso_sector(
+    file: &mut std::fs::File,
+    sector: u64,
+) -> Result<[u8; ISO_SECTOR_SIZE], ChvError> {
+    let offset = sector
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid("ISO media sector offset overflow"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| iso_invalid(format!("cannot seek ISO media sector {sector}: {error}")))?;
+    let mut sector_buf = [0u8; ISO_SECTOR_SIZE];
+    file.read_exact(&mut sector_buf)
+        .map_err(|error| iso_invalid(format!("cannot read ISO media sector {sector}: {error}")))?;
+    Ok(sector_buf)
+}
+
+fn iso_both_endian_u16_agree(buf: &[u8]) -> Option<u16> {
+    let le = u16::from_le_bytes([buf[0], buf[1]]);
+    let be = u16::from_be_bytes([buf[2], buf[3]]);
+    (le == be && le != 0).then_some(le)
+}
+
+fn iso_both_endian_u32_agree(buf: &[u8]) -> Option<u32> {
+    let le = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let be = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    (le == be).then_some(le)
+}
+
+fn validate_iso9660_primary_volume_descriptor(
+    file_len: u64,
+    descriptor: &[u8; ISO_SECTOR_SIZE],
+) -> Result<(), ChvError> {
+    if descriptor[0] != 1 || &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
+        return Err(iso_invalid(
+            "file is not an ISO9660 image (sector 16 is not a valid Primary Volume Descriptor)",
+        ));
+    }
+    let volume_space_size = iso_both_endian_u32_agree(&descriptor[80..88])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume space size is not coherent both-endian"))?
+        as u64;
+    if volume_space_size < 17 {
+        return Err(iso_invalid(
+            "ISO9660 PVD volume space size is smaller than the minimum volume",
+        ));
+    }
+    let volume_bytes = volume_space_size
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid("ISO9660 volume size overflows"))?;
+    if volume_bytes > file_len {
+        return Err(iso_invalid(format!(
+            "ISO9660 volume declares {volume_space_size} sectors ({volume_bytes} bytes) beyond the {file_len}-byte file"
+        )));
+    }
+    let volume_set_size = iso_both_endian_u16_agree(&descriptor[120..124])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume set size is not coherent both-endian"))?;
+    if volume_set_size != 1 {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD volume set size must be 1, found {volume_set_size}"
+        )));
+    }
+    let logical_block_size = iso_both_endian_u16_agree(&descriptor[128..132])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD logical block size is not coherent both-endian"))?
+        as u64;
+    if logical_block_size != ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD logical block size must be 2048, found {logical_block_size}"
+        )));
+    }
+    // Root directory record at offset 156. Validate the documented extent and
+    // length fields plus the root-directory identity bits.
+    let root = &descriptor[156..190];
+    let record_len = root[0] as usize;
+    if !(34..=255).contains(&record_len) {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record has an invalid length",
+        ));
+    }
+    let extent = iso_both_endian_u32_agree(&root[2..10]).ok_or_else(|| {
+        iso_invalid("ISO9660 PVD root directory extent is not coherent both-endian")
+    })? as u64;
+    let data_len = iso_both_endian_u32_agree(&root[10..18]).ok_or_else(|| {
+        iso_invalid("ISO9660 PVD root directory length is not coherent both-endian")
+    })? as u64;
+    if data_len == 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory extent has zero length",
+        ));
+    }
+    if extent >= volume_space_size {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD root directory extent sector {extent} is outside the {volume_space_size}-sector volume"
+        )));
+    }
+    let root_end = extent
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .and_then(|start| start.checked_add(data_len))
+        .ok_or_else(|| iso_invalid("ISO9660 PVD root directory extent overflows"))?;
+    if root_end > file_len || root_end > volume_bytes {
+        return Err(iso_invalid(format!(
+            "ISO9660 PVD root directory extent [{extent}, {root_end}) is outside the volume/file bounds"
+        )));
+    }
+    if root[25] & 0x02 == 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record does not carry the directory flag",
+        ));
+    }
+    // ECMA-119 9.1: the root directory record's file identifier is the
+    // single byte 0x00 (identifier length 1), not a zero-length identifier.
+    if root[32] != 1 || root[33] != 0 {
+        return Err(iso_invalid(
+            "ISO9660 PVD root directory record must carry the one-byte root file identifier 0x00",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the ISO9660 volume descriptor set starting at sector 16. Returns
+/// the next sector after the terminating descriptor so an optional hybrid UDF
+/// volume recognition sequence can be validated at its standard position.
+fn validate_iso9660_descriptor_set(
+    file: &mut std::fs::File,
+    file_len: u64,
+    first_sector: &[u8; ISO_SECTOR_SIZE],
+) -> Result<u64, ChvError> {
+    validate_iso9660_primary_volume_descriptor(file_len, first_sector)?;
+    let volume_space_size = iso_both_endian_u32_agree(&first_sector[80..88])
+        .ok_or_else(|| iso_invalid("ISO9660 PVD volume space size is not coherent both-endian"))?
+        as u64;
+    let mut sector = ISO_VOLUME_DESCRIPTOR_START_SECTOR + 1;
+    let last_sector = volume_space_size.min(ISO_VOLUME_DESCRIPTOR_START_SECTOR + 64);
+    while sector < last_sector {
+        let descriptor = read_iso_sector(file, sector)?;
+        if &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
+            return Err(iso_invalid(format!(
+                "ISO9660 volume descriptor at sector {sector} is malformed or missing its terminator"
+            )));
+        }
+        match descriptor[0] {
+            0..=3 => {}
+            255 => return Ok(sector + 1),
+            other => {
+                return Err(iso_invalid(format!(
+                    "ISO9660 volume descriptor at sector {sector} has unsupported type {other}"
+                )));
+            }
+        }
+        sector += 1;
+    }
+    Err(iso_invalid(
+        "ISO9660 volume descriptor set has no terminating descriptor",
+    ))
+}
+
+/// Parse the standard ECMA-167/UDF Volume Recognition Sequence. Returns the
+/// NSR revision (`2` for NSR02, `3` for NSR03). The sequence must start with
+/// BEA01 at `start_sector`, contain exactly one NSR02/NSR03 descriptor, and end
+/// with TEA01; every descriptor byte after the identifier is version 1.
+fn parse_udf_volume_recognition_sequence(
+    file: &mut std::fs::File,
+    start_sector: u64,
+) -> Result<u8, ChvError> {
+    let bea = read_iso_sector(file, start_sector)?;
+    if bea[0] != 0 || &bea[1..6] != b"BEA01" || bea[6] != 1 {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {start_sector} does not start with BEA01 version 1"
+        )));
+    }
+    let nsr = read_iso_sector(file, start_sector + 1)?;
+    let nsr_version = if nsr[0] == 0 && &nsr[1..6] == b"NSR02" && nsr[6] == 1 {
+        2u8
+    } else if nsr[0] == 0 && &nsr[1..6] == b"NSR03" && nsr[6] == 1 {
+        3u8
+    } else {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {} does not carry a valid NSR02/NSR03 version 1 descriptor",
+            start_sector + 1
+        )));
+    };
+    let tea = read_iso_sector(file, start_sector + 2)?;
+    if tea[0] != 0 || &tea[1..6] != b"TEA01" || tea[6] != 1 {
+        return Err(iso_invalid(format!(
+            "UDF volume recognition sequence at sector {} does not terminate with TEA01 version 1",
+            start_sector + 2
+        )));
+    }
+    Ok(nsr_version)
+}
+
+fn validate_udf_extent(
+    label: &str,
+    length: u32,
+    location: u32,
+    file_len: u64,
+) -> Result<(), ChvError> {
+    let length = length as u64;
+    let location = location as u64;
+    if length == 0 || !length.is_multiple_of(ISO_SECTOR_SIZE as u64) {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent length {length} is zero or not block aligned"
+        )));
+    }
+    if location == 0 {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent location must be non-zero"
+        )));
+    }
+    let start = location
+        .checked_mul(ISO_SECTOR_SIZE as u64)
+        .ok_or_else(|| iso_invalid(format!("UDF AVDP {label} extent start overflows")))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| iso_invalid(format!("UDF AVDP {label} extent end overflows")))?;
+    if end > file_len {
+        return Err(iso_invalid(format!(
+            "UDF AVDP {label} extent [{location}, +{length}) is outside the {file_len}-byte file"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the Anchor Volume Descriptor Pointer at its fixed sector 256.
+/// Enforces the ECMA-167 descriptor tag identifier (2), tag version matching
+/// the VRS revision, tag checksum, tag location (256), and both advertised
+/// volume descriptor sequence extents within the file bounds.
+fn validate_udf_anchor(
+    file: &mut std::fs::File,
+    file_len: u64,
+    nsr_version: u8,
+) -> Result<(), ChvError> {
+    if file_len < (UDF_ANCHOR_SECTOR + 1) * ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(
+            "UDF image is too small to carry the standard sector-256 Anchor Volume Descriptor Pointer",
+        ));
+    }
+    let anchor = read_iso_sector(file, UDF_ANCHOR_SECTOR)?;
+    let tag_id = u16::from_le_bytes([anchor[0], anchor[1]]);
+    if tag_id != 2 {
+        return Err(iso_invalid(format!(
+            "UDF AVDP at sector 256 has descriptor tag identifier {tag_id}, expected 2"
+        )));
+    }
+    let tag_version = anchor[2];
+    if tag_version != nsr_version {
+        return Err(iso_invalid(format!(
+            "UDF AVDP tag version {tag_version} is incoherent with VRS NSR0{nsr_version}"
+        )));
+    }
+    let expected_checksum = anchor[4];
+    let mut checksum = 0u16;
+    for (index, byte) in anchor[..16].iter().enumerate() {
+        if index != 4 {
+            checksum += *byte as u16;
+        }
+    }
+    if (checksum & 0xff) as u8 != expected_checksum {
+        return Err(iso_invalid(
+            "UDF AVDP at sector 256 has an invalid descriptor tag checksum",
+        ));
+    }
+    let tag_location = u32::from_le_bytes([anchor[12], anchor[13], anchor[14], anchor[15]]);
+    if tag_location as u64 != UDF_ANCHOR_SECTOR {
+        return Err(iso_invalid(format!(
+            "UDF AVDP tag location {tag_location} does not match sector {UDF_ANCHOR_SECTOR}"
+        )));
+    }
+    let main_len = u32::from_le_bytes([anchor[16], anchor[17], anchor[18], anchor[19]]);
+    let main_loc = u32::from_le_bytes([anchor[20], anchor[21], anchor[22], anchor[23]]);
+    let reserve_len = u32::from_le_bytes([anchor[24], anchor[25], anchor[26], anchor[27]]);
+    let reserve_loc = u32::from_le_bytes([anchor[28], anchor[29], anchor[30], anchor[31]]);
+    validate_udf_extent(
+        "main volume descriptor sequence",
+        main_len,
+        main_loc,
+        file_len,
+    )?;
+    validate_udf_extent(
+        "reserve volume descriptor sequence",
+        reserve_len,
+        reserve_loc,
+        file_len,
+    )?;
+    Ok(())
+}
+
+fn verify_iso_media_signature(path: &Path) -> Result<(), ChvError> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(false)
+        .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: format!("ISO media file is not readable read-only: {error}"),
+        })?;
+    let metadata = file.metadata().map_err(|error| ChvError::Internal {
+        reason: format!("cannot stat ISO media file {}: {error}", path.display()),
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: "ISO media source must be a regular file".to_string(),
+        });
+    }
+    let file_len = metadata.len();
+    if file_len < (ISO_VOLUME_DESCRIPTOR_START_SECTOR + 1) * ISO_SECTOR_SIZE as u64 {
+        return Err(iso_invalid(
+            "ISO media file is too small to carry an ISO9660/UDF volume descriptor",
+        ));
+    }
+    let first = read_iso_sector(&mut file, ISO_VOLUME_DESCRIPTOR_START_SECTOR)?;
+    if &first[1..6] == b"CD001" {
+        let next_sector = validate_iso9660_descriptor_set(&mut file, file_len, &first)?;
+        // A hybrid ISO+UDF image places its UDF Volume Recognition Sequence
+        // immediately after the ISO9660 volume descriptor terminator. Validate
+        // the full UDF contract when that sequence is present.
+        let next_offset = next_sector
+            .checked_mul(ISO_SECTOR_SIZE as u64)
+            .ok_or_else(|| iso_invalid("ISO/UDF sector offset overflow"))?;
+        if next_offset + ISO_SECTOR_SIZE as u64 <= file_len {
+            let probe = read_iso_sector(&mut file, next_sector)?;
+            if probe[0] == 0 && &probe[1..6] == b"BEA01" {
+                let nsr_version = parse_udf_volume_recognition_sequence(&mut file, next_sector)?;
+                validate_udf_anchor(&mut file, file_len, nsr_version)?;
+            }
+        }
+        return Ok(());
+    }
+    if first[0] == 0 && &first[1..6] == b"BEA01" {
+        let nsr_version =
+            parse_udf_volume_recognition_sequence(&mut file, ISO_VOLUME_DESCRIPTOR_START_SECTOR)?;
+        validate_udf_anchor(&mut file, file_len, nsr_version)?;
+        return Ok(());
+    }
+    Err(iso_invalid(
+        "file is not a valid ISO9660/UDF ISO image (no ISO9660 Primary Volume Descriptor or UDF BEA01 volume recognition sequence at sector 16)",
+    ))
+}
+
+/// Validate and canonicalize an ISO media source under the configured node
+/// media-root allowlist. Fails closed on any missing/malformed root.
+pub(crate) fn validate_iso_media_source(
+    media_roots: &[PathBuf],
+    attachment: &cellhv_core_types::IsoMediaAttachmentRef,
+) -> Result<String, ChvError> {
+    attachment.validate()?;
+    if media_roots.is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: "no node media-root allowlist is configured; ISO media attach is refused"
+                .to_string(),
+        });
+    }
+    let source = Path::new(&attachment.source_path);
+    reject_symlink_path_components(source)?;
+    let canonical_source =
+        std::fs::canonicalize(source).map_err(|error| ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: format!(
+                "cannot resolve ISO media source {}: {error}",
+                source.display()
+            ),
+        })?;
+    // Reject any symlink encountered after canonicalization in the target's
+    // parent chain as well (defense in depth against raced path swaps).
+    reject_symlink_path_components(&canonical_source)?;
+    let canonical_source_text = canonical_source.to_string_lossy().into_owned();
+    cellhv_core_types::validate_iso_media_source_path(&canonical_source_text, "media.source_path")?;
+    let mut allowed = false;
+    for root in media_roots {
+        let canonical_root =
+            std::fs::canonicalize(root).map_err(|error| ChvError::InvalidArgument {
+                field: "media.source_path".to_string(),
+                reason: format!(
+                    "configured media root {} is unavailable: {error}",
+                    root.display()
+                ),
+            })?;
+        let root_metadata =
+            std::fs::metadata(&canonical_root).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot stat configured media root {}: {error}",
+                    canonical_root.display()
+                ),
+            })?;
+        if !root_metadata.is_dir() {
+            return Err(ChvError::InvalidArgument {
+                field: "media.source_path".to_string(),
+                reason: format!(
+                    "configured media root {} is not a directory",
+                    canonical_root.display()
+                ),
+            });
+        }
+        if canonical_source != canonical_root && canonical_source.starts_with(&canonical_root) {
+            allowed = true;
+            break;
+        }
+    }
+    if !allowed {
+        return Err(ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: format!(
+                "ISO media source {} is outside the node media-root allowlist",
+                canonical_source.display()
+            ),
+        });
+    }
+    let metadata = std::fs::symlink_metadata(&canonical_source).map_err(|error| {
+        ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: format!(
+                "cannot inspect ISO media source {}: {error}",
+                canonical_source.display()
+            ),
+        }
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(ChvError::InvalidArgument {
+            field: "media.source_path".to_string(),
+            reason: "ISO media source must be a regular file (not a directory, symlink, or device)"
+                .to_string(),
+        });
+    }
+    verify_iso_media_signature(&canonical_source)?;
+    Ok(canonical_source_text)
+}
+
+fn read_persisted_media_state(vm_dir: &Path) -> Result<PersistedMediaState, ChvError> {
+    let path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted media state {} must not be a symlink",
+                    path.display()
+                ),
+            });
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted media state {} must be a regular file",
+                    path.display()
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedMediaState::default());
+        }
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted media state {}: {error}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot read persisted media state {}: {error}",
+            path.display()
+        ),
+    })?;
+    let state: PersistedMediaState =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse persisted media state {}: {error}",
+                path.display()
+            ),
+        })?;
+    let mut seen = HashSet::new();
+    for media in &state.media {
+        media.validate().map_err(|error| ChvError::Internal {
+            reason: format!(
+                "persisted media state {} carries invalid media: {error}",
+                path.display()
+            ),
+        })?;
+        if !seen.insert(media.attachment_id.as_str()) {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted media state {} carries duplicate media attachment {}",
+                    path.display(),
+                    media.attachment_id
+                ),
+            });
+        }
+    }
+    for id in state.boot_order.iter().chain(state.base_disk_order.iter()) {
+        cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "persisted media state {} carries invalid attachment id: {error}",
+                    path.display()
+                ),
+            }
+        })?;
+    }
+    Ok(state)
+}
+
+/// Read an already-existing media-state sidecar for an ordinary storage-disk
+/// mutation. Legacy VMs without a sidecar return `None` and must never gain
+/// one; a symlink, non-regular, or malformed sidecar fails closed before any
+/// disk mutation is persisted.
+fn read_existing_persisted_media_state(
+    vm_dir: &Path,
+) -> Result<Option<(String, PersistedMediaState)>, ChvError> {
+    let path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(media_state_invalid(format!(
+            "persisted media state {} must not be a symlink",
+            path.display()
+        ))),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(media_state_invalid(format!(
+            "persisted media state {} must be a regular file",
+            path.display()
+        ))),
+        Ok(_) => {
+            let state = read_persisted_media_state(vm_dir).map_err(|error| {
+                media_state_invalid(format!(
+                    "persisted media state {} failed validation: {error}",
+                    path.display()
+                ))
+            })?;
+            let body = std::fs::read_to_string(&path).map_err(|error| {
+                media_state_invalid(format!(
+                    "persisted media state {} is unreadable: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some((body, state)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ChvError::Internal {
+            reason: format!(
+                "cannot inspect persisted media state {}: {error}",
+                path.display()
+            ),
+        }),
+    }
+}
+
+/// Reconcile an existing media-state sidecar across an ordinary storage-disk
+/// add, update, rename/replacement, or removal. `base_disk_order` keeps the
+/// previous baseline positions for retained disks, follows any same-path id
+/// change defensively, drops detached ids, and appends newly added disk ids in
+/// emitted order. A removal of a disk still referenced by `boot_order` is
+/// refused with the exact storage-detach refusal code.
+fn reconcile_media_state_for_disk_payload(
+    state_path: &Path,
+    old_state: &PersistedMediaState,
+    old_payload: &serde_json::Value,
+    new_payload: &serde_json::Value,
+) -> Result<PersistedMediaState, ChvError> {
+    validate_persisted_media_boot_state_structure(state_path, old_state, old_payload)?;
+    let old_disks = old_payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
+            ))
+        })?;
+    let new_disks = new_payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
+            ))
+        })?;
+    let old_ids = disk_ids_in_order(old_disks);
+    let new_ids = disk_ids_in_order(new_disks);
+    let old_id_set: HashSet<&str> = old_ids.iter().map(String::as_str).collect();
+    let new_id_set: HashSet<&str> = new_ids.iter().map(String::as_str).collect();
+    // Defensive rename/replacement map: when an old id disappears but the new
+    // payload carries a different id at exactly the same disk path, follow the
+    // identity so the baseline and boot order do not carry a dangling id.
+    let mut remapped_ids: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for old_disk in old_disks {
+        let Some(old_id) = old_disk.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if new_id_set.contains(old_id) {
+            continue;
+        }
+        let Some(old_path) = old_disk.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let replacements: Vec<&str> = new_disks
+            .iter()
+            .filter(|disk| {
+                disk.get("path").and_then(serde_json::Value::as_str) == Some(old_path)
+                    && disk
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|new_id| new_id != old_id && !old_id_set.contains(new_id))
+            })
+            .filter_map(|disk| disk.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        if let [new_id] = replacements.as_slice() {
+            remapped_ids.insert(old_id, *new_id);
+        }
+    }
+    let map_id = |id: &str| -> Option<String> {
+        if new_id_set.contains(id) {
+            Some(id.to_string())
+        } else {
+            remapped_ids.get(id).map(|value| (*value).to_string())
+        }
+    };
+    let mut new_state = old_state.clone();
+    let old_base = if old_state.base_disk_order.is_empty() {
+        old_ids.clone()
+    } else {
+        old_state.base_disk_order.clone()
+    };
+    let mut new_base = Vec::new();
+    let mut seen_base = HashSet::new();
+    for id in old_base {
+        let Some(mapped) = map_id(&id) else {
+            continue;
+        };
+        if seen_base.insert(mapped.clone()) {
+            new_base.push(mapped);
+        }
+    }
+    for id in &new_ids {
+        if !old_id_set.contains(id.as_str()) && seen_base.insert(id.clone()) {
+            new_base.push(id.clone());
+        }
+    }
+    new_state.base_disk_order = new_base;
+
+    let mut new_boot_order = Vec::with_capacity(old_state.boot_order.len());
+    for id in &old_state.boot_order {
+        let Some(mapped) = map_id(id) else {
+            return Err(ChvError::Precondition {
+                code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".to_string(),
+                reason: format!(
+                    "storage attachment {id} is still referenced by boot_order; update boot_order before detaching it"
+                ),
+            });
+        };
+        new_boot_order.push(mapped);
+    }
+    new_state.boot_order = new_boot_order;
+
+    for media in &new_state.media {
+        if new_disks.iter().any(|disk| {
+            disk.get("path").and_then(serde_json::Value::as_str) == Some(media.source_path.as_str())
+                && !disk_entry_id_matches(disk, &media.attachment_id)
+        }) {
+            return Err(media_state_invalid(format!(
+                "ordinary storage disk collides with persisted ISO media attachment {}",
+                media.attachment_id
+            )));
+        }
+        if new_disks.iter().any(|disk| {
+            disk_entry_id_matches(disk, &media.attachment_id)
+                && (disk.get("path").and_then(serde_json::Value::as_str)
+                    != Some(media.source_path.as_str())
+                    || disk.get("readonly").and_then(serde_json::Value::as_bool) != Some(true)
+                    || disk.get("image_type").and_then(serde_json::Value::as_str) != Some("Raw"))
+        }) {
+            return Err(media_state_invalid(format!(
+                "ordinary storage disk collides with persisted ISO media attachment {}",
+                media.attachment_id
+            )));
+        }
+    }
+    validate_persisted_media_boot_state_structure(state_path, &new_state, new_payload)?;
+    Ok(new_state)
+}
+
+fn read_persisted_vm_config_object(vm_dir: &Path) -> Result<(String, serde_json::Value), ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot read persisted vm-config {} for ISO media mutation: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse persisted vm-config {} for ISO media mutation: {error}",
+                path.display()
+            ),
+        })?;
+    if !payload.is_object() {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} is not a JSON object",
+                path.display()
+            ),
+        });
+    }
+    Ok((body, payload))
+}
+
+fn read_persisted_vm_config_object_strict(
+    vm_dir: &Path,
+) -> Result<(String, serde_json::Value), ChvError> {
+    let path = vm_config_file(vm_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_STATE_INVALID".to_string(),
+                reason: format!(
+                    "persisted vm-config {} must not be a symlink",
+                    path.display()
+                ),
+            });
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_STATE_INVALID".to_string(),
+                reason: format!(
+                    "persisted vm-config {} must be a regular file",
+                    path.display()
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted vm-config {} for ISO media validation: {error}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(false)
+        .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot open persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    let mut body = String::new();
+    file.read_to_string(&mut body)
+        .map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot read persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse persisted vm-config {} for ISO media validation: {error}",
+                path.display()
+            ),
+        })?;
+    if !payload.is_object() {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} is not a JSON object",
+                path.display()
+            ),
+        });
+    }
+    Ok((body, payload))
+}
+
+fn media_state_invalid(reason: impl Into<String>) -> ChvError {
+    ChvError::Precondition {
+        code: "ISO_MEDIA_STATE_INVALID".to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn validate_persisted_media_boot_state_with_payload(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+    payload: &serde_json::Value,
+) -> Result<Option<PersistedMediaState>, ChvError> {
+    let state_path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must not be a symlink",
+                state_path.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must be a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted media state {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
+    }
+    let state = read_persisted_media_state(vm_dir).map_err(|error| {
+        media_state_invalid(format!(
+            "persisted media state {} failed validation: {error}",
+            state_path.display()
+        ))
+    })?;
+    for media in &state.media {
+        let canonical = validate_iso_media_source(media_roots, media)?;
+        if canonical != media.source_path {
+            return Err(media_state_invalid(format!(
+                "persisted media attachment {} source {} is not canonical (resolved {})",
+                media.attachment_id, media.source_path, canonical
+            )));
+        }
+    }
+    validate_persisted_media_boot_state_structure(&state_path, &state, payload)?;
+    Ok(Some(state))
+}
+
+/// Validate a parsed media-state sidecar against a persisted vm-config
+/// payload without consulting node-local media roots. This is shared by boot
+/// validation (which additionally checks each ISO source under the allowlist)
+/// and ordinary storage-disk persistence (which must keep an existing sidecar
+/// in lockstep without ever creating one for legacy VMs).
+fn validate_persisted_media_boot_state_structure(
+    state_path: &Path,
+    state: &PersistedMediaState,
+    payload: &serde_json::Value,
+) -> Result<(), ChvError> {
+    let mut seen_boot_order_ids = HashSet::new();
+    for id in &state.boot_order {
+        cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} carries invalid attachment id: {error}",
+                state_path.display()
+            ))
+        })?;
+        if !seen_boot_order_ids.insert(id.as_str()) {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} carries duplicate boot_order attachment id {id}",
+                state_path.display()
+            )));
+        }
+    }
+    let mut seen_base_disk_order_ids = HashSet::new();
+    for id in &state.base_disk_order {
+        cellhv_core_types::require_safe_id(id, "media.attachment_id").map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} carries invalid attachment id: {error}",
+                state_path.display()
+            ))
+        })?;
+        if !seen_base_disk_order_ids.insert(id.as_str()) {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} carries duplicate base_disk_order attachment id {id}",
+                state_path.display()
+            )));
+        }
+    }
+    let disks = payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            media_state_invalid(format!(
+                "persisted vm-config has no disks array for media state {}",
+                state_path.display()
+            ))
+        })?;
+    for media in &state.media {
+        let matches: Vec<&serde_json::Value> = disks
+            .iter()
+            .filter(|disk| disk_entry_id_matches(disk, &media.attachment_id))
+            .collect();
+        let [entry] = matches.as_slice() else {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config must carry exactly one disk entry for persisted ISO media attachment {} (found {})",
+                media.attachment_id,
+                matches.len()
+            )));
+        };
+        let entry_path = entry.get("path").and_then(serde_json::Value::as_str);
+        let readonly = entry.get("readonly").and_then(serde_json::Value::as_bool);
+        let image_type = entry.get("image_type").and_then(serde_json::Value::as_str);
+        if entry_path != Some(media.source_path.as_str())
+            || readonly != Some(true)
+            || image_type != Some("Raw")
+        {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config disk entry for persisted ISO media attachment {} does not match its canonical read-only Raw media source",
+                media.attachment_id
+            )));
+        }
+        if disks.iter().any(|disk| {
+            disk.get("path").and_then(serde_json::Value::as_str) == Some(media.source_path.as_str())
+                && !disk_entry_id_matches(disk, &media.attachment_id)
+        }) {
+            return Err(media_state_invalid(format!(
+                "persisted vm-config carries a non-media disk colliding with persisted ISO media attachment {}",
+                media.attachment_id
+            )));
+        }
+    }
+    let disk_ids = disk_ids_in_order(disks);
+    let mut last_index: Option<usize> = None;
+    for id in &state.boot_order {
+        let index = disk_ids
+            .iter()
+            .position(|disk_id| disk_id == id)
+            .ok_or_else(|| {
+                media_state_invalid(format!(
+                    "persisted boot_order attachment {} does not reference an emitted disk",
+                    id
+                ))
+            })?;
+        if let Some(previous) = last_index {
+            if index <= previous {
+                return Err(media_state_invalid(format!(
+                    "persisted vm-config disk order does not honor boot_order at attachment {}",
+                    id
+                )));
+            }
+        }
+        last_index = Some(index);
+    }
+    // `base_disk_order` records the complete baseline disk order including
+    // IDs later promoted by `boot_order`, so overlap with `boot_order` is
+    // expected. Boot-promoted IDs are intentionally moved ahead of the base
+    // order; their relative order is validated by `boot_order` above. The
+    // remaining (non-promoted) base IDs must still be emitted in baseline
+    // order, and every base ID must reference an emitted disk.
+    let boot_promoted: HashSet<&str> = state.boot_order.iter().map(String::as_str).collect();
+    let mut last_base_index: Option<usize> = None;
+    for id in &state.base_disk_order {
+        let index = disk_ids
+            .iter()
+            .position(|disk_id| disk_id == id)
+            .ok_or_else(|| {
+                media_state_invalid(format!(
+                    "persisted base_disk_order attachment {} does not reference an emitted disk",
+                    id
+                ))
+            })?;
+        if boot_promoted.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(previous) = last_base_index {
+            if index <= previous {
+                return Err(media_state_invalid(format!(
+                    "persisted vm-config disk order does not honor base disk order at attachment {}",
+                    id
+                )));
+            }
+        }
+        last_base_index = Some(index);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_persisted_media_boot_state(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+) -> Result<Option<PersistedMediaState>, ChvError> {
+    // Legacy VMs have no media sidecar and must retain their existing
+    // start/boot behavior even when they have no persisted vm-config (for
+    // example adopted or test fixtures). Inspect the sidecar first; when it
+    // exists, re-read and validate the strict config + sidecar pair.
+    let state_path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must not be a symlink",
+                state_path.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(media_state_invalid(format!(
+                "persisted media state {} must be a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect persisted media state {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
+    }
+    let (_, payload) = read_persisted_vm_config_object_strict(vm_dir)?;
+    validate_persisted_media_boot_state_with_payload(vm_dir, media_roots, &payload)
+}
+
+/// Re-read fresh persisted vm-config and media sidecar under the VM lifecycle
+/// lock, validate both, and return the freshly read config body for replay on
+/// `/vm.create`.
+pub(crate) fn load_validated_persisted_boot_config(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+) -> Result<String, ChvError> {
+    let (body, payload) = read_persisted_vm_config_object_strict(vm_dir)?;
+    validate_persisted_media_boot_state_with_payload(vm_dir, media_roots, &payload)?;
+    Ok(body)
+}
+
+fn disk_entry_id_matches(disk: &serde_json::Value, attachment_id: &str) -> bool {
+    disk.get("id").and_then(serde_json::Value::as_str) == Some(attachment_id)
+}
+
+fn disk_ids_in_order(disks: &[serde_json::Value]) -> Vec<String> {
+    disks
+        .iter()
+        .filter_map(|disk| disk.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+fn rebuilt_disks_order(
+    disks: &mut Vec<serde_json::Value>,
+    state: &PersistedMediaState,
+    explicit_order: Option<&[String]>,
+) -> Result<(), ChvError> {
+    if let Some(order) = explicit_order {
+        for id in order {
+            if !disks.iter().any(|disk| disk_entry_id_matches(disk, id)) {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_order".to_string(),
+                    reason: format!(
+                        "boot_order attachment_id {id} does not reference an emitted disk"
+                    ),
+                });
+            }
+        }
+    }
+    if explicit_order.is_none() && state.boot_order.is_empty() {
+        // No ordering hint: leave the persisted base order as-is.
+        return Ok(());
+    }
+    let desired_order: Vec<String> = match explicit_order {
+        Some(order) => order.to_vec(),
+        None => state.boot_order.clone(),
+    };
+    let mut ordered = Vec::with_capacity(disks.len());
+    for id in &desired_order {
+        if let Some(index) = disks
+            .iter()
+            .position(|disk| disk_entry_id_matches(disk, id))
+        {
+            ordered.push(disks.remove(index));
+        }
+    }
+    for id in &state.base_disk_order {
+        if desired_order.iter().any(|d| d == id) {
+            continue;
+        }
+        if let Some(index) = disks
+            .iter()
+            .position(|disk| disk_entry_id_matches(disk, id))
+        {
+            ordered.push(disks.remove(index));
+        }
+    }
+    while !disks.is_empty() {
+        ordered.push(disks.remove(0));
+    }
+    *disks = ordered;
+    Ok(())
+}
+
+fn verify_persisted_media_mutation(
+    payload: &serde_json::Value,
+    state: &PersistedMediaState,
+    expected_media: &[cellhv_core_types::IsoMediaAttachmentRef],
+    expected_boot_order: Option<&[String]>,
+) -> Result<(), ChvError> {
+    let disks = payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ChvError::Internal {
+            reason: "persisted vm-config has no disks array".to_string(),
+        })?;
+    for media in expected_media {
+        let matches: Vec<&serde_json::Value> = disks
+            .iter()
+            .filter(|disk| disk_entry_id_matches(disk, &media.attachment_id))
+            .collect();
+        let [entry] = matches.as_slice() else {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config readback does not carry exactly one disk entry for ISO media attachment {}",
+                    media.attachment_id
+                ),
+            });
+        };
+        let entry_path = entry.get("path").and_then(serde_json::Value::as_str);
+        let readonly = entry.get("readonly").and_then(serde_json::Value::as_bool);
+        let image_type = entry.get("image_type").and_then(serde_json::Value::as_str);
+        if entry_path != Some(media.source_path.as_str())
+            || readonly != Some(true)
+            || image_type != Some("Raw")
+        {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config readback for ISO media attachment {} is not a read-only raw disk entry",
+                    media.attachment_id
+                ),
+            });
+        }
+    }
+    let detached_present: Vec<&str> = state
+        .media
+        .iter()
+        .filter(|m| {
+            !expected_media
+                .iter()
+                .any(|e| e.attachment_id == m.attachment_id)
+        })
+        .map(|m| m.attachment_id.as_str())
+        .collect();
+    for id in detached_present {
+        if disks.iter().any(|disk| disk_entry_id_matches(disk, id)) {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted vm-config readback still carries detached ISO media disk {id}"
+                ),
+            });
+        }
+    }
+    if let Some(order) = expected_boot_order {
+        let mut last_index: Option<usize> = None;
+        for id in order {
+            let index = disks
+                .iter()
+                .position(|disk| disk_entry_id_matches(disk, id))
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "persisted vm-config readback lost boot_order disk attachment {id}"
+                    ),
+                })?;
+            if let Some(previous) = last_index {
+                if index <= previous {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "persisted vm-config readback disk order does not honor boot_order at {id}"
+                        ),
+                    });
+                }
+            }
+            last_index = Some(index);
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_persisted_media_state(
+    vm_dir: &Path,
+    media_roots: Option<&[PathBuf]>,
+    action: PersistedMediaMutation<'_>,
+) -> Result<(), ChvError> {
+    rewrite_persisted_media_state_with_writer(
+        vm_dir,
+        media_roots,
+        action,
+        write_vm_config_atomically,
+    )
+}
+
+/// Writer-injectable form of [`rewrite_persisted_media_state`] for tests that
+/// model pre-rename, post-rename, and sidecar write failures without a faulty
+/// filesystem. A post-effect ambiguity is reported as `OutcomeUnknown` so the
+/// Core runtime maps it to `Ambiguous`/inspect-required instead of claiming a
+/// definitive failure or success.
+fn rewrite_persisted_media_state_with_writer<W>(
+    vm_dir: &Path,
+    media_roots: Option<&[PathBuf]>,
+    action: PersistedMediaMutation<'_>,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let operation_label = match &action {
+        PersistedMediaMutation::Attach { .. } => "vm.iso-media.attach",
+        PersistedMediaMutation::Detach { .. } => "vm.iso-media.detach",
+        PersistedMediaMutation::UpdateBootOrder { .. } => "vm.boot-order.update",
+    };
+    let (body, mut payload) = read_persisted_vm_config_object(vm_dir)?;
+    let path = vm_config_file(vm_dir);
+    let state_path = media_state_file(vm_dir);
+    let state_existed = std::fs::symlink_metadata(&state_path).is_ok();
+    let old_state = read_persisted_media_state(vm_dir)?;
+    let old_state_body = serde_json::to_string(&old_state).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize persisted media state: {error}"),
+    })?;
+    let mut new_state = old_state.clone();
+    let expected_queues = derive_persisted_device_queues(&payload, &path)?.disk;
+    let boot_payload = payload
+        .get("payload")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} has no payload object",
+                path.display()
+            ),
+        })?;
+    let persisted_firmware_boot = boot_payload
+        .get("firmware")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+        && boot_payload
+            .get("kernel")
+            .and_then(serde_json::Value::as_str)
+            .is_none();
+    let Some(object) = payload.as_object_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!("persisted vm-config {} is not an object", path.display()),
+        });
+    };
+    let disks_value = object
+        .entry("disks")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(disks) = disks_value.as_array_mut() else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} disks is not an array",
+                path.display()
+            ),
+        });
+    };
+    if new_state.base_disk_order.is_empty() {
+        new_state.base_disk_order = disk_ids_in_order(disks);
+    }
+    let (expected_media, expected_boot_order) = match action {
+        PersistedMediaMutation::Attach { attachment } => {
+            let roots = media_roots.ok_or_else(|| ChvError::InvalidArgument {
+                field: "media.source_path".to_string(),
+                reason: "node media-root allowlist is unavailable".to_string(),
+            })?;
+            let canonical_path = validate_iso_media_source(roots, attachment)?;
+            let normalized = cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: attachment.attachment_id.clone(),
+                source_path: canonical_path,
+            };
+            if let Some(existing) = new_state
+                .media
+                .iter()
+                .find(|item| item.attachment_id == normalized.attachment_id)
+            {
+                if existing != &normalized {
+                    return Err(ChvError::Conflict {
+                        resource: "iso_media".to_string(),
+                        id: normalized.attachment_id,
+                    });
+                }
+            } else {
+                // Reject a disk-id collision with an ordinary storage disk or
+                // an already attached id.
+                if let Some(existing) = disks
+                    .iter()
+                    .find(|disk| disk_entry_id_matches(disk, &normalized.attachment_id))
+                {
+                    let existing_path = existing.get("path").and_then(serde_json::Value::as_str);
+                    let existing_readonly = existing
+                        .get("readonly")
+                        .and_then(serde_json::Value::as_bool);
+                    if existing_path != Some(normalized.source_path.as_str())
+                        || existing_readonly != Some(true)
+                    {
+                        return Err(ChvError::Conflict {
+                            resource: "iso_media".to_string(),
+                            id: normalized.attachment_id,
+                        });
+                    }
+                } else {
+                    let mut disk_obj = serde_json::Map::new();
+                    disk_obj.insert(
+                        "path".to_string(),
+                        serde_json::Value::from(normalized.source_path.clone()),
+                    );
+                    disk_obj.insert("readonly".to_string(), serde_json::Value::from(true));
+                    disk_obj.insert(
+                        "id".to_string(),
+                        serde_json::Value::from(normalized.attachment_id.clone()),
+                    );
+                    disk_obj.insert("image_type".to_string(), serde_json::Value::from("Raw"));
+                    insert_non_default_queue_fields(
+                        &mut disk_obj,
+                        expected_queues,
+                        DISK_DEFAULT_QUEUES,
+                    );
+                    disks.push(serde_json::Value::Object(disk_obj));
+                    if !new_state
+                        .base_disk_order
+                        .contains(&normalized.attachment_id)
+                    {
+                        new_state
+                            .base_disk_order
+                            .push(normalized.attachment_id.clone());
+                    }
+                }
+                new_state.media.push(normalized.clone());
+            }
+            rebuilt_disks_order(
+                disks,
+                &new_state,
+                if new_state.boot_order.is_empty() {
+                    None
+                } else {
+                    Some(new_state.boot_order.as_slice())
+                },
+            )?;
+            (new_state.media.clone(), Some(new_state.boot_order.clone()))
+        }
+        PersistedMediaMutation::Detach { attachment_id } => {
+            if new_state.boot_order.iter().any(|id| id == attachment_id) {
+                return Err(ChvError::Precondition {
+                    code: "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER".to_string(),
+                    reason: "detached ISO media is still referenced by boot_order".to_string(),
+                });
+            }
+            if let Some(index) = new_state
+                .media
+                .iter()
+                .position(|item| item.attachment_id == attachment_id)
+            {
+                new_state.media.remove(index);
+                new_state.base_disk_order.retain(|id| id != attachment_id);
+                disks.retain(|disk| !disk_entry_id_matches(disk, attachment_id));
+            } else if disks
+                .iter()
+                .any(|disk| disk_entry_id_matches(disk, attachment_id))
+            {
+                return Err(ChvError::Conflict {
+                    resource: "iso_media".to_string(),
+                    id: attachment_id.to_string(),
+                });
+            }
+            rebuilt_disks_order(disks, &new_state, None)?;
+            (new_state.media.clone(), Some(new_state.boot_order.clone()))
+        }
+        PersistedMediaMutation::UpdateBootOrder {
+            ordered_attachment_ids,
+        } => {
+            // Boot-order edits are firmware-only. A persisted payload with a
+            // kernel and no firmware is direct-kernel and fails closed.
+            if !ordered_attachment_ids.is_empty() && !persisted_firmware_boot {
+                return Err(ChvError::Precondition {
+                    code: "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED".to_string(),
+                    reason: "non-empty boot-order updates require firmware boot; direct-kernel VMs reject them"
+                        .to_string(),
+                });
+            }
+            let mut seen = HashSet::new();
+            for id in ordered_attachment_ids {
+                cellhv_core_types::require_safe_id(id, "boot_order.attachment_id")?;
+                if !seen.insert(id.as_str()) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_order".to_string(),
+                        reason: format!("duplicate boot_order attachment_id {id}"),
+                    });
+                }
+                if !disks.iter().any(|disk| disk_entry_id_matches(disk, id)) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "boot_order".to_string(),
+                        reason: format!(
+                            "boot_order attachment_id {id} does not reference an existing storage or media attachment"
+                        ),
+                    });
+                }
+            }
+            new_state.boot_order = ordered_attachment_ids.to_vec();
+            let explicit_order: &[String] = ordered_attachment_ids;
+            rebuilt_disks_order(disks, &new_state, Some(explicit_order))?;
+            (new_state.media.clone(), Some(new_state.boot_order.clone()))
+        }
+    };
+    verify_persisted_media_mutation(
+        &payload,
+        &old_state,
+        &expected_media,
+        expected_boot_order.as_deref(),
+    )?;
+    let serialized = payload.to_string();
+    let intended: serde_json::Value =
+        serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
+            reason: format!("updated vm-config payload does not reparse: {error}"),
+        })?;
+    verify_persisted_media_mutation(
+        &intended,
+        &old_state,
+        &expected_media,
+        expected_boot_order.as_deref(),
+    )?;
+    let new_state_body = serde_json::to_string(&new_state).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize updated media state: {error}"),
+    })?;
+    let restore_media_files = |write_config: &mut W| -> Result<(), String> {
+        write_config(&path, &body)
+            .map_err(|error| format!("restore {} failed: {error}", path.display()))?;
+        if state_existed {
+            write_config(&state_path, &old_state_body)
+                .map_err(|error| format!("restore {} failed: {error}", state_path.display()))?;
+        } else if let Err(error) = std::fs::remove_file(&state_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("remove {} failed: {error}", state_path.display()));
+            }
+        }
+        let restored_config = std::fs::read_to_string(&path)
+            .map_err(|error| format!("readback {} failed: {error}", path.display()))?;
+        if restored_config != body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                path.display()
+            ));
+        }
+        if state_existed {
+            let restored_state = std::fs::read_to_string(&state_path)
+                .map_err(|error| format!("readback {} failed: {error}", state_path.display()))?;
+            if restored_state != old_state_body {
+                return Err(format!(
+                    "readback {} did not restore the original payload",
+                    state_path.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+    match write_config(&path, &serialized) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist ISO media state: writing {} failed before rename: {error}",
+                    path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            let rollback = restore_media_files(&mut write_config);
+            if let Err(rollback_error) = &rollback {
+                error!(
+                    path = %path.display(),
+                    error = %rollback_error,
+                    "failed to restore vm-config after ambiguous ISO media write"
+                );
+            }
+            return Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "persisted vm-config {} was renamed but durability is uncertain: {error}; {}",
+                    path.display(),
+                    match rollback {
+                        Ok(()) => "restored previous config".to_string(),
+                        Err(rollback_error) =>
+                            format!("restoring previous config failed: {rollback_error}"),
+                    }
+                ),
+            });
+        }
+    }
+    if let Err(error) = write_config(&state_path, &new_state_body) {
+        let rollback = restore_media_files(&mut write_config);
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist ISO media state: writing {} failed: {error}; rolled back \
+                     persisted vm-config",
+                    state_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "cannot persist ISO media state: writing {} failed: {error}; rollback \
+                     incomplete: {rollback_error}",
+                    state_path.display()
+                ),
+            }),
+        };
+    }
+    // Verify the durable readback for both files.
+    let readback = (|| -> Result<PersistedMediaState, ChvError> {
+        let (_, persisted_config) = read_persisted_vm_config_object(vm_dir)?;
+        verify_persisted_media_mutation(
+            &persisted_config,
+            &old_state,
+            &expected_media,
+            expected_boot_order.as_deref(),
+        )?;
+        let persisted_state = read_persisted_media_state(vm_dir)?;
+        if persisted_state != new_state {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "persisted media state {} readback did not converge",
+                    state_path.display()
+                ),
+            });
+        }
+        Ok(persisted_state)
+    })();
+    if let Err(error) = readback {
+        let rollback = restore_media_files(&mut write_config);
+        let detail = match rollback {
+            Ok(()) => "restored the pre-write payload".to_string(),
+            Err(rollback_error) => {
+                format!("restoring the pre-write payload failed: {rollback_error}")
+            }
+        };
+        return Err(ChvError::OutcomeUnknown {
+            operation: operation_label.to_string(),
+            reason: format!("persisted ISO media state readback failed: {error}; {detail}"),
+        });
+    }
+    Ok(())
+}
+
+enum PersistedMediaMutation<'a> {
+    Attach {
+        attachment: &'a cellhv_core_types::IsoMediaAttachmentRef,
+    },
+    Detach {
+        attachment_id: &'a str,
+    },
+    UpdateBootOrder {
+        ordered_attachment_ids: &'a [String],
+    },
+}
+
+pub(crate) fn persist_iso_media_attach(
+    vm_dir: &Path,
+    media_roots: &[PathBuf],
+    attachment: &cellhv_core_types::IsoMediaAttachmentRef,
+) -> Result<(), ChvError> {
+    rewrite_persisted_media_state(
+        vm_dir,
+        Some(media_roots),
+        PersistedMediaMutation::Attach { attachment },
+    )
+}
+
+pub(crate) fn persist_iso_media_detach(vm_dir: &Path, attachment_id: &str) -> Result<(), ChvError> {
+    rewrite_persisted_media_state(
+        vm_dir,
+        None,
+        PersistedMediaMutation::Detach { attachment_id },
+    )
+}
+
+pub(crate) fn persist_boot_order(
+    vm_dir: &Path,
+    ordered_attachment_ids: &[String],
+) -> Result<(), ChvError> {
+    rewrite_persisted_media_state(
+        vm_dir,
+        None,
+        PersistedMediaMutation::UpdateBootOrder {
+            ordered_attachment_ids,
+        },
+    )
+}
+
+/// #1213: initialize the media/boot-order sidecar after a create that carried
+/// media or boot order. Empty media and boot order leave no sidecar.
+///
+/// The initial sidecar is created exactly once for a fresh VM runtime
+/// directory: existing symlink, non-regular, or stale regular sidecar files
+/// are rejected rather than reused or overwritten. The write is atomic and
+/// verified by reading both the config and the sidecar back; any write or
+/// readback failure is reported as `OutcomeUnknown` because the VMM has
+/// already been materialised by the caller.
+pub(crate) fn persist_initial_media_state(
+    vm_dir: &Path,
+    media: &[cellhv_core_types::IsoMediaAttachmentRef],
+    boot_order: &[String],
+    base_disk_order: &[String],
+) -> Result<(), ChvError> {
+    persist_initial_media_state_with_writer(
+        vm_dir,
+        media,
+        boot_order,
+        base_disk_order,
+        write_vm_config_atomically,
+    )
+}
+
+pub(crate) fn persist_initial_media_state_with_writer<W>(
+    vm_dir: &Path,
+    media: &[cellhv_core_types::IsoMediaAttachmentRef],
+    boot_order: &[String],
+    base_disk_order: &[String],
+    mut write: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    if media.is_empty() && boot_order.is_empty() {
+        return Ok(());
+    }
+    let state_path = media_state_file(vm_dir);
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(metadata) => {
+            let kind = if metadata.file_type().is_symlink() {
+                "symlink"
+            } else if !metadata.file_type().is_file() {
+                "non-regular file"
+            } else {
+                "stale pre-existing regular file"
+            };
+            return Err(ChvError::Precondition {
+                code: "ISO_MEDIA_INITIAL_STATE_EXISTS".to_string(),
+                reason: format!(
+                    "refusing to reuse initial persisted media state {}: existing entry is a {kind}",
+                    state_path.display()
+                ),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot inspect initial media state path {}: {error}",
+                    state_path.display()
+                ),
+            });
+        }
+    }
+    let (_, payload) = read_persisted_vm_config_object(vm_dir)?;
+    if payload
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err(ChvError::Internal {
+            reason: "persisted vm-config has no disks array for initial media state".to_string(),
+        });
+    }
+    let state = PersistedMediaState {
+        media: media.to_vec(),
+        boot_order: boot_order.to_vec(),
+        // The caller captured the pre-boot-promotion baseline disk order
+        // from the create definition; the persisted payload is already
+        // reordered for boot_order, so deriving the baseline from it would
+        // lose the original order.
+        base_disk_order: base_disk_order.to_vec(),
+    };
+    validate_persisted_media_boot_state_structure(&state_path, &state, &payload)?;
+    // Verify the freshly persisted config agrees with the initial sidecar
+    // before writing: every media attachment is exactly one read-only Raw
+    // disk with the canonical path, and a non-empty boot order is honored.
+    verify_persisted_media_mutation(
+        &payload,
+        &PersistedMediaState::default(),
+        media,
+        (!boot_order.is_empty()).then_some(boot_order),
+    )?;
+    let body = serde_json::to_string(&state).map_err(|error| ChvError::Internal {
+        reason: format!("cannot serialize initial media state: {error}"),
+    })?;
+    if let Err(error) = write(&state_path, &body) {
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.create.media-state".to_string(),
+            reason: format!(
+                "cannot persist initial media state {}: {error}",
+                state_path.display()
+            ),
+        });
+    }
+    let readback = (|| -> Result<(), ChvError> {
+        let persisted_state = read_persisted_media_state(vm_dir)?;
+        if persisted_state != state {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "initial persisted media state {} readback did not converge",
+                    state_path.display()
+                ),
+            });
+        }
+        let (_, persisted_config) = read_persisted_vm_config_object(vm_dir)?;
+        verify_persisted_media_mutation(
+            &persisted_config,
+            &PersistedMediaState::default(),
+            media,
+            (!boot_order.is_empty()).then_some(boot_order),
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.create.media-state".to_string(),
+            reason: format!(
+                "initial persisted media state {} readback failed: {error}",
+                state_path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Build the `vm.create` REST payload (the exact JSON persisted as
 /// `vm-config.json` and replayed on VMM respawn). Pure so the device
 /// surface is unit-testable end to end.
@@ -7698,7 +9512,7 @@ fn verify_persisted_disk(
 /// destination but its directory entry may not be durable; the caller must
 /// treat the persisted state as uncertain and compensate if it can.
 #[derive(Debug)]
-enum AtomicWriteError {
+pub(crate) enum AtomicWriteError {
     BeforeRename(std::io::Error),
     AfterRename(std::io::Error),
 }
@@ -9835,6 +11649,135 @@ where
     })
 }
 
+/// Commit an ordinary disk mutation to `vm-config.json` and an existing
+/// media-state sidecar with rollback/readback semantics. Only called when the
+/// sidecar already existed; legacy VMs without a sidecar use the historical
+/// single-file path unchanged.
+#[allow(clippy::too_many_arguments)]
+fn commit_config_and_existing_media_sidecar_with_writer<W>(
+    path: &Path,
+    state_path: &Path,
+    old_config_body: &str,
+    new_config_body: &str,
+    old_state_body: &str,
+    new_state_body: &str,
+    operation_label: &str,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
+    let restore = |write_config: &mut W| -> Result<(), String> {
+        write_config(path, old_config_body)
+            .map_err(|error| format!("restore {} failed: {error}", path.display()))?;
+        write_config(state_path, old_state_body)
+            .map_err(|error| format!("restore {} failed: {error}", state_path.display()))?;
+        let restored_config = std::fs::read_to_string(path)
+            .map_err(|error| format!("readback {} failed: {error}", path.display()))?;
+        if restored_config != old_config_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                path.display()
+            ));
+        }
+        let restored_state = std::fs::read_to_string(state_path)
+            .map_err(|error| format!("readback {} failed: {error}", state_path.display()))?;
+        if restored_state != old_state_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    };
+    match write_config(path, new_config_body) {
+        Ok(()) => {}
+        Err(AtomicWriteError::BeforeRename(error)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed before rename: {error}",
+                    path.display()
+                ),
+            });
+        }
+        Err(AtomicWriteError::AfterRename(error)) => {
+            let rollback = restore(&mut write_config);
+            return Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "persisted vm-config {} was renamed but durability is uncertain: {error}; {}",
+                    path.display(),
+                    match rollback {
+                        Ok(()) => "restored previous config and media state".to_string(),
+                        Err(rollback_error) =>
+                            format!("restoring previous config failed: {rollback_error}"),
+                    }
+                ),
+            });
+        }
+    }
+    if let Err(error) = write_config(state_path, new_state_body) {
+        let rollback = restore(&mut write_config);
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed: {error}; rolled back persisted vm-config",
+                    state_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: operation_label.to_string(),
+                reason: format!(
+                    "cannot persist disk for the next boot: writing {} failed: {error}; rollback incomplete: {rollback_error}",
+                    state_path.display()
+                ),
+            }),
+        };
+    }
+    let readback = (|| -> Result<(), String> {
+        let persisted_config = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "persisted vm-config {} readback failed: {error}",
+                path.display()
+            )
+        })?;
+        if persisted_config != new_config_body {
+            return Err(format!(
+                "persisted vm-config {} readback did not converge",
+                path.display()
+            ));
+        }
+        let persisted_state = std::fs::read_to_string(state_path).map_err(|error| {
+            format!(
+                "persisted media state {} readback failed: {error}",
+                state_path.display()
+            )
+        })?;
+        if persisted_state != new_state_body {
+            return Err(format!(
+                "persisted media state {} readback did not converge",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        let rollback = restore(&mut write_config);
+        return Err(ChvError::OutcomeUnknown {
+            operation: operation_label.to_string(),
+            reason: format!(
+                "persisted disk/media state readback failed: {error}; {}",
+                match rollback {
+                    Ok(()) => "restored the pre-write payload".to_string(),
+                    Err(rollback_error) =>
+                        format!("restoring the pre-write payload failed: {rollback_error}"),
+                }
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn persist_disk_for_next_boot_with_writer<W>(
     vm_dir: &Path,
     params: &AddDiskParams,
@@ -9858,6 +11801,11 @@ where
                 path.display()
             ),
         })?;
+    let old_payload = payload.clone();
+    let old_media_state = read_existing_persisted_media_state(vm_dir)?;
+    if let Some((_, state)) = &old_media_state {
+        validate_persisted_media_boot_state_structure(&media_state_file(vm_dir), state, &payload)?;
+    }
     let expected_queues = derive_persisted_device_queues(&payload, &path)?.disk;
     let Some(object) = payload.as_object_mut() else {
         return Err(ChvError::Internal {
@@ -9978,6 +11926,33 @@ where
         disks.push(serde_json::Value::Object(disk_obj));
     }
     verify_persisted_disk(&payload, &path, params, expected_queues)?;
+    if let Some((old_state_body, old_state)) = old_media_state {
+        // Ordinary storage-disk mutations must keep an already-existing media
+        // sidecar in lockstep. Legacy VMs without a sidecar keep the exact
+        // historical single-file write path and never gain a sidecar.
+        let state_path = media_state_file(vm_dir);
+        let new_state = reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &payload,
+        )?;
+        let new_state_body =
+            serde_json::to_string(&new_state).map_err(|error| ChvError::Internal {
+                reason: format!("cannot serialize updated media state: {error}"),
+            })?;
+        let new_payload = payload.to_string();
+        return commit_config_and_existing_media_sidecar_with_writer(
+            &path,
+            &state_path,
+            &body,
+            &new_payload,
+            &old_state_body,
+            &new_state_body,
+            "vm.disk.persist",
+            &mut write_config,
+        );
+    }
     let payload = payload.to_string();
     match write_config(&path, &payload) {
         Ok(()) => {}
@@ -11946,25 +13921,228 @@ fn verify_persisted_network_change(
     Ok(())
 }
 
-/// Remove a hot-removed device from the persisted `vm.create` payload.
-/// Best effort, same rationale as [`persist_hot_added_disk`].
-pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
-    let Ok(mut payload) = restore_marker::read_vm_config_json(vm_dir) else {
-        return;
+/// Refuse a hot storage-device removal before any live/persisted mutation
+/// when an existing media-state sidecar references it from `boot_order`.
+/// Legacy VMs without a sidecar are unaffected; malformed or stale sidecars
+/// fail closed.
+pub(crate) fn preflight_hot_remove_device(vm_dir: &Path, device_id: &str) -> Result<(), ChvError> {
+    let Some((_, state)) = read_existing_persisted_media_state(vm_dir)? else {
+        return Ok(());
     };
+    let state_path = media_state_file(vm_dir);
+    let payload = read_persisted_vm_config_object(vm_dir)
+        .map(|(_, payload)| payload)
+        .map_err(|error| {
+            media_state_invalid(format!(
+                "persisted media state {} cannot be validated because vm-config.json is unavailable: {error}",
+                state_path.display()
+            ))
+        })?;
+    validate_persisted_media_boot_state_structure(&state_path, &state, &payload)?;
+    if state.boot_order.iter().any(|id| id == device_id) {
+        return Err(ChvError::Precondition {
+            code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".to_string(),
+            reason: format!(
+                "storage attachment {device_id} is still referenced by boot_order; update boot_order before detaching it"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn write_vm_media_state_file_confined(vm_dir: &Path, body: &str) -> Result<(), String> {
+    let confined = restore_marker::ConfinedVmDir::open(vm_dir)?;
+    confined
+        .write_file_atomic(VM_MEDIA_STATE_FILE_NAME, body.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn commit_confined_config_and_media_state(
+    vm_dir: &Path,
+    old_config_body: &str,
+    new_config_body: &str,
+    old_state_body: &str,
+    new_state_body: &str,
+) -> Result<(), ChvError> {
+    let config_path = vm_config_file(vm_dir);
+    let state_path = media_state_file(vm_dir);
+    let restore = || -> Result<(), String> {
+        write_vm_config_file_confined(vm_dir, old_config_body)?;
+        write_vm_media_state_file_confined(vm_dir, old_state_body)?;
+        let restored_config = std::fs::read_to_string(&config_path)
+            .map_err(|error| format!("readback {} failed: {error}", config_path.display()))?;
+        if restored_config != old_config_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                config_path.display()
+            ));
+        }
+        let restored_state = std::fs::read_to_string(&state_path)
+            .map_err(|error| format!("readback {} failed: {error}", state_path.display()))?;
+        if restored_state != old_state_body {
+            return Err(format!(
+                "readback {} did not restore the original payload",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    };
+    if let Err(error) = write_vm_config_file_confined(vm_dir, new_config_body) {
+        let rollback = restore();
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restored the pre-write payload",
+                    config_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: "vm.disk.hot-remove".to_string(),
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restoring the pre-write payload failed: {rollback_error}",
+                    config_path.display()
+                ),
+            }),
+        };
+    }
+    if let Err(error) = write_vm_media_state_file_confined(vm_dir, new_state_body) {
+        let rollback = restore();
+        return match rollback {
+            Ok(()) => Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restored the pre-write payload",
+                    state_path.display()
+                ),
+            }),
+            Err(rollback_error) => Err(ChvError::OutcomeUnknown {
+                operation: "vm.disk.hot-remove".to_string(),
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {error}; restoring the pre-write payload failed: {rollback_error}",
+                    state_path.display()
+                ),
+            }),
+        };
+    }
+    let readback = (|| -> Result<(), String> {
+        let persisted_config = std::fs::read_to_string(&config_path).map_err(|error| {
+            format!(
+                "persisted vm-config {} readback failed: {error}",
+                config_path.display()
+            )
+        })?;
+        if persisted_config != new_config_body {
+            return Err(format!(
+                "persisted vm-config {} readback did not converge",
+                config_path.display()
+            ));
+        }
+        let persisted_state = std::fs::read_to_string(&state_path).map_err(|error| {
+            format!(
+                "persisted media state {} readback failed: {error}",
+                state_path.display()
+            )
+        })?;
+        if persisted_state != new_state_body {
+            return Err(format!(
+                "persisted media state {} readback did not converge",
+                state_path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = readback {
+        let rollback = restore();
+        return Err(ChvError::OutcomeUnknown {
+            operation: "vm.disk.hot-remove".to_string(),
+            reason: format!(
+                "persisted disk/media state readback failed: {error}; {}",
+                match rollback {
+                    Ok(()) => "restored the pre-write payload".to_string(),
+                    Err(rollback_error) =>
+                        format!("restoring the pre-write payload failed: {rollback_error}"),
+                }
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Remove a hot-removed device from the persisted `vm.create` payload and,
+/// when present, keep the media-state sidecar in lockstep. Returns a typed
+/// error on sidecar corruption, a boot-order reference, or a failed durable
+/// write so callers can refuse/report instead of silently desynchronizing.
+pub(crate) fn persist_hot_removed_device_checked(
+    vm_dir: &Path,
+    device_id: &str,
+) -> Result<(), ChvError> {
+    preflight_hot_remove_device(vm_dir, device_id)?;
+    let existing_media_state = read_existing_persisted_media_state(vm_dir)?;
+    let old_payload =
+        restore_marker::read_vm_config_json(vm_dir).map_err(|reason| ChvError::Internal {
+            reason: format!(
+                "cannot persist hot-removed device: {} is unavailable: {reason}",
+                vm_config_file(vm_dir).display()
+            ),
+        })?;
+    let mut payload = old_payload.clone();
     let Some(object) = payload.as_object_mut() else {
-        return;
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist hot-removed device: {} is not an object",
+                vm_config_file(vm_dir).display()
+            ),
+        });
     };
     let Some(disks) = object.get_mut("disks").and_then(|v| v.as_array_mut()) else {
-        return;
+        return Ok(());
     };
     let before = disks.len();
     disks.retain(|disk| disk.get("id").and_then(|v| v.as_str()) != Some(device_id));
     if disks.len() == before {
-        return;
+        return Ok(());
     }
-    if let Err(error) = write_vm_config_file_confined(vm_dir, &payload.to_string()) {
-        warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted: vm-config.json write failed");
+    if let Some((old_state_body, old_state)) = existing_media_state {
+        let state_path = media_state_file(vm_dir);
+        let new_state = reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &payload,
+        )?;
+        let new_state_body =
+            serde_json::to_string(&new_state).map_err(|error| ChvError::Internal {
+                reason: format!("cannot serialize updated media state: {error}"),
+            })?;
+        let old_config_body = old_payload.to_string();
+        let new_config_body = payload.to_string();
+        commit_confined_config_and_media_state(
+            vm_dir,
+            &old_config_body,
+            &new_config_body,
+            &old_state_body,
+            &new_state_body,
+        )
+    } else {
+        write_vm_config_file_confined(vm_dir, &payload.to_string()).map_err(|reason| {
+            ChvError::Internal {
+                reason: format!(
+                    "cannot persist hot-removed device: writing {} failed: {reason}",
+                    vm_config_file(vm_dir).display()
+                ),
+            }
+        })
+    }
+}
+
+/// Remove a hot-removed device from the persisted `vm.create` payload.
+/// Legacy wrapper retained for callers/tests that treat hotplug persistence
+/// as best effort; production detach paths use
+/// [`persist_hot_removed_device_checked`] to propagate typed refusals and
+/// sidecar coordination failures.
+#[cfg(test)]
+pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
+    if let Err(error) = persist_hot_removed_device_checked(vm_dir, device_id) {
+        warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted");
     }
 }
 
@@ -14084,9 +16262,51 @@ impl ProcessCloudHypervisorAdapter {
             });
         }
 
-        let create_response =
-            Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.create", Some(&body))
-                .await;
+        // #1213 finding 1: re-read and revalidate the persisted vm-config and
+        // vm-media-state sidecar under the held VM lifecycle lock immediately
+        // before replaying `/vm.create`. The freshly read config body is the
+        // exact payload sent, so a tampered/swapped media path, symlink
+        // component, replaced file, malformed sidecar, or attachment/order
+        // mismatch fails closed with no create request.
+        let fresh_body = {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                load_validated_persisted_boot_config(&vm_dir_for_media, &media_roots)
+            })
+            .await;
+            match validated {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    if let Some(old) = retired {
+                        self.restore_retired_console_generation(vm_id, old).await;
+                    }
+                    return Err(error);
+                }
+                Err(join_error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    if let Some(old) = retired {
+                        self.restore_retired_console_generation(vm_id, old).await;
+                    }
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} re-spawn: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        };
+        let create_response = Self::ch_api_request_with_body(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.create",
+            Some(&fresh_body),
+        )
+        .await;
         let (create_status, create_body) = match create_response {
             Ok(response) => response,
             Err(e) => {
@@ -14195,6 +16415,29 @@ impl ProcessCloudHypervisorAdapter {
             current_generation,
         );
 
+        // #1213 finding 1: revalidate fresh persisted config/sidecar
+        // immediately before `/vm.boot` (the re-spawn captured a fresh VMM
+        // generation; a tamper between create and boot still fails closed).
+        {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            match tokio::task::spawn_blocking(move || {
+                validate_persisted_media_boot_state(&vm_dir_for_media, &media_roots)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(join_error) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} re-spawn boot: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        }
         let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
@@ -16806,6 +19049,30 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let boot_generation =
             self.require_capture_generation(vm_id, capture_enabled, boot_generation)?;
 
+        // #1213 finding 1: re-read and revalidate persisted vm-config and the
+        // media/boot-order sidecar immediately before `/vm.boot` under the VM
+        // lifecycle lock. Legacy VMs with no media sidecar are unchanged;
+        // tampered/swapped/replaced media fails closed with no boot request.
+        if let Some(vm_dir) = vm_dir.as_ref() {
+            let vm_dir_for_media = vm_dir.clone();
+            let media_roots = self.media_roots.clone();
+            match tokio::task::spawn_blocking(move || {
+                validate_persisted_media_boot_state(&vm_dir_for_media, &media_roots)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(join_error) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "ISO media revalidation task failed for vm {} boot: {}",
+                            vm_id, join_error
+                        ),
+                    });
+                }
+            }
+        }
         let boot_started = std::time::Instant::now();
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
@@ -17196,6 +19463,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
                 vm_id,
                 "deleted vm boot identity sidecar",
+            );
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                VM_MEDIA_STATE_FILE_NAME,
+                vm_id,
+                "deleted vm media state sidecar",
             );
         }
         // G5: the VM (and with it the vsock device and its host-side
@@ -18279,14 +20552,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, device_id = %device_id, op = operation_id.unwrap_or("-"), "hot-removing device via ch api");
 
+        // Refuse before the live removal when a media-state sidecar still
+        // references this storage device from boot_order.
+        preflight_hot_remove_device(&vm_dir, device_id)?;
         let body = serde_json::json!({"id": device_id}).to_string();
         let status =
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.remove-device", Some(&body))
                 .await?;
         Self::expect_status(status, "vm.remove-device")?;
         // Drop the device from the persisted payload so a VMM respawn does
-        // not resurrect a volume the guest no longer owns.
-        persist_hot_removed_device(&vm_dir, device_id);
+        // not resurrect a volume the guest no longer owns, coordinating any
+        // existing media-state sidecar in the same commit.
+        persist_hot_removed_device_checked(&vm_dir, device_id)?;
         Ok(())
     }
 
@@ -21580,6 +23857,12 @@ impl ProcessCloudHypervisorAdapter {
             crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
             vm_id,
             "deleted untracked vm boot identity sidecar",
+        );
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            VM_MEDIA_STATE_FILE_NAME,
+            vm_id,
+            "deleted untracked vm media state sidecar",
         );
         info!(
             vm_id = %vm_id,
@@ -35677,6 +37960,11 @@ done
             "{}",
         )
         .unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME),
+            r#"{"media":[],"boot_order":[],"base_disk_order":[]}"#,
+        )
+        .unwrap();
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
@@ -35713,7 +38001,38 @@ done
                 .exists(),
             "boot identity sidecar must be removed"
         );
+        assert!(
+            !vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME).exists(),
+            "media state sidecar must be removed"
+        );
         assert!(!adapter.vms.read().await.contains_key("vm-del"));
+    }
+
+    #[tokio::test]
+    async fn delete_untracked_vm_removes_media_state_sidecar() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        let vm_id = "vm-untracked-media-sidecar";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(super::vm_config_file(&vm_dir), "{}").unwrap();
+        std::fs::write(
+            vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME),
+            r#"{"media":[],"boot_order":[],"base_disk_order":[]}"#,
+        )
+        .unwrap();
+
+        adapter
+            .delete_vm(vm_id, Some("op-delete-untracked"))
+            .await
+            .unwrap();
+        assert!(
+            !vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME).exists(),
+            "untracked delete must remove the media state sidecar"
+        );
+        assert!(!super::vm_config_file(&vm_dir).exists());
     }
 
     #[tokio::test]
@@ -41589,6 +43908,8 @@ done
             hypervisor_tuning: None,
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         };
         let accepted = service
             .submit(SubmitMutation {
@@ -55078,6 +57399,1738 @@ while True:
             std::fs::read_to_string(&config_path).unwrap(),
             before,
             "refused rewrite must not mutate persisted config"
+        );
+    }
+
+    // ── #1213 stopped-VM ISO media (read-only disk) / boot order ───────────
+
+    fn media_iso9660_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 24 * 2048];
+        let pvd = &mut bytes[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
+        pvd[84..88].copy_from_slice(&24u32.to_be_bytes());
+        pvd[120..122].copy_from_slice(&1u16.to_le_bytes());
+        pvd[122..124].copy_from_slice(&1u16.to_be_bytes());
+        pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+        pvd[130..132].copy_from_slice(&2048u16.to_be_bytes());
+        let root = &mut pvd[156..190];
+        root[0] = 34;
+        root[2..6].copy_from_slice(&18u32.to_le_bytes());
+        root[6..10].copy_from_slice(&18u32.to_be_bytes());
+        root[10..14].copy_from_slice(&2048u32.to_le_bytes());
+        root[14..18].copy_from_slice(&2048u32.to_be_bytes());
+        root[25] = 0x02;
+        root[32] = 1;
+        root[33] = 0x00;
+        let term = &mut bytes[17 * 2048..18 * 2048];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+        bytes
+    }
+
+    fn media_udf_anchor_sector(nsr_version: u8) -> [u8; 2048] {
+        let mut anchor = [0u8; 2048];
+        anchor[0..2].copy_from_slice(&2u16.to_le_bytes());
+        anchor[2] = nsr_version;
+        anchor[6..8].copy_from_slice(&1u16.to_le_bytes());
+        anchor[8..10].copy_from_slice(&0u16.to_le_bytes());
+        anchor[10..12].copy_from_slice(&496u16.to_le_bytes());
+        anchor[12..16].copy_from_slice(&256u32.to_le_bytes());
+        anchor[16..20].copy_from_slice(&2048u32.to_le_bytes());
+        anchor[20..24].copy_from_slice(&32u32.to_le_bytes());
+        anchor[24..28].copy_from_slice(&2048u32.to_le_bytes());
+        anchor[28..32].copy_from_slice(&33u32.to_le_bytes());
+        let mut checksum = 0u16;
+        for (index, byte) in anchor[..16].iter().enumerate() {
+            if index != 4 {
+                checksum += *byte as u16;
+            }
+        }
+        anchor[4] = (checksum & 0xff) as u8;
+        anchor
+    }
+
+    fn media_vrs_sector(id: &[u8; 5]) -> [u8; 2048] {
+        let mut sector = [0u8; 2048];
+        sector[1..6].copy_from_slice(id);
+        sector[6] = 1;
+        sector
+    }
+
+    fn media_udf_bytes(nsr_version: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 258 * 2048];
+        let nsr_id = if nsr_version == 3 { b"NSR03" } else { b"NSR02" };
+        bytes[16 * 2048..17 * 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        bytes[17 * 2048..18 * 2048].copy_from_slice(&media_vrs_sector(nsr_id));
+        bytes[18 * 2048..19 * 2048].copy_from_slice(&media_vrs_sector(b"TEA01"));
+        bytes[256 * 2048..257 * 2048].copy_from_slice(&media_udf_anchor_sector(nsr_version));
+        bytes
+    }
+
+    fn media_hybrid_bytes(nsr_version: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 258 * 2048];
+        let iso = media_iso9660_bytes();
+        bytes[..iso.len()].copy_from_slice(&iso);
+        let nsr_id = if nsr_version == 3 { b"NSR03" } else { b"NSR02" };
+        bytes[18 * 2048..19 * 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        bytes[19 * 2048..20 * 2048].copy_from_slice(&media_vrs_sector(nsr_id));
+        bytes[20 * 2048..21 * 2048].copy_from_slice(&media_vrs_sector(b"TEA01"));
+        bytes[256 * 2048..257 * 2048].copy_from_slice(&media_udf_anchor_sector(nsr_version));
+        bytes
+    }
+
+    fn media_write_fixture(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write ISO fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod ISO fixture");
+        path
+    }
+
+    fn media_test_iso_file(dir: &Path, name: &str) -> PathBuf {
+        media_write_fixture(dir, name, &media_iso9660_bytes())
+    }
+
+    fn media_test_vm_dir(root: &Path, direct_kernel: bool) -> PathBuf {
+        let vm_dir = root.join("vms/vm-media");
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        let payload = if direct_kernel {
+            serde_json::json!({"kernel": "/boot/vmlinux"})
+        } else {
+            serde_json::json!({"firmware": "/usr/share/OVMF/OVMF.fd"})
+        };
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": payload,
+            "disks": [
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+        });
+        std::fs::write(super::vm_config_file(&vm_dir), config.to_string())
+            .expect("write vm-config fixture");
+        vm_dir
+    }
+
+    fn media_test_attachment(id: &str, path: &Path) -> cellhv_core_types::IsoMediaAttachmentRef {
+        cellhv_core_types::IsoMediaAttachmentRef {
+            attachment_id: id.to_string(),
+            source_path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn iso_media_source_validation_enforces_allowlist_path_safety_and_signature() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        let outside_root = dir.path().join("outside");
+        std::fs::create_dir_all(&media_root).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let roots = vec![media_root.clone()];
+
+        // Allowed-root regular ISO succeeds and canonicalizes.
+        let valid = cellhv_core_types::IsoMediaAttachmentRef {
+            attachment_id: "iso-a".to_string(),
+            source_path: iso.to_string_lossy().into_owned(),
+        };
+        let canonical = super::validate_iso_media_source(&roots, &valid).unwrap();
+        assert_eq!(canonical, iso.canonicalize().unwrap().to_string_lossy());
+
+        // Empty allowlist fails closed.
+        assert!(matches!(
+            super::validate_iso_media_source(&[], &valid),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+
+        // Relative, URL, backslash, traversal, control, and NUL paths fail at
+        // the shared path validator before any filesystem access.
+        for bad in [
+            "relative/install.iso".to_string(),
+            "https://example.invalid/install.iso".to_string(),
+            "/srv/media\\install.iso".to_string(),
+            "/srv/media/../outside/install.iso".to_string(),
+            "/srv/media/inst\0all.iso".to_string(),
+            "/srv/media/inst\nall.iso".to_string(),
+            format!("/srv/media/{}", "a".repeat(5000)),
+        ] {
+            let attachment = cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: "iso-bad".to_string(),
+                source_path: bad.clone(),
+            };
+            assert!(
+                super::validate_iso_media_source(&roots, &attachment).is_err(),
+                "path {bad:?} must be refused"
+            );
+        }
+
+        // Path outside the allowlist, even when valid ISO, is refused.
+        let outside = media_test_iso_file(&outside_root, "outside.iso");
+        let outside_attachment = media_test_attachment("iso-out", &outside);
+        assert!(matches!(
+            super::validate_iso_media_source(&roots, &outside_attachment),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+
+        // Symlink escape from inside the allowlist to outside is refused.
+        let link = media_root.join("escape.iso");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_attachment = media_test_attachment("iso-link", &link);
+        assert!(super::validate_iso_media_source(&roots, &link_attachment).is_err());
+
+        // Missing path, non-regular directory, and non-ISO bytes are refused.
+        let missing = media_test_attachment("iso-missing", &media_root.join("missing.iso"));
+        assert!(super::validate_iso_media_source(&roots, &missing).is_err());
+        let directory = media_root.join("directory.iso");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(super::validate_iso_media_source(
+            &roots,
+            &media_test_attachment("iso-dir", &directory)
+        )
+        .is_err());
+        let not_iso = media_root.join("not-iso.iso");
+        std::fs::write(&not_iso, vec![0u8; 32768 + 2048]).unwrap();
+        assert!(matches!(
+            super::validate_iso_media_source(
+                &roots,
+                &media_test_attachment("iso-not-iso", &not_iso)
+            ),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let short = media_root.join("short.iso");
+        std::fs::write(&short, b"short").unwrap();
+        assert!(super::validate_iso_media_source(
+            &roots,
+            &media_test_attachment("iso-short", &short)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn iso_media_signature_accepts_valid_iso_udf_hybrid_and_rejects_fakes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let roots = vec![media_root.clone()];
+        let check = |name: &str, bytes: &[u8]| {
+            let path = media_write_fixture(&media_root, name, bytes);
+            let attachment = media_test_attachment(&format!("id-{name}"), &path);
+            super::validate_iso_media_source(&roots, &attachment)
+        };
+
+        assert!(check("iso.iso", &media_iso9660_bytes()).is_ok());
+        assert!(check("udf2.iso", &media_udf_bytes(2)).is_ok());
+        assert!(check("udf3.iso", &media_udf_bytes(3)).is_ok());
+        assert!(check("hybrid2.iso", &media_hybrid_bytes(2)).is_ok());
+        assert!(check("hybrid3.iso", &media_hybrid_bytes(3)).is_ok());
+
+        // Random bytes carrying a bare CD001 at sector 16 (no valid PVD
+        // fields/extents) must be rejected.
+        let mut random_cd001 = vec![0x5au8; 24 * 2048];
+        random_cd001[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        assert!(check("random-cd001.iso", &random_cd001).is_err());
+
+        // A PVD with incoherent both-endian logical block size fails.
+        let mut bad_pvd = media_iso9660_bytes();
+        bad_pvd[16 * 2048 + 130..16 * 2048 + 132].copy_from_slice(&0u16.to_be_bytes());
+        assert!(check("bad-pvd.iso", &bad_pvd).is_err());
+
+        // The root directory record must carry the standard one-byte 0x00
+        // file identifier, not a zero-length or non-empty identifier.
+        for (label, id_len, id_byte) in [
+            ("zero-length-root-id.iso", 0u8, 0u8),
+            ("nonzero-root-id.iso", 1u8, 0x41u8),
+            ("two-byte-root-id.iso", 2u8, 0u8),
+        ] {
+            let mut bad_root = media_iso9660_bytes();
+            let root_offset = 16 * 2048 + 156;
+            bad_root[root_offset + 32] = id_len;
+            bad_root[root_offset + 33] = id_byte;
+            assert!(check(label, &bad_root).is_err(), "{label} must be rejected");
+        }
+
+        // A PVD whose volume extends beyond the file fails.
+        let mut truncated_iso = media_iso9660_bytes();
+        truncated_iso.truncate(20 * 2048);
+        assert!(check("truncated.iso", &truncated_iso).is_err());
+
+        // Old bogus fallback: a BEA01/NSR signature at offset 524288 with no
+        // valid sector-16 descriptor must not be accepted.
+        let mut old_fallback = vec![0u8; 258 * 2048];
+        old_fallback[524288..524288 + 2048].copy_from_slice(&media_vrs_sector(b"BEA01"));
+        assert!(check("old-fallback.iso", &old_fallback).is_err());
+
+        // UDF VRS with out-of-order descriptors is rejected.
+        let mut bad_order = media_udf_bytes(2);
+        bad_order[16 * 2048..17 * 2048].copy_from_slice(&media_vrs_sector(b"NSR02"));
+        assert!(check("bad-vrs-order.iso", &bad_order).is_err());
+
+        // UDF VRS without a valid AVDP checksum/tag at sector 256 is rejected.
+        let mut bad_anchor = media_udf_bytes(2);
+        bad_anchor[256 * 2048 + 4] ^= 0xff;
+        assert!(check("bad-anchor-checksum.iso", &bad_anchor).is_err());
+
+        // UDF anchor with an extent beyond EOF is rejected.
+        let mut bad_extent = media_udf_bytes(2);
+        bad_extent[256 * 2048 + 20..256 * 2048 + 24].copy_from_slice(&300u32.to_le_bytes());
+        let mut checksum = 0u16;
+        for (index, byte) in bad_extent[256 * 2048..256 * 2048 + 16].iter().enumerate() {
+            if index != 4 {
+                checksum += *byte as u16;
+            }
+        }
+        bad_extent[256 * 2048 + 4] = (checksum & 0xff) as u8;
+        assert!(check("bad-extent.iso", &bad_extent).is_err());
+    }
+
+    fn generate_real_iso_fixtures(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        let tool = [
+            "genisoimage",
+            "/usr/bin/genisoimage",
+            "mkisofs",
+            "/usr/bin/mkisofs",
+        ]
+        .into_iter()
+        .find(|candidate| {
+            std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })?;
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("README.TXT"), b"real ISO9660 fixture\n").unwrap();
+        let plain = dir.join("real-plain.iso");
+        let hybrid = dir.join("real-hybrid.iso");
+        let generate = |output: &Path, udf: bool| {
+            let mut command = std::process::Command::new(tool);
+            command
+                .arg("-quiet")
+                .arg("-o")
+                .arg(output)
+                .arg("-volid")
+                .arg("CHVTEST")
+                .arg("-J")
+                .arg("-R");
+            if udf {
+                command.arg("-udf");
+            }
+            command.arg(&tree);
+            let result = command.output().expect("run ISO generator");
+            assert!(
+                result.status.success(),
+                "ISO generator {tool} failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        generate(&plain, false);
+        generate(&hybrid, true);
+        Some((plain, hybrid))
+    }
+
+    #[test]
+    fn iso_media_signature_accepts_real_generated_iso9660_and_iso_udf_hybrid() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let Some((plain, hybrid)) = generate_real_iso_fixtures(&media_root) else {
+            tracing::warn!(
+                "skipping real generated ISO positive test: no genisoimage/mkisofs binary available"
+            );
+            return;
+        };
+        // Sanity-check that real tools emit the standard root file identifier
+        // this validator requires (length 1, value 0x00).
+        for image in [&plain, &hybrid] {
+            let bytes = std::fs::read(image).unwrap();
+            let root_offset = 16 * 2048 + 156;
+            assert_eq!(bytes[root_offset + 32], 1, "{}", image.display());
+            assert_eq!(bytes[root_offset + 33], 0, "{}", image.display());
+        }
+        let roots = vec![media_root.clone()];
+        for (index, image) in [&plain, &hybrid].iter().enumerate() {
+            let attachment = media_test_attachment(&format!("real-{index}"), image);
+            let canonical =
+                super::validate_iso_media_source(&roots, &attachment).unwrap_or_else(|error| {
+                    panic!("real image {} must validate: {error:?}", image.display())
+                });
+            assert_eq!(canonical, image.canonicalize().unwrap().to_string_lossy());
+        }
+    }
+
+    #[test]
+    fn iso_media_attach_is_read_only_raw_next_boot_and_detach_preserves_host_file() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(dir.path(), false);
+        let attachment = media_test_attachment("media-a", &iso);
+
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        let media_disk = payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|disk| disk["id"] == "media-a")
+            .expect("media disk entry");
+        assert_eq!(media_disk["readonly"], serde_json::json!(true));
+        assert_eq!(media_disk["image_type"], serde_json::json!("Raw"));
+        assert_eq!(
+            media_disk["path"],
+            serde_json::json!(iso.canonicalize().unwrap().to_string_lossy())
+        );
+        let state = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(state.media.len(), 1);
+        assert_eq!(state.media[0].attachment_id, "media-a");
+        assert!(state.boot_order.is_empty());
+
+        // Idempotent exact replay does not duplicate the disk entry.
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        assert_eq!(
+            payload["disks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|disk| disk["id"] == "media-a")
+                .count(),
+            1
+        );
+
+        // Detach removes only the next-boot disk entry and sidecar record; the
+        // operator-owned host ISO is never deleted.
+        super::persist_iso_media_detach(&vm_dir, "media-a").unwrap();
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        assert!(payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|disk| disk["id"] != "media-a"));
+        assert!(super::read_persisted_media_state(&vm_dir)
+            .unwrap()
+            .media
+            .is_empty());
+        assert!(iso.exists(), "detach must never delete the host ISO file");
+        assert_eq!(std::fs::read(&iso).unwrap().len(), 24 * 2048);
+
+        // Ordinary storage disk ids are not detachable as ISO media.
+        let error = super::persist_iso_media_detach(&vm_dir, "disk-a")
+            .expect_err("storage disk id must conflict, not be removed");
+        assert!(matches!(error, ChvError::Conflict { .. }), "{error:?}");
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        assert!(payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|disk| disk["id"] == "disk-a"));
+    }
+
+    #[test]
+    fn boot_order_persist_orders_storage_and_media_and_rejects_gates_and_bad_refs() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(dir.path(), false);
+        let attachment = media_test_attachment("media-m", &iso);
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+
+        super::persist_boot_order(&vm_dir, &["media-m".to_string(), "disk-b".to_string()]).unwrap();
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        let ids: Vec<&str> = payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-m", "disk-b", "disk-a"]);
+        let state = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(state.boot_order, vec!["media-m", "disk-b"]);
+
+        // Detach remains refused while boot order references the media.
+        let error = super::persist_iso_media_detach(&vm_dir, "media-m")
+            .expect_err("referenced media detach must be refused");
+        assert!(
+            matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{error:?}"
+        );
+
+        // Duplicate and unknown references fail without mutating config.
+        let before = std::fs::read_to_string(super::vm_config_file(&vm_dir)).unwrap();
+        for bad in [
+            vec!["disk-a".to_string(), "disk-a".to_string()],
+            vec!["net-0".to_string()],
+            vec!["../disk".to_string()],
+        ] {
+            assert!(super::persist_boot_order(&vm_dir, &bad).is_err(), "{bad:?}");
+            assert_eq!(
+                std::fs::read_to_string(super::vm_config_file(&vm_dir)).unwrap(),
+                before
+            );
+        }
+
+        // Clearing the order is allowed and restores base disk order.
+        super::persist_boot_order(&vm_dir, &[]).unwrap();
+        let (_, payload) = super::read_persisted_vm_config_object(&vm_dir).unwrap();
+        let ids: Vec<&str> = payload["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["disk-a", "disk-b", "media-m"]);
+        assert!(super::read_persisted_media_state(&vm_dir)
+            .unwrap()
+            .boot_order
+            .is_empty());
+
+        // Direct-kernel VMs reject a non-empty order but may clear.
+        let direct_dir = media_test_vm_dir(&dir.path().join("direct"), true);
+        let error = super::persist_boot_order(&direct_dir, &["disk-a".to_string()])
+            .expect_err("direct-kernel non-empty order must be refused");
+        assert!(
+            matches!(&error, ChvError::Precondition { code, .. } if code == "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED"),
+            "{error:?}"
+        );
+        super::persist_boot_order(&direct_dir, &[]).unwrap();
+    }
+
+    #[test]
+    fn iso_media_persist_ambiguous_post_effect_maps_to_outcome_unknown() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let media_root = dir.path().join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(dir.path(), false);
+        let attachment = media_test_attachment("media-a", &iso);
+
+        // Post-rename durability failure is ambiguous even when rollback
+        // successfully restores the previous bytes.
+        let error = super::rewrite_persisted_media_state_with_writer(
+            &vm_dir,
+            Some(std::slice::from_ref(&media_root)),
+            super::PersistedMediaMutation::Attach {
+                attachment: &attachment,
+            },
+            |_path, _payload| {
+                Err(super::AtomicWriteError::AfterRename(std::io::Error::other(
+                    "injected directory durability failure",
+                )))
+            },
+        )
+        .expect_err("post-rename failure must be ambiguous");
+        assert!(
+            matches!(error, ChvError::OutcomeUnknown { .. }),
+            "{error:?}"
+        );
+        assert!(!vm_dir.join("vm-media-state.json").exists());
+
+        // Pre-rename failure is a definitive refusal with no change.
+        let before = std::fs::read_to_string(super::vm_config_file(&vm_dir)).unwrap();
+        let error = super::rewrite_persisted_media_state_with_writer(
+            &vm_dir,
+            Some(std::slice::from_ref(&media_root)),
+            super::PersistedMediaMutation::Attach {
+                attachment: &attachment,
+            },
+            |_path, _payload| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected temp write failure"),
+                ))
+            },
+        )
+        .expect_err("pre-rename failure is definitive");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(super::vm_config_file(&vm_dir)).unwrap(),
+            before
+        );
+
+        // A sidecar write failure whose rollback also fails is ambiguous.
+        let mut writes = 0usize;
+        let error = super::rewrite_persisted_media_state_with_writer(
+            &vm_dir,
+            Some(std::slice::from_ref(&media_root)),
+            super::PersistedMediaMutation::Attach {
+                attachment: &attachment,
+            },
+            |_path, _payload| {
+                writes += 1;
+                match writes {
+                    1 => Ok(()),
+                    2 => Err(super::AtomicWriteError::BeforeRename(
+                        std::io::Error::other("injected sidecar write failure"),
+                    )),
+                    _ => Err(super::AtomicWriteError::BeforeRename(
+                        std::io::Error::other("injected rollback failure"),
+                    )),
+                }
+            },
+        )
+        .expect_err("incomplete rollback must be ambiguous");
+        assert!(
+            matches!(&error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.iso-media.attach"),
+            "{error:?}"
+        );
+    }
+
+    fn media_state_sidecar_path(vm_dir: &Path) -> PathBuf {
+        vm_dir.join(super::VM_MEDIA_STATE_FILE_NAME)
+    }
+
+    fn media_vm_with_media_disk_without_sidecar(
+        _root: &Path,
+        media_root: &Path,
+    ) -> (PathBuf, cellhv_core_types::IsoMediaAttachmentRef, Vec<u8>) {
+        std::fs::create_dir_all(media_root).unwrap();
+        let iso = media_test_iso_file(media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(media_root, false);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        let media_roots = [media_root.to_path_buf()];
+        super::persist_iso_media_attach(&vm_dir, &media_roots, &attachment).unwrap();
+        let sidecar = std::fs::read(media_state_sidecar_path(&vm_dir)).unwrap();
+        std::fs::remove_file(media_state_sidecar_path(&vm_dir)).unwrap();
+        (vm_dir, attachment, sidecar)
+    }
+
+    #[test]
+    fn persist_initial_media_state_rejects_stale_symlink_non_regular_and_verifies_atomic_readback()
+    {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let baseline = ["media-a".to_string()];
+
+        // Success: config already carries the media disk, sidecar is created
+        // atomically and read back to equal the requested state.
+        let media_root = base.join("media-success");
+        let (vm_dir, attachment, _sidecar_bytes) =
+            media_vm_with_media_disk_without_sidecar(&base, &media_root);
+        super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &[],
+            &baseline,
+        )
+        .unwrap();
+        let persisted = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(persisted.media, vec![attachment.clone()]);
+        assert!(persisted.boot_order.is_empty());
+
+        // Stale pre-existing regular sidecar is refused rather than reused.
+        let stale = super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &[],
+            &baseline,
+        )
+        .expect_err("stale sidecar must be rejected");
+        assert!(
+            matches!(&stale, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{stale:?}"
+        );
+
+        // Symlink sidecar is rejected and its target is untouched.
+        let symlink_root = base.join("media-symlink");
+        let (symlink_vm_dir, symlink_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &symlink_root);
+        let symlink_target = base.join("sidecar-target.json");
+        std::fs::write(&symlink_target, b"untouched-target").unwrap();
+        std::os::unix::fs::symlink(&symlink_target, media_state_sidecar_path(&symlink_vm_dir))
+            .unwrap();
+        let symlink_error = super::persist_initial_media_state(
+            &symlink_vm_dir,
+            std::slice::from_ref(&symlink_attachment),
+            &[],
+            &baseline,
+        )
+        .expect_err("symlink sidecar must be rejected");
+        assert!(
+            matches!(&symlink_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{symlink_error:?}"
+        );
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"untouched-target");
+
+        // Directory/non-regular sidecar is rejected.
+        let non_regular_root = base.join("media-non-regular");
+        let (non_regular_vm_dir, non_regular_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &non_regular_root);
+        std::fs::create_dir(media_state_sidecar_path(&non_regular_vm_dir)).unwrap();
+        let non_regular_error = super::persist_initial_media_state(
+            &non_regular_vm_dir,
+            std::slice::from_ref(&non_regular_attachment),
+            &[],
+            &baseline,
+        )
+        .expect_err("non-regular sidecar must be rejected");
+        assert!(
+            matches!(&non_regular_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_INITIAL_STATE_EXISTS"),
+            "{non_regular_error:?}"
+        );
+
+        // Writer failure after VMM materialization maps to OutcomeUnknown.
+        let writer_root = base.join("media-writer-fail");
+        let (writer_vm_dir, writer_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &writer_root);
+        let writer_error = super::persist_initial_media_state_with_writer(
+            &writer_vm_dir,
+            std::slice::from_ref(&writer_attachment),
+            &[],
+            &baseline,
+            |_path, _body| {
+                Err(super::AtomicWriteError::BeforeRename(
+                    std::io::Error::other("injected initial sidecar write failure"),
+                ))
+            },
+        )
+        .expect_err("writer failure must be ambiguous");
+        assert!(
+            matches!(&writer_error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.create.media-state"),
+            "{writer_error:?}"
+        );
+        assert!(!media_state_sidecar_path(&writer_vm_dir).exists());
+
+        // A non-converging readback also maps to OutcomeUnknown.
+        let readback_root = base.join("media-readback-fail");
+        let (readback_vm_dir, readback_attachment, _) =
+            media_vm_with_media_disk_without_sidecar(&base, &readback_root);
+        let readback_error = super::persist_initial_media_state_with_writer(
+            &readback_vm_dir,
+            std::slice::from_ref(&readback_attachment),
+            &[],
+            &baseline,
+            |path, _body| super::write_vm_config_atomically(path, "{}"),
+        )
+        .expect_err("non-converging readback must be ambiguous");
+        assert!(
+            matches!(&readback_error, ChvError::OutcomeUnknown { operation, .. } if operation == "vm.create.media-state"),
+            "{readback_error:?}"
+        );
+
+        // Config that does not carry the media disk fails before any sidecar
+        // is written.
+        let mismatch_root = base.join("media-config-mismatch");
+        let mismatch_media_root = mismatch_root.join("media");
+        std::fs::create_dir_all(&mismatch_media_root).unwrap();
+        let mismatch_iso = media_test_iso_file(&mismatch_media_root, "install.iso");
+        let mismatch_vm_dir = media_test_vm_dir(&mismatch_root, false);
+        let mismatch_attachment =
+            media_test_attachment("media-a", &mismatch_iso.canonicalize().unwrap());
+        assert!(super::persist_initial_media_state(
+            &mismatch_vm_dir,
+            std::slice::from_ref(&mismatch_attachment),
+            &[],
+            &baseline,
+        )
+        .is_err());
+        assert!(!media_state_sidecar_path(&mismatch_vm_dir).exists());
+    }
+
+    fn persisted_media_validation_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        cellhv_core_types::IsoMediaAttachmentRef,
+    ) {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = media_test_vm_dir(&base, false);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        (dir, media_root, vm_dir, iso, attachment)
+    }
+
+    #[test]
+    fn persisted_media_validation_rejects_swapped_paths_symlinked_parents_replaced_files_malformed_sidecars_and_mismatches(
+    ) {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // Swapped paths between two persisted media attachments: config and
+        // sidecar disagree even though both target valid in-root ISOs.
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let other = media_test_iso_file(&media_root, "other.iso");
+        let other_attachment = media_test_attachment("media-b", &other.canonicalize().unwrap());
+        super::persist_iso_media_attach(
+            &vm_dir,
+            std::slice::from_ref(&media_root),
+            &other_attachment,
+        )
+        .unwrap();
+        let config_path = super::vm_config_file(&vm_dir);
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let disks = config["disks"].as_array_mut().unwrap();
+        let a_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "media-a")
+            .unwrap();
+        let b_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "media-b")
+            .unwrap();
+        let a_path = disks[a_index]["path"].clone();
+        let b_path = disks[b_index]["path"].clone();
+        disks[a_index]["path"] = b_path;
+        disks[b_index]["path"] = a_path;
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let swapped =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("swapped persisted media paths must fail closed");
+        assert!(
+            matches!(&swapped, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{swapped:?}"
+        );
+
+        // Symlinked parent directory after attach: the persisted path still
+        // traverses a symlink component and must be refused.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let symlink_media_root = base.join("media");
+        let images = symlink_media_root.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let nested_iso = media_test_iso_file(&images, "install.iso");
+        let nested_vm_dir = media_test_vm_dir(&base, false);
+        let nested_attachment =
+            media_test_attachment("media-a", &nested_iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(
+            &nested_vm_dir,
+            std::slice::from_ref(&symlink_media_root),
+            &nested_attachment,
+        )
+        .unwrap();
+        let real_images = symlink_media_root.join("images-real");
+        std::fs::rename(&images, &real_images).unwrap();
+        std::os::unix::fs::symlink(&real_images, &images).unwrap();
+        let symlinked_parent = super::validate_persisted_media_boot_state(
+            &nested_vm_dir,
+            std::slice::from_ref(&symlink_media_root),
+        )
+        .expect_err("symlinked media parent must fail closed");
+        assert!(
+            matches!(
+                &symlinked_parent,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{symlinked_parent:?}"
+        );
+
+        // Replaced host ISO file content (no longer valid ISO/UDF) fails.
+        let (_dir, media_root, vm_dir, iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::write(&iso, vec![0x3cu8; 24 * 2048]).unwrap();
+        let replaced =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("replaced media file must fail closed");
+        assert!(
+            matches!(&replaced, ChvError::InvalidArgument { .. }),
+            "{replaced:?}"
+        );
+
+        // Malformed sidecar JSON and a symlinked sidecar both fail closed.
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::write(media_state_sidecar_path(&vm_dir), b"{not-json").unwrap();
+        let malformed =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("malformed sidecar must fail closed");
+        assert!(
+            matches!(&malformed, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{malformed:?}"
+        );
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let target = vm_dir.join("sidecar-copy.json");
+        std::fs::rename(media_state_sidecar_path(&vm_dir), &target).unwrap();
+        std::os::unix::fs::symlink(&target, media_state_sidecar_path(&vm_dir)).unwrap();
+        let symlink_sidecar =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("symlink sidecar must fail closed");
+        assert!(
+            matches!(&symlink_sidecar, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{symlink_sidecar:?}"
+        );
+
+        // Read-only/raw disk and attachment-id/order mismatches fail closed.
+        for tamper in ["not-readonly", "not-raw", "missing-disk", "wrong-order"] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let media_root = base.join("media");
+            std::fs::create_dir_all(&media_root).unwrap();
+            let iso = media_test_iso_file(&media_root, "install.iso");
+            let vm_dir = media_test_vm_dir(&base, false);
+            let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+            super::persist_iso_media_attach(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+                &attachment,
+            )
+            .unwrap();
+            if tamper == "wrong-order" {
+                super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()])
+                    .unwrap();
+            }
+            let config_path = super::vm_config_file(&vm_dir);
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            match tamper {
+                "not-readonly" | "not-raw" | "missing-disk" => {
+                    let disk = config["disks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|disk| disk["id"] == "media-a")
+                        .unwrap();
+                    match tamper {
+                        "not-readonly" => disk["readonly"] = serde_json::json!(false),
+                        "not-raw" => disk["image_type"] = serde_json::json!("Vfat"),
+                        "missing-disk" => disk["id"] = serde_json::json!("media-renamed"),
+                        _ => unreachable!(),
+                    }
+                }
+                "wrong-order" => {
+                    let disks = config["disks"].as_array_mut().unwrap();
+                    let media_index = disks
+                        .iter()
+                        .position(|disk| disk["id"] == "media-a")
+                        .unwrap();
+                    let media_disk = disks.remove(media_index);
+                    disks.insert(0, media_disk);
+                    let disk_b_index = disks
+                        .iter()
+                        .position(|disk| disk["id"] == "disk-b")
+                        .unwrap();
+                    let disk_b = disks.remove(disk_b_index);
+                    disks.insert(0, disk_b);
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&config_path, config.to_string()).unwrap();
+            let error = super::validate_persisted_media_boot_state(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+            )
+            .expect_err("persisted media mismatch must fail closed");
+            assert!(
+                matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{tamper}: {error:?}"
+            );
+        }
+    }
+
+    fn write_media_lifecycle_vm_config(vm_dir: &Path) {
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"kernel": "/boot/vmlinux"},
+            "disks": [
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(vm_dir), config.to_string()).unwrap();
+    }
+
+    fn write_firmware_media_lifecycle_vm_config(vm_dir: &Path) {
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"firmware": "/usr/share/OVMF/OVMF.fd"},
+            "disks": [
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(vm_dir), config.to_string()).unwrap();
+    }
+
+    #[test]
+    fn persisted_media_validation_accepts_boot_order_overlap_and_rejects_order_duplicates_or_unknown_refs(
+    ) {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()]).unwrap();
+        let validated =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect("valid persisted boot order must validate")
+                .expect("sidecar must exist");
+        assert_eq!(validated.boot_order, vec!["media-a", "disk-b"]);
+        assert_eq!(
+            validated.base_disk_order,
+            vec!["disk-a", "disk-b", "media-a"]
+        );
+
+        let sidecar_path = media_state_sidecar_path(&vm_dir);
+        let valid_sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
+        let valid_state: serde_json::Value = serde_json::from_str(&valid_sidecar).unwrap();
+        let mut bad_states = Vec::new();
+        let mut duplicate_boot = valid_state.clone();
+        duplicate_boot["boot_order"] = serde_json::json!(["media-a", "media-a"]);
+        bad_states.push(("duplicate boot_order", duplicate_boot));
+        let mut duplicate_base = valid_state.clone();
+        duplicate_base["base_disk_order"] =
+            serde_json::json!(["disk-a", "disk-a", "disk-b", "media-a"]);
+        bad_states.push(("duplicate base_disk_order", duplicate_base));
+        let mut unknown_boot = valid_state.clone();
+        unknown_boot["boot_order"] = serde_json::json!(["media-a", "missing"]);
+        bad_states.push(("unknown boot_order ref", unknown_boot));
+        let mut unknown_base = valid_state.clone();
+        unknown_base["base_disk_order"] =
+            serde_json::json!(["disk-a", "disk-b", "media-a", "missing"]);
+        bad_states.push(("unknown base_disk_order ref", unknown_base));
+        for (label, bad_state) in bad_states {
+            std::fs::write(&sidecar_path, bad_state.to_string()).unwrap();
+            let error = super::validate_persisted_media_boot_state(
+                &vm_dir,
+                std::slice::from_ref(&media_root),
+            )
+            .expect_err(label);
+            assert!(
+                matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {error:?}"
+            );
+        }
+        std::fs::write(&sidecar_path, &valid_sidecar).unwrap();
+
+        // Non-promoted baseline disks must still remain in their relative
+        // baseline order even when boot_order promotes another attachment.
+        super::persist_boot_order(&vm_dir, &["media-a".to_string()]).unwrap();
+        let config_path = super::vm_config_file(&vm_dir);
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let disks = config["disks"].as_array_mut().unwrap();
+        let disk_a_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "disk-a")
+            .unwrap();
+        let disk_b_index = disks
+            .iter()
+            .position(|disk| disk["id"] == "disk-b")
+            .unwrap();
+        disks.swap(disk_a_index, disk_b_index);
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let error =
+            super::validate_persisted_media_boot_state(&vm_dir, std::slice::from_ref(&media_root))
+                .expect_err("reordered non-promoted baseline disks must fail closed");
+        assert!(
+            matches!(&error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+            "{error:?}"
+        );
+    }
+
+    async fn assert_respawn_rejects_tampered_persisted_media(
+        label: &str,
+        tamper: impl FnOnce(&Path, &Path),
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-respawn-tamper";
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        tamper(&vm_dir, &media_root);
+
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root.clone()]);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let error = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-media-tamper"))
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{label}: expected media validation refusal, got {error:?}"
+        );
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create"),
+            "{label}: tampered persisted media must block vm.create: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_revalidates_persisted_media_before_vm_create_for_all_tamper_cases() {
+        assert_respawn_rejects_tampered_persisted_media("swapped paths", |vm_dir, media_root| {
+            let other = media_test_iso_file(media_root, "other.iso");
+            let config_path = super::vm_config_file(vm_dir);
+            let mut config: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            let disk = config["disks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|disk| disk["id"] == "media-a")
+                .unwrap();
+            disk["path"] = serde_json::json!(other.canonicalize().unwrap().to_string_lossy());
+            std::fs::write(&config_path, config.to_string()).unwrap();
+        })
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media(
+            "symlinked parent",
+            |_vm_dir, media_root| {
+                let real_root = media_root.with_file_name("media-real");
+                std::fs::rename(media_root, &real_root).unwrap();
+                std::os::unix::fs::symlink(&real_root, media_root).unwrap();
+            },
+        )
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media("replaced file", |_vm_dir, media_root| {
+            std::fs::write(media_root.join("install.iso"), vec![0x5au8; 24 * 2048]).unwrap();
+        })
+        .await;
+
+        assert_respawn_rejects_tampered_persisted_media(
+            "malformed sidecar",
+            |vm_dir, _media_root| {
+                std::fs::write(media_state_sidecar_path(vm_dir), b"{malformed-sidecar").unwrap();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_revalidates_persisted_media_before_vm_boot() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_id = "vm-start-tamper";
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        std::fs::write(&iso, vec![0x5au8; 24 * 2048]).unwrap();
+
+        let bin = write_fake_ch_binary(&base);
+        write_fake_mode(&vm_dir, serde_json::json!({"initial_state": "Shutdown"}));
+        let adapter = ProcessCloudHypervisorAdapter::new(bin.clone())
+            .with_media_roots(vec![media_root.clone()]);
+        let socket = super::vm_api_socket(&vm_dir);
+        let mut child = tokio::process::Command::new(&bin)
+            .arg("--no-shutdown")
+            .arg("--api-socket")
+            .arg(&socket)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_for_fake_socket(&socket).await;
+        let pid = child.id().unwrap();
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            super::vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: socket.clone(),
+                child: VmmChild::Adopted(pid),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        let error = adapter
+            .start_vm(vm_id, Some("op-start-media-tamper"))
+            .await
+            .expect_err("replaced persisted media must block vm.boot");
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { .. } | ChvError::Precondition { .. }
+            ),
+            "{error:?}"
+        );
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "GET" && path == "/api/v1/vm.info"),
+            "validation must happen after the VMM is inspected: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "tampered persisted media must block vm.boot: {requests:?}"
+        );
+
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove(vm_id);
+    }
+
+    async fn start_fake_shutdown_vmm(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_dir: &Path,
+        bin: &Path,
+        vm_id: &str,
+    ) -> tokio::process::Child {
+        write_fake_mode(vm_dir, serde_json::json!({"initial_state": "Shutdown"}));
+        let socket = super::vm_api_socket(vm_dir);
+        let mut attempts = 0u32;
+        let child = loop {
+            match tokio::process::Command::new(bin)
+                .arg("--no-shutdown")
+                .arg("--api-socket")
+                .arg(&socket)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(error) if error.raw_os_error() == Some(26) && attempts < 50 => {
+                    // Parallel tests in this process may briefly race spawning
+                    // a just-written script (ETXTBSY); retry briefly.
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("spawn fake cloud-hypervisor: {error}"),
+            }
+        };
+        wait_for_fake_socket(&socket).await;
+        let pid = child.id().unwrap();
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            super::vm_console_log(vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: socket,
+                child: VmmChild::Adopted(pid),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        child
+    }
+
+    fn prepare_positive_boot_order_fixture(
+        vm_id: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        cellhv_core_types::IsoMediaAttachmentRef,
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        write_firmware_media_lifecycle_vm_config(&vm_dir);
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        super::persist_iso_media_attach(&vm_dir, std::slice::from_ref(&media_root), &attachment)
+            .unwrap();
+        super::persist_boot_order(&vm_dir, &["media-a".to_string(), "disk-b".to_string()]).unwrap();
+        (dir, media_root, vm_dir, runtime_root, attachment)
+    }
+
+    #[tokio::test]
+    async fn start_vm_accepts_persisted_non_empty_boot_order_after_update() {
+        let (_dir, media_root, vm_dir, _runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-start-boot-order");
+        let base = super::vm_config_file(&vm_dir)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin.clone()).with_media_roots(vec![media_root]);
+        let mut child =
+            start_fake_shutdown_vmm(&adapter, &vm_dir, &bin, "vm-start-boot-order").await;
+        let observation = adapter
+            .start_vm("vm-start-boot-order", Some("op-start-boot-order"))
+            .await
+            .expect("valid persisted non-empty boot order must start");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "start must reach vm.boot after validation: {requests:?}"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove("vm-start-boot-order");
+    }
+
+    #[tokio::test]
+    async fn respawn_accepts_persisted_non_empty_boot_order_after_update() {
+        let (_dir, media_root, vm_dir, runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-respawn-boot-order");
+        let base = runtime_root.parent().unwrap().to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, "vm-respawn-boot-order", &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm("vm-respawn-boot-order", Some("op-respawn-boot-order"))
+            .await
+            .expect("valid persisted non-empty boot order must respawn");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "expected one vm.create: {requests:?}");
+        let create_body: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        let ids: Vec<&str> = create_body["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-a", "disk-b", "disk-a"]);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "respawn must reach vm.boot after validation: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respawn_accepts_persisted_initial_media_state_with_non_empty_boot_order() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let media_root = base.join("media");
+        std::fs::create_dir_all(&media_root).unwrap();
+        let iso = media_test_iso_file(&media_root, "install.iso");
+        let vm_id = "vm-respawn-create-boot-order";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let attachment = media_test_attachment("media-a", &iso.canonicalize().unwrap());
+        let config = serde_json::json!({
+            "cpus": {"boot_vcpus": 1, "max_vcpus": 1},
+            "payload": {"firmware": "/usr/share/OVMF/OVMF.fd"},
+            "disks": [
+                {
+                    "id": "media-a",
+                    "path": attachment.source_path,
+                    "readonly": true,
+                    "image_type": "Raw",
+                },
+                {"id": "disk-b", "path": "/var/lib/chv/disk-b.raw", "image_type": "Raw"},
+                {"id": "disk-a", "path": "/var/lib/chv/disk-a.raw", "image_type": "Raw"},
+            ],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"},
+        });
+        std::fs::write(super::vm_config_file(&vm_dir), config.to_string()).unwrap();
+        super::persist_initial_media_state(
+            &vm_dir,
+            std::slice::from_ref(&attachment),
+            &["media-a".to_string(), "disk-b".to_string()],
+            &[
+                "media-a".to_string(),
+                "disk-b".to_string(),
+                "disk-a".to_string(),
+            ],
+        )
+        .expect("initial create-time media state must persist");
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .expect("create-time media state must validate")
+        .is_some());
+
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-create-boot-order"))
+            .await
+            .expect("create-time valid non-empty boot order must respawn");
+        assert_eq!(observation, BootObservation::Unobservable);
+    }
+
+    fn storage_params(id: &str, path: &str) -> chv_hypervisor_api::AddDiskParams {
+        chv_hypervisor_api::AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some(id.to_string()),
+            serial: Some(format!("serial-{id}")),
+            image_type: Some("raw".to_string()),
+            direct: true,
+            qos: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_keep_existing_media_sidecar_in_sync() {
+        let (_dir, media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        let initial = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(initial.base_disk_order, vec!["disk-a", "disk-b", "media-a"]);
+        assert!(initial.boot_order.is_empty());
+
+        // Add a new ordinary storage disk: its id is appended to the baseline
+        // while the media disk and prior storage baseline remain untouched.
+        let mut params = storage_params("vol-new", "/var/lib/chv/vol-new.raw");
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("adding an ordinary disk with an existing sidecar must succeed");
+        let after_add = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            after_add.base_disk_order,
+            vec!["disk-a", "disk-b", "media-a", "vol-new"]
+        );
+        assert_eq!(after_add.media, initial.media);
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // In-place update of an existing disk keeps its baseline position.
+        params.read_only = true;
+        params.direct = false;
+        params.serial = Some("serial-vol-new-2".to_string());
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("updating an ordinary disk with an existing sidecar must succeed");
+        let after_update = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(after_update.base_disk_order, after_add.base_disk_order);
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+
+        // Same-path disk-id rename/replacement remaps both the baseline and
+        // boot_order before structural validation.
+        let config_path = super::vm_config_file(&vm_dir);
+        let old_payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut renamed_payload = old_payload.clone();
+        for disk in renamed_payload["disks"].as_array_mut().unwrap() {
+            if disk["id"] == "disk-a" {
+                disk["id"] = serde_json::json!("disk-a-renamed");
+            }
+        }
+        let mut old_state = after_update.clone();
+        old_state.boot_order = vec!["disk-a".to_string()];
+        let state_path = media_state_sidecar_path(&vm_dir);
+        let renamed_state = super::reconcile_media_state_for_disk_payload(
+            &state_path,
+            &old_state,
+            &old_payload,
+            &renamed_payload,
+        )
+        .expect("same-path id replacement must reconcile sidecar ids");
+        assert_eq!(
+            renamed_state.base_disk_order,
+            vec!["disk-a-renamed", "disk-b", "media-a", "vol-new"]
+        );
+        assert_eq!(renamed_state.boot_order, vec!["disk-a-renamed"]);
+        super::validate_persisted_media_boot_state_structure(
+            &state_path,
+            &renamed_state,
+            &renamed_payload,
+        )
+        .expect("remapped sidecar must validate against the renamed payload");
+
+        // Detach a non-boot-referenced ordinary storage disk: its id is
+        // removed from the baseline and the sidecar remains valid.
+        super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+            .expect("detaching a non-boot ordinary disk must succeed");
+        let after_detach = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            after_detach.base_disk_order,
+            vec!["disk-a", "media-a", "vol-new"]
+        );
+        assert!(after_detach.boot_order.is_empty());
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(config["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|disk| disk["id"] != "disk-b"));
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_do_not_create_sidecar_for_legacy_vm() {
+        let (_dir, _media_root, vm_dir, _iso, _attachment) = persisted_media_validation_fixture();
+        std::fs::remove_file(media_state_sidecar_path(&vm_dir)).unwrap();
+        let params = storage_params("vol-legacy", "/var/lib/chv/vol-legacy.raw");
+        super::persist_disk_for_next_boot(&vm_dir, &params)
+            .expect("legacy disk persistence without a sidecar must remain compatible");
+        assert!(
+            !media_state_sidecar_path(&vm_dir).exists(),
+            "legacy VMs must never gain a media sidecar from ordinary disk mutation"
+        );
+        super::persist_hot_removed_device_checked(&vm_dir, "vol-legacy")
+            .expect("legacy hot detach without a sidecar must remain compatible");
+        assert!(!media_state_sidecar_path(&vm_dir).exists());
+    }
+
+    #[test]
+    fn ordinary_storage_disk_mutations_fail_closed_on_malformed_stale_or_symlink_sidecar() {
+        for label in ["malformed", "stale", "symlink"] {
+            let (_dir, _media_root, vm_dir, _iso, _attachment) =
+                persisted_media_validation_fixture();
+            let config_path = super::vm_config_file(&vm_dir);
+            let sidecar_path = media_state_sidecar_path(&vm_dir);
+            let config_before = std::fs::read_to_string(&config_path).unwrap();
+            let sidecar_before = std::fs::read_to_string(&sidecar_path).unwrap();
+            let mut target_body = sidecar_before.clone();
+            match label {
+                "malformed" => {
+                    std::fs::write(&sidecar_path, b"{not-json").unwrap();
+                }
+                "stale" => {
+                    let mut stale: serde_json::Value =
+                        serde_json::from_str(&sidecar_before).unwrap();
+                    stale["base_disk_order"] = serde_json::json!(["disk-b", "disk-a", "media-a"]);
+                    target_body = stale.to_string();
+                    std::fs::write(&sidecar_path, &target_body).unwrap();
+                }
+                "symlink" => {
+                    let target = vm_dir.join("sidecar-target.json");
+                    std::fs::rename(&sidecar_path, &target).unwrap();
+                    std::os::unix::fs::symlink(&target, &sidecar_path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let params = storage_params("vol-blocked", "/var/lib/chv/vol-blocked.raw");
+            let add_error = super::persist_disk_for_next_boot(&vm_dir, &params)
+                .expect_err("malformed/stale/symlink sidecar must block disk add");
+            assert!(
+                matches!(&add_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {add_error:?}"
+            );
+            let remove_error = super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+                .expect_err("malformed/stale/symlink sidecar must block hot detach");
+            assert!(
+                matches!(&remove_error, ChvError::Precondition { code, .. } if code == "ISO_MEDIA_STATE_INVALID"),
+                "{label}: {remove_error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                config_before,
+                "{label}: failed disk mutation must not change vm-config"
+            );
+            if label == "symlink" {
+                let target = vm_dir.join("sidecar-target.json");
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    target_body,
+                    "symlinked sidecar target must stay untouched"
+                );
+                assert!(std::fs::symlink_metadata(&sidecar_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            }
+        }
+    }
+
+    #[test]
+    fn storage_detach_referenced_by_boot_order_is_refused_at_process_boundary() {
+        let (_dir, _media_root, vm_dir, _runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture("vm-storage-detach-refused");
+        let config_path = super::vm_config_file(&vm_dir);
+        let sidecar_path = media_state_sidecar_path(&vm_dir);
+        let config_before = std::fs::read_to_string(&config_path).unwrap();
+        let sidecar_before = std::fs::read_to_string(&sidecar_path).unwrap();
+        let preflight = super::preflight_hot_remove_device(&vm_dir, "disk-b")
+            .expect_err("boot-referenced storage device must fail preflight");
+        assert!(
+            matches!(&preflight, ChvError::Precondition { code, .. } if code == "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{preflight:?}"
+        );
+        let detached = super::persist_hot_removed_device_checked(&vm_dir, "disk-b")
+            .expect_err("boot-referenced storage device must fail checked detach");
+        assert!(
+            matches!(&detached, ChvError::Precondition { code, .. } if code == "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER"),
+            "{detached:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sidecar_path).unwrap(),
+            sidecar_before
+        );
+    }
+
+    fn detach_non_boot_storage_from_positive_fixture(
+        vm_id: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (dir, media_root, vm_dir, runtime_root, _attachment) =
+            prepare_positive_boot_order_fixture(vm_id);
+        super::persist_hot_removed_device_checked(&vm_dir, "disk-a")
+            .expect("detaching non-boot-referenced storage disk must succeed");
+        let state = super::read_persisted_media_state(&vm_dir).unwrap();
+        assert_eq!(
+            state.base_disk_order,
+            vec!["disk-b".to_string(), "media-a".to_string()]
+        );
+        assert_eq!(
+            state.boot_order,
+            vec!["media-a".to_string(), "disk-b".to_string()]
+        );
+        assert!(super::validate_persisted_media_boot_state(
+            &vm_dir,
+            std::slice::from_ref(&media_root)
+        )
+        .expect("detached storage sidecar must validate")
+        .is_some());
+        (dir, media_root, vm_dir, runtime_root)
+    }
+
+    #[tokio::test]
+    async fn ordinary_storage_detach_keeps_media_sidecar_and_start_succeeds() {
+        let vm_id = "vm-start-after-storage-detach";
+        let (_dir, media_root, vm_dir, _runtime_root) =
+            detach_non_boot_storage_from_positive_fixture(vm_id);
+        let base = super::vm_config_file(&vm_dir)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(bin.clone()).with_media_roots(vec![media_root]);
+        let mut child = start_fake_shutdown_vmm(&adapter, &vm_dir, &bin, vm_id).await;
+        let observation = adapter
+            .start_vm(vm_id, Some("op-start-after-storage-detach"))
+            .await
+            .expect("start after ordinary storage detach must succeed");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "start must reach vm.boot after validating the coordinated sidecar: {requests:?}"
+        );
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        adapter.vms.write().await.remove(vm_id);
+    }
+
+    #[tokio::test]
+    async fn ordinary_storage_detach_keeps_media_sidecar_and_respawn_succeeds() {
+        let vm_id = "vm-respawn-after-storage-detach";
+        let (_dir, media_root, vm_dir, runtime_root) =
+            detach_non_boot_storage_from_positive_fixture(vm_id);
+        let base = runtime_root.parent().unwrap().to_path_buf();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin).with_media_roots(vec![media_root]);
+        insert_dead_respawn_entry(&adapter, vm_id, &vm_dir).await;
+        let observation = adapter
+            .respawn_vmm(vm_id, Some("op-respawn-after-storage-detach"))
+            .await
+            .expect("respawn after ordinary storage detach must succeed");
+        assert_eq!(observation, BootObservation::Unobservable);
+        let requests = fake_requests(&vm_dir);
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+            .collect();
+        assert_eq!(creates.len(), 1, "expected one vm.create: {requests:?}");
+        let create_body: serde_json::Value = serde_json::from_str(&creates[0].2).unwrap();
+        let ids: Vec<&str> = create_body["disks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|disk| disk["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["media-a", "disk-b"]);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
+            "respawn must reach vm.boot after validating the coordinated sidecar: {requests:?}"
         );
     }
 }

@@ -225,6 +225,24 @@ pub enum VmCommands {
         #[command(subcommand)]
         command: VmNicCommands,
     },
+    /// Manage a VM's ISO media (read-only raw disk) attachments
+    ///
+    /// Attach/detach are stopped-VM only and update next-boot configuration.
+    /// There is no ATAPI/CD-ROM device, no guest eject signal, and detach
+    /// never deletes the host file.
+    Iso {
+        #[command(subcommand)]
+        command: VmIsoCommands,
+    },
+    /// Manage a VM's firmware boot-order hint (storage/media attachment ids)
+    ///
+    /// Stopped firmware-boot VMs only. The order is a next-boot configuration
+    /// hint; it is not a guarantee that firmware boots from a specific device.
+    /// Direct-kernel boot and network/PXE entries are not eligible.
+    BootOrder {
+        #[command(subcommand)]
+        command: VmBootOrderCommands,
+    },
     /// Manage VM snapshots
     Snapshot {
         #[command(subcommand)]
@@ -413,6 +431,89 @@ pub enum VmNicCommands {
         #[arg(long, value_name = "NETWORK")]
         network: String,
         /// Wait for the replace task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum VmIsoCommands {
+    /// Attach approved ISO media (read-only raw disk) to a stopped VM
+    ///
+    /// Posts to `POST /v1/vms/iso-media/attach`. The node runtime validates
+    /// the path against its configured media roots at execution time; an
+    /// administrator must register/approve the media first.
+    Attach {
+        /// VM identifier
+        vm_id: String,
+        /// Absolute host path to the ISO media file
+        source_path: String,
+        /// Optional explicit attachment id for retry-safe idempotency
+        #[arg(long, value_name = "ID")]
+        attachment_id: Option<String>,
+        /// Caller-observed VM desired generation (must be positive)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the operation to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Detach ISO media from next-boot configuration (destructive confirmation
+    /// required; never deletes the host file)
+    Detach {
+        /// VM identifier
+        vm_id: String,
+        /// ISO media attachment identifier (`attachment_id`)
+        attachment_id: String,
+        /// Caller-observed VM desired generation (must be positive)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the operation to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum VmBootOrderCommands {
+    /// Show the VM's current boot-order hint and media/boot gate state
+    Show {
+        /// VM identifier
+        vm_id: String,
+    },
+    /// Set the firmware boot-order hint to a comma-separated attachment id list
+    Set {
+        /// VM identifier
+        vm_id: String,
+        /// Comma-separated storage/media attachment ids in boot order
+        attachment_ids: String,
+        /// Caller-observed VM desired generation (must be positive)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the operation to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Clear the firmware boot-order hint
+    Clear {
+        /// VM identifier
+        vm_id: String,
+        /// Caller-observed VM desired generation (must be positive)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: Option<u64>,
+        /// Wait for the operation to reach a terminal status
         #[arg(long)]
         wait: bool,
         /// Give up after this many seconds when --wait is set (default 900)
@@ -982,6 +1083,12 @@ pub async fn execute_with_confirmation(
         }
         VmCommands::Nic { command } => {
             execute_nic(client, command, format, confirmation).await?;
+        }
+        VmCommands::Iso { command } => {
+            execute_iso(client, command, format, confirmation).await?;
+        }
+        VmCommands::BootOrder { command } => {
+            execute_boot_order(client, command, format).await?;
         }
         VmCommands::Snapshot { command } => {
             execute_snapshot(client, command, format, confirmation).await?;
@@ -1566,6 +1673,246 @@ async fn execute_nic(
             super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
     }
+    Ok(())
+}
+
+fn validate_vm_media_generation(expected_generation: Option<u64>) -> Result<(), CliError> {
+    if expected_generation == Some(0) {
+        return Err(CliError::Parse(
+            "--expected-generation must be a positive integer".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_iso_source_path(source_path: &str) -> Result<String, CliError> {
+    let trimmed = source_path.trim();
+    cellhv_core_types::validate_iso_media_source_path(trimmed, "source_path")
+        .map_err(|e| CliError::Parse(format!("invalid source_path {source_path:?}: {e}")))?;
+    Ok(trimmed.to_string())
+}
+
+fn parse_boot_order_ids(raw: &str) -> Result<Vec<String>, CliError> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            return Err(CliError::Parse(
+                "boot-order ids must be a comma-separated list of non-empty attachment ids; use `boot-order clear` for an empty order".into(),
+            ));
+        }
+        let id = validate_nic_identifier("attachment_id", id)?;
+        if !seen.insert(id.clone()) {
+            return Err(CliError::Parse(format!(
+                "duplicate boot-order attachment id {id:?}"
+            )));
+        }
+        ids.push(id);
+    }
+    if ids.is_empty() {
+        return Err(CliError::Parse(
+            "boot-order ids must not be empty; use `boot-order clear` to clear the order".into(),
+        ));
+    }
+    Ok(ids)
+}
+
+async fn execute_iso(
+    client: &BffClient,
+    command: VmIsoCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
+    match command {
+        VmIsoCommands::Attach {
+            vm_id,
+            source_path,
+            attachment_id,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let source_path = validate_iso_source_path(&source_path)?;
+            let attachment_id = attachment_id
+                .as_deref()
+                .map(|id| validate_nic_identifier("--attachment-id", id))
+                .transpose()?;
+            validate_vm_media_generation(expected_generation)?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let mut body = json!({
+                "vm_id": vm_id,
+                "source_path": source_path,
+                "read_only": true,
+            });
+            if let Some(attachment_id) = attachment_id {
+                body["attachment_id"] = json!(attachment_id);
+            }
+            if let Some(expected_generation) = expected_generation {
+                body["expected_generation"] = json!(expected_generation);
+            }
+            let resp = client.post("/v1/vms/iso-media/attach", &body).await?;
+            let attachment_id = resp
+                .get("attachment_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<pending>");
+            output::print_status(
+                format,
+                format!(
+                    "ISO media (read-only disk) attachment {attachment_id} accepted for VM {vm_id}{}. \
+                     This updates next-boot configuration only; the VM must be stopped and no live \
+                     device presence or boot success is claimed.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmIsoCommands::Detach {
+            vm_id,
+            attachment_id,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let attachment_id = validate_nic_identifier("attachment_id", &attachment_id)?;
+            validate_vm_media_generation(expected_generation)?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            confirmation.confirm("detach ISO media", &attachment_id)?;
+            let mut body = json!({
+                "vm_id": vm_id,
+                "attachment_id": attachment_id,
+            });
+            if let Some(expected_generation) = expected_generation {
+                body["expected_generation"] = json!(expected_generation);
+            }
+            let resp = client.post("/v1/vms/iso-media/detach", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "ISO media (read-only disk) detach accepted for VM {vm_id}{}. This removes the \
+                     media from next-boot configuration only, sends no guest removal signal, and does \
+                     not delete the host file.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn execute_boot_order(
+    client: &BffClient,
+    command: VmBootOrderCommands,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    match command {
+        VmBootOrderCommands::Show { vm_id } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let resp = client
+                .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
+                .await?;
+            let summary = resp.get("summary").cloned().unwrap_or(Value::Null);
+            let boot_order = summary
+                .get("boot_order")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let body = json!({
+                "vm_id": vm_id,
+                "boot_order": boot_order,
+                "media_attachments": summary
+                    .get("media_attachments")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+                "media_boot_gate": summary.get("media_boot_gate").cloned().unwrap_or(Value::Null),
+                "semantics": "next-boot configuration hint only; firmware-dependent; not a boot-success guarantee",
+            });
+            output::print_value(&body, format)?;
+        }
+        VmBootOrderCommands::Set {
+            vm_id,
+            attachment_ids,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            execute_boot_order_update(
+                client,
+                vm_id,
+                parse_boot_order_ids(&attachment_ids)?,
+                expected_generation,
+                wait,
+                timeout,
+                format,
+            )
+            .await?;
+        }
+        VmBootOrderCommands::Clear {
+            vm_id,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            execute_boot_order_update(
+                client,
+                vm_id,
+                Vec::new(),
+                expected_generation,
+                wait,
+                timeout,
+                format,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_boot_order_update(
+    client: &BffClient,
+    vm_id: String,
+    ordered_attachment_ids: Vec<String>,
+    expected_generation: Option<u64>,
+    wait: bool,
+    timeout: u64,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+    validate_vm_media_generation(expected_generation)?;
+    let deadline = if wait {
+        Some(super::timeout_deadline(timeout)?)
+    } else {
+        None
+    };
+    let mut body = json!({
+        "vm_id": vm_id,
+        "ordered_attachment_ids": ordered_attachment_ids,
+    });
+    if let Some(expected_generation) = expected_generation {
+        body["expected_generation"] = json!(expected_generation);
+    }
+    let resp = client.post("/v1/vms/boot-order", &body).await?;
+    output::print_status(
+        format,
+        format!(
+            "Boot order update accepted for VM {vm_id}{}. This is a next-boot firmware-dependent \
+             configuration hint only (VM must be stopped); it does not guarantee that the guest \
+             boots from a specific device.",
+            task_suffix(&resp)
+        ),
+    );
+    super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
     Ok(())
 }
 

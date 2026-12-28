@@ -61,8 +61,9 @@ use chv_hypervisor_api::resources::{
     VmNicAttachmentRef, DEFAULT_NIC_CIDR,
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -498,6 +499,50 @@ enum StoppedNetworkMutationAction {
     },
 }
 
+enum StoppedMediaMutationAction {
+    Attach {
+        attachment: cellhv_core_types::IsoMediaAttachmentRef,
+    },
+    Detach {
+        attachment_id: String,
+    },
+    UpdateBootOrder {
+        ordered_attachment_ids: Vec<String>,
+    },
+}
+
+struct RuntimeStoppedMediaMutation<'a> {
+    runtime: &'a CloudHypervisorCoreRuntime,
+    vm_id: String,
+    op_id: String,
+    action: StoppedMediaMutationAction,
+    failure: Arc<Mutex<Option<RuntimeFailure>>>,
+}
+
+#[async_trait::async_trait]
+impl StoppedVmNetworkMutation for RuntimeStoppedMediaMutation<'_> {
+    async fn apply(&self) -> Result<(), ChvError> {
+        let result = self
+            .runtime
+            .apply_media_boot_mutation_locked(&self.vm_id, &self.op_id, &self.action)
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let mut slot = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(failure);
+                Err(ChvError::Internal {
+                    reason: "stopped media/boot-order mutation failed; captured typed failure"
+                        .to_string(),
+                })
+            }
+        }
+    }
+}
+
 struct RuntimeStoppedNetworkMutation<'a> {
     runtime: &'a CloudHypervisorCoreRuntime,
     vm_id: String,
@@ -700,6 +745,12 @@ pub struct CloudHypervisorCoreRuntime {
     /// node's `/var/lib/chv/boot-artifacts` (derived from the runtime root);
     /// tests and composition may override with `with_boot_artifact_store`.
     boot_artifacts: crate::boot_artifacts::BootArtifactStore,
+    /// #1213: node-local ISO media-root allowlist. Empty fails closed: no
+    /// ISO media source can be attached until an operator configures a root.
+    media_roots: Vec<PathBuf>,
+    /// Doc-hidden integration-test one-shot writer-failure injection for the
+    /// initial create-time media/boot-order sidecar. `false` in production.
+    debug_fail_initial_media_persist: AtomicBool,
 }
 
 /// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
@@ -774,6 +825,8 @@ impl CloudHypervisorCoreRuntime {
             migration_tls_materializer: None,
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
+            media_roots: Vec::new(),
+            debug_fail_initial_media_persist: AtomicBool::new(false),
         }
     }
 
@@ -838,6 +891,21 @@ impl CloudHypervisorCoreRuntime {
     pub fn with_lvm_volume_group(mut self, volume_group: impl Into<String>) -> Self {
         self.lvm_volume_group = volume_group.into();
         self
+    }
+
+    /// Configure the node-local ISO media-root allowlist (#1213). Empty (the
+    /// default) fails closed for every media attach.
+    pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.media_roots = roots;
+        self
+    }
+
+    /// Doc-hidden integration-test seam: make the next create-time initial
+    /// media/boot-order sidecar write fail through the writer-injection path.
+    #[doc(hidden)]
+    pub fn debug_fail_next_initial_media_persist(&self) {
+        self.debug_fail_initial_media_persist
+            .store(true, Ordering::SeqCst);
     }
 
     /// Override the node-local managed boot artifact root.
@@ -1204,6 +1272,7 @@ impl CloudHypervisorCoreRuntime {
                     .or_else(|| Self::migration_failure_for_code(&code))
                     .or_else(|| Self::inject_nmi_failure_for_code(&code))
                     .or_else(|| Self::boot_artifact_failure_for_code(&code))
+                    .or_else(|| Self::media_boot_failure_for_code(&code))
                     .unwrap_or(RuntimeFailure::Conflict)
             }
             ChvError::MigrationSourceResumed { .. } => RuntimeFailure::MigrationSourceResumed,
@@ -1316,6 +1385,24 @@ impl CloudHypervisorCoreRuntime {
             "BOOT_IDENTITY_MISMATCH" => Some(RuntimeFailure::BootIdentityMismatch),
             "BOOT_PAYLOAD_MISMATCH" => Some(RuntimeFailure::BootPayloadMismatch),
             "BOOT_SNAPSHOT_MISMATCH" => Some(RuntimeFailure::BootSnapshotMismatch),
+            _ => None,
+        }
+    }
+
+    /// Map #1213 persisted ISO-media/boot-order refusal codes only for their
+    /// exact matching causes.
+    fn media_boot_failure_for_code(code: &str) -> Option<RuntimeFailure> {
+        match code {
+            "ISO_MEDIA_STATE_INVALID" => Some(RuntimeFailure::IsoMediaInvalid),
+            "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER" => {
+                Some(RuntimeFailure::IsoMediaDetachReferencedByBootOrder)
+            }
+            "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER" => {
+                Some(RuntimeFailure::StorageDetachReferencedByBootOrder)
+            }
+            "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED" => {
+                Some(RuntimeFailure::BootOrderDirectKernelUnsupported)
+            }
             _ => None,
         }
     }
@@ -1837,6 +1924,26 @@ impl CloudHypervisorCoreRuntime {
             return Err(e);
         }
 
+        // #1213: validate any create-time ISO media and boot-order payload
+        // before opening storage/NIC side effects. The minimal slice defers a
+        // create wizard surface, but a Core definition that carries media or
+        // boot order must converge through the same node-local rules.
+        let mut canonical_media: Vec<cellhv_core_types::IsoMediaAttachmentRef> = Vec::new();
+        for media in &definition.media {
+            let canonical = crate::process::validate_iso_media_source(&self.media_roots, media)
+                .map_err(Self::map_err)?;
+            canonical_media.push(cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: media.attachment_id.clone(),
+                source_path: canonical,
+            });
+        }
+        if !definition.boot_order.is_empty() {
+            let firmware_boot = matches!(boot_mode, Some(cellhv_core_types::BootMode::Firmware))
+                || (boot_mode.is_none() && boot_firmware.is_some());
+            if !firmware_boot {
+                return Err(RuntimeFailure::BootOrderDirectKernelUnsupported);
+            }
+        }
         let mut opened_volumes: Vec<(String, String, bool)> = Vec::new();
         let mut attached_nic_ids: Vec<VmNicAttachmentRef> = Vec::new();
         let mut disks: Vec<VmDiskConfig> = Vec::new();
@@ -1864,6 +1971,35 @@ impl CloudHypervisorCoreRuntime {
                 .await;
                 return Err(e);
             }
+        }
+        for media in &canonical_media {
+            disks.push(VmDiskConfig {
+                path: PathBuf::from(&media.source_path),
+                read_only: true,
+                id: Some(media.attachment_id.clone()),
+                serial: None,
+                image_type: Some("raw".to_string()),
+                direct: false,
+                qos: None,
+            });
+        }
+        // Capture the emitted disk order before boot_order promotion so the
+        // media-state sidecar preserves the true baseline order for later
+        // boot-order clears.
+        let base_disk_order: Vec<String> =
+            disks.iter().filter_map(|disk| disk.id.clone()).collect();
+        if !definition.boot_order.is_empty() {
+            let mut ordered = Vec::with_capacity(disks.len());
+            for id in &definition.boot_order {
+                if let Some(index) = disks
+                    .iter()
+                    .position(|disk| disk.id.as_deref() == Some(id.as_str()))
+                {
+                    ordered.push(disks.remove(index));
+                }
+            }
+            ordered.append(&mut disks);
+            disks = ordered;
         }
         for network in &definition.networks {
             if let Err(e) = self
@@ -1972,7 +2108,9 @@ impl CloudHypervisorCoreRuntime {
         self.persist_observed_power_state(vm_id, ObservedPowerState::Created)
             .await;
 
-        // Record the in-memory handle map so a later delete can drain it.
+        // Record the in-memory handle map BEFORE any post-materialisation
+        // create-time failure (notably initial media-sidecar persistence) so a
+        // later delete can still drain the volumes/NICs the created VMM owns.
         //
         // #1036/#1015 review: the VMM and its attached storage are already
         // materialised here. A poisoned mutex is an internal bug, but returning
@@ -2012,6 +2150,47 @@ impl CloudHypervisorCoreRuntime {
                     },
                 },
             );
+        }
+
+        if !canonical_media.is_empty() || !definition.boot_order.is_empty() {
+            let persist_result = if self
+                .debug_fail_initial_media_persist
+                .swap(false, Ordering::SeqCst)
+            {
+                crate::process::persist_initial_media_state_with_writer(
+                    &vm_dir,
+                    &canonical_media,
+                    &definition.boot_order,
+                    &base_disk_order,
+                    |_, _| {
+                        Err(crate::process::AtomicWriteError::AfterRename(
+                            std::io::Error::other("injected initial media sidecar writer failure"),
+                        ))
+                    },
+                )
+            } else {
+                crate::process::persist_initial_media_state(
+                    &vm_dir,
+                    &canonical_media,
+                    &definition.boot_order,
+                    &base_disk_order,
+                )
+            };
+            if let Err(error) = persist_result {
+                // The VMM and storage are already materialised; sidecar
+                // persistence can be partially durable and the side-effect
+                // handles have been retained above. Never report a releasable
+                // terminal `Internal` failure here: inspect-required/ambiguous
+                // is the truthful class for an uncertain post-materialisation
+                // create outcome.
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    error = %error,
+                    "initial ISO media state persistence failed after VMM materialization; returning Ambiguous with side-effect handles retained"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
         }
 
         // #1036: a create whose definition requests `Running` must actually
@@ -2813,6 +2992,14 @@ impl CloudHypervisorCoreRuntime {
         }
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         let api_socket = vm_api_socket(&vm_dir);
+        // Runtime defense-in-depth: an existing media-state sidecar that
+        // references this storage attachment from boot_order refuses the
+        // detach before any live device or persisted state is mutated.
+        if let Err(error) =
+            crate::process::preflight_hot_remove_device(&vm_dir, attachment_id.as_str())
+        {
+            return Err(Self::map_err(error));
+        }
         // Prove absence before the CH call: a device that is already gone
         // must not turn a retried detach into a failure. Only a live VMM that
         // positively does not list the id may skip `vm.remove-device`; an
@@ -2848,7 +3035,11 @@ impl CloudHypervisorCoreRuntime {
         if absent_before {
             // Drop it from the persisted payload too: a stale entry would
             // resurrect a volume the desired state removed on the next boot.
-            crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+            if let Err(error) =
+                crate::process::persist_hot_removed_device_checked(&vm_dir, attachment_id.as_str())
+            {
+                return Err(Self::map_err(error));
+            }
             warn!(
                 vm_id,
                 device_id = %attachment_id,
@@ -2861,13 +3052,30 @@ impl CloudHypervisorCoreRuntime {
                 .remove_device(vm_id, attachment_id.as_str(), Some(op_id))
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Keep any existing media-state sidecar in lockstep with
+                    // the persisted payload after a successful adapter
+                    // removal. ProcessCloudHypervisorAdapter already performs
+                    // this checked commit, so this is idempotent there, and it
+                    // keeps the runtime-owned invariant for every adapter.
+                    if let Err(error) = crate::process::persist_hot_removed_device_checked(
+                        &vm_dir,
+                        attachment_id.as_str(),
+                    ) {
+                        return Err(Self::map_err(error));
+                    }
+                }
                 Err(ChvError::NotFound { .. }) => {
                     // A stopped VM has no live VMM device to remove, but the
                     // attachment may have been staged into `vm-config.json` by
                     // M1's stopped-attach path. Drop it there too so the next
                     // boot does not resurrect a volume the desired state removed.
-                    crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
+                    if let Err(error) = crate::process::persist_hot_removed_device_checked(
+                        &vm_dir,
+                        attachment_id.as_str(),
+                    ) {
+                        return Err(Self::map_err(error));
+                    }
                     warn!(
                         vm_id,
                         device_id = %attachment_id,
@@ -2886,10 +3094,12 @@ impl CloudHypervisorCoreRuntime {
                         .await
                     {
                         Ok(crate::process::LiveDeviceState::Absent) => {
-                            crate::process::persist_hot_removed_device(
+                            if let Err(error) = crate::process::persist_hot_removed_device_checked(
                                 &vm_dir,
                                 attachment_id.as_str(),
-                            );
+                            ) {
+                                return Err(Self::map_err(error));
+                            }
                             warn!(
                                 vm_id,
                                 device_id = %attachment_id,
@@ -4412,6 +4622,243 @@ impl CloudHypervisorCoreRuntime {
         Ok(())
     }
 
+    fn map_media_persist_error(
+        error: ChvError,
+        action: &StoppedMediaMutationAction,
+    ) -> RuntimeFailure {
+        warn!(error = %error, "ISO media/boot-order persisted-config mutation failed");
+        match error {
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => RuntimeFailure::Ambiguous,
+            ChvError::Precondition { code, reason } => {
+                if let Some(failure) = Self::media_boot_failure_for_code(&code) {
+                    return failure;
+                }
+                // Unknown preconditions are not evidence of a direct-kernel
+                // refusal or an ISO-media defect; use the generic mapping.
+                Self::map_err(ChvError::Precondition { code, reason })
+            }
+            ChvError::InvalidArgument { .. } => match action {
+                // Persisted boot-order duplicate/unknown references are
+                // request-invalid, not direct-kernel refusals.
+                StoppedMediaMutationAction::UpdateBootOrder { .. } => {
+                    RuntimeFailure::InvalidRequest
+                }
+                _ => RuntimeFailure::IsoMediaInvalid,
+            },
+            ChvError::Conflict { .. } => {
+                // Detach conflicts include storage-disk id collisions; only
+                // the exact boot-order reference precondition above maps to
+                // IsoMediaDetachReferencedByBootOrder.
+                RuntimeFailure::Conflict
+            }
+            other => Self::map_err(other),
+        }
+    }
+
+    async fn apply_media_boot_mutation_locked(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        action: &StoppedMediaMutationAction,
+    ) -> Result<(), RuntimeFailure> {
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let vm_dir_check = vm_dir.clone();
+        let vm_id_log = vm_id.to_string();
+        let op_id_log = op_id.to_string();
+        let action_owned = match action {
+            StoppedMediaMutationAction::Attach { attachment } => {
+                StoppedMediaMutationAction::Attach {
+                    attachment: attachment.clone(),
+                }
+            }
+            StoppedMediaMutationAction::Detach { attachment_id } => {
+                StoppedMediaMutationAction::Detach {
+                    attachment_id: attachment_id.clone(),
+                }
+            }
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            } => StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids: ordered_attachment_ids.clone(),
+            },
+        };
+        let media_roots = self.media_roots.clone();
+        let result = tokio::task::spawn_blocking(move || match action_owned {
+            StoppedMediaMutationAction::Attach { attachment } => {
+                crate::process::persist_iso_media_attach(&vm_dir_check, &media_roots, &attachment)
+                    .map_err(|error| (error, "attach_iso_media"))
+            }
+            StoppedMediaMutationAction::Detach { attachment_id } => {
+                crate::process::persist_iso_media_detach(&vm_dir_check, &attachment_id)
+                    .map_err(|error| (error, "detach_iso_media"))
+            }
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            } => crate::process::persist_boot_order(&vm_dir_check, &ordered_attachment_ids)
+                .map_err(|error| (error, "update_boot_order")),
+        })
+        .await
+        .map_err(|error| {
+            error!(
+                vm_id = vm_id_log,
+                operation_id = op_id_log,
+                error = %error,
+                "ISO media/boot-order blocking persistence task failed"
+            );
+            RuntimeFailure::Internal
+        })?;
+        match result {
+            Ok(()) => {
+                info!(
+                    vm_id,
+                    operation_id = op_id,
+                    "persisted stopped-VM ISO media/boot-order next-boot configuration"
+                );
+                Ok(())
+            }
+            Err((error, _phase)) => Err(Self::map_media_persist_error(error, action)),
+        }
+    }
+
+    async fn apply_stopped_media_mutation(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+        action: StoppedMediaMutationAction,
+    ) -> Result<(), RuntimeFailure> {
+        let failure = Arc::new(Mutex::new(None));
+        let is_boot_order = matches!(action, StoppedMediaMutationAction::UpdateBootOrder { .. });
+        let mutation = RuntimeStoppedMediaMutation {
+            runtime: self,
+            vm_id: vm_id.to_string(),
+            op_id: op_id.to_string(),
+            action,
+            failure: Arc::clone(&failure),
+        };
+        match self
+            .adapter
+            .apply_stopped_vm_network_mutation(vm_id, Some(op_id), &mutation)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StoppedVmNetworkMutationError::RequiresStoppedVm { reason }) => {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    reason = %reason,
+                    "ISO media/boot-order mutation refused: VM is not proven stopped"
+                );
+                Err(if is_boot_order {
+                    RuntimeFailure::BootOrderVmNotStopped
+                } else {
+                    RuntimeFailure::IsoMediaVmNotStopped
+                })
+            }
+            Err(StoppedVmNetworkMutationError::Failed(error)) => {
+                let captured = failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match captured {
+                    Some(failure) => Err(failure),
+                    None => Err(Self::map_err(error)),
+                }
+            }
+        }
+    }
+
+    async fn attach_iso_media(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::AttachIsoMedia { vm_id, attachment } =
+            Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id) || !is_safe_resource_id(&attachment.attachment_id) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        attachment
+            .validate()
+            .map_err(|_| RuntimeFailure::IsoMediaInvalid)?;
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::Attach { attachment },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn detach_iso_media(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::DetachIsoMedia {
+            vm_id,
+            attachment_id,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id)
+            || cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "media.attachment_id",
+            )
+            .is_err()
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::Detach { attachment_id },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn update_boot_order(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::UpdateBootOrder {
+            vm_id,
+            ordered_attachment_ids,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = vm_id.as_str();
+        if !is_safe_resource_id(vm_id) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let mut seen = HashSet::new();
+        for id in &ordered_attachment_ids {
+            if cellhv_core_types::require_safe_id(id, "boot_order.attachment_id").is_err()
+                || !seen.insert(id.as_str())
+            {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        }
+        self.apply_stopped_media_mutation(
+            vm_id,
+            op_id,
+            StoppedMediaMutationAction::UpdateBootOrder {
+                ordered_attachment_ids,
+            },
+        )
+        .await?;
+        Ok(None)
+    }
+
     async fn apply_stopped_network_mutation(
         &self,
         vm_id: &str,
@@ -5463,6 +5910,12 @@ impl CloudHypervisorCoreRuntime {
             crate::vm_boot_identity::VM_BOOT_IDENTITY_FILE_NAME,
             vm_id,
             "orphaned vm boot identity sidecar",
+        );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::process::VM_MEDIA_STATE_FILE_NAME,
+            vm_id,
+            "orphaned vm media state sidecar",
         );
     }
 }
@@ -13337,6 +13790,9 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             },
             OperationKind::CancelMigration => self.cancel_migration(&operation).await,
             OperationKind::InjectNmiVm => self.inject_nmi(&operation, op_id).await,
+            OperationKind::AttachIsoMedia => self.attach_iso_media(&operation, op_id).await,
+            OperationKind::DetachIsoMedia => self.detach_iso_media(&operation, op_id).await,
+            OperationKind::UpdateBootOrder => self.update_boot_order(&operation, op_id).await,
         }
     }
 
@@ -13397,6 +13853,8 @@ mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 
@@ -14524,5 +14982,150 @@ mod tests {
             CloudHypervisorCoreRuntime::hugepage_failure_for_code("NOT_HUGEPAGE", "r".into())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn media_boot_persistence_ambiguity_maps_to_inspect_required() {
+        let error = ChvError::OutcomeUnknown {
+            operation: "vm.iso-media.attach".into(),
+            reason: "injected durability uncertainty".into(),
+        };
+        let failure = CloudHypervisorCoreRuntime::map_media_persist_error(
+            error,
+            &StoppedMediaMutationAction::Attach {
+                attachment: cellhv_core_types::IsoMediaAttachmentRef {
+                    attachment_id: "media-a".into(),
+                    source_path: "/srv/media/install.iso".into(),
+                },
+            },
+        );
+        assert!(matches!(failure, RuntimeFailure::Ambiguous), "{failure:?}");
+    }
+
+    #[test]
+    fn media_boot_error_codes_map_only_to_matching_typed_failures() {
+        let attach = StoppedMediaMutationAction::Attach {
+            attachment: cellhv_core_types::IsoMediaAttachmentRef {
+                attachment_id: "media-a".into(),
+                source_path: "/srv/media/install.iso".into(),
+            },
+        };
+        let detach = StoppedMediaMutationAction::Detach {
+            attachment_id: "media-a".into(),
+        };
+        let update = StoppedMediaMutationAction::UpdateBootOrder {
+            ordered_attachment_ids: vec!["disk-a".into()],
+        };
+
+        let invalid_state = || ChvError::Precondition {
+            code: "ISO_MEDIA_STATE_INVALID".into(),
+            reason: "tampered persisted sidecar".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(invalid_state()),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(invalid_state(), &attach),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(invalid_state(), &update),
+            RuntimeFailure::IsoMediaInvalid
+        ));
+
+        let unrelated_precondition = || ChvError::Precondition {
+            code: "UNRELATED_PRECONDITION".into(),
+            reason: "not a boot-order direct-kernel refusal".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &update),
+            RuntimeFailure::Conflict
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &attach),
+            RuntimeFailure::Conflict
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unrelated_precondition(), &detach),
+            RuntimeFailure::Conflict
+        ));
+
+        let duplicate_ref = ChvError::InvalidArgument {
+            field: "boot_order".into(),
+            reason: "duplicate boot_order attachment_id disk-a".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(duplicate_ref, &update),
+            RuntimeFailure::InvalidRequest
+        ));
+        let unknown_ref = ChvError::InvalidArgument {
+            field: "boot_order".into(),
+            reason: "boot_order attachment_id missing does not reference an existing storage or media attachment".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(unknown_ref, &update),
+            RuntimeFailure::InvalidRequest
+        ));
+
+        let direct_kernel = || ChvError::Precondition {
+            code: "BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED".into(),
+            reason: "non-empty boot-order updates require firmware boot".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(direct_kernel(), &update),
+            RuntimeFailure::BootOrderDirectKernelUnsupported
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(direct_kernel()),
+            RuntimeFailure::BootOrderDirectKernelUnsupported
+        ));
+
+        let detach_storage_collision = ChvError::Conflict {
+            resource: "iso_media".into(),
+            id: "disk-a".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(detach_storage_collision, &detach),
+            RuntimeFailure::Conflict
+        ));
+
+        let detach_referenced = || ChvError::Precondition {
+            code: "ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER".into(),
+            reason: "detached ISO media is still referenced by boot_order".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(detach_referenced(), &detach),
+            RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(detach_referenced()),
+            RuntimeFailure::IsoMediaDetachReferencedByBootOrder
+        ));
+
+        let detach_storage_referenced = || ChvError::Precondition {
+            code: "STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER".into(),
+            reason: "storage attachment disk-a is still referenced by boot_order".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(
+                detach_storage_referenced(),
+                &detach
+            ),
+            RuntimeFailure::StorageDetachReferencedByBootOrder
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(detach_storage_referenced()),
+            RuntimeFailure::StorageDetachReferencedByBootOrder
+        ));
+
+        let attach_invalid_path = ChvError::InvalidArgument {
+            field: "media.source_path".into(),
+            reason: "outside allowlist".into(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_media_persist_error(attach_invalid_path, &attach),
+            RuntimeFailure::IsoMediaInvalid
+        ));
     }
 }

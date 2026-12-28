@@ -667,6 +667,35 @@ message ReplaceNetworkAttachmentRequest {
   NetworkAttachmentSpec attachment = 5;
 }
 
+// #1213: stopped-VM ISO media (ordinary read-only raw disk) and firmware
+// boot-order carriers. Media paths are node-local and validated against the
+// node media-root allowlist; no ATAPI/CD-ROM/eject capability is claimed.
+message IsoMediaAttachmentSpec {
+  string attachment_id = 1;
+  string source_path = 2;
+}
+
+message AttachIsoMediaRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  IsoMediaAttachmentSpec attachment = 4;
+}
+
+message DetachIsoMediaRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  string attachment_id = 4;
+}
+
+message UpdateBootOrderRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  repeated string ordered_attachment_ids = 4;
+}
+
 message ResizeDiskRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -1112,6 +1141,11 @@ service LifecycleService {
   rpc AttachNetwork(AttachNetworkRequest) returns (AckResponse);
   rpc DetachNetwork(DetachNetworkRequest) returns (AckResponse);
   rpc ReplaceNetworkAttachment(ReplaceNetworkAttachmentRequest) returns (AckResponse);
+  // #1213: stopped-only ISO media (read-only raw disk) and firmware
+  // boot-order edits on core-managed nodes. Keep default-off/unadvertised.
+  rpc AttachIsoMedia(AttachIsoMediaRequest) returns (AckResponse);
+  rpc DetachIsoMedia(DetachIsoMediaRequest) returns (AckResponse);
+  rpc UpdateBootOrder(UpdateBootOrderRequest) returns (AckResponse);
   rpc ResizeDisk(ResizeDiskRequest) returns (AckResponse);
   rpc SnapshotVm(SnapshotVmRequest) returns (AckResponse);
   rpc RestoreSnapshot(RestoreSnapshotRequest) returns (AckResponse);
@@ -1763,6 +1797,11 @@ enum CoreOperationKind {
   // legacy `StartVm` shim. Execution-acked and journal-observed: the
   // subject is the VM, and the derived id binds the legacy generation.
   CORE_OPERATION_KIND_START_VM = 15;
+  // #1213: stopped-VM ISO media (read-only raw disk) attach/detach and
+  // firmware boot-order edits. VM-subject desired-state mutations.
+  CORE_OPERATION_KIND_ATTACH_ISO_MEDIA = 16;
+  CORE_OPERATION_KIND_DETACH_ISO_MEDIA = 17;
+  CORE_OPERATION_KIND_UPDATE_BOOT_ORDER = 18;
 }
 
 // Journal-derived state of one Core operation.

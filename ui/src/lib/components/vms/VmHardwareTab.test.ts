@@ -5,7 +5,10 @@ vi.mock('#lib/bff/vms.ts', () => ({
 	resizeVm: vi.fn(),
 	attachVmNic: vi.fn(),
 	detachVmNic: vi.fn(),
-	replaceVmNic: vi.fn()
+	replaceVmNic: vi.fn(),
+	attachVmIsoMedia: vi.fn(),
+	detachVmIsoMedia: vi.fn(),
+	updateVmBootOrder: vi.fn()
 }));
 
 vi.mock('#lib/api/client.ts', () => ({

@@ -5,6 +5,7 @@
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import VmComputeSection from './VmComputeSection.svelte';
 	import VmDisksSection from './VmDisksSection.svelte';
+	import VmIsoMediaSection from './VmIsoMediaSection.svelte';
 	import VmNetworkSection from './VmNetworkSection.svelte';
 
 	interface Props {
@@ -50,6 +51,17 @@
 	desiredPowerState={detail.summary.desired_power_state ?? null}
 	observedPowerState={detail.summary.observed_power_state ?? null}
 	powerState={detail.summary.power_state}
+/>
+
+<VmIsoMediaSection
+	vmId={detail.summary.vm_id}
+	vmName={detail.summary.name}
+	volumes={detail.summary.attached_volumes ?? []}
+	nics={detail.summary.attached_nics ?? []}
+	mediaAttachments={detail.summary.media_attachments ?? []}
+	bootOrder={detail.summary.boot_order ?? []}
+	mediaBootGate={detail.summary.media_boot_gate ?? null}
+	desiredGeneration={detail.summary.desired_generation}
 />
 
 <VmNetworkSection

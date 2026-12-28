@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use chv_controlplane_store::StorePool;
-use chv_webui_bff::mutations::VmNicAttachmentRequest;
+use chv_webui_bff::mutations::{
+    VmBootOrderRequest, VmIsoMediaAttachRequest, VmIsoMediaDetachRequest, VmNicAttachmentRequest,
+};
 use chv_webui_bff::{BffError, MutationService};
 use chv_webui_bff_api::chv_webui_bff_v1::{
     MutateNetworkResponse, MutateNodeResponse, MutateVmResponse, MutateVolumeResponse,
@@ -2655,6 +2657,208 @@ impl ControlPlaneMutationService {
             .await;
         Self::nic_mutation_response(ack, vm_id)
     }
+
+    fn validate_iso_media_expected_generation(
+        expected_generation: Option<u64>,
+    ) -> Result<(), BffError> {
+        if let Some(expected) = expected_generation {
+            if expected == 0 || i64::try_from(expected).is_err() {
+                return Err(BffError::BadRequest(format!(
+                    "expected_generation {expected} must be a positive signed 64-bit integer"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_optional_operation_id(operation_id: Option<&str>) -> Result<(), BffError> {
+        if let Some(operation_id) = operation_id {
+            if !chv_common::is_safe_id(operation_id) {
+                return Err(BffError::BadRequest(
+                    "operation_id must be a safe ASCII identifier".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn build_media_boot_meta(
+        &self,
+        node_id: String,
+        requested_by: String,
+        operation_id: Option<String>,
+        expected_generation: Option<u64>,
+    ) -> Result<proto::RequestMeta, BffError> {
+        let mut meta = self.build_meta(node_id, requested_by).await?;
+        if let Some(operation_id) = operation_id {
+            meta.operation_id = operation_id;
+        }
+        if let Some(expected) = expected_generation {
+            meta.desired_state_version = expected.to_string();
+        }
+        Ok(meta)
+    }
+
+    async fn attach_iso_media_inner(
+        &self,
+        request: VmIsoMediaAttachRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let vm_id = request.vm_id.trim().to_string();
+        if !chv_common::is_safe_id(&vm_id) {
+            return Err(BffError::BadRequest(
+                "vm_id must be a safe identifier".into(),
+            ));
+        }
+        let attachment_id = request.attachment_id.trim().to_string();
+        if !chv_common::is_safe_id(&attachment_id) {
+            return Err(BffError::BadRequest(
+                "attachment_id must be a safe identifier".into(),
+            ));
+        }
+        cellhv_core_types::validate_iso_media_source_path(&request.source_path, "source_path")
+            .map_err(|error| BffError::BadRequest(error.to_string()))?;
+        Self::validate_iso_media_expected_generation(request.expected_generation)?;
+        Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(
+            self.build_media_boot_meta(
+                node_id.clone(),
+                requested_by,
+                request.operation_id,
+                request.expected_generation,
+            )
+            .await?,
+        );
+        let ack = self
+            .lifecycle_service
+            .attach_iso_media(
+                proto::AttachIsoMediaRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    attachment: Some(proto::IsoMediaAttachmentSpec {
+                        attachment_id,
+                        source_path: request.source_path,
+                    }),
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
+
+    async fn detach_iso_media_inner(
+        &self,
+        request: VmIsoMediaDetachRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let vm_id = request.vm_id.trim().to_string();
+        if !chv_common::is_safe_id(&vm_id) {
+            return Err(BffError::BadRequest(
+                "vm_id must be a safe identifier".into(),
+            ));
+        }
+        let attachment_id = request.attachment_id.trim().to_string();
+        if !chv_common::is_safe_id(&attachment_id) {
+            return Err(BffError::BadRequest(
+                "attachment_id must be a safe identifier".into(),
+            ));
+        }
+        Self::validate_iso_media_expected_generation(request.expected_generation)?;
+        Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(
+            self.build_media_boot_meta(
+                node_id.clone(),
+                requested_by,
+                request.operation_id,
+                request.expected_generation,
+            )
+            .await?,
+        );
+        let ack = self
+            .lifecycle_service
+            .detach_iso_media(
+                proto::DetachIsoMediaRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    attachment_id,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
+
+    async fn update_boot_order_inner(
+        &self,
+        request: VmBootOrderRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        let vm_id = request.vm_id.trim().to_string();
+        if !chv_common::is_safe_id(&vm_id) {
+            return Err(BffError::BadRequest(
+                "vm_id must be a safe identifier".into(),
+            ));
+        }
+        let encoded_len = serde_json::to_string(&request.ordered_attachment_ids)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len > 65536 {
+            return Err(BffError::BadRequest(
+                "ordered_attachment_ids exceeds the bounded boot-order payload".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in &request.ordered_attachment_ids {
+            if !chv_common::is_safe_id(id) {
+                return Err(BffError::BadRequest(format!(
+                    "boot-order attachment id '{id}' must be a safe identifier"
+                )));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(BffError::BadRequest(format!(
+                    "duplicate boot-order attachment id '{id}'"
+                )));
+            }
+        }
+        Self::validate_iso_media_expected_generation(request.expected_generation)?;
+        Self::validate_optional_operation_id(request.operation_id.as_deref())?;
+        let node_id = self.lookup_live_vm_node(&vm_id).await?;
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let meta = Some(
+            self.build_media_boot_meta(
+                node_id.clone(),
+                requested_by,
+                request.operation_id,
+                request.expected_generation,
+            )
+            .await?,
+        );
+        let ack = self
+            .lifecycle_service
+            .update_boot_order(
+                proto::UpdateBootOrderRequest {
+                    meta,
+                    node_id,
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: request.ordered_attachment_ids,
+                },
+                coupling.as_ref(),
+            )
+            .await;
+        Self::nic_mutation_response(ack, vm_id)
+    }
 }
 
 impl ControlPlaneMutationService {
@@ -3380,6 +3584,35 @@ impl MutationService for ControlPlaneMutationService {
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
         self.replace_vm_nic_inner(request, requested_by, audit)
+            .await
+    }
+    async fn attach_iso_media(
+        &self,
+        request: VmIsoMediaAttachRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.attach_iso_media_inner(request, requested_by, audit)
+            .await
+    }
+
+    async fn detach_iso_media(
+        &self,
+        request: VmIsoMediaDetachRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.detach_iso_media_inner(request, requested_by, audit)
+            .await
+    }
+
+    async fn update_boot_order(
+        &self,
+        request: VmBootOrderRequest,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVmResponse, BffError> {
+        self.update_boot_order_inner(request, requested_by, audit)
             .await
     }
 
@@ -4254,6 +4487,28 @@ mod tests {
                 .unwrap()
                 .push(request);
             Ok(ok_ack("op-replace-network".to_string()))
+        }
+
+        async fn attach_iso_media(
+            &self,
+            _request: proto::AttachIsoMediaRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            unreachable!("no attach_iso_media in the A9 tests")
+        }
+        async fn detach_iso_media(
+            &self,
+            _request: proto::DetachIsoMediaRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            unreachable!("no detach_iso_media in the A9 tests")
+        }
+        async fn update_boot_order(
+            &self,
+            _request: proto::UpdateBootOrderRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
+        ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+            unreachable!("no update_boot_order in the A9 tests")
         }
         async fn resize_disk(
             &self,

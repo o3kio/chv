@@ -118,6 +118,14 @@ pub struct VmSpec {
     /// opt-in: absent attaches no device and preserves historical spec bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balloon: Option<chv_common::balloon::BalloonConfig>,
+    /// #1213: stopped-VM ISO media attachments (read-only raw disks).
+    /// Additive: absent/empty preserves pre-change spec bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<cellhv_core_types::IsoMediaAttachmentRef>,
+    /// #1213: firmware boot-order hint (storage/media attachment ids only).
+    /// Additive: absent/empty preserves pre-change spec bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_order: Vec<String>,
 }
 
 /// The vsock device opt-in carried in a [`VmSpec`]. Mirrored by the Core
@@ -926,6 +934,65 @@ impl VmSpec {
                     reason,
                 })?;
         }
+        // #1213: additive media/boot-order validation. Domain syntax here;
+        // the node runtime authoritatively validates the media-root allowlist,
+        // symlink containment, regular file, and ISO signature under lock.
+        let mut seen_ids = std::collections::HashSet::new();
+        for disk in &self.disks {
+            seen_ids.insert(cellhv_nodecache_migration::legacy_storage_attachment_id(
+                &disk.volume_id,
+            ));
+        }
+        for nic in &self.nics {
+            if let Some(id) = &nic.attachment_id {
+                seen_ids.insert(id.clone());
+            } else {
+                seen_ids.insert(format!("{}-{}", self.name, nic.network_id));
+            }
+        }
+        for media in &self.media {
+            media.validate()?;
+            if !seen_ids.insert(media.attachment_id.clone()) {
+                return Err(ChvError::InvalidArgument {
+                    field: "media.attachment_id".to_string(),
+                    reason: format!(
+                        "attachment_id '{}' is duplicated across storage/network/media attachments",
+                        media.attachment_id
+                    ),
+                });
+            }
+        }
+        let mut boot_seen = std::collections::HashSet::new();
+        for id in &self.boot_order {
+            cellhv_core_types::require_safe_id(id, "boot_order.attachment_id")?;
+            if !boot_seen.insert(id.as_str()) {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_order".to_string(),
+                    reason: format!("duplicate boot_order attachment_id '{id}'"),
+                });
+            }
+            if !seen_ids.contains(id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_order".to_string(),
+                    reason: format!(
+                        "boot_order attachment_id '{id}' does not reference a storage or media attachment"
+                    ),
+                });
+            }
+        }
+        if !self.boot_order.is_empty() {
+            let firmware_boot = match self.boot_mode {
+                Some(cellhv_core_types::BootMode::Firmware) => true,
+                Some(cellhv_core_types::BootMode::DirectKernel) => false,
+                None => self.firmware_path.is_some(),
+            };
+            if !firmware_boot {
+                return Err(ChvError::InvalidArgument {
+                    field: "boot_order".to_string(),
+                    reason: "non-empty boot_order requires firmware boot".to_string(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -1612,6 +1679,8 @@ mod tests {
             disk_seed_path: None,
             disks: vec![],
             nics: vec![],
+            media: vec![],
+            boot_order: vec![],
             desired_state: "Running".to_string(),
             cloud_init_userdata: None,
             hypervisor_overrides: None,
@@ -1647,6 +1716,8 @@ mod tests {
             disk_seed_path: None,
             disks: vec![],
             nics: vec![],
+            media: vec![],
+            boot_order: vec![],
             desired_state: "Running".to_string(),
             cloud_init_userdata: None,
             hypervisor_overrides: None,
@@ -1698,6 +1769,8 @@ mod tests {
                 migratable: None,
                 role: None,
             }],
+            media: vec![],
+            boot_order: vec![],
             desired_state: "Running".to_string(),
             cloud_init_userdata: None,
             hypervisor_overrides: None,

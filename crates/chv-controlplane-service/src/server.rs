@@ -1876,6 +1876,51 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    async fn attach_iso_media(
+        &self,
+        request: Request<proto::AttachIsoMediaRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "AttachIsoMedia",
+            "attach_iso_media",
+            attach_iso_media,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
+    async fn detach_iso_media(
+        &self,
+        request: Request<proto::DetachIsoMediaRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "DetachIsoMedia",
+            "detach_iso_media",
+            detach_iso_media,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
+    async fn update_boot_order(
+        &self,
+        request: Request<proto::UpdateBootOrderRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        audited_adopted_lifecycle_call!(
+            self,
+            request,
+            "UpdateBootOrder",
+            "update_boot_order",
+            update_boot_order,
+            Some("vm"),
+            non_empty(&request.get_ref().vm_id)
+        )
+    }
+
     async fn resize_disk(
         &self,
         request: Request<proto::ResizeDiskRequest>,

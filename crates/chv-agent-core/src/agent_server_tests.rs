@@ -7162,6 +7162,8 @@ async fn seed_core_online_resize_authority(
                 hypervisor_tuning: None,
                 vsock: None,
                 platform: None,
+                media: Vec::new(),
+                boot_order: Vec::new(),
             },
         },
     };
@@ -13288,7 +13290,7 @@ row89_effectors! {
     UpdateOverlay => ("update_overlay", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
     SendGratuitousArp => ("send_gratuitous_arp", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
 
-    // Core-routed compatibility handlers (26), including Row 9 pause/resume
+    // Core-routed compatibility handlers (29), including Row 9 pause/resume
     // and the P7-4 shared-storage migration/cancel lanes.
     MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", CoreRouted, "core-routed in core-managed for shared-storage memory migration (P7-4); destination ACK waits for durable receiver_ready_at, replays the durable URL, and fails closed on refused/rolled-back/NeedsAttention records; missing authority/unknown mode fail closed, explicit legacy mode retained", "core_managed_migrate_vm_routes_source_and_destination_to_core"),
     CancelMigration => ("cancel_migration", "9", "grpc-migration-control", CoreRouted, "core-routed in core-managed as journaled cancellation control (P7-4); not_tracked for absent/terminal targets, bounded stop-confirmed cancelled only pre-send, UNAVAILABLE post-boundary/timeout without false confirmation; never signals the legacy task registry; missing authority fails closed, explicit legacy mode retained", "core_managed_cancel_migration_journals_control_without_legacy_registry"),
@@ -13318,6 +13320,9 @@ row89_effectors! {
     AttachNetwork => ("attach_network", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: journaled AttachNetwork executed only for a stopped VM (runtime refuses running with typed Unsupported); legacy AddNet retained", "stopped_vm_network_attach_writes_config_and_nwd_port"),
     DetachNetwork => ("detach_network", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: journaled DetachNetwork executed only for a stopped VM and idempotent when already detached; legacy RemoveDevice retained", "stopped_vm_network_detach_removes_nwd_port_and_config_idempotently"),
     ReplaceNetworkAttachment => ("replace_network_attachment", "8", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: atomic journaled ReplaceNetworkAttachment executed only for a stopped VM; legacy path has no replace carrier", "stopped_vm_network_replace_creates_new_port_before_removing_old"),
+    AttachIsoMedia => ("attach_iso_media", "1213", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: stopped-only ISO media (read-only raw disk) attach; legacy path fails closed", "iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls"),
+    DetachIsoMedia => ("detach_iso_media", "1213", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: stopped-only ISO media detach; legacy path fails closed", "iso_media_and_boot_order_runtime_persist_next_boot_across_restart_without_legacy_calls"),
+    UpdateBootOrder => ("update_boot_order", "1213", "grpc-lifecycle", CoreRouted, "core-routed in core-managed: stopped-only firmware boot-order hint update; legacy path fails closed", "boot_order_runtime_refuses_non_empty_direct_kernel_but_allows_clear"),
 
     // Shared carve-outs, inverse gate, observation surface, and control-plane-only action.
     ApplyNetworkPolicy => ("apply_network_policy", "8", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as shared firewall-policy carrier (#355 M2.2b carve-out); retain", "apply_network_policy_accepted_in_core_managed_mode"),
@@ -13461,6 +13466,15 @@ impl Row89Effector {
             Self::SnapshotVm => lifecycle!(snapshot_vm, proto::SnapshotVmRequest),
             Self::RestoreSnapshot => lifecycle!(restore_snapshot, proto::RestoreSnapshotRequest),
             Self::InjectNmiVm => lifecycle!(inject_nmi_vm, proto::InjectNmiVmRequest),
+            Self::AttachIsoMedia => {
+                lifecycle!(attach_iso_media, proto::AttachIsoMediaRequest)
+            }
+            Self::DetachIsoMedia => {
+                lifecycle!(detach_iso_media, proto::DetachIsoMediaRequest)
+            }
+            Self::UpdateBootOrder => {
+                lifecycle!(update_boot_order, proto::UpdateBootOrderRequest)
+            }
             Self::ApplyNetworkPolicy => {
                 lifecycle!(apply_network_policy, proto::ApplyNetworkPolicyRequest)
             }
@@ -13658,14 +13672,14 @@ fn row_8_9_effector_disposition_table_is_complete() {
             .count()
     };
     assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 14);
-    assert_eq!(count(EffectorClass::CoreRouted), 26);
+    assert_eq!(count(EffectorClass::CoreRouted), 29);
     assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 0);
     assert_eq!(count(EffectorClass::SharedCarveOut), 7);
     assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
     assert_eq!(count(EffectorClass::ObservationSurface), 1);
     assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
-    assert_eq!(Row89Effector::ALL.len(), 50);
-    assert_eq!(table_grpc_names.len(), 50);
+    assert_eq!(Row89Effector::ALL.len(), 53);
+    assert_eq!(table_grpc_names.len(), 53);
 
     let out_of_scope: std::collections::BTreeSet<&str> = OUT_OF_SCOPE_AGENT_RPCS
         .iter()
@@ -14251,7 +14265,7 @@ async fn core_managed_routed_lifecycle_is_not_unimplemented() {
             effector.name()
         );
     }
-    assert_eq!(checked, 26, "all Core-routed handlers must be exercised");
+    assert_eq!(checked, 29, "all Core-routed handlers must be exercised");
 }
 
 /// Shared carve-out and gate surfaces keep their explicit contracts:
@@ -14590,6 +14604,8 @@ async fn resolve_inspect_required_rejects_wrong_vm_id_for_vm_subject() {
                     hypervisor_tuning: None,
                     vsock: None,
                     platform: None,
+                    media: Vec::new(),
+                    boot_order: Vec::new(),
                 },
             },
         })
@@ -14783,6 +14799,8 @@ async fn core_routed_snapshot_and_clone_journal_core_commands() {
                     hypervisor_tuning: None,
                     vsock: None,
                     platform: None,
+                    media: Vec::new(),
+                    boot_order: Vec::new(),
                 },
             },
         })
@@ -14996,6 +15014,8 @@ async fn submit_restore_test_vm(authority: &cellhv_core_operations::AuthorityHan
                     hypervisor_tuning: None,
                     vsock: None,
                     platform: None,
+                    media: Vec::new(),
+                    boot_order: Vec::new(),
                 },
             },
         })
@@ -16263,6 +16283,8 @@ async fn ensure_status_vm(
                     hypervisor_tuning: None,
                     vsock: None,
                     platform: None,
+                    media: Vec::new(),
+                    boot_order: Vec::new(),
                 },
             },
         })
@@ -16652,6 +16674,54 @@ async fn submit_status_row(
                 cellhv_core_operations::MutationCommand::StartVm { vm_id },
             )
         }
+        proto::CoreOperationKind::AttachIsoMedia => {
+            let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+            (
+                crate::legacy_core_adapter::legacy_operation_id(
+                    node_id,
+                    &vm_id,
+                    external_operation_id,
+                )
+                .unwrap(),
+                cellhv_core_operations::MutationCommand::AttachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::IsoMediaAttachmentRef {
+                        attachment_id: "media-status".to_owned(),
+                        source_path: "/var/lib/chv/media/status.iso".to_owned(),
+                    },
+                },
+            )
+        }
+        proto::CoreOperationKind::DetachIsoMedia => {
+            let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+            (
+                crate::legacy_core_adapter::legacy_operation_id(
+                    node_id,
+                    &vm_id,
+                    external_operation_id,
+                )
+                .unwrap(),
+                cellhv_core_operations::MutationCommand::DetachIsoMedia {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "media-status".to_owned(),
+                },
+            )
+        }
+        proto::CoreOperationKind::UpdateBootOrder => {
+            let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+            (
+                crate::legacy_core_adapter::legacy_operation_id(
+                    node_id,
+                    &vm_id,
+                    external_operation_id,
+                )
+                .unwrap(),
+                cellhv_core_operations::MutationCommand::UpdateBootOrder {
+                    vm_id: vm_id.clone(),
+                    ordered_attachment_ids: Vec::new(),
+                },
+            )
+        }
         proto::CoreOperationKind::UpdateVm => {
             let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
             (
@@ -16681,6 +16751,8 @@ async fn submit_status_row(
                         hypervisor_tuning: None,
                         vsock: None,
                         platform: None,
+                        media: Vec::new(),
+                        boot_order: Vec::new(),
                     },
                 },
             )
@@ -20495,6 +20567,8 @@ async fn legacy_expected_core_version_rejects_forged_journal_identity() {
         hypervisor_tuning: None,
         vsock: None,
         platform: None,
+        media: Vec::new(),
+        boot_order: Vec::new(),
     };
     let metadata = |external_operation_id: &str| cellhv_core_types::OperationRequestMetadata {
         requested_by: "cp".to_owned(),
@@ -24552,6 +24626,8 @@ fn staged_destination_definition(vm_id: &str) -> cellhv_core_types::VmDefinition
         }),
         vsock: None,
         platform: None,
+        media: Vec::new(),
+        boot_order: Vec::new(),
     }
 }
 

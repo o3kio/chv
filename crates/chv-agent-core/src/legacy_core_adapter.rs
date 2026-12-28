@@ -180,6 +180,20 @@ pub enum LegacyVmMutation {
         attachment_id: String,
         attachment: NetworkAttachmentRef,
     },
+    /// #1213: stopped-VM ISO media (read-only raw disk) attach/detach.
+    AttachIsoMedia {
+        vm_id: String,
+        attachment: cellhv_core_types::IsoMediaAttachmentRef,
+    },
+    DetachIsoMedia {
+        vm_id: String,
+        attachment_id: String,
+    },
+    /// #1213: stopped-VM firmware boot-order hint update.
+    UpdateBootOrder {
+        vm_id: String,
+        ordered_attachment_ids: Vec<String>,
+    },
     /// Row 4: Core-managed VM snapshot restore. The command is VM-subject and
     /// journal-only (no desired-state or VM version bump); the caller's
     /// observed generation is validated and bound into the Core command so it
@@ -446,6 +460,51 @@ pub fn adapt_legacy_vm_mutation(
                     vm_id,
                     attachment_id,
                     attachment,
+                },
+            )
+        }
+        LegacyVmMutation::AttachIsoMedia { vm_id, attachment } => {
+            attachment.validate()?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::AttachIsoMedia { vm_id, attachment },
+            )
+        }
+        LegacyVmMutation::DetachIsoMedia {
+            vm_id,
+            attachment_id,
+        } => {
+            cellhv_core_types::require_safe_network_attachment_id(
+                &attachment_id,
+                "media.attachment_id",
+            )?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::DetachIsoMedia {
+                    vm_id,
+                    attachment_id,
+                },
+            )
+        }
+        LegacyVmMutation::UpdateBootOrder {
+            vm_id,
+            ordered_attachment_ids,
+        } => {
+            let mut seen = std::collections::HashSet::new();
+            for id in &ordered_attachment_ids {
+                cellhv_core_types::require_safe_id(id, "boot_order.attachment_id")?;
+                if !seen.insert(id.as_str()) {
+                    return invalid("boot_order", &format!("duplicate attachment id '{id}'"));
+                }
+            }
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::UpdateBootOrder {
+                    vm_id,
+                    ordered_attachment_ids,
                 },
             )
         }
@@ -2878,6 +2937,8 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         vsock,
         platform,
         balloon,
+        media: spec.media,
+        boot_order: spec.boot_order,
     };
     definition.validate()?;
     Ok(definition)
@@ -3179,6 +3240,8 @@ mod tests {
             disk_seed_path: None,
             disks: vec![],
             nics: vec![],
+            media: vec![],
+            boot_order: vec![],
             desired_state: "Stopped".to_owned(),
             cloud_init_userdata: None,
             hypervisor_overrides: None,
@@ -6896,6 +6959,8 @@ mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 

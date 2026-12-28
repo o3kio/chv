@@ -74,3 +74,35 @@ export async function deleteImage(
 		...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {})
 	});
 }
+
+
+export type RegisterIsoMediaRequest = {
+	source_path: string;
+	name?: string;
+	node_id?: string;
+	read_only?: true;
+};
+
+export type RegisterIsoMediaResponse = {
+	image_id: string;
+	name: string;
+	display_name: string;
+	source_path: string;
+	source_url: string;
+	format: string;
+	image_type: string;
+	status: string;
+	node_id: string | null;
+	read_only: boolean;
+};
+
+export async function registerIsoMedia(
+	req: RegisterIsoMediaRequest,
+	token?: string
+): Promise<RegisterIsoMediaResponse> {
+	return bffFetch<RegisterIsoMediaResponse>(BFFEndpoints.registerIsoMedia, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		token
+	});
+}

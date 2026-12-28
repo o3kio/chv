@@ -4463,6 +4463,45 @@ impl OperationRepository {
         Ok(status_applied)
     }
 
+    /// #1213: atomically write a terminal media/boot-order operation outcome
+    /// and revert its optimistic desired-state write on failure.
+    pub async fn complete_terminal_media_boot_operation(
+        &self,
+        input: &OperationStatusUpdateInput,
+        revert: Option<&MediaBootRevert>,
+        guard: TerminalStatusGuard,
+    ) -> Result<bool, StoreError> {
+        let sql = match guard {
+            TerminalStatusGuard::ActiveOnly => COMPLETE_OPERATION_IF_ACTIVE_SQL,
+            TerminalStatusGuard::Unconditional => UPDATE_OPERATION_STATUS_SQL,
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let status_applied = sqlx::query(sql)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if status_applied && input.status != OperationStatus::Succeeded {
+            if let Some(revert) = revert {
+                let _ = revert_media_boot_in(&mut tx, revert).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(status_applied)
+    }
+
     /// [`Self::complete_terminal_and_clear_snapshot_intent`] for an
     /// accept-failure path that only carries the operation id.
     ///
@@ -4519,6 +4558,16 @@ impl OperationRepository {
                     let revert =
                         network_attachment_revert_from_correlation(correlation_id.as_deref())?;
                     let _ = revert_network_attachment_in(&mut tx, &revert).await?;
+                }
+                if completion.status_applied
+                    && input.status != OperationStatus::Succeeded
+                    && matches!(
+                        operation_type.as_str(),
+                        "AttachIsoMedia" | "DetachIsoMedia" | "UpdateBootOrder"
+                    )
+                {
+                    let revert = media_boot_revert_from_correlation(correlation_id.as_deref())?;
+                    let _ = revert_media_boot_in(&mut tx, &revert).await?;
                 }
                 completion
             }
@@ -6898,6 +6947,163 @@ pub(crate) async fn revert_network_attachments_in(
         let _ = revert_network_attachment_in(conn, &folded).await?;
     }
     Ok(())
+}
+
+/// #1213: failure-revert payload for one optimistic media desired-state write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaDesiredRevert {
+    pub vm_id: String,
+    pub attachment_id: String,
+    pub prior: Option<crate::desired_state::VmMediaDesiredStateRow>,
+    pub expected: Option<crate::desired_state::VmMediaDesiredStateRow>,
+}
+
+/// #1213: failure-revert payload for one optimistic boot-order write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BootOrderDesiredRevert {
+    pub vm_id: String,
+    pub prior: Option<Vec<String>>,
+    pub expected: Option<Vec<String>>,
+}
+
+/// #1213: combined failure-revert envelope carried in
+/// `operations.correlation_id` for AttachIsoMedia/DetachIsoMedia/UpdateBootOrder.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaBootRevert {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaDesiredRevert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_order: Option<BootOrderDesiredRevert>,
+}
+
+/// Extract the media/boot-order failure-revert payload from an operation's
+/// `correlation_id` JSON envelope. Fail-closed like network reverts.
+pub fn media_boot_revert_from_correlation(
+    correlation_id: Option<&str>,
+) -> Result<MediaBootRevert, StoreError> {
+    let raw = correlation_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "media/boot-order operation is missing correlation JSON".to_string(),
+        })?;
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| StoreError::InvalidConfiguration {
+            reason: format!("media/boot-order correlation JSON is malformed: {error}"),
+        })?;
+    let revert = value
+        .get("revert")
+        .ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "media/boot-order correlation JSON has no revert payload".to_string(),
+        })?;
+    serde_json::from_value(revert.clone()).map_err(|error| StoreError::InvalidConfiguration {
+        reason: format!("media/boot-order correlation revert payload is malformed: {error}"),
+    })
+}
+
+async fn read_vm_media_desired_state_in(
+    conn: &mut SqliteConnection,
+    vm_id: &str,
+    attachment_id: &str,
+) -> Result<Option<crate::desired_state::VmMediaDesiredStateRow>, StoreError> {
+    Ok(
+        sqlx::query_as::<_, crate::desired_state::VmMediaDesiredStateRow>(
+            "SELECT vm_id, attachment_id, source_path, desired_status \
+             FROM vm_media_desired_state WHERE vm_id = ? AND attachment_id = ?",
+        )
+        .bind(vm_id)
+        .bind(attachment_id)
+        .fetch_optional(&mut *conn)
+        .await?,
+    )
+}
+
+async fn read_vm_boot_order_in(
+    conn: &mut SqliteConnection,
+    vm_id: &str,
+) -> Result<Option<Vec<String>>, StoreError> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT boot_order_json FROM vm_desired_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match raw.flatten() {
+        None => Ok(None),
+        Some(text) => serde_json::from_str::<Vec<String>>(&text)
+            .map(Some)
+            .map_err(|error| StoreError::InvalidConfiguration {
+                reason: format!("stored vm_desired_state.boot_order_json is malformed: {error}"),
+            }),
+    }
+}
+
+/// #1213: apply one media/boot-order failure revert inside the caller's
+/// transaction. Each half is CAS-checked against the optimistic value it
+/// wrote, so a newer accepted mutation is never clobbered.
+pub(crate) async fn revert_media_boot_in(
+    conn: &mut SqliteConnection,
+    revert: &MediaBootRevert,
+) -> Result<bool, StoreError> {
+    let mut applied = false;
+    if let Some(media) = &revert.media {
+        let current =
+            read_vm_media_desired_state_in(&mut *conn, &media.vm_id, &media.attachment_id).await?;
+        if current == media.expected {
+            match &media.prior {
+                Some(prior) => {
+                    sqlx::query(
+                        "INSERT INTO vm_media_desired_state \
+                         (vm_id, attachment_id, source_path, desired_status, \
+                          created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, \
+                          strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                          strftime('%Y-%m-%dT%H:%M:%SZ','now')) \
+                         ON CONFLICT (vm_id, attachment_id) DO UPDATE SET \
+                          source_path = excluded.source_path, \
+                          desired_status = excluded.desired_status, \
+                          updated_at = excluded.updated_at",
+                    )
+                    .bind(&prior.vm_id)
+                    .bind(&prior.attachment_id)
+                    .bind(&prior.source_path)
+                    .bind(&prior.desired_status)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "DELETE FROM vm_media_desired_state \
+                         WHERE vm_id = ? AND attachment_id = ?",
+                    )
+                    .bind(&media.vm_id)
+                    .bind(&media.attachment_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            applied = true;
+        }
+    }
+    if let Some(order) = &revert.boot_order {
+        let current = read_vm_boot_order_in(&mut *conn, &order.vm_id).await?;
+        if current == order.expected {
+            let encoded = order
+                .prior
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| StoreError::InvalidConfiguration {
+                    reason: format!("failed to encode boot_order revert: {error}"),
+                })?;
+            sqlx::query("UPDATE vm_desired_state SET boot_order_json = ? WHERE vm_id = ?")
+                .bind(encoded.as_deref())
+                .bind(&order.vm_id)
+                .execute(&mut *conn)
+                .await?;
+            applied = true;
+        }
+    }
+    Ok(applied)
 }
 
 /// Current durable generation floor for retiring evidence on a volume whose

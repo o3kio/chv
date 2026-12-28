@@ -2095,6 +2095,130 @@ impl NodeClient {
         result
     }
 
+    /// #1213: dispatch stopped-VM ISO media attach as a read-only raw disk.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_iso_media(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment: proto::IsoMediaAttachmentSpec,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::AttachIsoMediaRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            attachment: Some(attachment),
+        };
+        let method = "attach_iso_media";
+        let span = tracing::info_span!("attach_iso_media", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .attach_iso_media(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn detach_iso_media(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::DetachIsoMediaRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+        };
+        let method = "detach_iso_media";
+        let span = tracing::info_span!("detach_iso_media", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .detach_iso_media(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_boot_order(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        ordered_attachment_ids: Vec<String>,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::UpdateBootOrderRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            ordered_attachment_ids,
+        };
+        let method = "update_boot_order";
+        let span = tracing::info_span!("update_boot_order", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .update_boot_order(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     /// Row 16: `ResizeVolume` dispatch. Legacy callers pass zero/empty/`None`
     /// additive fields, keeping the pre-Row-16 wire request unchanged. The
     /// Core-managed path forwards the durable provenance the agent/runtime
@@ -4514,6 +4638,9 @@ mod tests {
             attach_network(proto::AttachNetworkRequest),
             detach_network(proto::DetachNetworkRequest),
             replace_network_attachment(proto::ReplaceNetworkAttachmentRequest),
+            attach_iso_media(proto::AttachIsoMediaRequest),
+            detach_iso_media(proto::DetachIsoMediaRequest),
+            update_boot_order(proto::UpdateBootOrderRequest),
             resize_disk(proto::ResizeDiskRequest),
             snapshot_vm(proto::SnapshotVmRequest),
             restore_snapshot(proto::RestoreSnapshotRequest),
@@ -6010,6 +6137,27 @@ mod tests {
             async fn replace_network_attachment(
                 &self,
                 _request: tonic::Request<proto::ReplaceNetworkAttachmentRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn attach_iso_media(
+                &self,
+                _request: tonic::Request<proto::AttachIsoMediaRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn detach_iso_media(
+                &self,
+                _request: tonic::Request<proto::DetachIsoMediaRequest>,
+            ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not exercised by this test"))
+            }
+
+            async fn update_boot_order(
+                &self,
+                _request: tonic::Request<proto::UpdateBootOrderRequest>,
             ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("not exercised by this test"))
             }

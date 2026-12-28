@@ -1027,6 +1027,8 @@ pub(crate) async fn build_core_destination_definition(
             .unwrap_or(false)
             .then_some(VsockDeviceSpec { enabled: true }),
         platform: Some(PlatformIdentity::new(platform_uuid)),
+        media: Vec::new(),
+        boot_order: Vec::new(),
     };
     definition.validate()?;
     cellhv_core_types::validate_migration_definition(&definition, "local").map_err(|error| {
@@ -1801,6 +1803,8 @@ pub(crate) mod tests {
             }),
             vsock: None,
             platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
         }
     }
 

@@ -1,15 +1,37 @@
 # Issue #1213 plan: stopped-VM ISO media and boot-order editing
 
-**Status:** bounded execution plan (2026-12-24), recorded before implementation.
+**Status:** maintainer decisions recorded 2026-12-27; Wave 8 Lane L7
+implemented 2026-12-28 with deep-review hardening; capability tokens remain
+default-off/unadvertised and firmware boot-order behavioral proof remains a
+qualification gap.
 **Issue:** #1213 (ISO/CD-ROM attach/detach and boot-order editing; cloud-init
 editing is context from the same day-2 gap).
 
-**Baseline:** `docs/open-issues-batch-2-plan` worktree at `f1cd078a`.
-Core migrations end at `0017_network_attachment_operations.sql`; CP migrations
-end at `0107_node_feature_capabilities.sql`. Core operation journal and
-attachment `CHECK` constraints are SQL-enforced; CP `operations.operation_type`
-is application-validated, but CP VM desired state has no media or boot-order
+**Baseline:** `origin/main` at `d9e2f1cf` (Wave 8 lane worktree).
+Core migrations end at `0019_inject_nmi_operation.sql`; CP migrations end at
+`0115_vm_snapshot_lifecycle.sql`. Core operation journal and attachment `CHECK`
+constraints are SQL-enforced; CP `operations.operation_type` is
+application-validated, but CP VM desired state has no media or boot-order
 carrier today.
+
+**Recorded maintainer decisions (2026-12-27, governing this slice):**
+
+1. Media source is a node-local path under the node-configured media-root
+   allowlist; admins register/approve media and owner-level operators may
+   attach approved media.
+2. API/UI naming is “ISO media (read-only disk)”; no ATAPI/CD-ROM/eject claim.
+   `read_only` is always true and `read_only=false` is rejected.
+3. Routes are `POST /v1/vms/iso-media/attach`,
+   `POST /v1/vms/iso-media/detach`, `POST /v1/vms/boot-order`; CLI is
+   `chvctl vm iso attach/detach` and `chvctl vm boot-order ...`.
+4. Boot order is restricted to storage/media attachment ids (no network/PXE);
+   non-empty boot order is rejected for direct-kernel boot.
+5. Capability tokens `iso-media-attach` and `boot-order-ordering` stay
+   default-false and unadvertised; absent tokens refuse typed before side
+   effects.
+6. Create-time parity and cloud-init editing are deferred follow-ups.
+7. Migration slots Core `0020` and CP `0116` are reserved after confirming one
+   migration per store suffices.
 
 **Design authority:**
 [`ADR-053`](../specs/adr/053-online-volume-and-network-attachment.md),
@@ -181,19 +203,19 @@ Existing pinned migrations must not be edited. New migrations must be pinned in
 `tests/fixtures/immutable-migrations.sha256` and Core migrations registered in
 `crates/cellhv-core-store/src/lib.rs`.
 
-Current reservations (Day-2 Phase D plan):
+Current reservations (Day-2 Phase D plan), confirmed at baseline
+`d9e2f1cf`:
 
 | Track | Core | CP |
 |---|---|---|
-| P7-5 | `0018_migration_destination_staging.sql` | `0108_core_managed_migration_orchestration.sql` |
-| P7-6 | `0019` only if truly required | `0109_node_rehome_plans.sql` |
-| #1213 | Do not allocate while P7-5/P7-6 are unmerged; take the first unreserved slot after their actual outcomes (for example `0019` or `0020`) and update the reservation table first. | Do not take `0108`/`0109`; take the first unreserved slot after P7-5/P7-6 outcomes (for example `0110`) and update the reservation table first. |
+| P7-5 | **Merged outcome:** `0018_migration_destination_staging.sql` | **Merged outcome:** `0108_core_managed_migration_orchestration.sql` |
+| P7-6 | **Merged outcome:** none (`0019` was later used by `inject_nmi_vm`) | **Merged outcome:** `0109_node_rehome_plans.sql` |
+| #1213 (L7) | **Reserved:** `0020_iso_media_boot_order_operations.sql` — operation-kind `CHECK` expansion (`attach_iso_media`, `detach_iso_media`, `update_boot_order`) plus `attachments.kind='media'` and `(vm_id, kind)`/media indexes, preserving all rows/children/indexes. | **Reserved:** `0116_vm_iso_media_boot_order.sql` — additive media desired-state table and `vm_desired_state.boot_order_json` carrier. |
+| L8 (#1208) | Do not use `0020`; next free `0021` only if unavoidable after stopping. | Do not use `0116`; next free `0117` only if unavoidable after stopping. |
 
-This slice expects one Core migration (operation-kind `CHECK` expansion plus
-`attachments.kind` `'media'` and indexes) and one CP migration (media desired
-state + boot-order carrier). If implementation finds a way to reuse existing
-generic storage with no schema expansion, stop and update this plan before
-changing the slot table.
+This slice uses exactly one Core migration (operation-kind `CHECK` expansion
+plus `attachments.kind='media'` and indexes) and one CP migration (media
+desired state + boot-order carrier); no existing pinned migration is edited.
 
 ## 4. Validation and safety rules
 
@@ -414,3 +436,91 @@ Before enabling/advertising either capability token:
    with its own seed rebuild/rollback plan (not part of #1213’s ISO/boot slice).
 7. **Migration slots:** after P7-5/P7-6 merge, approve the exact next Core/CP
    migration numbers and update the reservation table before opening the PR.
+
+
+## 12. Implementation and deep-review hardening (2026-12-28)
+
+The L7 slice is implemented on the pinned migration slots Core `0020` and CP
+`0116` (`iso-media-attach` and `boot-order-ordering` remain default-off and
+unadvertised). Deep-review findings were closed with regression coverage:
+
+- **Start/respawn revalidation:** start and dead-VMM respawn re-read and
+  revalidate `vm-config.json` and `vm-media-state.json` under the VM lifecycle
+  lock immediately before `/vm.create` or `/vm.boot`; canonical media-root,
+  symlink-component, regular-file, ISO9660/UDF, attachment-id/order, and
+  read-only raw disk mismatches fail closed.
+- **Create-time sidecar ambiguity:** the materialized side-effect handle is
+  retained before initial sidecar persistence, and any post-materialization
+  sidecar write/readback failure maps to `Ambiguous`/inspect-required rather
+  than terminal `Internal`.
+- **ISO/UDF validation:** validation checks ISO9660 Primary Volume Descriptor
+  fields at sector 16 (including the standard ECMA-119 one-byte `0x00` root
+  directory file identifier, not a zero-length identifier) and a coherent UDF
+  VRS/AVDP contract when present; the old offset-`524288` fallback was removed
+  and fake-signature fixtures are rejected. Negative malformed-root tests and
+  positive full-validator tests against generated ISO9660 and ISO+UDF hybrid
+  images cover both synthetic and real-tool output.
+- **Explicit online storage attachment identity:** CP and BFF boot-order
+  eligibility and media attachment-id collision checks resolve the explicit
+  online storage `attachment_id` from the durable attach operation correlation;
+  legacy/offline attachments use `volume_id`, while malformed/dangling
+  correlation pointers fail closed.
+- **Sidecar lifecycle hygiene:** `delete_vm`, `delete_untracked_vm`, and
+  orphan-artifact cleanup remove the media sidecar (confined/symlink-safe), and
+  initial sidecar creation uses `symlink_metadata`, refuses stale/symlink/
+  non-regular sidecars, and atomically writes and verifies the initial state.
+- **Persisted boot-order validation:** persisted-state revalidation now checks
+  duplicate/safe ids independently within `boot_order` and `base_disk_order`
+  (allowing their expected overlap), requires every id in both lists to
+  reference an emitted disk (unknown/missing ids fail closed), validates
+  strict `boot_order` positions, and validates relative baseline positions
+  only for disk ids not promoted by `boot_order`. Positive validation plus
+  actual `start_vm`/respawn succeed after non-empty boot-order updates and
+  create-time boot orders; tamper/wrong-order tests still fail closed.
+- **Typed error mapping:** `ISO_MEDIA_STATE_INVALID` maps explicitly through
+  the generic runtime error mapping to typed `IsoMediaInvalid`; persisted
+  boot-order duplicate/unknown `InvalidArgument` maps to `InvalidRequest`
+  rather than `BootOrderDirectKernelUnsupported`, only the exact
+  `BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED` precondition maps to the direct-kernel
+  code, detach storage-disk collision `Conflict` stays `Conflict`, and only
+  the exact `ISO_MEDIA_DETACH_REFERENCED_BY_BOOT_ORDER` precondition maps to
+  `IsoMediaDetachReferencedByBootOrder`.
+- **Shared detach contract:** Core, CP, and BFF reject a fresh detach of a
+  non-existent ISO media attachment typed-invalid before journaling/version
+  advancement while preserving exact idempotency replay; detach never deletes
+  the operator-owned host media file.
+- **Ordinary storage mutation coordination:** ordinary storage disk add/update,
+  hot remove, and runtime `DetachVolume` coordinate any existing media-state
+  sidecar with the persisted config in one checked, rollback/readback-verified
+  commit. Detached disk ids are removed from `base_disk_order`; newly added
+  ids are appended; same-path disk-id replacement remaps both baseline and
+  `boot_order`; malformed, stale, or symlinked sidecars fail closed instead of
+  desynchronizing, and VMs without a sidecar never gain one from ordinary
+  storage mutation. Detaching a storage attachment still referenced by
+  `boot_order` is refused before mutation at Core operations admission, Core
+  store detach acceptance, CP admission (resolving explicit online attachment
+  ids from durable attach correlation with volume-id fallback), the runtime
+  detach preflight, and the process adapter before `/api/v1/vm.remove-device`,
+  using `STORAGE_DETACH_REFERENCED_BY_BOOT_ORDER` and the typed runtime
+  `StorageDetachReferencedByBootOrder` failure.
+- **Create-time baseline capture:** `create_vm` captures the emitted disk-id
+  order before applying `definition.boot_order` and passes that explicit
+  baseline to initial media-state sidecar persistence, so clearing the boot
+  order later restores the original storage/media disk order rather than a
+  boot-promoted order.
+- **Regression coverage:** process tests cover sidecar-preserving ordinary disk
+  add/update/remove, boot-referenced storage refusal, stale/malformed/symlink
+  fail-closed behavior, legacy no-sidecar compatibility, and start/respawn
+  after ordinary storage detach; runtime tests cover pre-promotion baseline
+  restore, storage-detach refusal without side effects, and sidecar update plus
+  start after ordinary storage detach; Core operations/store and CP tests cover
+  refusal before journaling/version advancement and explicit online versus
+  legacy attachment-id resolution.
+
+Qualification evidence remains the earlier isolated nested-KVM run (371 PASS /
+0 FAIL / 1 root-DAC warning) with clean teardown. That run predates both the
+initial deep-review hardening and these ordinary-storage lifecycle/create
+baseline fixes; it is historical evidence only and must be rerun on the fixed
+branch before any capability enablement or qualification claim. Firmware
+boot-order behavioral proof and root-DAC bypass remain documented gaps. No
+capability enablement or qualification claim is added by these fixes.

@@ -573,6 +573,21 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             "/v1/vms/nics/replace",
             post(crate::handlers::vm_nics::replace_vm_nic),
         )
+        // #1213: stopped-VM ISO media (read-only raw disk) and firmware
+        // boot-order hint routes. Capability-gated (default-off tokens);
+        // handlers refuse absent capabilities before side effects.
+        .route(
+            "/v1/vms/iso-media/attach",
+            post(crate::handlers::vm_media::attach_iso_media),
+        )
+        .route(
+            "/v1/vms/iso-media/detach",
+            post(crate::handlers::vm_media::detach_iso_media),
+        )
+        .route(
+            "/v1/vms/boot-order",
+            post(crate::handlers::vm_media::update_boot_order),
+        )
         .route(
             "/v1/tokens/create",
             post(crate::handlers::tokens::create_token),
@@ -796,6 +811,12 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         .route(
             "/v1/audit-log/export",
             post(crate::handlers::audit::export_audit_log),
+        )
+        // #1213: admin-only ISO media registration/approval. Operators may
+        // attach already-approved media only; host path approval stays here.
+        .route(
+            "/v1/images/iso-media/register",
+            post(crate::handlers::vm_media::register_iso_media),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
