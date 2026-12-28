@@ -463,10 +463,11 @@ remains **CODE-SUPPORTED, UNQUALIFIED**.
 release binaries and all live run artifacts in this addendum were produced
 against this candidate commit.
 **Evidence commits:** original evidence addendum commit
-`8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; signed merge commit
+`8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; signed branch merge commit
 `e168efa8352345b60b2e7382443c8391c03ca099` integrates
-`origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` (docs-only evidence
-merges `#1303`/`#1304`); later clarifications live in follow-up signed
+`origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` as its second parent
+(docs-only evidence merges `#1303`/`#1304`); later clarifications live in
+follow-up signed
 commit(s) on this branch. Those integration/clarification commits are
 docs/evidence-only, occurred after the candidate baseline, and do not change
 the candidate binaries, the live run, or this qualification result.
@@ -476,16 +477,16 @@ harness and live qualification roots were external under
 `/tmp/opencode/qual-1253-requal-*` and are preserved there; the failed
 deployment was preserved for post-mortem at
 `/tmp/opencode/qual-1253-requal-root/deployments/chv-qual-failed-chv-qual-rc2mWc`.
-The pre-existing host system CHV services, lab QEMU nodes, host network
-listeners, and host `/run/chv/nwd` / `/var/lib/chv/nwd` state were not stopped,
-restarted, or mutated; see host isolation and guard evidence below.
+The pre-existing host system CHV services, lab Cloud Hypervisor nodes, host
+network listeners, and host `/run/chv/nwd` / `/var/lib/chv/nwd` state were not
+stopped, restarted, or mutated; see host isolation and guard evidence below.
 
 ## Environment, run provenance, and host safety
 
 | Item | Value |
 |------|-------|
 | Qualification candidate/baseline commit | `79e5b8792cd28ed3602a788e1c6c133b895a9d67` (`origin/main` merge `#1302`); branch `evidence/1253-snapshot-restore-requal`; live binaries and run artifacts produced against this commit |
-| Evidence addendum commit | `8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; later integration merge `e168efa8352345b60b2e7382443c8391c03ca099` signed into `origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` (docs-only `#1303`/`#1304` evidence merges), plus any follow-up docs/evidence-only clarification commit(s) on this branch; none changes the candidate or qualification result |
+| Evidence addendum commit | `8ac46c64088bfb32e8ac49a71ed63bd5a4f7d21c`; later signed branch merge commit `e168efa8352345b60b2e7382443c8391c03ca099` integrated `origin/main@50fd56eb47a7069f5b2b261319c66e8485988c9d` as its second parent (docs-only `#1303`/`#1304` evidence merges), plus any follow-up docs/evidence-only clarification commit(s) on this branch; none changes the candidate or qualification result |
 | Release binaries staged in isolated qualification root | `chv-controlplane` `e80a034149ef9936fc49b4e83d9426eee930f931c2b4800a7f7982c701bedebd`; `chv-agent` `efd7ecaf20946db442285f39bdb2a69b3f621869c9a83bfbb545d346ed488845`; `chv-stord` `6f8ed072a1c06986db09fb338d671000e169a0be8631edaf0082501afc0d49cf`; `chv-nwd` `0031bcd1cd22579a947ca49e1ecacf5ed867dc9e7fde0c63147e9b6287aefcc0`; `chvctl` `bbfa402256928889a64143efe3a681a06a45a33b76f6664fb436ab0e359b5634` |
 | Host vs guest kernel | Host `6.8.0-155-generic`; nested guest / managed kernel `6.8.0-147-generic` (`x86_64`) |
 | Hypervisor | `/usr/local/bin/cloud-hypervisor`, `cloud-hypervisor v53.0`, sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`, `/dev/kvm` present |
@@ -516,6 +517,89 @@ same host listeners; and identical hashes/state under `/run/chv/nwd` and
 `/var/lib/chv/nwd`. Thus host CHV services and lab nodes were untouched and
 still active/running after the run; no qualification `cloud-hypervisor`
 process leaked (only the three pre-existing lab nodes remain on the host).
+
+## Qualification command provenance
+
+The archived wrapper script is
+`/tmp/opencode/qual-1253-requal-run.sh` (sha256
+`4be195484771b1cd778a46d413f4c9c71fe0a9418a38af214af16acfb072b1f2`) and the
+in-namespace launcher is `/tmp/opencode/qual-1253-requal-launch.sh` (sha256
+`3846bd11fb541d58c65e71983495d23160f70f87571084e8fafbc7fd300cd91d`). The
+wrapper staged the five candidate release binaries into the isolated root,
+recorded the wrapper metadata (matching `worktree_head=79e5b879...`,
+`branch=evidence/1253-snapshot-restore-requal`, binary hashes, and
+`deploy_rc=1` in `/tmp/opencode/qual-1253-requal-wrapper-meta.txt`), and ran
+`unshare` with the launcher and `deploy.sh --exec` as follows (exact relevant
+commands from the archived wrapper script, with its variable assignments):
+
+```bash
+WORKTREE=/tmp/opencode/chv-1253-snap-requal
+HARNESS=/tmp/opencode/qual-1253-requal-harness
+ROOT=/tmp/opencode/qual-1253-requal-root
+RUN=/tmp/opencode/qual-1253-requal-run
+LAUNCH=/tmp/opencode/qual-1253-requal-launch.sh
+LOG=/tmp/opencode/qual-1253-requal-live-run.log
+cd "$WORKTREE"
+
+# Stage release binaries from the current worktree build.
+for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+    install -m 0755 -o root -g root "/tmp/opencode/qual-1253-requal-target/release/${b}" "$ROOT/bin/${b}"
+done
+printf '%s\n' "$(git rev-parse HEAD)" > "$ROOT/bin/CANDIDATE_SHA"
+chown root:root "$ROOT/bin/CANDIDATE_SHA"
+chmod 0644 "$ROOT/bin/CANDIDATE_SHA"
+
+{
+  echo "wrapper_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "worktree_head=$(git rev-parse HEAD)"
+  echo "branch=$(git rev-parse --abbrev-ref HEAD)"
+  for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+      sha256sum "$ROOT/bin/${b}"
+  done
+} > /tmp/opencode/qual-1253-requal-wrapper-meta.txt
+
+set +e
+GUEST_IMAGE=noble-server-cloudimg-amd64.img \
+QUAL_REPO="$WORKTREE" \
+unshare --mount --propagation private --net --pid --fork --mount-proc \
+  "$LAUNCH" bash -c "cd '$WORKTREE' && exec bash scripts/integration/qual/deploy.sh --binary-dir /var/lib/chv-qual/bin --exec '$HARNESS/snapshot-migration.sh'" \
+  > "$LOG" 2>&1
+rc=$?
+set -e
+{
+  echo "wrapper_finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "deploy_rc=$rc"
+} >> /tmp/opencode/qual-1253-requal-wrapper-meta.txt
+echo "deploy_rc=$rc log=$LOG"
+exit "$rc"
+```
+
+Inside the private namespace, `/tmp/opencode/qual-1253-requal-launch.sh`
+performed the mount isolation and loopback setup before `exec`ing the
+`bash -c` deploy command above:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+# Runs inside a private mount+net+pid namespace created by the wrapper.
+# Bind-mount isolated qualification roots so fixed deploy.sh paths and ports
+# cannot touch the host CHV deployment.
+mount --bind /var/lib/chv-qual/images /tmp/opencode/qual-1253-requal-root/images
+mount -o remount,bind,ro /tmp/opencode/qual-1253-requal-root/images
+mount --bind /tmp/opencode/qual-1253-requal-run /run
+mount --bind /tmp/opencode/qual-1253-requal-varlibchv /var/lib/chv
+mount --rbind /tmp/opencode/qual-1253-requal-root /var/lib/chv-qual
+ip link set lo up
+exec "$@"
+```
+
+The resulting live log (`/tmp/opencode/qual-1253-requal-live-run.log`, sha256
+`8d3e7dfe5d786cc776ce20f853ad8279e5109ce477f89abdb94869ae96551376`) begins
+with the candidate SHA and runs `deploy.sh` plus
+`/tmp/opencode/qual-1253-requal-harness/snapshot-migration.sh`
+(harness copies archived under `harness/` with the hashes in the evidence-hash
+table below). No additional host setup or deployment commands were run by the
+wrapper.
 
 ## Live snapshot creation: PASS
 
