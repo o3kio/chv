@@ -1871,7 +1871,7 @@ where
                         if let Some(pos) = data.iter().position(|&b| b == 0x1D) {
                             if pos > 0 {
                                 ws_tx
-                                    .send(Message::Binary(data[..pos].to_vec()))
+                                    .send(Message::Binary(data[..pos].to_vec().into()))
                                     .await
                                     .map_err(|e| CliError::Http(format!(
                                         "failed to send console input: {e}"
@@ -1881,7 +1881,7 @@ where
                             return Ok(());
                         }
                         ws_tx
-                            .send(Message::Binary(data))
+                            .send(Message::Binary(data.into()))
                             .await
                             .map_err(|e| CliError::Http(format!(
                                 "failed to send console input: {e}"
