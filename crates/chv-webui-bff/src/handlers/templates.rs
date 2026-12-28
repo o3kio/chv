@@ -134,6 +134,44 @@ pub async fn create_vm_template(
         .begin_with("BEGIN IMMEDIATE;")
         .await
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+    // #1208: refuse binding a template to an image that has been soft-deleted
+    // or whose delete/reclaim claim is in progress, inside the same write
+    // transaction that inserts the reference. Missing legacy image references
+    // keep their historical behavior.
+    if let Some(image_id) = image_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default")
+    {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM images WHERE image_id = ?")
+                .bind(image_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to re-check image: {}", e)))?;
+        if let Some(status) = status {
+            match status.trim().to_ascii_lowercase().as_str() {
+                "deleted" => {
+                    return Err(BffError::ClusterApi {
+                        status: 409,
+                        code: "IMAGE_NOT_FOUND".to_string(),
+                        message: format!(
+                            "image '{image_id}' was deleted before template creation committed"
+                        ),
+                    });
+                }
+                "deleting" => {
+                    return Err(BffError::ClusterApi {
+                        status: 409,
+                        code: "IMAGE_DELETE_IN_PROGRESS".to_string(),
+                        message: format!(
+                            "image '{image_id}' is being deleted; retry template creation after the delete finishes"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
     sqlx::query(
         r#"INSERT INTO vm_templates
            (template_id, name, description, cpu_count, memory_bytes, image_id, network_id, cloud_init_userdata,
@@ -344,18 +382,27 @@ pub async fn clone_vm_template(
 
     // Resolve image_ref
     let mut image_ref = template.image_id.clone().unwrap_or_default();
+    let mut template_image_node_id: Option<String> = None;
+    let mut template_image_found = false;
     if !image_ref.is_empty() && image_ref != "default" {
-        if let Some(source_url) = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT source_url FROM images WHERE image_id = ?",
+        if let Some((source_url, node_id)) = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT source_url, node_id FROM images WHERE image_id = ?",
         )
         .bind(&image_ref)
         .fetch_optional(&state.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to look up image: {}", e)))?
-        .flatten()
         {
-            if source_url.starts_with('/') {
-                image_ref = source_url;
+            template_image_found = true;
+            template_image_node_id = node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if let Some(source_url) = source_url {
+                if source_url.starts_with('/') {
+                    image_ref = source_url;
+                }
             }
         }
     }
@@ -450,6 +497,74 @@ pub async fn clone_vm_template(
     };
     super::vms::record_placement_decision(placement.policy);
     let node_id = placement.chosen_node_id.clone();
+
+    // #1208: re-read the template's resolved image inside the create
+    // transaction so a concurrent delete cannot race the pre-transaction
+    // lookup and leave a live VM referencing a soft-deleted image.
+    if template_image_found {
+        let lookup_image_id = template.image_id.as_deref().unwrap_or_default();
+        let current: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT node_id, status FROM images WHERE image_id = ?")
+                .bind(lookup_image_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to re-check image: {}", e)))?;
+        let Some((live_node_id, live_status)) = current else {
+            return Err(BffError::ClusterApi {
+                status: 409,
+                code: "IMAGE_NOT_FOUND".to_string(),
+                message: format!(
+                    "template image '{}' was deleted before VM creation committed",
+                    lookup_image_id
+                ),
+            });
+        };
+        match live_status.trim().to_ascii_lowercase().as_str() {
+            "deleted" => {
+                return Err(BffError::ClusterApi {
+                    status: 409,
+                    code: "IMAGE_NOT_FOUND".to_string(),
+                    message: format!(
+                        "template image '{}' was deleted before VM creation committed",
+                        lookup_image_id
+                    ),
+                });
+            }
+            "deleting" => {
+                return Err(BffError::ClusterApi {
+                    status: 409,
+                    code: "IMAGE_DELETE_IN_PROGRESS".to_string(),
+                    message: format!(
+                        "template image '{}' is being deleted; retry VM creation after the delete finishes",
+                        lookup_image_id
+                    ),
+                });
+            }
+            _ => {}
+        }
+        template_image_node_id = live_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+
+    // #1208 D2: refuse template instantiation when the template's uploaded
+    // image is node-local on a different node than placement selected.
+    if let Some(image_node_id) = template_image_node_id.as_deref() {
+        if image_node_id != node_id {
+            return Err(BffError::ClusterApi {
+                status: 409,
+                code: "IMAGE_NODE_MISMATCH".to_string(),
+                message: format!(
+                    "template image '{}' is stored on node '{}' but placement selected node '{}'",
+                    template.image_id.as_deref().unwrap_or(&image_ref),
+                    image_node_id,
+                    node_id
+                ),
+            });
+        }
+    }
 
     // Insert VM. This is the VM's first placement commit, so the generation
     // starts at 1.

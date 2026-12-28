@@ -4652,6 +4652,77 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             Err(error) => Ok(Response::new(error.to_proto_result())),
         }
     }
+
+    async fn import_image(
+        &self,
+        request: Request<tonic::Streaming<proto::ImportImageRequest>>,
+    ) -> Result<Response<proto::ImportImageResponse>, Status> {
+        self.metrics.increment_counter("stord_import_image_total");
+        let stream = request.into_inner();
+        let backend_id = self.backend.backend_id();
+        match crate::image::import_image(
+            backend_id,
+            &self.runtime_dir,
+            self.store.as_deref(),
+            stream,
+        )
+        .await
+        {
+            Ok(imported) => Ok(Response::new(proto::ImportImageResponse {
+                result: Some(Self::ok_result()),
+                image_id: imported.image_id,
+                format: imported.format,
+                size_bytes: imported.size_bytes,
+                sha256: imported.sha256,
+                absolute_path: imported.absolute_path,
+                replayed: imported.replayed,
+            })),
+            Err(error) => Ok(Response::new(proto::ImportImageResponse {
+                result: Some(error.to_proto_result()),
+                image_id: String::new(),
+                format: String::new(),
+                size_bytes: 0,
+                sha256: String::new(),
+                absolute_path: String::new(),
+                replayed: false,
+            })),
+        }
+    }
+
+    async fn delete_image(
+        &self,
+        request: Request<proto::DeleteImageRequest>,
+    ) -> Result<Response<proto::DeleteImageResponse>, Status> {
+        self.metrics.increment_counter("stord_delete_image_total");
+        let req = request.into_inner();
+        let backend_id = self.backend.backend_id();
+        match crate::image::delete_image(
+            backend_id,
+            &self.runtime_dir,
+            self.store.as_deref(),
+            req.meta.as_ref(),
+            &req.image_id,
+        )
+        .await
+        {
+            Ok(deleted) => Ok(Response::new(proto::DeleteImageResponse {
+                result: Some(Self::ok_result()),
+                image_id: deleted.image_id,
+                existed: deleted.existed,
+                deleted: deleted.deleted,
+                replayed: deleted.replayed,
+                absolute_path: deleted.absolute_path,
+            })),
+            Err(error) => Ok(Response::new(proto::DeleteImageResponse {
+                result: Some(error.to_proto_result()),
+                image_id: req.image_id,
+                existed: false,
+                deleted: false,
+                replayed: false,
+                absolute_path: String::new(),
+            })),
+        }
+    }
 }
 
 /// Refuse an `nfs` copy destination that carries no usable CP grant, then

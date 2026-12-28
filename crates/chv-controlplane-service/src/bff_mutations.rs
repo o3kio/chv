@@ -6,7 +6,8 @@ use chv_webui_bff_api::chv_webui_bff_v1::{
     MutateNetworkResponse, MutateNodeResponse, MutateVmResponse, MutateVolumeResponse,
 };
 use control_plane_node_api::control_plane_node_api as proto;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::lifecycle::LifecycleService;
@@ -86,6 +87,40 @@ pub struct ControlPlaneMutationService {
     /// ADR-053 O2c internal/default-off online-nic-attach gate. Production
     /// construction leaves this false and advertises no compatibility token.
     online_nic_attach_enabled: bool,
+    /// #1208 cluster-scoped committed + in-flight image byte budget.
+    image_budget_bytes: u64,
+    /// #1208 in-flight upload reservations keyed by operation id. Guarded by
+    /// a std mutex because the critical section performs no awaits.
+    image_inflight: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+/// #1208: RAII in-flight reservation; dropping an armed reservation releases
+/// the reserved bytes on every refusal, cancellation, or panic path. A
+/// successful upload disarms the guard so the reservation remains counted
+/// until the BFF commits the image metadata or confirms artifact cleanup via
+/// [`MutationService::release_image_upload`].
+#[derive(Debug)]
+struct ImageUploadReservation {
+    inflight: Arc<Mutex<HashMap<String, u64>>>,
+    key: String,
+    armed: bool,
+}
+
+impl ImageUploadReservation {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ImageUploadReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.key);
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -155,6 +190,8 @@ impl ControlPlaneMutationService {
             online_volume_resize_enabled: false,
             online_volume_attach_enabled: false,
             online_nic_attach_enabled: false,
+            image_budget_bytes: 1024 * 1024 * 1024 * 1024,
+            image_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -177,6 +214,175 @@ impl ControlPlaneMutationService {
     pub fn with_online_nic_attach_enabled(mut self, enabled: bool) -> Self {
         self.online_nic_attach_enabled = enabled;
         self
+    }
+
+    /// #1208: configure the cluster-wide committed+in-flight image byte budget.
+    pub fn with_image_storage_budget_bytes(mut self, bytes: u64) -> Self {
+        self.image_budget_bytes = bytes;
+        self
+    }
+
+    /// #1208: reserve `expected_size_bytes` against the cluster budget before
+    /// dispatching a stream so concurrent uploads cannot jointly overcommit it.
+    async fn reserve_image_upload(
+        &self,
+        operation_id: &str,
+        expected_size_bytes: u64,
+    ) -> Result<ImageUploadReservation, BffError> {
+        let committed: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)), 0) FROM images WHERE status != 'deleted'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| {
+            BffError::Internal(format!("failed to compute image storage budget: {error}"))
+        })?;
+        let committed = u64::try_from(committed).unwrap_or(0);
+        let mut inflight = self
+            .image_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inflight.contains_key(operation_id) {
+            return Err(BffError::ClusterApi {
+                status: 409,
+                code: "IMAGE_UPLOAD_IN_FLIGHT".to_string(),
+                message: format!(
+                    "an image upload with operation id {operation_id} is already in flight"
+                ),
+            });
+        }
+        let in_flight_bytes: u64 = inflight.values().copied().sum();
+        let projected = committed
+            .saturating_add(in_flight_bytes)
+            .saturating_add(expected_size_bytes);
+        if projected > self.image_budget_bytes {
+            return Err(BffError::ClusterApi {
+                status: 507,
+                code: "INSUFFICIENT_STORAGE".to_string(),
+                message: format!(
+                    "image upload would exceed the cluster image storage budget (committed={} bytes, in_flight={} bytes, requested={} bytes, budget={} bytes)",
+                    committed, in_flight_bytes, expected_size_bytes, self.image_budget_bytes
+                ),
+            });
+        }
+        inflight.insert(operation_id.to_string(), expected_size_bytes);
+        drop(inflight);
+        Ok(ImageUploadReservation {
+            inflight: self.image_inflight.clone(),
+            key: operation_id.to_string(),
+            armed: true,
+        })
+    }
+
+    /// #1208: validate a node-local import result before the BFF persists
+    /// metadata. Defense-in-depth: the adapter must not trust a malformed
+    /// node/agent response even if the BFF has its own checks.
+    fn validate_image_upload_result(
+        spec: &chv_webui_bff::mutations::ImageUploadSpec,
+        result: &chv_webui_bff::mutations::ImageUploadResult,
+    ) -> Result<(), BffError> {
+        if result.image_id != spec.image_id {
+            return Err(BffError::Internal(format!(
+                "control plane returned image id '{}' for upload '{}'",
+                result.image_id, spec.image_id
+            )));
+        }
+        if result.node_id != spec.node_id {
+            return Err(BffError::Internal(format!(
+                "control plane returned node id '{}' for upload targeted at '{}'",
+                result.node_id, spec.node_id
+            )));
+        }
+        if result.format != "qcow2" {
+            return Err(BffError::Internal(format!(
+                "control plane returned unsupported image format '{}' for upload '{}'",
+                result.format, spec.image_id
+            )));
+        }
+        if result.size_bytes != spec.expected_size_bytes {
+            return Err(BffError::Internal(format!(
+                "control plane returned size {} bytes for upload '{}' but expected {} bytes",
+                result.size_bytes, spec.image_id, spec.expected_size_bytes
+            )));
+        }
+        let Some(sha_hex) = result.sha256.strip_prefix("sha256:") else {
+            return Err(BffError::Internal(
+                "control plane returned a non-canonical image checksum".to_string(),
+            ));
+        };
+        if sha_hex.len() != 64
+            || !sha_hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
+            return Err(BffError::Internal(
+                "control plane returned a non-canonical image checksum".to_string(),
+            ));
+        }
+        if let Some(expected) = spec.expected_sha256.as_deref() {
+            let expected_hex = expected.strip_prefix("sha256:").unwrap_or(expected);
+            if !expected_hex.eq_ignore_ascii_case(sha_hex) {
+                return Err(BffError::Internal(
+                    "control plane returned an image checksum different from the verified upload"
+                        .to_string(),
+                ));
+            }
+        }
+        let path = result.absolute_path.as_str();
+        let path_obj = std::path::Path::new(path);
+        let expected_name = format!("{}.qcow2", spec.image_id);
+        if !path.starts_with('/')
+            || path.contains('\0')
+            || path.chars().any(|c| c.is_control())
+            || !path_obj.is_absolute()
+            || path_obj.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+            || path_obj.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
+        {
+            return Err(BffError::Internal(
+                "control plane returned an unsafe image runtime path".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// #1208: defense-in-depth validation of an artifact delete result before
+    /// returning it to the BFF. Identity and runtime path must match the
+    /// requested image/node; absence is reported truthfully by the flags.
+    fn validate_image_delete_result(
+        spec: &chv_webui_bff::mutations::ImageDeleteSpec,
+        result: &chv_webui_bff::mutations::ImageDeleteResult,
+    ) -> Result<(), BffError> {
+        if result.image_id != spec.image_id || result.node_id != spec.node_id {
+            return Err(BffError::Internal(format!(
+                "control plane returned image delete result for ({}, {}) instead of ({}, {})",
+                result.image_id, result.node_id, spec.image_id, spec.node_id
+            )));
+        }
+        let path = result.absolute_path.as_str();
+        let path_obj = std::path::Path::new(path);
+        let expected_name = format!("{}.qcow2", spec.image_id);
+        if !path.starts_with('/')
+            || path.contains('\0')
+            || path.chars().any(|c| c.is_control())
+            || !path_obj.is_absolute()
+            || path_obj.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+            || path_obj.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
+        {
+            return Err(BffError::Internal(
+                "control plane returned an unsafe image delete runtime path".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn now_ms() -> i64 {
@@ -2618,8 +2824,136 @@ impl ControlPlaneMutationService {
     }
 }
 
+/// #1208: map an image relay error to the BFF error contract. Old-node
+/// UNIMPLEMENTED/unsupported maps to HTTP 501 FEATURE_UNAVAILABLE; typed
+/// ClusterApi refusals keep their status/code verbatim.
+fn map_image_service_error(error: ControlPlaneServiceError) -> BffError {
+    match error {
+        ControlPlaneServiceError::NotFound(msg) => BffError::NotFound(msg),
+        ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
+        ControlPlaneServiceError::Unauthorized(msg) => BffError::Unauthorized(msg),
+        ControlPlaneServiceError::PermissionDenied(msg) => BffError::Forbidden(msg),
+        ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
+        ControlPlaneServiceError::FailedPrecondition(msg) => BffError::Conflict(msg),
+        ControlPlaneServiceError::StaleGeneration { expected, received } => BffError::Conflict(
+            format!("stale generation: expected {expected}, received {received}"),
+        ),
+        ControlPlaneServiceError::NodeUnavailable(msg) => BffError::ClusterApi {
+            status: 503,
+            code: "NODE_UNAVAILABLE".to_string(),
+            message: msg,
+        },
+        ControlPlaneServiceError::LeaseRefused { message, .. } => BffError::Conflict(message),
+        ControlPlaneServiceError::Unsupported(msg) => BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: if msg.trim().is_empty() {
+                "image upload/delete is not available on this control plane".to_string()
+            } else {
+                msg
+            },
+        },
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => BffError::ClusterApi {
+            status,
+            code,
+            message,
+        },
+        other => BffError::Internal(other.to_string()),
+    }
+}
+
 #[async_trait]
 impl MutationService for ControlPlaneMutationService {
+    async fn upload_image(
+        &self,
+        spec: chv_webui_bff::mutations::ImageUploadSpec,
+        chunks: tokio::sync::mpsc::Receiver<
+            Result<chv_webui_bff::mutations::ImageUploadChunk, String>,
+        >,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff::mutations::ImageUploadResult, BffError> {
+        // The BFF validates shapes before dispatch; repeat the hard cap here
+        // so alternate callers cannot bypass the 100 GiB per-request bound.
+        if spec.expected_size_bytes == 0 || spec.expected_size_bytes > 100 * 1024 * 1024 * 1024 {
+            return Err(BffError::BadRequest(
+                "expected_size_bytes must be between 1 and 100 GiB".to_string(),
+            ));
+        }
+        if spec.format != "qcow2" {
+            return Err(BffError::BadRequest(
+                "only format 'qcow2' is supported for streamed image upload".to_string(),
+            ));
+        }
+        if spec.image_id.is_empty()
+            || !chv_common::is_safe_id(&spec.image_id)
+            || spec.image_id.contains('/')
+            || spec.image_id.contains('\\')
+            || spec.image_id.contains("..")
+        {
+            return Err(BffError::BadRequest(
+                "image_id must be a single safe path component".to_string(),
+            ));
+        }
+        let reservation = self
+            .reserve_image_upload(&spec.operation_id, spec.expected_size_bytes)
+            .await?;
+        let result = match self
+            .lifecycle_service
+            .upload_image(spec.clone(), chunks)
+            .await
+            .map_err(map_image_service_error)
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // Pre-result failure: dropping the armed reservation releases
+                // the reserved bytes immediately.
+                drop(reservation);
+                return Err(error);
+            }
+        };
+        if let Err(error) = Self::validate_image_upload_result(&spec, &result) {
+            // Invalid result is not a success and the BFF will not commit a
+            // row; release the reservation by dropping it armed.
+            drop(reservation);
+            return Err(error);
+        }
+        // Keep the reservation counted until the BFF commits its image row
+        // (or confirms cleanup of the published artifact).
+        reservation.disarm();
+        Ok(result)
+    }
+
+    async fn release_image_upload(&self, operation_id: &str) -> Result<(), BffError> {
+        if operation_id.is_empty() {
+            return Err(BffError::BadRequest(
+                "operation_id must not be empty".to_string(),
+            ));
+        }
+        self.image_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(operation_id);
+        Ok(())
+    }
+
+    async fn delete_image(
+        &self,
+        spec: chv_webui_bff::mutations::ImageDeleteSpec,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff::mutations::ImageDeleteResult, BffError> {
+        let result = self
+            .lifecycle_service
+            .delete_image(spec.clone())
+            .await
+            .map_err(map_image_service_error)?;
+        Self::validate_image_delete_result(&spec, &result)?;
+        Ok(result)
+    }
+
     async fn mutate_vm(
         &self,
         vm_id: String,
@@ -3617,6 +3951,18 @@ mod tests {
     /// every other lifecycle RPC is unreachable in these tests. Drives
     /// `ControlPlaneMutationService::mutate_volume` so the A9 leg is
     /// pinned at the same trait boundary production uses.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ImageUploadBehavior {
+        Unsupported,
+        Valid,
+        WrongFormat,
+        WrongSize,
+        WrongSha,
+        WrongPath,
+        WrongImageId,
+        Failure,
+    }
+
     struct RecordingLifecycle {
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
@@ -3631,6 +3977,9 @@ mod tests {
         /// When set, `restore_snapshot` returns this typed lifecycle error
         /// instead of an OK ack (drives map_ack typed-error tests).
         restore_snapshot_error: Option<String>,
+        /// #1208: configurable upload result/error for CP adapter lifecycle
+        /// tests; default keeps the trait's fail-closed Unsupported behavior.
+        image_upload_behavior: ImageUploadBehavior,
     }
 
     fn ok_ack(operation_id: String) -> proto::AckResponse {
@@ -3975,6 +4324,50 @@ mod tests {
         ) -> Result<crate::lifecycle::ReclaimCloneTargetReport, ControlPlaneServiceError> {
             unreachable!("no reclaim_clone_target in the A9 tests")
         }
+        async fn upload_image(
+            &self,
+            spec: chv_webui_bff::mutations::ImageUploadSpec,
+            _chunks: tokio::sync::mpsc::Receiver<
+                Result<chv_webui_bff::mutations::ImageUploadChunk, String>,
+            >,
+        ) -> Result<chv_webui_bff::mutations::ImageUploadResult, ControlPlaneServiceError> {
+            match self.image_upload_behavior {
+                ImageUploadBehavior::Unsupported => Err(ControlPlaneServiceError::Unsupported(
+                    "streamed image upload is not configured on this control plane".into(),
+                )),
+                ImageUploadBehavior::Failure => Err(ControlPlaneServiceError::NodeUnavailable(
+                    "node upload failed before result".into(),
+                )),
+                behavior => {
+                    let mut result = chv_webui_bff::mutations::ImageUploadResult {
+                        image_id: spec.image_id.clone(),
+                        node_id: spec.node_id.clone(),
+                        format: spec.format.clone(),
+                        size_bytes: spec.expected_size_bytes,
+                        sha256: format!("sha256:{}", "a".repeat(64)),
+                        absolute_path: format!("/var/lib/chv/stord/images/{}.qcow2", spec.image_id),
+                        replayed: false,
+                    };
+                    match behavior {
+                        ImageUploadBehavior::Valid => {}
+                        ImageUploadBehavior::WrongFormat => result.format = "raw".into(),
+                        ImageUploadBehavior::WrongSize => result.size_bytes += 1,
+                        ImageUploadBehavior::WrongSha => {
+                            result.sha256 = format!("sha256:{}", "b".repeat(64))
+                        }
+                        ImageUploadBehavior::WrongPath => {
+                            result.absolute_path =
+                                format!("/var/lib/chv/stord/images/../{}.qcow2", spec.image_id)
+                        }
+                        ImageUploadBehavior::WrongImageId => result.image_id = "img-other".into(),
+                        ImageUploadBehavior::Unsupported | ImageUploadBehavior::Failure => {
+                            unreachable!()
+                        }
+                    }
+                    Ok(result)
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4008,6 +4401,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
             }),
         );
@@ -4264,6 +4658,7 @@ mod tests {
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4326,6 +4721,7 @@ mod tests {
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4389,6 +4785,7 @@ mod tests {
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4482,6 +4879,7 @@ mod tests {
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4528,6 +4926,7 @@ mod tests {
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4600,6 +4999,7 @@ mod tests {
                     migrate_calls: migrate_calls.clone(),
                     resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    image_upload_behavior: ImageUploadBehavior::Unsupported,
                     restore_snapshot_error: None,
                     attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4780,6 +5180,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4881,6 +5282,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5010,6 +5412,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5111,6 +5514,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -5655,6 +6059,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: resize_calls.clone(),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -6167,6 +6572,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: resize_calls.clone(),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
             }),
         );
@@ -6560,6 +6966,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: resize_calls.clone(),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
             }),
         )
@@ -7124,6 +7531,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7205,6 +7613,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: Some(
                     "vm vm-bff-restore-precondition has no owning node; \
                      snapshot restore authority cannot be proven"
@@ -7267,6 +7676,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7333,6 +7743,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: restore_snapshot_calls.clone(),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8230,6 +8641,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8456,6 +8868,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8710,6 +9123,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
                 attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -9324,6 +9738,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
             }),
         )
@@ -9861,6 +10276,7 @@ mod tests {
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                image_upload_behavior: ImageUploadBehavior::Unsupported,
                 restore_snapshot_error: None,
             }),
         )
@@ -11101,5 +11517,381 @@ mod tests {
             (generation_final, target_final),
             (generation_before, target_before)
         );
+    }
+
+    fn empty_recording_lifecycle() -> RecordingLifecycle {
+        RecordingLifecycle {
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            replace_network_attachment_calls: std::sync::Arc::new(
+                std::sync::Mutex::new(Vec::new()),
+            ),
+            migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            image_upload_behavior: ImageUploadBehavior::Unsupported,
+            restore_snapshot_error: None,
+        }
+    }
+
+    fn recording_lifecycle_with_upload(behavior: ImageUploadBehavior) -> RecordingLifecycle {
+        let mut lifecycle = empty_recording_lifecycle();
+        lifecycle.image_upload_behavior = behavior;
+        lifecycle
+    }
+
+    fn image_upload_spec(
+        image_id: &str,
+        operation_id: &str,
+        size: u64,
+    ) -> chv_webui_bff::mutations::ImageUploadSpec {
+        chv_webui_bff::mutations::ImageUploadSpec {
+            image_id: image_id.into(),
+            operation_id: operation_id.into(),
+            node_id: "node-1".into(),
+            format: "qcow2".into(),
+            expected_size_bytes: size,
+            expected_sha256: None,
+            requested_by: "operator-1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_budget_accounts_committed_inflight_and_releases_on_drop() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO images (image_id, display_name, size_bytes, status) \
+             VALUES ('img-a', 'img-a', 60, 'available'), \
+                    ('img-del', 'img-del', 500, 'deleted'), \
+                    ('img-null', 'img-null', NULL, 'available')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(empty_recording_lifecycle()),
+        )
+        .with_image_storage_budget_bytes(100);
+
+        // Committed 60 bytes leaves 40 bytes of budget.
+        let reservation = service.reserve_image_upload("op-1", 30).await.unwrap();
+        assert_eq!(
+            service.image_inflight.lock().unwrap().get("op-1"),
+            Some(&30)
+        );
+
+        // Duplicate operation id while in flight refuses 409.
+        match service.reserve_image_upload("op-1", 1).await.unwrap_err() {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (409, "IMAGE_UPLOAD_IN_FLIGHT"));
+            }
+            other => panic!("expected in-flight refusal, got {other:?}"),
+        }
+
+        // Another upload that would push committed+inflight above budget is
+        // refused with 507 before touching the lifecycle service.
+        match service.reserve_image_upload("op-2", 11).await.unwrap_err() {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (507, "INSUFFICIENT_STORAGE"));
+            }
+            other => panic!("expected budget refusal, got {other:?}"),
+        }
+
+        // Exactly filling the remaining budget is allowed, then refused once
+        // the reservation is live.
+        let second = service.reserve_image_upload("op-2", 10).await.unwrap();
+        assert!(service.reserve_image_upload("op-3", 1).await.is_err());
+
+        // Dropping reservations releases in-flight bytes immediately.
+        drop(reservation);
+        assert_eq!(service.image_inflight.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(service.image_inflight.lock().unwrap().is_empty());
+        let fresh = service.reserve_image_upload("op-3", 40).await.unwrap();
+        drop(fresh);
+    }
+
+    #[tokio::test]
+    async fn image_adapter_default_unsupported_maps_501_and_releases_inflight() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(empty_recording_lifecycle()),
+        );
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let error = service
+            .upload_image(image_upload_spec("img-1", "op-1", 16), rx, None)
+            .await
+            .unwrap_err();
+        match error {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (501, "FEATURE_UNAVAILABLE"));
+            }
+            other => panic!("expected 501 FEATURE_UNAVAILABLE, got {other:?}"),
+        }
+        assert!(service.image_inflight.lock().unwrap().is_empty());
+
+        let error = service
+            .delete_image(
+                chv_webui_bff::mutations::ImageDeleteSpec {
+                    image_id: "img-1".into(),
+                    operation_id: "op-del".into(),
+                    node_id: "node-1".into(),
+                    requested_by: "operator-1".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        match error {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (501, "FEATURE_UNAVAILABLE"));
+            }
+            other => panic!("expected 501 FEATURE_UNAVAILABLE, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_adapter_rejects_bad_specs_before_lifecycle_or_reservation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(empty_recording_lifecycle()),
+        );
+        for (label, spec) in [
+            ("zero", image_upload_spec("img-1", "op-1", 0)),
+            (
+                "oversize",
+                image_upload_spec("img-1", "op-1", 100 * 1024 * 1024 * 1024 + 1),
+            ),
+            (
+                "format",
+                chv_webui_bff::mutations::ImageUploadSpec {
+                    format: "raw".into(),
+                    ..image_upload_spec("img-1", "op-1", 16)
+                },
+            ),
+            ("traversal", image_upload_spec("../escape", "op-1", 16)),
+            ("slash", image_upload_spec("a/b", "op-1", 16)),
+        ] {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let error = service.upload_image(spec, rx, None).await.unwrap_err();
+            assert!(
+                matches!(error, BffError::BadRequest(_)),
+                "{label}: got {error:?}"
+            );
+            assert!(
+                service.image_inflight.lock().unwrap().is_empty(),
+                "{label}: rejected spec must not leave an in-flight reservation"
+            );
+        }
+    }
+
+    #[test]
+    fn image_delete_result_validation_rejects_mismatched_identity_and_paths() {
+        let spec = chv_webui_bff::mutations::ImageDeleteSpec {
+            image_id: "img-1".into(),
+            operation_id: "op-del".into(),
+            node_id: "node-1".into(),
+            requested_by: "operator-1".into(),
+        };
+        let valid = chv_webui_bff::mutations::ImageDeleteResult {
+            image_id: "img-1".into(),
+            node_id: "node-1".into(),
+            existed: true,
+            deleted: true,
+            replayed: false,
+            absolute_path: "/var/lib/chv/stord/images/img-1.qcow2".into(),
+        };
+        assert!(ControlPlaneMutationService::validate_image_delete_result(&spec, &valid).is_ok());
+        let mut wrong_id = valid.clone();
+        wrong_id.image_id = "img-2".into();
+        assert!(
+            ControlPlaneMutationService::validate_image_delete_result(&spec, &wrong_id).is_err()
+        );
+        let mut wrong_node = valid.clone();
+        wrong_node.node_id = "node-2".into();
+        assert!(
+            ControlPlaneMutationService::validate_image_delete_result(&spec, &wrong_node).is_err()
+        );
+        for bad_path in [
+            "",
+            "relative/img-1.qcow2",
+            "/var/lib/chv/stord/images/../img-1.qcow2",
+            "/var/lib/chv/stord/images/img-2.qcow2",
+        ] {
+            let mut bad = valid.clone();
+            bad.absolute_path = bad_path.into();
+            assert!(
+                ControlPlaneMutationService::validate_image_delete_result(&spec, &bad).is_err(),
+                "path should be rejected: {bad_path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn image_success_keeps_reservation_until_explicit_release_across_bff_window() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(recording_lifecycle_with_upload(ImageUploadBehavior::Valid)),
+        )
+        .with_image_storage_budget_bytes(100);
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let result = service
+            .upload_image(image_upload_spec("img-1", "op-1", 60), rx, None)
+            .await
+            .unwrap();
+        assert_eq!(result.image_id, "img-1");
+
+        // The CP returns success to the BFF but keeps the reservation counted
+        // across the window before the BFF metadata row commits/cleans up.
+        assert_eq!(
+            service.image_inflight.lock().unwrap().get("op-1"),
+            Some(&60)
+        );
+
+        // A concurrent upload that would overcommit the remaining 40 bytes is
+        // refused while the first is still in that BFF window.
+        let (_tx2, rx2) = tokio::sync::mpsc::channel(1);
+        let error = service
+            .upload_image(image_upload_spec("img-2", "op-2", 41), rx2, None)
+            .await
+            .unwrap_err();
+        match error {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (507, "INSUFFICIENT_STORAGE"));
+            }
+            other => panic!("expected budget refusal, got {other:?}"),
+        }
+        assert_eq!(
+            service
+                .image_inflight
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["op-1"],
+            "refused concurrent upload must not replace/leak reservations"
+        );
+
+        // Only after the BFF confirms metadata commit or cleanup may the CP
+        // release the reservation, allowing the pending concurrent upload.
+        service.release_image_upload("op-1").await.unwrap();
+        assert!(service.image_inflight.lock().unwrap().is_empty());
+        let (_tx3, rx3) = tokio::sync::mpsc::channel(1);
+        let concurrent = service
+            .upload_image(image_upload_spec("img-2", "op-2", 41), rx3, None)
+            .await
+            .unwrap();
+        assert_eq!(concurrent.image_id, "img-2");
+        assert_eq!(
+            service.image_inflight.lock().unwrap().get("op-2"),
+            Some(&41)
+        );
+        service.release_image_upload("op-2").await.unwrap();
+
+        assert!(matches!(
+            service.release_image_upload("").await.unwrap_err(),
+            BffError::BadRequest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn image_pre_result_error_and_invalid_results_release_reservation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(recording_lifecycle_with_upload(
+                ImageUploadBehavior::Failure,
+            )),
+        );
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let error = service
+            .upload_image(image_upload_spec("img-1", "op-fail", 16), rx, None)
+            .await
+            .unwrap_err();
+        match error {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (503, "NODE_UNAVAILABLE"));
+            }
+            other => panic!("expected 503 NODE_UNAVAILABLE, got {other:?}"),
+        }
+        assert!(service.image_inflight.lock().unwrap().is_empty());
+
+        for (label, behavior) in [
+            ("format", ImageUploadBehavior::WrongFormat),
+            ("size", ImageUploadBehavior::WrongSize),
+            ("sha", ImageUploadBehavior::WrongSha),
+            ("path", ImageUploadBehavior::WrongPath),
+            ("image_id", ImageUploadBehavior::WrongImageId),
+        ] {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            let service = ControlPlaneMutationService::new(
+                pool,
+                std::sync::Arc::new(recording_lifecycle_with_upload(behavior)),
+            );
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let mut spec = image_upload_spec("img-1", "op-invalid", 16);
+            spec.expected_sha256 = Some("a".repeat(64));
+            let error = service.upload_image(spec, rx, None).await.unwrap_err();
+            assert!(
+                matches!(error, BffError::Internal(_)),
+                "{label}: expected internal refusal, got {error:?}"
+            );
+            assert!(
+                service.image_inflight.lock().unwrap().is_empty(),
+                "{label}: invalid result must release reservation"
+            );
+        }
+    }
+
+    #[test]
+    fn map_image_service_error_maps_old_node_and_typed_refusals() {
+        let unsupported = map_image_service_error(ControlPlaneServiceError::Unsupported(
+            "old node says unimplemented".into(),
+        ));
+        match unsupported {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 501);
+                assert_eq!(code, "FEATURE_UNAVAILABLE");
+                assert_eq!(message, "old node says unimplemented");
+            }
+            other => panic!("expected 501 FEATURE_UNAVAILABLE, got {other:?}"),
+        }
+        let unavailable = map_image_service_error(ControlPlaneServiceError::NodeUnavailable(
+            "node down".into(),
+        ));
+        match unavailable {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!((status, code.as_str()), (503, "NODE_UNAVAILABLE"));
+            }
+            other => panic!("expected 503 NODE_UNAVAILABLE, got {other:?}"),
+        }
+        let typed = map_image_service_error(ControlPlaneServiceError::ClusterApi {
+            status: 422,
+            code: "IMAGE_SIZE_MISMATCH".into(),
+            message: "too short".into(),
+        });
+        match typed {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 422);
+                assert_eq!(code, "IMAGE_SIZE_MISMATCH");
+                assert_eq!(message, "too short");
+            }
+            other => panic!("expected verbatim typed refusal, got {other:?}"),
+        }
     }
 }

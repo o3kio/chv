@@ -160,3 +160,187 @@ export async function bffFetch<T>(
 
 	return parseSuccessPayload<T>(response);
 }
+
+export type BffUploadOptions = {
+	token?: string;
+	signal?: AbortSignal;
+	onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
+	/** Abort the request when no progress event arrives for this long. */
+	idleTimeoutMs?: number;
+	/** Optional extra request headers (for example Idempotency-Key). */
+	headers?: Record<string, string>;
+};
+
+/**
+ * #1208 multipart streaming upload transport. Uses XMLHttpRequest so the
+ * browser reports upload progress and can cancel an in-flight stream. The
+ * multipart body carries the CSRF marker header required by the BFF middleware.
+ */
+export function bffUpload<T>(
+	path: string,
+	form: FormData,
+	options: BffUploadOptions = {}
+): Promise<T> {
+	const baseUrl = getBaseUrl();
+	const idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
+	const XHR = (globalThis as typeof globalThis & { XMLHttpRequest?: typeof XMLHttpRequest })
+		.XMLHttpRequest;
+	if (!XHR) {
+		return Promise.reject(
+			new BFFError('Uploads require a browser environment', 0, 'UNSUPPORTED')
+		);
+	}
+
+	return new Promise<T>((resolve, reject) => {
+		const xhr = new XHR();
+		let settled = false;
+		let cancelledByUser = false;
+		let timedOut = false;
+		let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const cleanup = () => {
+			if (idleTimer !== null) {
+				clearTimeout(idleTimer);
+				idleTimer = null;
+			}
+			options.signal?.removeEventListener('abort', onExternalAbort);
+		};
+		const finishReject = (error: BFFError) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(error);
+		};
+		const finishResolve = (value: T) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(value);
+		};
+		const armIdleTimer = () => {
+			if (idleTimer !== null) clearTimeout(idleTimer);
+			idleTimer = setTimeout(() => {
+				if (settled) return;
+				timedOut = true;
+				xhr.abort();
+			}, idleTimeoutMs);
+		};
+		const onExternalAbort = () => {
+			if (settled) return;
+			cancelledByUser = true;
+			xhr.abort();
+		};
+
+		xhr.open('POST', `${baseUrl}${path}`);
+		xhr.withCredentials = true;
+		xhr.setRequestHeader('x-csrf-token', 'upload');
+		if (options.token) {
+			xhr.setRequestHeader('Authorization', `Bearer ${options.token}`);
+		}
+		if (options.headers) {
+			for (const [name, value] of Object.entries(options.headers)) {
+				xhr.setRequestHeader(name, value);
+			}
+		}
+		xhr.upload.onprogress = (event: ProgressEvent) => {
+			armIdleTimer();
+			const total = event.lengthComputable && event.total > 0 ? event.total : 0;
+			const percent = total > 0 ? Math.min(100, Math.round((event.loaded / total) * 100)) : 0;
+			options.onProgress?.({ loaded: event.loaded, total, percent });
+		};
+		xhr.onload = () => {
+			if (settled) return;
+			if (xhr.status >= 200 && xhr.status < 300) {
+				const contentType = xhr.getResponseHeader('content-type')?.toLowerCase() ?? '';
+				if (xhr.status === 204 || xhr.responseText.length === 0) {
+					finishResolve(undefined as T);
+					return;
+				}
+				if (!contentType.includes('application/json')) {
+					finishReject(
+						new BFFError(
+							`Expected JSON response but received ${contentType || 'unknown content-type'}`,
+							xhr.status,
+							'INVALID_RESPONSE'
+						)
+					);
+					return;
+				}
+				try {
+					finishResolve(JSON.parse(xhr.responseText) as T);
+				} catch {
+					finishReject(
+						new BFFError('Failed to parse JSON response', xhr.status, 'INVALID_RESPONSE')
+					);
+				}
+				return;
+			}
+
+			let payload: { message?: string; code?: string } | undefined;
+			try {
+				payload = JSON.parse(xhr.responseText) as { message?: string; code?: string };
+			} catch {
+				payload = undefined;
+			}
+			const message = payload?.message ?? `Request failed with status ${xhr.status}`;
+			const code = payload?.code ?? 'UNKNOWN_ERROR';
+			const passwordChangeRequired =
+				xhr.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED';
+			if (xhr.status === 401 || xhr.status === 403) {
+				notifySessionReset({
+					reason: 'auth',
+					sessionTerminated: xhr.status === 401 || passwordChangeRequired
+				});
+			}
+			if (xhr.status === 401) {
+				void (async () => {
+					try {
+						const { clearToken } = await import('#lib/api/client.ts');
+						clearToken();
+						const { clearSessionScopedState } = await import('#lib/shell/session-scope.ts');
+						await clearSessionScopedState();
+					} catch {
+						// ignore import failure
+					}
+					if (typeof window !== 'undefined') {
+						window.location.href = '/login';
+					}
+				})();
+			}
+			if (passwordChangeRequired && typeof window !== 'undefined') {
+				window.location.href = '/change-password';
+			}
+			finishReject(new BFFError(message, xhr.status, code));
+		};
+		xhr.onerror = () => {
+			finishReject(new BFFError('Network error', 0, 'NETWORK_ERROR'));
+		};
+		xhr.onabort = () => {
+			if (timedOut) {
+				finishReject(
+					new BFFError('Upload timed out waiting for progress', 408, 'UPLOAD_TIMEOUT')
+				);
+			} else {
+				finishReject(
+					new BFFError(
+						cancelledByUser ? 'Upload cancelled' : 'Upload aborted',
+						408,
+						'UPLOAD_CANCELLED'
+					)
+				);
+			}
+		};
+
+		if (options.signal) {
+			if (options.signal.aborted) {
+				cancelledByUser = true;
+				finishReject(new BFFError('Upload cancelled', 408, 'UPLOAD_CANCELLED'));
+				return;
+			}
+			options.signal.addEventListener('abort', onExternalAbort, { once: true });
+		}
+
+		armIdleTimer();
+		xhr.send(form);
+	});
+}

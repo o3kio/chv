@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+#[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
 }
@@ -90,6 +91,52 @@ pub struct VolumeMutationClaim {
 /// Committed claims are idempotent replay evidence for a bounded window.
 /// Pending claims are never pruned: they are unresolved crash evidence.
 const VOLUME_MUTATION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Issue #1208: durable replay state for a streamed image import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageImportClaimRecord {
+    pub image_id: String,
+    pub parameter_digest: String,
+    pub expected_size_bytes: u64,
+    pub final_path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageImportClaimOutcome {
+    /// Fresh operation: the caller streams, verifies, and commits.
+    Started,
+    /// Prior attempt wrote a pending claim; caller must verify exact final
+    /// artifact identity before adopting or fail closed.
+    Pending(ImageImportClaimRecord),
+    /// Same operation already committed with identical parameters.
+    Committed(ImageImportClaimRecord),
+}
+
+/// Issue #1208: durable replay state for an image artifact delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDeleteClaimRecord {
+    pub image_id: String,
+    pub final_path: String,
+    pub existed: bool,
+    /// Intermediate crash marker: the unlink side effect completed and its
+    /// truthful outcome was durably recorded, but the final committed state
+    /// transition has not completed yet.
+    pub artifact_removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageDeleteClaimOutcome {
+    Started,
+    Pending(ImageDeleteClaimRecord),
+    Committed(ImageDeleteClaimRecord),
+}
+
+const IMAGE_CLAIM_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Pending image claims are bounded unresolved crash evidence. Stale pending
+/// rows are expired so a failed/cancelled operation cannot poison an
+/// operation id or image id forever.
+pub(crate) const IMAGE_PENDING_CLAIM_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl SessionStore {
     pub fn new(db_path: &Path) -> Result<Self, ChvError> {
@@ -274,6 +321,57 @@ impl SessionStore {
         .map_err(|e| ChvError::Internal {
             reason: format!("sqlite volume_mutation_claims init failed: {}", e),
         })?;
+        // Issue #1208: durable operation-scoped claims for streamed image
+        // uploads and image artifact deletes. Code-initialized (no CP
+        // migration); committed rows are bounded replay evidence and pending
+        // rows expire after a bounded TTL so failures cannot poison ids forever.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS image_import_claims (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                image_id TEXT NOT NULL,
+                parameter_digest TEXT NOT NULL,
+                expected_size_bytes INTEGER NOT NULL,
+                final_path TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite image_import_claims init failed: {}", e),
+        })?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS image_import_claims_image_id \
+             ON image_import_claims(image_id)",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite image_import_claims index init failed: {}", e),
+        })?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS image_delete_claims (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                image_id TEXT NOT NULL,
+                final_path TEXT NOT NULL DEFAULT '',
+                existed INTEGER NOT NULL DEFAULT 0,
+                artifact_removed INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite image_delete_claims init failed: {}", e),
+        })?;
+        // Additive in-place upgrade for DBs created before the intermediate
+        // artifact-removed marker existed. Ignore duplicate-column errors.
+        let _ = conn.execute(
+            "ALTER TABLE image_delete_claims ADD COLUMN artifact_removed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         // #946: `CREATE TABLE IF NOT EXISTS` leaves a DB created before the
         // `backend_class` column untouched. Upgrade it in place so a restarted
         // stord can still repopulate the copy-time class registry.
@@ -598,6 +696,431 @@ impl SessionStore {
                 reason: format!("sqlite snapshot delete begin commit failed: {e}"),
             })?;
             Ok(outcome)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: atomically claim an operation-scoped streamed image import.
+    /// Committed claims are bounded 7-day replay evidence and pending claims
+    /// expire after 24 hours. Reusing an operation id with different parameters
+    /// or an image id owned by another operation is a conflict.
+    pub async fn begin_image_import(
+        &self,
+        operation_id: &str,
+        image_id: &str,
+        parameter_digest: &str,
+        expected_size_bytes: u64,
+    ) -> Result<ImageImportClaimOutcome, ChvError> {
+        let expected_size_i64 =
+            i64::try_from(expected_size_bytes).map_err(|_| ChvError::InvalidArgument {
+                field: "expected_size_bytes".to_string(),
+                reason: format!(
+                    "expected_size_bytes {expected_size_bytes} exceeds the signed 64-bit bound"
+                ),
+            })?;
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let image_id = image_id.to_string();
+        let parameter_digest = parameter_digest.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image import claim begin failed: {e}"),
+                })?;
+            let now = chv_common::now_unix_ms();
+            let committed_cutoff = now.saturating_sub(IMAGE_CLAIM_RETENTION_MS);
+            let pending_cutoff = now.saturating_sub(IMAGE_PENDING_CLAIM_RETENTION_MS);
+            tx.execute(
+                "DELETE FROM image_import_claims WHERE \
+                 (state = 'committed' AND updated_unix_ms < ?1) OR \
+                 (state = 'pending' AND updated_unix_ms < ?2)",
+                params![committed_cutoff, pending_cutoff],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image import claim prune failed: {e}"),
+            })?;
+            let existing: Option<(String, String, i64, String, String, String)> = tx
+                .query_row(
+                    "SELECT image_id, parameter_digest, expected_size_bytes, final_path, \
+                            sha256, state FROM image_import_claims WHERE operation_id = ?1",
+                    params![&operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image import claim lookup failed: {e}"),
+                })?;
+            if let Some((
+                existing_image,
+                existing_digest,
+                existing_size,
+                final_path,
+                sha256,
+                state,
+            )) = existing
+            {
+                if existing_image != image_id
+                    || existing_digest != parameter_digest
+                    || existing_size != expected_size_i64
+                {
+                    return Err(ChvError::Conflict {
+                        resource: "image import operation".to_string(),
+                        id: format!(
+                            "{operation_id} is already claimed for image {existing_image} \
+                             with different parameters"
+                        ),
+                    });
+                }
+                let record = ImageImportClaimRecord {
+                    image_id: existing_image,
+                    parameter_digest: existing_digest,
+                    expected_size_bytes: u64::try_from(existing_size).map_err(|_| {
+                        ChvError::Internal {
+                            reason: format!(
+                                "image import operation {operation_id} has negative expected size"
+                            ),
+                        }
+                    })?,
+                    final_path,
+                    sha256,
+                };
+                return Ok(if state == "committed" {
+                    ImageImportClaimOutcome::Committed(record)
+                } else {
+                    ImageImportClaimOutcome::Pending(record)
+                });
+            }
+            let other_op: Option<String> = tx
+                .query_row(
+                    "SELECT operation_id FROM image_import_claims WHERE image_id = ?1 LIMIT 1",
+                    params![&image_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image import duplicate lookup failed: {e}"),
+                })?;
+            if let Some(other_op) = other_op {
+                return Err(ChvError::AlreadyExists {
+                    resource: "image".to_string(),
+                    id: format!("{image_id} (claimed by operation {other_op})"),
+                });
+            }
+            tx.execute(
+                "INSERT INTO image_import_claims \
+                 (operation_id, image_id, parameter_digest, expected_size_bytes, \
+                  final_path, sha256, state, created_unix_ms, updated_unix_ms) \
+                 VALUES (?1, ?2, ?3, ?4, '', '', 'pending', ?5, ?5)",
+                params![
+                    &operation_id,
+                    &image_id,
+                    &parameter_digest,
+                    expected_size_i64,
+                    now
+                ],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image import claim insert failed: {e}"),
+            })?;
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image import claim commit failed: {e}"),
+            })?;
+            Ok(ImageImportClaimOutcome::Started)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: commit a streamed image import claim with its verified
+    /// final path and computed digest.
+    pub async fn commit_image_import(
+        &self,
+        operation_id: &str,
+        final_path: &str,
+        sha256: &str,
+    ) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let final_path = final_path.to_string();
+        let sha256 = sha256.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE image_import_claims SET state = 'committed', final_path = ?2, \
+                     sha256 = ?3, updated_unix_ms = ?4 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![&operation_id, &final_path, &sha256, now],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image import claim commit failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM image_import_claims WHERE operation_id = ?1",
+                        params![&operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite image import commit recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "image import operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot transition to committed from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: clear a still-pending import claim after a deterministic
+    /// pre-publish failure/cancellation so the operation/image id is not
+    /// permanently poisoned. Committed claims (and post-publish ambiguity)
+    /// are untouched.
+    pub async fn abort_image_import(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            conn.execute(
+                "DELETE FROM image_import_claims \
+                 WHERE operation_id = ?1 AND state = 'pending'",
+                params![&operation_id],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image import claim abort failed: {e}"),
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: atomically claim an operation-scoped image artifact delete.
+    pub async fn begin_image_delete(
+        &self,
+        operation_id: &str,
+        image_id: &str,
+    ) -> Result<ImageDeleteClaimOutcome, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let image_id = image_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image delete claim begin failed: {e}"),
+                })?;
+            let now = chv_common::now_unix_ms();
+            let committed_cutoff = now.saturating_sub(IMAGE_CLAIM_RETENTION_MS);
+            let pending_cutoff = now.saturating_sub(IMAGE_PENDING_CLAIM_RETENTION_MS);
+            tx.execute(
+                "DELETE FROM image_delete_claims WHERE \
+                 (state = 'committed' AND updated_unix_ms < ?1) OR \
+                 (state = 'pending' AND updated_unix_ms < ?2)",
+                params![committed_cutoff, pending_cutoff],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image delete claim prune failed: {e}"),
+            })?;
+            let existing: Option<(String, String, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT image_id, final_path, existed, state, artifact_removed \
+                     FROM image_delete_claims WHERE operation_id = ?1",
+                    params![&operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image delete claim lookup failed: {e}"),
+                })?;
+            if let Some((existing_image, final_path, existed, state, artifact_removed)) = existing {
+                if existing_image != image_id {
+                    return Err(ChvError::Conflict {
+                        resource: "image delete operation".to_string(),
+                        id: format!(
+                            "{operation_id} is already claimed for image {existing_image}, \
+                             not {image_id}"
+                        ),
+                    });
+                }
+                let record = ImageDeleteClaimRecord {
+                    image_id: existing_image,
+                    final_path,
+                    existed: existed != 0,
+                    artifact_removed: artifact_removed != 0,
+                };
+                return Ok(if state == "committed" {
+                    ImageDeleteClaimOutcome::Committed(record)
+                } else {
+                    ImageDeleteClaimOutcome::Pending(record)
+                });
+            }
+            tx.execute(
+                "INSERT INTO image_delete_claims \
+                 (operation_id, image_id, final_path, existed, artifact_removed, state, \
+                  created_unix_ms, updated_unix_ms) \
+                 VALUES (?1, ?2, '', 0, 0, 'pending', ?3, ?3)",
+                params![&operation_id, &image_id, now],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image delete claim insert failed: {e}"),
+            })?;
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite image delete claim commit failed: {e}"),
+            })?;
+            Ok(ImageDeleteClaimOutcome::Started)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: durably record that the unlink side effect completed and
+    /// its truthful outcome (`final_path`, `existed`) before the final
+    /// committed state transition. A crash/failed commit after this point
+    /// replays the deletion result without re-removing the artifact.
+    pub async fn record_image_delete_removed(
+        &self,
+        operation_id: &str,
+        final_path: &str,
+        existed: bool,
+    ) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let final_path = final_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE image_delete_claims SET final_path = ?2, existed = ?3, \
+                     artifact_removed = 1, updated_unix_ms = ?4 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![
+                        &operation_id,
+                        &final_path,
+                        if existed { 1_i64 } else { 0_i64 },
+                        now
+                    ],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image delete removed marker failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM image_delete_claims WHERE operation_id = ?1",
+                        params![&operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite image delete marker recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "image delete operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot record artifact removal from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Issue #1208: commit an image artifact delete claim with the observed
+    /// artifact outcome.
+    pub async fn commit_image_delete(
+        &self,
+        operation_id: &str,
+        final_path: &str,
+        existed: bool,
+    ) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let final_path = final_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE image_delete_claims SET state = 'committed', final_path = ?2, \
+                     existed = ?3, updated_unix_ms = ?4 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![
+                        &operation_id,
+                        &final_path,
+                        if existed { 1_i64 } else { 0_i64 },
+                        now
+                    ],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite image delete claim commit failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM image_delete_claims WHERE operation_id = ?1",
+                        params![&operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite image delete commit recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "image delete operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot transition to committed from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
         })
         .await
         .map_err(|e| ChvError::Internal {

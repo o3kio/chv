@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UnixListener};
-use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::service::InterceptorLayer;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
@@ -1816,6 +1816,9 @@ impl AgentServer {
                     server.clone(),
                 ),
             )
+            .add_service(proto::image_service_server::ImageServiceServer::new(
+                server.clone(),
+            ))
     }
 
     /// Serve the control plane over the Unix socket (the default transport).
@@ -11689,6 +11692,460 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             recovery_assessment,
             migration_observation,
         )))
+    }
+}
+
+/// #1208: bounded idle wait for the next streamed image upload message at the
+/// agent relay. stord independently enforces the same idle/protocol bounds.
+const IMAGE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const IMAGE_UPLOAD_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_UPLOAD_MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+fn image_error_code_for_meta(error: &ChvError) -> String {
+    match error {
+        ChvError::Precondition { code, .. } if !code.is_empty() => code.clone(),
+        ChvError::Unimplemented { .. } => "FEATURE_UNAVAILABLE".to_string(),
+        other => other.error_code().to_string(),
+    }
+}
+
+/// #1208: image upload/delete handlers are direct relays (not Core journals),
+/// so every deterministic refusal is returned in-band with its contract code
+/// preserved, while transport/internal failures remain gRPC statuses.
+fn image_result_meta(
+    operation_id: &str,
+    observed_generation: String,
+    error: &ChvError,
+) -> Option<proto::ResultMeta> {
+    if matches!(
+        error,
+        ChvError::BackendUnavailable { .. } | ChvError::Internal { .. }
+    ) {
+        return None;
+    }
+    Some(proto::ResultMeta {
+        operation_id: operation_id.to_string(),
+        status: chv_common::ACK_STATUS_FAILED.to_string(),
+        node_observed_generation: observed_generation,
+        error_code: image_error_code_for_meta(error),
+        human_summary: error.to_string(),
+        receiver_url: String::new(),
+    })
+}
+
+fn image_ok_meta(
+    operation_id: &str,
+    observed_generation: String,
+    summary: &str,
+) -> proto::ResultMeta {
+    proto::ResultMeta {
+        operation_id: operation_id.to_string(),
+        status: chv_common::ACK_STATUS_OK.to_string(),
+        node_observed_generation: observed_generation,
+        error_code: String::new(),
+        human_summary: summary.to_string(),
+        receiver_url: String::new(),
+    }
+}
+
+fn image_error_status(error: &ChvError, method: &str) -> Status {
+    match error {
+        ChvError::BackendUnavailable { .. } | ChvError::Internal { .. } => {
+            Status::unavailable(format!("{method} failed: {error}"))
+        }
+        other => Status::failed_precondition(format!("{method} failed: {other}")),
+    }
+}
+
+#[tonic::async_trait]
+impl proto::image_service_server::ImageService for AgentServer {
+    async fn import_image(
+        &self,
+        request: Request<tonic::Streaming<proto::ImageUploadRequest>>,
+    ) -> Result<Response<proto::ImageUploadResponse>, Status> {
+        let mut upstream = request.into_inner();
+        let first = tokio::time::timeout(IMAGE_UPLOAD_IDLE_TIMEOUT, upstream.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("image upload idle timeout waiting for start"))?
+            .map_err(|status| {
+                Status::invalid_argument(format!("image upload stream error: {status}"))
+            })?
+            .ok_or_else(|| Status::invalid_argument("image upload stream ended before start"))?;
+        let start = match first.payload {
+            Some(proto::image_upload_request::Payload::Start(start)) => start,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first image upload message must be start",
+                ))
+            }
+        };
+        let meta = start
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing image upload meta"))?;
+        if start.node_id.is_empty() || meta.target_node_id != start.node_id {
+            return Err(Status::invalid_argument(
+                "image upload node_id and meta.target_node_id must match",
+            ));
+        }
+        self.ensure_request_targets_this_node(&start.node_id, "import_image")
+            .await?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let fail_early = |error: ChvError| -> Result<Response<proto::ImageUploadResponse>, Status> {
+            match image_result_meta(&meta.operation_id, observed_generation.clone(), &error) {
+                Some(result) => Ok(Response::new(proto::ImageUploadResponse {
+                    result: Some(result),
+                    image_id: start.image_id.clone(),
+                    format: start.format.clone(),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    absolute_path: String::new(),
+                    replayed: false,
+                })),
+                None => Err(image_error_status(&error, "import_image")),
+            }
+        };
+        if self.stord_backend.backend_class != "local" {
+            return fail_early(ChvError::Precondition {
+                code: "IMAGE_LOCAL_BACKEND_REQUIRED".to_string(),
+                reason: format!(
+                    "streamed image upload requires the local stord backend; node backend is '{}'",
+                    self.stord_backend.backend_class
+                ),
+            });
+        }
+        if start.format != "qcow2" {
+            return fail_early(ChvError::InvalidArgument {
+                field: "format".to_string(),
+                reason: "only format 'qcow2' is supported for streamed image upload".to_string(),
+            });
+        }
+        if start.expected_size_bytes == 0 || start.expected_size_bytes > IMAGE_UPLOAD_MAX_BYTES {
+            return fail_early(ChvError::InvalidArgument {
+                field: "expected_size_bytes".to_string(),
+                reason: format!(
+                    "expected_size_bytes must be between 1 and {IMAGE_UPLOAD_MAX_BYTES} bytes"
+                ),
+            });
+        }
+        if start.image_id.is_empty()
+            || !chv_common::is_safe_id(&start.image_id)
+            || start.image_id.contains('/')
+            || start.image_id.contains('\\')
+            || start.image_id.contains("..")
+        {
+            return fail_early(ChvError::InvalidArgument {
+                field: "image_id".to_string(),
+                reason: "image_id must be a single safe path component".to_string(),
+            });
+        }
+        let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return fail_early(ChvError::BackendUnavailable {
+                    backend: "stord".to_string(),
+                    reason: format!("stord unavailable: {error}"),
+                })
+            }
+        };
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<chv_stord_api::chv_stord_api::ImportImageRequest>(4);
+        let relay_error: Arc<std::sync::Mutex<Option<ChvError>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let relay_error_task = relay_error.clone();
+        let operation_id = meta.operation_id.clone();
+        let request_unix_ms = meta.request_unix_ms;
+        let start_for_stord = chv_stord_api::chv_stord_api::ImportImageStart {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.clone(),
+                request_unix_ms,
+            }),
+            image_id: start.image_id.clone(),
+            format: start.format.clone(),
+            expected_size_bytes: start.expected_size_bytes,
+            expected_sha256: start.expected_sha256.clone(),
+        };
+        let relay = tokio::spawn(async move {
+            use chv_stord_api::chv_stord_api as stord_proto;
+            if tx
+                .send(stord_proto::ImportImageRequest {
+                    payload: Some(stord_proto::import_image_request::Payload::Start(
+                        start_for_stord,
+                    )),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut saw_finish = false;
+            let sentinel_finish = || stord_proto::ImportImageRequest {
+                payload: Some(stord_proto::import_image_request::Payload::Finish(
+                    stord_proto::ImportImageFinish {
+                        total_size_bytes: 0,
+                    },
+                )),
+            };
+            loop {
+                let next =
+                    tokio::time::timeout(IMAGE_UPLOAD_IDLE_TIMEOUT, upstream.message()).await;
+                let message = match next {
+                    Ok(Ok(Some(message))) => message,
+                    Ok(Ok(None)) => {
+                        // Clean end-of-stream after Finish, or client
+                        // cancellation/disconnect before Finish (closing the
+                        // stord stream makes stord clean its hidden temp).
+                        return;
+                    }
+                    Ok(Err(status)) => {
+                        *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ChvError::Precondition {
+                                code: "UPLOAD_CANCELLED".to_string(),
+                                reason: format!("image upload stream error: {status}"),
+                            });
+                        if saw_finish {
+                            // Force stord to reject rather than publish a
+                            // stream that ended abnormally after Finish.
+                            let _ = tx.send(sentinel_finish()).await;
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ChvError::Precondition {
+                                code: "UPLOAD_CANCELLED".to_string(),
+                                reason: "image upload idle timeout".to_string(),
+                            });
+                        if saw_finish {
+                            let _ = tx.send(sentinel_finish()).await;
+                        }
+                        return;
+                    }
+                };
+                let after_finish = saw_finish;
+                let converted = match message.payload {
+                    Some(proto::image_upload_request::Payload::Start(start)) => {
+                        if !after_finish {
+                            *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(ChvError::InvalidArgument {
+                                    field: "image_upload".to_string(),
+                                    reason: "duplicate start message".to_string(),
+                                });
+                            return;
+                        }
+                        *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ChvError::InvalidArgument {
+                                field: "image_upload".to_string(),
+                                reason: "trailing start message after finish".to_string(),
+                            });
+                        Some(stord_proto::import_image_request::Payload::Start(
+                            stord_proto::ImportImageStart {
+                                meta: start.meta.as_ref().map(|meta| stord_proto::Meta {
+                                    operation_id: meta.operation_id.clone(),
+                                    request_unix_ms: meta.request_unix_ms,
+                                }),
+                                image_id: start.image_id,
+                                format: start.format,
+                                expected_size_bytes: start.expected_size_bytes,
+                                expected_sha256: start.expected_sha256,
+                            },
+                        ))
+                    }
+                    Some(proto::image_upload_request::Payload::Chunk(chunk)) => {
+                        if after_finish {
+                            *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(ChvError::InvalidArgument {
+                                    field: "image_upload".to_string(),
+                                    reason: "trailing chunk message after finish".to_string(),
+                                });
+                            if chunk.len() > IMAGE_UPLOAD_MAX_CHUNK_BYTES {
+                                if tx.send(sentinel_finish()).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Some(stord_proto::import_image_request::Payload::Chunk(chunk))
+                        } else if chunk.len() > IMAGE_UPLOAD_MAX_CHUNK_BYTES {
+                            *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                                ChvError::InvalidArgument {
+                                    field: "chunk".to_string(),
+                                    reason: format!(
+                                        "chunk exceeds bounded max of {IMAGE_UPLOAD_MAX_CHUNK_BYTES} bytes"
+                                    ),
+                                },
+                            );
+                            return;
+                        } else if chunk.is_empty() {
+                            continue;
+                        } else {
+                            Some(stord_proto::import_image_request::Payload::Chunk(chunk))
+                        }
+                    }
+                    Some(proto::image_upload_request::Payload::Finish(finish)) => {
+                        if after_finish {
+                            *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(ChvError::InvalidArgument {
+                                    field: "image_upload".to_string(),
+                                    reason: "duplicate finish message".to_string(),
+                                });
+                        } else {
+                            saw_finish = true;
+                        }
+                        Some(stord_proto::import_image_request::Payload::Finish(
+                            stord_proto::ImportImageFinish {
+                                total_size_bytes: finish.total_size_bytes,
+                            },
+                        ))
+                    }
+                    None => {
+                        *relay_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ChvError::InvalidArgument {
+                                field: "image_upload".to_string(),
+                                reason: if after_finish {
+                                    "trailing message without payload after finish".to_string()
+                                } else {
+                                    "image upload message has no payload".to_string()
+                                },
+                            });
+                        if after_finish {
+                            let _ = tx.send(sentinel_finish()).await;
+                        }
+                        return;
+                    }
+                };
+                let payload = match converted {
+                    Some(payload) => payload,
+                    None => continue,
+                };
+                if tx
+                    .send(stord_proto::ImportImageRequest {
+                        payload: Some(payload),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // Keep draining to end-of-stream after Finish so trailing
+                // messages are forwarded/rejected rather than silently ignored.
+            }
+        });
+        let result = stord
+            .import_image(ReceiverStream::new(rx), &operation_id)
+            .await;
+        relay.abort();
+        let relay_err = relay_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match result {
+            Ok(imported) => {
+                if let Some(specific) = relay_err {
+                    // Defensive: a permissive/mock stord could accept the
+                    // stream after Finish; never report success when the
+                    // relay observed trailing/abnormal stream evidence.
+                    return fail_early(specific);
+                }
+                Ok(Response::new(proto::ImageUploadResponse {
+                    result: Some(image_ok_meta(
+                        &operation_id,
+                        observed_generation,
+                        "image uploaded",
+                    )),
+                    image_id: imported.image_id,
+                    format: imported.format,
+                    size_bytes: imported.size_bytes,
+                    sha256: imported.sha256,
+                    absolute_path: imported.absolute_path,
+                    replayed: imported.replayed,
+                }))
+            }
+            Err(error) => {
+                let error = match relay_err {
+                    Some(specific)
+                        if matches!(
+                            &error,
+                            ChvError::Precondition { code, .. } if code == "UPLOAD_CANCELLED"
+                        ) || matches!(&error, ChvError::InvalidArgument { .. }) =>
+                    {
+                        specific
+                    }
+                    _ => error,
+                };
+                fail_early(error)
+            }
+        }
+    }
+
+    async fn delete_image(
+        &self,
+        request: Request<proto::ImageDeleteRequest>,
+    ) -> Result<Response<proto::ImageDeleteResponse>, Status> {
+        let inner = request.into_inner();
+        self.ensure_request_targets_this_node(&inner.node_id, "delete_image")
+            .await?;
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if inner.node_id.is_empty() || meta.target_node_id != inner.node_id {
+            return Err(Status::invalid_argument(
+                "meta.target_node_id must match request node_id",
+            ));
+        }
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let fail = |error: ChvError| -> Result<Response<proto::ImageDeleteResponse>, Status> {
+            match image_result_meta(&meta.operation_id, observed_generation.clone(), &error) {
+                Some(result) => Ok(Response::new(proto::ImageDeleteResponse {
+                    result: Some(result),
+                    image_id: inner.image_id.clone(),
+                    existed: false,
+                    deleted: false,
+                    replayed: false,
+                    absolute_path: String::new(),
+                })),
+                None => Err(image_error_status(&error, "delete_image")),
+            }
+        };
+        if self.stord_backend.backend_class != "local" {
+            return fail(ChvError::Precondition {
+                code: "IMAGE_LOCAL_BACKEND_REQUIRED".to_string(),
+                reason: format!(
+                    "image artifact delete requires the local stord backend; node backend is '{}'",
+                    self.stord_backend.backend_class
+                ),
+            });
+        }
+        let mut stord = match crate::daemon_clients::StordClient::connect(&self.stord_socket).await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return fail(ChvError::BackendUnavailable {
+                    backend: "stord".to_string(),
+                    reason: format!("stord unavailable: {error}"),
+                })
+            }
+        };
+        let req = chv_stord_api::chv_stord_api::DeleteImageRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: meta.operation_id.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            }),
+            image_id: inner.image_id.clone(),
+        };
+        match stord.delete_image(req, &meta.operation_id).await {
+            Ok(deleted) => Ok(Response::new(proto::ImageDeleteResponse {
+                result: Some(image_ok_meta(
+                    &meta.operation_id,
+                    observed_generation,
+                    "image deleted",
+                )),
+                image_id: deleted.image_id,
+                existed: deleted.existed,
+                deleted: deleted.deleted,
+                replayed: deleted.replayed,
+                absolute_path: deleted.absolute_path,
+            })),
+            Err(error) => fail(error),
+        }
     }
 }
 

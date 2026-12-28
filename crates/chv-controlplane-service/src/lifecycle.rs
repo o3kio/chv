@@ -591,6 +591,31 @@ pub trait LifecycleService: Send + Sync {
         requested_by: &str,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError>;
+
+    /// #1208: relay a bounded streamed image upload to the selected node's
+    /// ImageService. Default fails closed so test doubles cannot pretend an
+    /// artifact was written.
+    async fn upload_image(
+        &self,
+        _spec: chv_webui_bff::mutations::ImageUploadSpec,
+        _chunks: tokio::sync::mpsc::Receiver<
+            Result<chv_webui_bff::mutations::ImageUploadChunk, String>,
+        >,
+    ) -> Result<chv_webui_bff::mutations::ImageUploadResult, ControlPlaneServiceError> {
+        Err(ControlPlaneServiceError::Unsupported(
+            "streamed image upload is not configured on this control plane".into(),
+        ))
+    }
+
+    /// #1208: relay an idempotent node-local image artifact delete/reclaim.
+    async fn delete_image(
+        &self,
+        _spec: chv_webui_bff::mutations::ImageDeleteSpec,
+    ) -> Result<chv_webui_bff::mutations::ImageDeleteResult, ControlPlaneServiceError> {
+        Err(ControlPlaneServiceError::Unsupported(
+            "image artifact delete is not configured on this control plane".into(),
+        ))
+    }
 }
 
 /// #990: the facts an operator clone-target reclaim observed and changed.
@@ -9350,6 +9375,159 @@ impl LifecycleServiceImplementation {
     }
 }
 
+/// #1208: map an image relay error to a typed control-plane error preserving
+/// the contract HTTP status/code (old node UNIMPLEMENTED -> 501
+/// FEATURE_UNAVAILABLE, node unreachable -> 503 NODE_UNAVAILABLE, etc.).
+fn map_image_control_error(error: chv_errors::ChvError, surface: &str) -> ControlPlaneServiceError {
+    use chv_errors::ChvError;
+    match error {
+        ChvError::Unimplemented { reason } => ControlPlaneServiceError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: if reason.trim().is_empty() {
+                format!("{surface} is not implemented by this node")
+            } else {
+                reason
+            },
+        },
+        ChvError::Precondition { code, reason } => {
+            let status = match code.as_str() {
+                "INVALID_ARGUMENT"
+                | "INVALID_IMAGE_FORMAT"
+                | "IMAGE_SIZE_MISMATCH"
+                | "IMAGE_CHECKSUM_MISMATCH"
+                | "IMAGE_LOCAL_BACKEND_REQUIRED" => 422,
+                "INSUFFICIENT_STORAGE" | "RESOURCE_EXHAUSTED" => 507,
+                "UPLOAD_CANCELLED" => 408,
+                "OUTCOME_UNKNOWN" => 502,
+                _ => 409,
+            };
+            ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message: reason,
+            }
+        }
+        ChvError::OutcomeUnknown { operation, reason } => ControlPlaneServiceError::ClusterApi {
+            status: 502,
+            code: "OUTCOME_UNKNOWN".to_string(),
+            message: format!("{operation}: {reason}"),
+        },
+        ChvError::InvalidArgument { field, reason } => {
+            ControlPlaneServiceError::InvalidArgument(format!("{field}: {reason}"))
+        }
+        ChvError::NotFound { resource, id } => {
+            ControlPlaneServiceError::NotFound(format!("{resource} {id} not found"))
+        }
+        ChvError::AlreadyExists { resource, id } => ControlPlaneServiceError::ClusterApi {
+            status: 409,
+            code: "ALREADY_EXISTS".to_string(),
+            message: format!("{resource} {id} already exists"),
+        },
+        ChvError::Conflict { resource, id } => {
+            ControlPlaneServiceError::Conflict(format!("{resource}: {id}"))
+        }
+        ChvError::ResourceExhausted { reason } => ControlPlaneServiceError::ClusterApi {
+            status: 507,
+            code: "RESOURCE_EXHAUSTED".to_string(),
+            message: reason,
+        },
+        ChvError::BackendUnavailable { backend, reason } => {
+            ControlPlaneServiceError::NodeUnavailable(format!(
+                "{surface} unavailable via {backend}: {reason}"
+            ))
+        }
+        ChvError::Internal { reason } => ControlPlaneServiceError::Internal(reason),
+        other => ControlPlaneServiceError::Internal(format!("{surface} failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod image_control_error_mapping_tests {
+    use super::map_image_control_error;
+    use crate::ControlPlaneServiceError;
+    use chv_errors::ChvError;
+
+    #[test]
+    fn old_node_unimplemented_maps_to_typed_feature_unavailable_501() {
+        let mapped = map_image_control_error(
+            ChvError::Unimplemented {
+                reason: "old node does not implement ImageService".into(),
+            },
+            "image upload",
+        );
+        match mapped {
+            ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 501);
+                assert_eq!(code, "FEATURE_UNAVAILABLE");
+                assert!(message.contains("old node"));
+            }
+            other => panic!("expected 501 FEATURE_UNAVAILABLE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn precondition_codes_map_to_truthful_http_statuses() {
+        for (code, expected_status) in [
+            ("INVALID_IMAGE_FORMAT", 422),
+            ("IMAGE_SIZE_MISMATCH", 422),
+            ("IMAGE_CHECKSUM_MISMATCH", 422),
+            ("IMAGE_LOCAL_BACKEND_REQUIRED", 422),
+            ("INSUFFICIENT_STORAGE", 507),
+            ("RESOURCE_EXHAUSTED", 507),
+            ("UPLOAD_CANCELLED", 408),
+            ("OUTCOME_UNKNOWN", 502),
+            ("IMAGE_UPLOAD_PENDING", 409),
+            ("IMAGE_IN_USE", 409),
+        ] {
+            let mapped = map_image_control_error(
+                ChvError::Precondition {
+                    code: code.into(),
+                    reason: "detail".into(),
+                },
+                "image upload",
+            );
+            match mapped {
+                ControlPlaneServiceError::ClusterApi {
+                    status,
+                    code: got,
+                    message,
+                } => {
+                    assert_eq!(status, expected_status, "code={code}");
+                    assert_eq!(got, code);
+                    assert_eq!(message, "detail");
+                }
+                other => panic!("expected ClusterApi for {code}, got {other:?}"),
+            }
+        }
+        let mapped = map_image_control_error(
+            ChvError::BackendUnavailable {
+                backend: "stord".into(),
+                reason: "socket down".into(),
+            },
+            "image upload",
+        );
+        assert!(
+            matches!(mapped, ControlPlaneServiceError::NodeUnavailable(msg) if msg.contains("socket down"))
+        );
+        let mapped = map_image_control_error(
+            ChvError::InvalidArgument {
+                field: "image_id".into(),
+                reason: "unsafe".into(),
+            },
+            "image upload",
+        );
+        assert!(matches!(
+            mapped,
+            ControlPlaneServiceError::InvalidArgument(_)
+        ));
+    }
+}
+
 #[async_trait]
 impl LifecycleService for LifecycleServiceImplementation {
     async fn create_vm(
@@ -14636,6 +14814,398 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )))
             }
         }
+    }
+
+    async fn upload_image(
+        &self,
+        spec: chv_webui_bff::mutations::ImageUploadSpec,
+        chunks: tokio::sync::mpsc::Receiver<
+            Result<chv_webui_bff::mutations::ImageUploadChunk, String>,
+        >,
+    ) -> Result<chv_webui_bff::mutations::ImageUploadResult, ControlPlaneServiceError> {
+        use chv_webui_bff::mutations::ImageUploadResult;
+        let node_id = Self::parse_node_id(spec.node_id.clone())?;
+        if spec.image_id.is_empty()
+            || !chv_common::is_safe_id(&spec.image_id)
+            || spec.image_id.contains('/')
+            || spec.image_id.contains('\\')
+            || spec.image_id.contains("..")
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "image_id must be a single safe path component".into(),
+            ));
+        }
+        if spec.format != "qcow2" {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "only format 'qcow2' is supported for streamed image upload".into(),
+            ));
+        }
+        if spec.expected_size_bytes == 0 || spec.expected_size_bytes > 100 * 1024 * 1024 * 1024 {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "expected_size_bytes must be between 1 and 100 GiB".into(),
+            ));
+        }
+        let egress = self.node_egress.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Unsupported(
+                "streamed image upload is not configured on this control plane".into(),
+            )
+        })?;
+        let resolved =
+            resolve_node_endpoint(&egress.node_repo, &egress.agent_transport, node_id.as_str())
+                .await
+                .map_err(|e| ControlPlaneServiceError::InvalidArgument(e.to_string()))?;
+        let mut client = egress
+            .pool
+            .get_or_connect(node_id.as_str(), &resolved)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::NodeUnavailable(format!(
+                    "cannot reach agent for node {node_id}: {e}"
+                ))
+            })?;
+        let start = proto::ImageUploadRequest {
+            payload: Some(proto::image_upload_request::Payload::Start(
+                proto::ImageUploadStart {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: spec.operation_id.clone(),
+                        requested_by: spec.requested_by.clone(),
+                        target_node_id: node_id.to_string(),
+                        desired_state_version: String::new(),
+                        request_unix_ms: Self::now_ms(),
+                    }),
+                    node_id: node_id.to_string(),
+                    image_id: spec.image_id.clone(),
+                    format: spec.format.clone(),
+                    expected_size_bytes: spec.expected_size_bytes,
+                    expected_sha256: spec.expected_sha256.clone().unwrap_or_default(),
+                },
+            )),
+        };
+        let chunk_error: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let chunk_error_task = chunk_error.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<proto::ImageUploadRequest>(4);
+        let relay = tokio::spawn(relay_image_upload_chunks(
+            tx,
+            start,
+            chunks,
+            chunk_error_task,
+        ));
+        let mut rx = rx;
+        let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let result = client.import_image(stream, &spec.operation_id).await;
+        relay.abort();
+        let stream_error = chunk_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match result {
+            Ok(response) => {
+                if let Some(message) = stream_error {
+                    return Err(ControlPlaneServiceError::InvalidArgument(message));
+                }
+                if response.image_id != spec.image_id {
+                    return Err(ControlPlaneServiceError::Internal(format!(
+                        "agent returned image id '{}' for upload '{}'",
+                        response.image_id, spec.image_id
+                    )));
+                }
+                if response.absolute_path.is_empty() || response.sha256.is_empty() {
+                    return Err(ControlPlaneServiceError::Internal(
+                        "agent returned an image upload result without verified path/digest".into(),
+                    ));
+                }
+                Ok(ImageUploadResult {
+                    image_id: response.image_id,
+                    node_id: node_id.to_string(),
+                    format: response.format,
+                    size_bytes: response.size_bytes,
+                    sha256: response.sha256,
+                    absolute_path: response.absolute_path,
+                    replayed: response.replayed,
+                })
+            }
+            Err(error) => {
+                if let Some(message) = stream_error {
+                    if matches!(
+                        &error,
+                        chv_errors::ChvError::Precondition { code, .. } if code == "UPLOAD_CANCELLED"
+                    ) || matches!(&error, chv_errors::ChvError::InvalidArgument { .. })
+                    {
+                        return Err(ControlPlaneServiceError::InvalidArgument(message));
+                    }
+                }
+                Err(map_image_control_error(error, "image upload"))
+            }
+        }
+    }
+
+    async fn delete_image(
+        &self,
+        spec: chv_webui_bff::mutations::ImageDeleteSpec,
+    ) -> Result<chv_webui_bff::mutations::ImageDeleteResult, ControlPlaneServiceError> {
+        use chv_webui_bff::mutations::ImageDeleteResult;
+        let node_id = Self::parse_node_id(spec.node_id.clone())?;
+        if spec.image_id.is_empty()
+            || !chv_common::is_safe_id(&spec.image_id)
+            || spec.image_id.contains('/')
+            || spec.image_id.contains('\\')
+            || spec.image_id.contains("..")
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "image_id must be a single safe path component".into(),
+            ));
+        }
+        let egress = self.node_egress.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Unsupported(
+                "image artifact delete is not configured on this control plane".into(),
+            )
+        })?;
+        let resolved =
+            resolve_node_endpoint(&egress.node_repo, &egress.agent_transport, node_id.as_str())
+                .await
+                .map_err(|e| ControlPlaneServiceError::InvalidArgument(e.to_string()))?;
+        let mut client = egress
+            .pool
+            .get_or_connect(node_id.as_str(), &resolved)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::NodeUnavailable(format!(
+                    "cannot reach agent for node {node_id}: {e}"
+                ))
+            })?;
+        let response = client
+            .delete_image(
+                node_id.as_str(),
+                &spec.image_id,
+                &spec.operation_id,
+                Some(&spec.requested_by),
+            )
+            .await
+            .map_err(|e| map_image_control_error(e, "image artifact delete"))?;
+        Ok(ImageDeleteResult {
+            image_id: response.image_id,
+            node_id: node_id.to_string(),
+            existed: response.existed,
+            deleted: response.deleted,
+            replayed: response.replayed,
+            absolute_path: response.absolute_path,
+        })
+    }
+}
+
+/// Forward the caller's upload stream to the agent. After Finish, keep
+/// polling to end-of-stream so any trailing Data (non-empty or not), duplicate
+/// Finish, timeout, or upstream error is observed and recorded instead of
+/// being silently dropped; a sentinel duplicate Finish is emitted when the
+/// stream fails after Finish so an over-permissive agent cannot publish.
+async fn relay_image_upload_chunks(
+    tx: tokio::sync::mpsc::Sender<proto::ImageUploadRequest>,
+    start: proto::ImageUploadRequest,
+    mut chunks: tokio::sync::mpsc::Receiver<
+        Result<chv_webui_bff::mutations::ImageUploadChunk, String>,
+    >,
+    chunk_error_task: Arc<std::sync::Mutex<Option<String>>>,
+) {
+    use chv_webui_bff::mutations::ImageUploadChunk;
+    if tx.send(start).await.is_err() {
+        return;
+    }
+    let mut saw_finish = false;
+    let sentinel_finish = || proto::ImageUploadRequest {
+        payload: Some(proto::image_upload_request::Payload::Finish(
+            proto::ImageUploadFinish {
+                total_size_bytes: 0,
+            },
+        )),
+    };
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(60), chunks.recv()).await;
+        let item = match next {
+            Err(_) => {
+                *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("image upload idle timeout".to_string());
+                if saw_finish {
+                    let _ = tx.send(sentinel_finish()).await;
+                }
+                return;
+            }
+            Ok(None) => {
+                if !saw_finish {
+                    *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some("image upload stream ended before finish".to_string());
+                }
+                return;
+            }
+            Ok(Some(Err(message))) => {
+                *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                if saw_finish {
+                    let _ = tx.send(sentinel_finish()).await;
+                }
+                return;
+            }
+            Ok(Some(Ok(item))) => item,
+        };
+        let after_finish = saw_finish;
+        let message = match item {
+            ImageUploadChunk::Data(data) => {
+                if after_finish {
+                    *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some("trailing image upload data after finish".to_string());
+                    if data.len() > 8 * 1024 * 1024 {
+                        if tx.send(sentinel_finish()).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                } else if data.len() > 8 * 1024 * 1024 {
+                    *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "chunk exceeds bounded max of {} bytes",
+                        8 * 1024 * 1024
+                    ));
+                    return;
+                }
+                proto::ImageUploadRequest {
+                    payload: Some(proto::image_upload_request::Payload::Chunk(data)),
+                }
+            }
+            ImageUploadChunk::Finish { total_size_bytes } => {
+                if after_finish {
+                    *chunk_error_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some("duplicate image upload finish message".to_string());
+                } else {
+                    saw_finish = true;
+                }
+                proto::ImageUploadRequest {
+                    payload: Some(proto::image_upload_request::Payload::Finish(
+                        proto::ImageUploadFinish { total_size_bytes },
+                    )),
+                }
+            }
+        };
+        if tx.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_upload_relay_tests {
+    use super::{proto, relay_image_upload_chunks};
+    use chv_webui_bff::mutations::ImageUploadChunk;
+    use std::sync::{Arc, Mutex};
+
+    fn start_message() -> proto::ImageUploadRequest {
+        proto::ImageUploadRequest {
+            payload: Some(proto::image_upload_request::Payload::Start(
+                proto::ImageUploadStart {
+                    meta: None,
+                    node_id: "node-1".to_string(),
+                    image_id: "img-1".to_string(),
+                    format: "qcow2".to_string(),
+                    expected_size_bytes: 4,
+                    expected_sha256: String::new(),
+                },
+            )),
+        }
+    }
+
+    fn kind(message: &proto::ImageUploadRequest) -> &'static str {
+        match message.payload {
+            Some(proto::image_upload_request::Payload::Start(_)) => "start",
+            Some(proto::image_upload_request::Payload::Chunk(_)) => "chunk",
+            Some(proto::image_upload_request::Payload::Finish(_)) => "finish",
+            None => "none",
+        }
+    }
+
+    async fn run_relay(
+        items: Vec<Result<ImageUploadChunk, String>>,
+    ) -> (Vec<&'static str>, Option<String>) {
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(items.len().max(1));
+        for item in items {
+            chunk_tx.send(item).await.unwrap();
+        }
+        drop(chunk_tx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let error = Arc::new(Mutex::new(None));
+        relay_image_upload_chunks(tx, start_message(), chunk_rx, error.clone()).await;
+        let mut kinds = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            kinds.push(kind(&message));
+        }
+        let error = error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (kinds, error)
+    }
+
+    #[tokio::test]
+    async fn well_formed_stream_forwards_start_chunk_finish_without_error() {
+        let (kinds, error) = run_relay(vec![
+            Ok(ImageUploadChunk::Data(b"QFI\xfb".to_vec())),
+            Ok(ImageUploadChunk::Finish {
+                total_size_bytes: 4,
+            }),
+        ])
+        .await;
+        assert_eq!(kinds, vec!["start", "chunk", "finish"]);
+        assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn trailing_chunk_after_finish_is_drained_forwarded_and_recorded() {
+        let (kinds, error) = run_relay(vec![
+            Ok(ImageUploadChunk::Data(b"QFI\xfb".to_vec())),
+            Ok(ImageUploadChunk::Finish {
+                total_size_bytes: 4,
+            }),
+            Ok(ImageUploadChunk::Data(b"late".to_vec())),
+        ])
+        .await;
+        assert_eq!(kinds, vec!["start", "chunk", "finish", "chunk"]);
+        assert_eq!(
+            error.as_deref(),
+            Some("trailing image upload data after finish")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_finish_is_forwarded_and_recorded() {
+        let (kinds, error) = run_relay(vec![
+            Ok(ImageUploadChunk::Data(b"QFI\xfb".to_vec())),
+            Ok(ImageUploadChunk::Finish {
+                total_size_bytes: 4,
+            }),
+            Ok(ImageUploadChunk::Finish {
+                total_size_bytes: 4,
+            }),
+        ])
+        .await;
+        assert_eq!(kinds, vec!["start", "chunk", "finish", "finish"]);
+        assert_eq!(
+            error.as_deref(),
+            Some("duplicate image upload finish message")
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_error_after_finish_emits_sentinel_finish_and_records_error() {
+        let (kinds, error) = run_relay(vec![
+            Ok(ImageUploadChunk::Data(b"QFI\xfb".to_vec())),
+            Ok(ImageUploadChunk::Finish {
+                total_size_bytes: 4,
+            }),
+            Err("client disconnect after finish".to_string()),
+        ])
+        .await;
+        assert_eq!(kinds, vec!["start", "chunk", "finish", "finish"]);
+        assert_eq!(error.as_deref(), Some("client disconnect after finish"));
+    }
+
+    #[tokio::test]
+    async fn stream_end_before_finish_records_error() {
+        let (kinds, error) = run_relay(vec![Ok(ImageUploadChunk::Data(b"QFI\xfb".to_vec()))]).await;
+        assert_eq!(kinds, vec!["start", "chunk"]);
+        assert_eq!(
+            error.as_deref(),
+            Some("image upload stream ended before finish")
+        );
     }
 }
 

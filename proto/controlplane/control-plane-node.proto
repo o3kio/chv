@@ -2062,3 +2062,56 @@ service VolumeLeaseService {
   rpc GetVolumeLease(GetVolumeLeaseRequest) returns (GetVolumeLeaseResponse);
   rpc ReportVolumeLeaseViolation(ReportVolumeLeaseViolationRequest) returns (ReportVolumeLeaseViolationResponse);
 }
+
+// Issue #1208: streamed image upload/delete service (additive separate
+// service; appends at file tail to avoid LifecycleService tag/RPC drift).
+message ImageUploadStart {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string image_id = 3;
+  string format = 4;
+  uint64 expected_size_bytes = 5;
+  string expected_sha256 = 6;
+}
+
+message ImageUploadFinish {
+  uint64 total_size_bytes = 1;
+}
+
+message ImageUploadRequest {
+  oneof payload {
+    ImageUploadStart start = 1;
+    bytes chunk = 2;
+    ImageUploadFinish finish = 3;
+  }
+}
+
+message ImageUploadResponse {
+  ResultMeta result = 1;
+  string image_id = 2;
+  string format = 3;
+  uint64 size_bytes = 4;
+  string sha256 = 5;
+  string absolute_path = 6;
+  bool replayed = 7;
+}
+
+message ImageDeleteRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string image_id = 3;
+}
+
+message ImageDeleteResponse {
+  ResultMeta result = 1;
+  string image_id = 2;
+  bool existed = 3;
+  bool deleted = 4;
+  bool replayed = 5;
+  string absolute_path = 6;
+}
+
+service ImageService {
+  rpc ImportImage(stream ImageUploadRequest) returns (ImageUploadResponse);
+  rpc DeleteImage(ImageDeleteRequest) returns (ImageDeleteResponse);
+}

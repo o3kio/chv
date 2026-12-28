@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method},
     middleware,
     routing::{delete, get, patch, post},
@@ -458,6 +459,12 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         .route(
             "/v1/networks/mutate",
             post(crate::handlers::networks::mutate_network),
+        )
+        .route(
+            "/v1/images/upload",
+            post(crate::handlers::images::upload_image).layer(DefaultBodyLimit::max(
+                crate::handlers::images::IMAGE_UPLOAD_BODY_LIMIT_BYTES,
+            )),
         )
         .route(
             "/v1/images/import",

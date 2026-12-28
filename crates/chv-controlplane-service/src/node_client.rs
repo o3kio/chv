@@ -409,6 +409,8 @@ pub struct NodeClient {
     lifecycle: proto::lifecycle_service_client::LifecycleServiceClient<Channel>,
     migration_control:
         proto::migration_control_service_client::MigrationControlServiceClient<Channel>,
+    /// #1208: separate additive ImageService on the same channel.
+    image: proto::image_service_client::ImageServiceClient<Channel>,
     circuit_breaker: Arc<CircuitBreaker>,
     /// Per-dispatch agent authentication material: the node-bound credential
     /// (#1054) and, only on the single-host compatibility path, the legacy
@@ -702,11 +704,91 @@ impl NodeClient {
                 channel.clone(),
             ),
             migration_control:
-                proto::migration_control_service_client::MigrationControlServiceClient::new(channel),
+                proto::migration_control_service_client::MigrationControlServiceClient::new(
+                    channel.clone(),
+                ),
+            image: proto::image_service_client::ImageServiceClient::new(channel),
             circuit_breaker,
             auth,
             presented_server_serial: None,
         }
+    }
+
+    /// #1208: stream an image to the node's ImageService. No fixed unary
+    /// deadline is applied (bytes scale with image size); cancellation and
+    /// idle/progress bounds are enforced by the relay and stord.
+    pub async fn import_image<S>(
+        &mut self,
+        stream: S,
+        operation_id: &str,
+    ) -> Result<proto::ImageUploadResponse, ChvError>
+    where
+        S: futures::Stream<Item = proto::ImageUploadRequest> + Send + 'static,
+    {
+        let method = "import_image";
+        let span = tracing::info_span!("import_image", operation_id);
+        self.circuit_breaker.check(method)?;
+        let request = with_operation_id_metadata(stream, operation_id, &self.auth);
+        let result = self
+            .image
+            .import_image(request)
+            .instrument(span)
+            .await
+            .map_err(map_stream_status)
+            .and_then(|response| {
+                let response = response.into_inner();
+                check_image_result_meta(response.result.as_ref(), method)?;
+                Ok(response)
+            });
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// #1208: idempotently delete a node-local image artifact via the agent
+    /// ImageService (bounded administrative RPC).
+    pub async fn delete_image(
+        &mut self,
+        node_id: &str,
+        image_id: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+    ) -> Result<proto::ImageDeleteResponse, ChvError> {
+        let method = "delete_image";
+        let req = proto::ImageDeleteRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            image_id: image_id.to_string(),
+        };
+        let span = tracing::info_span!("delete_image", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.image
+                .delete_image(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await
+        .and_then(|response| {
+            check_image_result_meta(response.result.as_ref(), method)?;
+            Ok(response)
+        });
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        }
+        result
     }
 
     pub async fn apply_vm_desired_state(
@@ -3757,6 +3839,94 @@ pub(crate) fn node_identity_revoked(node_id: &str) -> ChvError {
             "NODE_IDENTITY_REVOKED: the node-server certificate presented by node {node_id} is \
              denylisted; re-enrollment with a fresh bootstrap token is required (ADR-029 §3)"
         ),
+    }
+}
+
+fn map_stream_status(status: tonic::Status) -> ChvError {
+    if let Some(code) = status
+        .metadata()
+        .get(REFUSAL_CODE_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !code.is_empty() {
+            return ChvError::Precondition {
+                code: code.to_string(),
+                reason: format!("agent image RPC failed: {status}"),
+            };
+        }
+    }
+    match status.code() {
+        tonic::Code::Unimplemented => ChvError::Unimplemented {
+            reason: format!("agent image RPC failed: {status}"),
+        },
+        tonic::Code::InvalidArgument => ChvError::InvalidArgument {
+            field: "agent image RPC".to_string(),
+            reason: status.to_string(),
+        },
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: status.to_string(),
+        },
+        _ => ChvError::Internal {
+            reason: format!("agent image RPC failed: {status}"),
+        },
+    }
+}
+
+/// #1208: decode the agent's in-band ResultMeta for image upload/delete.
+/// Preserves the stable contract code (FEATURE_UNAVAILABLE for old nodes,
+/// coded upload/delete refusals) as a typed error.
+fn check_image_result_meta(
+    result: Option<&proto::ResultMeta>,
+    operation: &str,
+) -> Result<(), ChvError> {
+    let result = result.ok_or_else(|| ChvError::InvalidArgument {
+        field: format!("{operation} result"),
+        reason: "agent returned no ResultMeta".to_string(),
+    })?;
+    if result.status.eq_ignore_ascii_case("ok")
+        || result.status.eq_ignore_ascii_case("0")
+        || result.status.is_empty()
+    {
+        return Ok(());
+    }
+    let code = if result.error_code.trim().is_empty() {
+        "FAILED_PRECONDITION"
+    } else {
+        result.error_code.trim()
+    };
+    let reason = if result.human_summary.trim().is_empty() {
+        format!("agent {operation} failed ({code})")
+    } else {
+        result.human_summary.clone()
+    };
+    match code {
+        "FEATURE_UNAVAILABLE" | "UNIMPLEMENTED" => Err(ChvError::Unimplemented { reason }),
+        "OUTCOME_UNKNOWN" => Err(ChvError::OutcomeUnknown {
+            operation: format!("agent {operation}"),
+            reason,
+        }),
+        "INVALID_ARGUMENT" => Err(ChvError::InvalidArgument {
+            field: format!("agent {operation}"),
+            reason,
+        }),
+        "RESOURCE_EXHAUSTED" => Err(ChvError::ResourceExhausted { reason }),
+        "ALREADY_EXISTS" => Err(ChvError::AlreadyExists {
+            resource: format!("agent {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        "NOT_FOUND" => Err(ChvError::NotFound {
+            resource: format!("agent {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        "CONFLICT" => Err(ChvError::Conflict {
+            resource: format!("agent {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        custom => Err(ChvError::Precondition {
+            code: custom.to_string(),
+            reason,
+        }),
     }
 }
 

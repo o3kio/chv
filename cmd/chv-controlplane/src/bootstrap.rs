@@ -718,10 +718,10 @@ pub async fn build_service(
         netbox_runs: Arc::new(chv_controlplane_store::NetboxProjectionRunRepository::new(
             pool.clone(),
         )),
-        mutations: Arc::new(ControlPlaneMutationService::new(
-            pool.clone(),
-            lifecycle_service.clone(),
-        )),
+        mutations: Arc::new(
+            ControlPlaneMutationService::new(pool.clone(), lifecycle_service.clone())
+                .with_image_storage_budget_bytes(config.image_storage.global_budget_bytes()),
+        ),
         monitoring: monitoring_store.clone(),
         monitoring_health: monitoring_health.clone(),
         jwt_secret: config.effective_user_jwt_secret(),

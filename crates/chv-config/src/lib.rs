@@ -3382,6 +3382,37 @@ pub struct ControlPlaneConfig {
     /// bypass the lane but reuse the deadline policy.
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    /// #1208 cluster-scoped streamed image storage budget (GiB). In-flight
+    /// reservations are additionally bounded by the per-request 100 GiB cap
+    /// and node-local free-space headroom in stord.
+    #[serde(default)]
+    pub image_storage: ImageStorageConfig,
+}
+
+/// #1208: cluster-scoped image storage budget configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageStorageConfig {
+    /// Maximum sum of committed uploaded image bytes across all nodes.
+    #[serde(default = "default_image_global_budget_gib")]
+    pub global_budget_gib: u64,
+}
+
+impl Default for ImageStorageConfig {
+    fn default() -> Self {
+        Self {
+            global_budget_gib: default_image_global_budget_gib(),
+        }
+    }
+}
+
+impl ImageStorageConfig {
+    pub fn global_budget_bytes(&self) -> u64 {
+        self.global_budget_gib.saturating_mul(1024 * 1024 * 1024)
+    }
+}
+
+fn default_image_global_budget_gib() -> u64 {
+    1024
 }
 
 /// TLS configuration for the manager's HTTP listener (BFF + guest
@@ -3463,6 +3494,7 @@ impl Default for ControlPlaneConfig {
             ha: FeatureGate::default(),
             backup: FeatureGate::default(),
             orchestrator: OrchestratorConfig::default(),
+            image_storage: ImageStorageConfig::default(),
         }
     }
 }

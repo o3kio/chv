@@ -1287,6 +1287,7 @@ struct ImageBootLookupRow {
     boot_direct_kernel_capable: Option<i64>,
     version: Option<String>,
     checksum: Option<String>,
+    node_id: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -1567,6 +1568,7 @@ pub async fn create_vm(
     let mut resolved_direct_kernel_capable = false;
     let mut resolved_image_architecture: Option<String> = None;
     let mut resolved_image_checksum: Option<String> = None;
+    let mut resolved_image_node_id: Option<String> = None;
     if image_ref != "default" && !image_ref.is_empty() {
         tracing::info!(%image_ref, "create_vm: looking up image in DB");
         // Resolve by image_id first; if that misses, by display name —
@@ -1578,7 +1580,7 @@ pub async fn create_vm(
         // resolve a DIFFERENT image whose display_name collides with
         // the id string.
         let id_row = sqlx::query_as::<_, ImageBootLookupRow>(
-            "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum FROM images WHERE image_id = ?",
+            "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum, node_id FROM images WHERE image_id = ?",
         )
         .bind(&image_ref)
         .fetch_optional(&state.pool)
@@ -1592,7 +1594,7 @@ pub async fn create_vm(
                     // rowid tiebreaker: created_at has second granularity and
                     // imports within the same second must still resolve
                     // deterministically to the most recently inserted row.
-                    "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    "SELECT image_id, source_url, boot_direct_kernel_capable, version, checksum, node_id FROM images WHERE display_name = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 )
                 .bind(&image_ref)
                 .fetch_optional(&state.pool)
@@ -1611,6 +1613,12 @@ pub async fn create_vm(
                 .filter(|value| !value.is_empty());
             resolved_image_checksum = row
                 .checksum
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            resolved_image_node_id = row
+                .node_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
@@ -1991,6 +1999,74 @@ pub async fn create_vm(
     record_placement_decision(placement.policy);
     let node_id = placement.chosen_node_id.clone();
     tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
+
+    // #1208: re-read the resolved image inside the create transaction so a
+    // concurrent image delete cannot race the pre-transaction metadata lookup
+    // and leave a live VM referencing a soft-deleted image.
+    if let Some(lookup_image_id) = resolved_image_id.as_deref() {
+        let current: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT node_id, status FROM images WHERE image_id = ?")
+                .bind(lookup_image_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| BffError::Internal(format!("failed to re-check image: {}", e)))?;
+        let Some((live_node_id, live_status)) = current else {
+            return Err(BffError::ClusterApi {
+                status: 409,
+                code: "IMAGE_NOT_FOUND".to_string(),
+                message: format!(
+                    "image '{}' was deleted before VM creation committed",
+                    lookup_image_id
+                ),
+            });
+        };
+        match live_status.trim().to_ascii_lowercase().as_str() {
+            "deleted" => {
+                return Err(BffError::ClusterApi {
+                    status: 409,
+                    code: "IMAGE_NOT_FOUND".to_string(),
+                    message: format!(
+                        "image '{}' was deleted before VM creation committed",
+                        lookup_image_id
+                    ),
+                });
+            }
+            "deleting" => {
+                return Err(BffError::ClusterApi {
+                    status: 409,
+                    code: "IMAGE_DELETE_IN_PROGRESS".to_string(),
+                    message: format!(
+                        "image '{}' is being deleted; retry creation after the delete finishes",
+                        lookup_image_id
+                    ),
+                });
+            }
+            _ => {}
+        }
+        resolved_image_node_id = live_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+
+    // #1208 D2: a streamed image is node-local. Refuse creation when the
+    // uploaded image is pinned to a different node than placement selected;
+    // legacy/admin metadata-only rows have node_id NULL and keep old behavior.
+    if let Some(image_node_id) = resolved_image_node_id.as_deref() {
+        if image_node_id != node_id {
+            return Err(BffError::ClusterApi {
+                status: 409,
+                code: "IMAGE_NODE_MISMATCH".to_string(),
+                message: format!(
+                    "uploaded image '{}' is stored on node '{}' but placement selected node '{}'; upload the image to the target node or select a placement node that owns it",
+                    resolved_image_id.as_deref().unwrap_or(&image_ref),
+                    image_node_id,
+                    node_id
+                ),
+            });
+        }
+    }
 
     // E07.2b/E07: an `nfs` boot disk additionally requires fresh,
     // eligible, and still-advertised export facts on the node placement
