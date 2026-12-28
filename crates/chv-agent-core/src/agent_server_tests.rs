@@ -2956,7 +2956,10 @@ async fn boot_failure_harness(fail_delete: bool) -> BootFailureHarness {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -3104,7 +3107,10 @@ async fn create_vm_boot_failure_compensates_and_leaves_no_vm_or_handles() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -3535,6 +3541,11 @@ impl Default for CopyGate {
 #[derive(Default)]
 struct MockStord {
     opens: StordOpenLog,
+    /// #1208: when true, import_image drains the stream and returns a
+    /// permissive success so agent-side trailing-message rejection can be
+    /// pinned even with an over-permissive stord peer.
+    image_upload_permissive: Arc<std::sync::atomic::AtomicBool>,
+    image_upload_observed: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl MockStord {
@@ -3562,6 +3573,61 @@ impl MockStord {
 
 #[tonic::async_trait]
 impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockStord {
+    async fn import_image(
+        &self,
+        req: Request<tonic::Streaming<chv_stord_api::chv_stord_api::ImportImageRequest>>,
+    ) -> Result<Response<chv_stord_api::chv_stord_api::ImportImageResponse>, Status> {
+        let mut stream = req.into_inner();
+        let mut observed = Vec::new();
+        while let Some(message) = stream.message().await? {
+            let tag = match message.payload {
+                Some(chv_stord_api::chv_stord_api::import_image_request::Payload::Start(_)) => {
+                    "start"
+                }
+                Some(chv_stord_api::chv_stord_api::import_image_request::Payload::Chunk(_)) => {
+                    "chunk"
+                }
+                Some(chv_stord_api::chv_stord_api::import_image_request::Payload::Finish(_)) => {
+                    "finish"
+                }
+                None => "none",
+            };
+            observed.push(tag.to_string());
+        }
+        *self
+            .image_upload_observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = observed;
+        if !self
+            .image_upload_permissive
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::unimplemented(""));
+        }
+        Ok(Response::new(
+            chv_stord_api::chv_stord_api::ImportImageResponse {
+                result: Some(chv_stord_api::chv_stord_api::Result {
+                    status: "ok".to_string(),
+                    error_code: String::new(),
+                    human_summary: "ok".to_string(),
+                }),
+                image_id: "img-1".to_string(),
+                format: "qcow2".to_string(),
+                size_bytes: 64,
+                sha256: format!("sha256:{}", "a".repeat(64)),
+                absolute_path: "/tmp/img-1.qcow2".to_string(),
+                replayed: false,
+            },
+        ))
+    }
+
+    async fn delete_image(
+        &self,
+        _req: Request<chv_stord_api::chv_stord_api::DeleteImageRequest>,
+    ) -> Result<Response<chv_stord_api::chv_stord_api::DeleteImageResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
     // E08: the offline copy RPCs are not exercised by these mocks; the
     // agent carrier has its own suite.
     async fn copy_volume(
@@ -4050,6 +4116,20 @@ struct MockCleanupStord {
 
 #[tonic::async_trait]
 impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockCleanupStord {
+    async fn import_image(
+        &self,
+        _req: Request<tonic::Streaming<chv_stord_api::chv_stord_api::ImportImageRequest>>,
+    ) -> Result<Response<chv_stord_api::chv_stord_api::ImportImageResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
+    async fn delete_image(
+        &self,
+        _req: Request<chv_stord_api::chv_stord_api::DeleteImageRequest>,
+    ) -> Result<Response<chv_stord_api::chv_stord_api::DeleteImageResponse>, Status> {
+        Err(Status::unimplemented(""))
+    }
+
     // E08: the offline copy RPCs are not exercised by these mocks; the
     // agent carrier has its own suite.
     async fn copy_volume(
@@ -4718,7 +4798,10 @@ async fn apply_volume_desired_state_threads_backend_class_to_stord_open() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -5272,7 +5355,10 @@ async fn create_volume_test_server() -> (AgentServer, StordOpenLog, tempfile::Te
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -6363,7 +6449,10 @@ async fn create_volume_test_server_with_leases(
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -8215,7 +8304,10 @@ async fn create_volume_nfs_with_an_unpersistable_hint_never_reaches_stord() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -10059,7 +10151,10 @@ async fn create_vm_legacy_branch_threads_disk_backend_class_to_stord() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -10923,7 +11018,10 @@ async fn create_vm_threads_the_nfs_export_identity_into_locator_options() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11028,7 +11126,10 @@ async fn create_vm_test_server(
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11260,7 +11361,10 @@ async fn create_vm_unwinds_opened_disks_when_a_nic_attach_fails() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11349,7 +11453,10 @@ async fn create_vm_unwinds_prepared_resources_when_the_runtime_create_fails() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11468,7 +11575,10 @@ async fn create_vm_refuses_a_read_only_nfs_disk_before_acquiring_or_opening() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11547,7 +11657,10 @@ async fn create_vm_refuses_an_nfs_disk_without_the_export_identity() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11602,7 +11715,10 @@ async fn create_vm_refuses_an_unsafe_nfs_volume_id() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -11671,7 +11787,10 @@ async fn create_vm_legacy_branch_shapes_lvm_locator_from_stord_backend() {
             tonic::transport::Server::builder()
                 .add_service(
                     chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                        MockStord { opens },
+                        MockStord {
+                            opens,
+                            ..Default::default()
+                        },
                     ),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
@@ -24580,4 +24699,398 @@ async fn migration_status_observation_is_identity_bound_and_exposes_durable_mark
             .state,
         proto::MigrationObservationState::LegacyUnsupported as i32
     );
+}
+
+// #1208: agent ImageService relay validation and truthful failures.
+// ---------------------------------------------------------------------
+
+struct QueuedImageDecoder {
+    messages: std::collections::VecDeque<Result<proto::ImageUploadRequest, Status>>,
+}
+
+impl tonic::codec::Decoder for QueuedImageDecoder {
+    type Item = proto::ImageUploadRequest;
+    type Error = Status;
+
+    fn decode(
+        &mut self,
+        _src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        match self.messages.pop_front() {
+            Some(Ok(message)) => Ok(Some(message)),
+            Some(Err(status)) => Err(status),
+            None => Ok(None),
+        }
+    }
+}
+
+fn inbound_image_stream_results(
+    messages: Vec<Result<proto::ImageUploadRequest, Status>>,
+) -> tonic::Streaming<proto::ImageUploadRequest> {
+    let mut framed = Vec::new();
+    for _ in &messages {
+        framed.extend_from_slice(&[0u8; 5]);
+    }
+    tonic::Streaming::new_request(
+        QueuedImageDecoder {
+            messages: messages.into(),
+        },
+        http_body_util::Full::new(tonic::codegen::Bytes::from(framed)),
+        None,
+        None,
+    )
+}
+
+fn inbound_image_stream(
+    messages: Vec<proto::ImageUploadRequest>,
+) -> tonic::Streaming<proto::ImageUploadRequest> {
+    inbound_image_stream_results(messages.into_iter().map(Ok).collect())
+}
+
+fn image_upload_start(
+    target_node_id: &str,
+    node_id: &str,
+    format: &str,
+) -> proto::ImageUploadRequest {
+    proto::ImageUploadRequest {
+        payload: Some(proto::image_upload_request::Payload::Start(
+            proto::ImageUploadStart {
+                meta: Some(proto::RequestMeta {
+                    operation_id: "op-image-1".to_string(),
+                    requested_by: "cp".to_string(),
+                    target_node_id: target_node_id.to_string(),
+                    desired_state_version: String::new(),
+                    request_unix_ms: 0,
+                }),
+                node_id: node_id.to_string(),
+                image_id: "img-1".to_string(),
+                format: format.to_string(),
+                expected_size_bytes: 64,
+                expected_sha256: String::new(),
+            },
+        )),
+    }
+}
+
+#[tokio::test]
+async fn image_import_rejects_wrong_message_wrong_node_and_target_mismatch() {
+    let server = test_server();
+
+    let err = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![proto::ImageUploadRequest {
+            payload: Some(proto::image_upload_request::Payload::Chunk(vec![1, 2])),
+        }])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![image_upload_start(
+            "node-1", "node-1", "qcow2",
+        )])),
+    )
+    .await;
+    // valid local request proceeds to stord connect; no stord socket in
+    // test -> in-band/tranport failure, never a false success.
+    match err {
+        Ok(response) => assert_ne!(
+            response.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_OK
+        ),
+        Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable),
+    }
+
+    // node_id / meta.target_node_id mismatch is rejected structurally.
+    let err = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![image_upload_start(
+            "node-2", "node-1", "qcow2",
+        )])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // A structurally matched request addressed to another node is an
+    // authorization refusal, caught before any stord connection.
+    let err = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![image_upload_start(
+            "node-2", "node-2", "qcow2",
+        )])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn image_import_and_delete_refuse_non_local_backend_and_bad_format_in_band() {
+    let mut server = test_server();
+    server.stord_backend.backend_class = "ceph".to_string();
+    let response = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![image_upload_start(
+            "node-1", "node-1", "qcow2",
+        )])),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let result = response.result.expect("result meta");
+    assert_eq!(result.status, chv_common::ACK_STATUS_FAILED);
+    assert_eq!(result.error_code, "IMAGE_LOCAL_BACKEND_REQUIRED");
+
+    let delete_response = proto::image_service_server::ImageService::delete_image(
+        &server,
+        Request::new(proto::ImageDeleteRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: "op-del-1".into(),
+                requested_by: "cp".into(),
+                target_node_id: "node-1".into(),
+                desired_state_version: String::new(),
+                request_unix_ms: 0,
+            }),
+            node_id: "node-1".into(),
+            image_id: "img-1".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        delete_response.result.unwrap().error_code,
+        "IMAGE_LOCAL_BACKEND_REQUIRED"
+    );
+
+    let server = test_server();
+    let response = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![image_upload_start(
+            "node-1", "node-1", "raw",
+        )])),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let result = response.result.expect("result meta");
+    assert_eq!(result.status, chv_common::ACK_STATUS_FAILED);
+    assert!(result.human_summary.contains("qcow2"), "{result:?}");
+    let err = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![proto::ImageUploadRequest {
+            payload: Some(proto::image_upload_request::Payload::Start(
+                proto::ImageUploadStart {
+                    meta: None,
+                    node_id: "node-1".into(),
+                    image_id: "img-1".into(),
+                    format: "qcow2".into(),
+                    expected_size_bytes: 64,
+                    expected_sha256: String::new(),
+                },
+            )),
+        }])),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+async fn image_upload_test_server_with_permissive_stord() -> (
+    AgentServer,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let stord_socket = dir.path().join("stord.sock");
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = MockStord {
+        image_upload_permissive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        image_upload_observed: observed.clone(),
+        ..Default::default()
+    };
+    let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(
+                chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                    mock,
+                ),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+            .await
+            .ok();
+    });
+    let mut cache = NodeCache::new("node-1");
+    cache.node_state = crate::state_machine::NodeState::TenantReady
+        .as_str()
+        .to_string();
+    cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+    let mock_ch = Arc::new(MockCloudHypervisorAdapter::default());
+    let server = AgentServer::new(
+        Arc::new(tokio::sync::Mutex::new(cache)),
+        VmRuntime::new(mock_ch),
+        stord_socket,
+        dir.path().join("nwd.sock"),
+        None,
+        dir.path().to_path_buf(),
+    );
+    (server, observed, dir)
+}
+
+fn image_chunk(bytes: &[u8]) -> proto::ImageUploadRequest {
+    proto::ImageUploadRequest {
+        payload: Some(proto::image_upload_request::Payload::Chunk(bytes.to_vec())),
+    }
+}
+
+fn image_finish(total: u64) -> proto::ImageUploadRequest {
+    proto::ImageUploadRequest {
+        payload: Some(proto::image_upload_request::Payload::Finish(
+            proto::ImageUploadFinish {
+                total_size_bytes: total,
+            },
+        )),
+    }
+}
+
+#[tokio::test]
+async fn image_import_relay_drains_after_finish_and_rejects_trailing_messages() {
+    let (server, observed, _dir) = image_upload_test_server_with_permissive_stord().await;
+
+    // Baseline well-formed stream succeeds through the permissive peer.
+    let ok = proto::image_service_server::ImageService::import_image(
+        &server,
+        Request::new(inbound_image_stream(vec![
+            image_upload_start("node-1", "node-1", "qcow2"),
+            image_chunk(b"QFI\xfb"),
+            image_finish(64),
+        ])),
+    )
+    .await
+    .expect("well-formed stream should not fail")
+    .into_inner();
+    assert_eq!(
+        ok.result.expect("result meta").status,
+        chv_common::ACK_STATUS_OK
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &["start", "chunk", "finish"]
+    );
+
+    let cases: Vec<(&str, Vec<Result<proto::ImageUploadRequest, Status>>)> = vec![
+        (
+            "trailing chunk",
+            vec![
+                Ok(image_upload_start("node-1", "node-1", "qcow2")),
+                Ok(image_chunk(b"QFI\xfb")),
+                Ok(image_finish(64)),
+                Ok(image_chunk(b"x")),
+            ],
+        ),
+        (
+            "duplicate finish",
+            vec![
+                Ok(image_upload_start("node-1", "node-1", "qcow2")),
+                Ok(image_chunk(b"QFI\xfb")),
+                Ok(image_finish(64)),
+                Ok(image_finish(64)),
+            ],
+        ),
+        (
+            "trailing start",
+            vec![
+                Ok(image_upload_start("node-1", "node-1", "qcow2")),
+                Ok(image_chunk(b"QFI\xfb")),
+                Ok(image_finish(64)),
+                Ok(image_upload_start("node-1", "node-1", "qcow2")),
+            ],
+        ),
+        (
+            "stream error after finish",
+            vec![
+                Ok(image_upload_start("node-1", "node-1", "qcow2")),
+                Ok(image_chunk(b"QFI\xfb")),
+                Ok(image_finish(64)),
+                Err(Status::cancelled("upstream broke after finish")),
+            ],
+        ),
+    ];
+    for (name, messages) in cases {
+        let response = proto::image_service_server::ImageService::import_image(
+            &server,
+            Request::new(inbound_image_stream_results(messages)),
+        )
+        .await;
+        let failed = match response {
+            Ok(resp) => {
+                let result = resp.into_inner().result.expect("result meta");
+                assert_ne!(
+                    result.status,
+                    chv_common::ACK_STATUS_OK,
+                    "{name}: over-permissive stord success must be rejected"
+                );
+                assert!(!result.error_code.is_empty(), "{name}: typed error code");
+                true
+            }
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+                true
+            }
+        };
+        assert!(failed, "{name} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn image_delete_rejects_target_mismatch_and_wrong_node() {
+    let server = test_server();
+    let meta = |target: &str| {
+        Some(proto::RequestMeta {
+            operation_id: "op-del-1".into(),
+            requested_by: "cp".into(),
+            target_node_id: target.into(),
+            desired_state_version: String::new(),
+            request_unix_ms: 0,
+        })
+    };
+    let err = proto::image_service_server::ImageService::delete_image(
+        &server,
+        Request::new(proto::ImageDeleteRequest {
+            meta: meta("node-2"),
+            node_id: "node-1".into(),
+            image_id: "img-1".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = proto::image_service_server::ImageService::delete_image(
+        &server,
+        Request::new(proto::ImageDeleteRequest {
+            meta: meta("node-2"),
+            node_id: "node-2".into(),
+            image_id: "img-1".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let err = proto::image_service_server::ImageService::delete_image(
+        &server,
+        Request::new(proto::ImageDeleteRequest {
+            meta: None,
+            node_id: "node-1".into(),
+            image_id: "img-1".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }

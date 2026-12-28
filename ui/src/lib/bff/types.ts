@@ -672,6 +672,42 @@ export type ImportImageResponse = {
 	status: string;
 };
 
+/** #1208 streamed qcow2 upload input. Metadata is sent before the file. */
+export type UploadImageInput = {
+	file: File;
+	name: string;
+	node_id: string;
+	expected_size_bytes?: number;
+	format?: string;
+	expected_sha256?: string;
+	os?: string;
+	architecture?: string;
+	/** Optional caller key for safe retry/replay of the same upload request. */
+	idempotency_key?: string;
+};
+
+export type UploadImageResponse = {
+	image_id: string;
+	name: string;
+	node_id: string;
+	format: string;
+	size_bytes: number;
+	checksum: string;
+	source_url: string;
+	status: string;
+	os?: string;
+	architecture?: string;
+	operation_id?: string;
+	idempotency_key?: string | null;
+	replayed?: boolean;
+};
+
+export type UploadProgress = {
+	loaded: number;
+	total: number;
+	percent: number;
+};
+
 export type MaintenanceWindow = {
 	window_id: string;
 	/** Legacy compatibility alias for `reason` (the operator-entered label). */
@@ -1103,12 +1139,24 @@ export type UpdateVmMetadataResponse = {
 
 export type DeleteImageRequest = {
 	image_id: string;
+	/** Optional caller key for safe retry/replay of the same delete request. */
+	idempotency_key?: string;
 };
 
 export type DeleteImageResponse = {
-	accepted: boolean;
+	deleted: boolean;
 	image_id: string;
-	summary: string;
+	was_in_use: boolean;
+	usage_count: number;
+	node_id?: string | null;
+	metadata_only: boolean;
+	artifact_deleted: boolean;
+	artifact_existed: boolean;
+	artifact_replayed: boolean;
+	artifact_path?: string | null;
+	operation_id?: string;
+	idempotency_key?: string | null;
+	replayed?: boolean;
 };
 
 export type ListVmSnapshotsRequest = {

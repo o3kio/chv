@@ -21,6 +21,20 @@ import Button from '#lib/components/primitives/Button.svelte';
 	let modalOpen = $state(false);
 	let deletingId = $state<string | null>(null);
 	let deleteError = $state<string | null>(null);
+	const deleteIdempotencyKeys = new Map<string, string>();
+
+	function deleteIdempotencyKey(imageId: string): string {
+		let key = deleteIdempotencyKeys.get(imageId);
+		if (!key) {
+			const random =
+				typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+					? crypto.randomUUID()
+					: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+			key = `delete-${random}`.slice(0, 128);
+			deleteIdempotencyKeys.set(imageId, key);
+		}
+		return key;
+	}
 
 	const model = $derived(data.images);
 	const items = $derived(model.items);
@@ -83,27 +97,46 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const pageDef = getPageDefinition('/images');
 
 	async function handleDelete(imageId: string, imageName: string, usageCount: number) {
-		let confirmMsg = `Delete image "${imageName}"?`;
+		deleteError = null;
 		if (usageCount > 0) {
-			confirmMsg = `WARNING: Image "${imageName}" is referenced by ${usageCount} instances.\n\nDelete anyway? This cannot be undone.`;
+			deleteError =
+				`Image "${imageName}" is referenced by ${usageCount} instance(s) and cannot be deleted. ` +
+				'Delete or retarget those instances first.';
+			return;
 		}
+		const confirmMsg =
+			`Delete image "${imageName}"?\n\nUploaded image bytes stored on its node are reclaimed ` +
+			'if the image is unreferenced. This cannot be undone.';
 		if (!confirm(confirmMsg)) return;
 
 		deletingId = imageId;
-		deleteError = null;
 
 		try {
 			const token = getStoredToken() ?? undefined;
+			const idempotencyKey = deleteIdempotencyKey(imageId);
 			await mutateWithRefresh(
-				() => deleteImage({ image_id: imageId }, token),
+				() => deleteImage({ image_id: imageId, idempotency_key: idempotencyKey }, token),
 				{
 					patterns: ['images:'],
-					successMessage: 'Image deleted',
+					successMessage: (result) => {
+						if (result.metadata_only) {
+							return `Image "${imageName}" metadata deleted (no uploaded artifact on record)`;
+						}
+						if (result.artifact_deleted) {
+							return `Image "${imageName}" deleted and artifact reclaimed from node ${result.node_id}`;
+						}
+						if (!result.artifact_existed) {
+							return `Image "${imageName}" deleted; artifact was already absent from node ${result.node_id}`;
+						}
+						return `Image "${imageName}" deleted`;
+					},
 					errorMessage: 'Failed to delete image',
 				}
 			);
+			deleteIdempotencyKeys.delete(imageId);
 		} catch (err: any) {
-			deleteError = err.message ?? 'Failed to delete image';
+			const code = err?.code ? ` [${err.code}]` : '';
+			deleteError = `${err?.message ?? 'Failed to delete image'}${code}`;
 		} finally {
 			deletingId = null;
 		}

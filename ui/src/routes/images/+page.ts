@@ -11,6 +11,11 @@ export type ImageListItem = {
 	last_updated: string;
 	usage_count: number;
 	size: string;
+	node_id?: string | null;
+	checksum?: string | null;
+	source_url?: string | null;
+	format?: string;
+	size_bytes?: number | null;
 };
 
 export type ImagesListModel = {

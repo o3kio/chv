@@ -659,4 +659,54 @@ service StorageService {
   // control plane closes it post-commit.
   rpc CommitVolumeCopy(CommitVolumeCopyRequest) returns (CommitVolumeCopyResponse);
   rpc DestroyVolumeCopy(DestroyVolumeCopyRequest) returns (Result);
+  // Issue #1208: bounded streamed qcow2 image upload to
+  // `<runtime_dir>/images/<image_id>.qcow2` on the local backend.
+  rpc ImportImage(stream ImportImageRequest) returns (ImportImageResponse);
+  // Issue #1208: idempotent safe local image artifact delete/reclaim.
+  rpc DeleteImage(DeleteImageRequest) returns (DeleteImageResponse);
+}
+
+// Issue #1208 image upload/delete messages (additive, appended).
+message ImportImageStart {
+  Meta meta = 1;
+  string image_id = 2;
+  string format = 3;
+  uint64 expected_size_bytes = 4;
+  string expected_sha256 = 5;
+}
+
+message ImportImageFinish {
+  uint64 total_size_bytes = 1;
+}
+
+message ImportImageRequest {
+  oneof payload {
+    ImportImageStart start = 1;
+    bytes chunk = 2;
+    ImportImageFinish finish = 3;
+  }
+}
+
+message ImportImageResponse {
+  Result result = 1;
+  string image_id = 2;
+  string format = 3;
+  uint64 size_bytes = 4;
+  string sha256 = 5;
+  string absolute_path = 6;
+  bool replayed = 7;
+}
+
+message DeleteImageRequest {
+  Meta meta = 1;
+  string image_id = 2;
+}
+
+message DeleteImageResponse {
+  Result result = 1;
+  string image_id = 2;
+  bool existed = 3;
+  bool deleted = 4;
+  bool replayed = 5;
+  string absolute_path = 6;
 }

@@ -25,6 +25,59 @@ pub struct VmNicAttachmentRequest {
     pub online: bool,
 }
 
+/// #1208: validated metadata for one streamed image upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageUploadSpec {
+    pub image_id: String,
+    pub operation_id: String,
+    pub node_id: String,
+    pub format: String,
+    pub expected_size_bytes: u64,
+    pub expected_sha256: Option<String>,
+    pub requested_by: String,
+}
+
+/// #1208: one item on the bounded BFF -> CP upload stream. `Data` carries at
+/// most the multipart chunk size; `Finish` is sent exactly once after all
+/// bytes. A sender that drops without `Finish` cancels the upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageUploadChunk {
+    Data(Vec<u8>),
+    Finish { total_size_bytes: u64 },
+}
+
+/// #1208: verified result returned by the node-local stord import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageUploadResult {
+    pub image_id: String,
+    pub node_id: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub absolute_path: String,
+    pub replayed: bool,
+}
+
+/// #1208: validated metadata for one node-local image artifact delete/reclaim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDeleteSpec {
+    pub image_id: String,
+    pub operation_id: String,
+    pub node_id: String,
+    pub requested_by: String,
+}
+
+/// #1208: truthful result of an idempotent node-local image artifact delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDeleteResult {
+    pub image_id: String,
+    pub node_id: String,
+    pub existed: bool,
+    pub deleted: bool,
+    pub replayed: bool,
+    pub absolute_path: String,
+}
+
 /// #990: result of an audited operator clone-target reclaim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimCloneTargetResponse {
@@ -655,5 +708,47 @@ pub trait MutationService: Send + Sync {
     ) -> Result<MutateNetworkResponse, BffError> {
         self.mutate_network(network_id, action, force, requested_by)
             .await
+    }
+
+    /// #1208: stream a validated qcow2 upload through the control plane to the
+    /// selected node. Default fails closed with the typed old-node class so
+    /// every test double/alternate adapter keeps compiling without pretending
+    /// an artifact was written.
+    async fn upload_image(
+        &self,
+        _spec: ImageUploadSpec,
+        _chunks: tokio::sync::mpsc::Receiver<Result<ImageUploadChunk, String>>,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<ImageUploadResult, BffError> {
+        Err(BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message: "streamed image upload is not available through this mutation adapter"
+                .to_string(),
+        })
+    }
+
+    /// #1208: reclaim a node-local uploaded image artifact through the same
+    /// control-plane relay. Default fails closed with typed 501.
+    async fn delete_image(
+        &self,
+        _spec: ImageDeleteSpec,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<ImageDeleteResult, BffError> {
+        Err(BffError::ClusterApi {
+            status: 501,
+            code: "FEATURE_UNAVAILABLE".to_string(),
+            message:
+                "uploaded image artifact delete is not available through this mutation adapter"
+                    .to_string(),
+        })
+    }
+
+    /// #1208: release the control-plane in-flight byte reservation for a
+    /// completed upload only after the BFF metadata/audit commit succeeds or
+    /// an artifact cleanup is confirmed absent/deleted. Default is a no-op
+    /// for adapters/test doubles that do not account in-flight bytes.
+    async fn release_image_upload(&self, _operation_id: &str) -> Result<(), BffError> {
+        Ok(())
     }
 }

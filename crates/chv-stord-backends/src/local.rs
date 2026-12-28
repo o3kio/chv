@@ -239,6 +239,18 @@ fn ensure_snapshot_quarantine_dir(
     })
 }
 
+/// Public wrapper for the local backend's atomic no-overwrite rename, reused
+/// by chv-stord-core's streamed image publish path (#1208).
+pub fn rename_noreplace_image(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_noreplace(from, to)
+}
+
+/// Public wrapper over the local backend's fail-closed statfs capacity probe,
+/// reused by chv-stord-core's streamed image headroom check (#1208).
+pub fn available_bytes_for_directory(dir: &Path) -> Result<u64, ChvError> {
+    LocalFileBackend::available_bytes(dir)
+}
+
 /// Atomic no-overwrite rename (`renameat2(RENAME_NOREPLACE)`), used to move a
 /// mismatched quarantine entry back without ever replacing a newer canonical
 /// snapshot created in the meantime.

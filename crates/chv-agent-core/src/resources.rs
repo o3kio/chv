@@ -2164,6 +2164,20 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn import_image(
+            &self,
+            _req: Request<tonic::Streaming<stord_proto::ImportImageRequest>>,
+        ) -> Result<Response<stord_proto::ImportImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn delete_image(
+            &self,
+            _req: Request<stord_proto::DeleteImageRequest>,
+        ) -> Result<Response<stord_proto::DeleteImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn open_volume(
             &self,
             req: Request<stord_proto::OpenVolumeRequest>,

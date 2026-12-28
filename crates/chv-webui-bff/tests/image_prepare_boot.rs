@@ -672,6 +672,58 @@ async fn prepare_boot_refuses_symlinked_source_image() {
 }
 
 #[tokio::test]
+async fn prepare_boot_rejects_image_claimed_deleting_or_deleted() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = build_state_with_runtime_dir(temp.path().join("agent")).await;
+    let token = seed_jwt(&state).await;
+    let image_path = temp.path().join("img.raw");
+    std::fs::write(&image_path, b"not-read-for-deleting-image").unwrap();
+    seed_image(&state, "img-deleting", &image_path, std::env::consts::ARCH).await;
+    sqlx::query("UPDATE images SET status = 'deleting' WHERE image_id = 'img-deleting'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = prepare(
+        &state,
+        &token,
+        serde_json::json!({"image_id": "img-deleting"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(body["code"], "IMAGE_DELETE_IN_PROGRESS", "{body}");
+    let capability: i64 = sqlx::query_scalar(
+        "SELECT boot_direct_kernel_capable FROM images WHERE image_id = 'img-deleting'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(capability, 0);
+    let sets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_boot_sets")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(sets, 0);
+
+    sqlx::query("UPDATE images SET status = 'deleted' WHERE image_id = 'img-deleting'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = prepare(
+        &state,
+        &token,
+        serde_json::json!({"image_id": "img-deleting"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    let sets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_boot_sets")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(sets, 0);
+}
+
+#[tokio::test]
 async fn checksumless_mixed_case_import_prepare_create_normalizes_architecture_and_binds_digest() {
     if !guestfish_available() {
         tracing::warn!("skipping image prepare integration test: guestfish unavailable");

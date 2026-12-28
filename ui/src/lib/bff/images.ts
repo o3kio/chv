@@ -1,6 +1,13 @@
-import { bffFetch } from './client';
+import { bffFetch, bffUpload, type BffUploadOptions } from './client';
 import { BFFEndpoints } from './endpoints';
-import type { ImportImageRequest, ImportImageResponse, DeleteImageRequest, DeleteImageResponse } from './types';
+import type {
+	ImportImageRequest,
+	ImportImageResponse,
+	DeleteImageRequest,
+	DeleteImageResponse,
+	UploadImageInput,
+	UploadImageResponse
+} from './types';
 
 export async function listImages(token?: string): Promise<{
 	items: Record<string, unknown>[];
@@ -25,13 +32,45 @@ export async function importImage(
 	});
 }
 
+export async function uploadImage(
+	input: UploadImageInput,
+	token?: string,
+	options: Pick<BffUploadOptions, 'signal' | 'onProgress' | 'idleTimeoutMs'> = {}
+): Promise<UploadImageResponse> {
+	const form = new FormData();
+	// Metadata must precede the file field; the BFF rejects trailing fields so
+	// that size/node/format validation happens before any bytes are streamed.
+	form.append('name', input.name);
+	form.append('node_id', input.node_id);
+	form.append('expected_size_bytes', String(input.expected_size_bytes ?? input.file.size));
+	form.append('format', input.format ?? 'qcow2');
+	if (input.expected_sha256?.trim()) {
+		form.append('expected_sha256', input.expected_sha256.trim());
+	}
+	if (input.os?.trim()) form.append('os', input.os.trim());
+	if (input.architecture?.trim()) form.append('architecture', input.architecture.trim());
+	const idempotencyKey = input.idempotency_key?.trim();
+	if (idempotencyKey) {
+		form.append('idempotency_key', idempotencyKey);
+	}
+	form.append('file', input.file, input.file.name);
+
+	return bffUpload<UploadImageResponse>(BFFEndpoints.uploadImage, form, {
+		token,
+		...options,
+		...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {})
+	});
+}
+
 export async function deleteImage(
 	req: DeleteImageRequest,
 	token?: string
 ): Promise<DeleteImageResponse> {
+	const idempotencyKey = req.idempotency_key?.trim();
 	return bffFetch<DeleteImageResponse>(BFFEndpoints.deleteImage, {
 		method: 'POST',
 		body: JSON.stringify(req),
-		token
+		token,
+		...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {})
 	});
 }

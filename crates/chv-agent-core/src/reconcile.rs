@@ -4346,6 +4346,20 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn import_image(
+            &self,
+            _req: Request<tonic::Streaming<chv_stord_api::chv_stord_api::ImportImageRequest>>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::ImportImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn delete_image(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DeleteImageRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::DeleteImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,

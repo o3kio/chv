@@ -47,6 +47,7 @@ export const BFFEndpoints = {
 	listEvents: '/v1/events',
 	listVmEvents: '/v1/vms/events',
 	listImages: '/v1/images',
+	uploadImage: '/v1/images/upload',
 	importImage: '/v1/images/import',
 	deleteImage: '/v1/images/delete',
 	listVmSnapshots: '/v1/vms/snapshots',

@@ -896,6 +896,7 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/networks/delete" => ("network.delete", "network"),
         "/v1/networks/update" => ("network.update", "network"),
         "/v1/networks/mutate" => ("network.mutate", "network"),
+        "/v1/images/upload" => ("image.upload", "image"),
         "/v1/images/import" => ("image.import", "image"),
         "/v1/images/prepare-boot" => ("image.prepare_boot", "image"),
         "/v1/images/delete" => ("image.delete", "image"),

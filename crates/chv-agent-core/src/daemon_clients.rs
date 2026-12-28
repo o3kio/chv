@@ -9,9 +9,10 @@ use chv_nwd_api::chv_nwd_api::{
 use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, BackendLocator,
     CancelVolumeCopyRequest, CloseVolumeRequest, CommitVolumeCopyRequest, CommitVolumeCopyResponse,
-    CopyVolumeRequest, CopyVolumeResponse, CreateVolumeRequest, DeleteSnapshotRequest,
-    DestroyVolumeCopyRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
-    GetDiskMigrationStatusRequest, GetVolumeCopyStatusRequest, ListVolumeSessionsRequest,
+    CopyVolumeRequest, CopyVolumeResponse, CreateVolumeRequest, DeleteImageRequest,
+    DeleteImageResponse, DeleteSnapshotRequest, DestroyVolumeCopyRequest, DestroyVolumeRequest,
+    DetachVolumeFromVmRequest, DevicePolicy, GetDiskMigrationStatusRequest,
+    GetVolumeCopyStatusRequest, ImportImageRequest, ImportImageResponse, ListVolumeSessionsRequest,
     OpenVolumeRequest, PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest,
     ResizeVolumeRequest, RestoreSnapshotRequest, ResumeDiskMigrationRequest,
     SetDevicePolicyRequest, StatSnapshotRequest, StatVolumeRequest, TriggerDiskMigrationRequest,
@@ -392,6 +393,11 @@ enum StordMethod {
     StatVolume,
     /// Read-only snapshot existence proof; no copy.
     StatSnapshot,
+    /// #1208: client-streaming image upload moves image bytes without a fixed
+    /// unary deadline (bounded by idle timeout and exact expected size).
+    ImportImage,
+    /// #1208: local image artifact delete; short administrative bound.
+    DeleteImage,
 }
 
 impl StordMethod {
@@ -403,7 +409,8 @@ impl StordMethod {
             Self::OpenVolume
             | Self::PrepareSnapshot
             | Self::PrepareClone
-            | Self::RestoreSnapshot => true,
+            | Self::RestoreSnapshot
+            | Self::ImportImage => true,
             Self::ListVolumeSessions
             | Self::CreateVolume
             | Self::ReleaseVolumeLease
@@ -422,7 +429,103 @@ impl StordMethod {
             Self::StatVolume => false,
             // Read-only snapshot existence proof; short administrative bound.
             Self::StatSnapshot => false,
+            // #1208 image artifact delete is a single local unlink + claim.
+            Self::DeleteImage => false,
         }
+    }
+}
+
+/// #1208: map an in-band stord image result to a typed error preserving the
+/// contract code. Image upload/delete use coded preconditions (bad magic,
+/// size/checksum mismatch, budget/headroom refusal, pending/replay conflict)
+/// that must survive the agent -> CP -> BFF hop.
+fn map_image_result(
+    result: Option<&chv_stord_api::chv_stord_api::Result>,
+    operation: &str,
+) -> Result<(), ChvError> {
+    let result = result.ok_or_else(|| ChvError::BackendUnavailable {
+        backend: "stord".to_string(),
+        reason: format!("stord {operation} returned no result"),
+    })?;
+    if result.status.eq_ignore_ascii_case("ok")
+        || result.status.eq_ignore_ascii_case("0")
+        || result.status.is_empty()
+    {
+        return Ok(());
+    }
+    let raw_code = result.error_code.trim();
+    let reason = format!(
+        "stord {operation} failed (code {}): {}",
+        if raw_code.is_empty() {
+            "FAILED_PRECONDITION"
+        } else {
+            raw_code
+        },
+        result.human_summary
+    );
+    match raw_code {
+        ErrorCode::OUTCOME_UNKNOWN => Err(ChvError::OutcomeUnknown {
+            operation: format!("stord {operation}"),
+            reason,
+        }),
+        ErrorCode::UNIMPLEMENTED => Err(ChvError::Unimplemented { reason }),
+        ErrorCode::NOT_FOUND => Err(ChvError::NotFound {
+            resource: format!("stord {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        ErrorCode::INVALID_ARGUMENT => Err(ChvError::InvalidArgument {
+            field: format!("stord {operation}"),
+            reason,
+        }),
+        ErrorCode::ALREADY_EXISTS => Err(ChvError::AlreadyExists {
+            resource: format!("stord {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        ErrorCode::CONFLICT => Err(ChvError::Conflict {
+            resource: format!("stord {operation}"),
+            id: result.human_summary.clone(),
+        }),
+        ErrorCode::RESOURCE_EXHAUSTED => Err(ChvError::ResourceExhausted { reason }),
+        code => Err(ChvError::Precondition {
+            code: if code.is_empty() {
+                "FAILED_PRECONDITION".to_string()
+            } else {
+                code.to_string()
+            },
+            reason,
+        }),
+    }
+}
+
+fn map_stord_stream_status(status: tonic::Status, operation: &str) -> ChvError {
+    if let Some(code) = status
+        .metadata()
+        .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !code.is_empty() {
+            return ChvError::Precondition {
+                code: code.to_string(),
+                reason: format!("stord {operation} failed: {status}"),
+            };
+        }
+    }
+    match status.code() {
+        tonic::Code::Unimplemented => ChvError::Unimplemented {
+            reason: format!("stord {operation} failed: {status}"),
+        },
+        tonic::Code::InvalidArgument => ChvError::InvalidArgument {
+            field: format!("stord {operation}"),
+            reason: format!("stord {operation} failed: {status}"),
+        },
+        tonic::Code::FailedPrecondition => ChvError::Precondition {
+            code: "FAILED_PRECONDITION".to_string(),
+            reason: format!("stord {operation} failed: {status}"),
+        },
+        _ => ChvError::BackendUnavailable {
+            backend: "stord".to_string(),
+            reason: format!("stord {operation} failed: {status}"),
+        },
     }
 }
 
@@ -484,6 +587,48 @@ impl StordClient {
     #[cfg(test)]
     fn observed_routes(&self) -> Vec<(StordMethod, bool)> {
         self.observed_routes.lock().unwrap().clone()
+    }
+
+    /// #1208: stream a qcow2 image to stord's local backend. The caller
+    /// supplies the already-validated start message and chunk/finish stream;
+    /// no whole-upload deadline is imposed (stord enforces exact size and idle
+    /// timeout). In-band result codes are preserved as typed errors.
+    pub async fn import_image<S>(
+        &mut self,
+        stream: S,
+        operation_id: &str,
+    ) -> Result<ImportImageResponse, ChvError>
+    where
+        S: tonic::IntoStreamingRequest<Message = ImportImageRequest> + Send + 'static,
+    {
+        let span = tracing::info_span!("import_image", operation_id);
+        let response = self
+            .client_for(StordMethod::ImportImage)
+            .import_image(stream)
+            .instrument(span)
+            .await
+            .map_err(|status| map_stord_stream_status(status, "import_image"))?
+            .into_inner();
+        map_image_result(response.result.as_ref(), "import_image")?;
+        Ok(response)
+    }
+
+    /// #1208: idempotently delete a node-local image artifact.
+    pub async fn delete_image(
+        &mut self,
+        req: DeleteImageRequest,
+        operation_id: &str,
+    ) -> Result<DeleteImageResponse, ChvError> {
+        let span = tracing::info_span!("delete_image", operation_id);
+        let response = self
+            .client_for(StordMethod::DeleteImage)
+            .delete_image(req)
+            .instrument(span)
+            .await
+            .map_err(|status| map_stord_stream_status(status, "delete_image"))?
+            .into_inner();
+        map_image_result(response.result.as_ref(), "delete_image")?;
+        Ok(response)
     }
 
     /// The Unix socket this client connected to. Used by the cancellation-safe
@@ -3362,6 +3507,20 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn import_image(
+            &self,
+            _req: Request<tonic::Streaming<chv_stord_api::chv_stord_api::ImportImageRequest>>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::ImportImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn delete_image(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DeleteImageRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::DeleteImageResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,
@@ -4931,5 +5090,63 @@ mod tests {
             }
             other => panic!("expected BackendUnavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn image_result_codes_and_stream_status_preserve_typed_contract() {
+        let result = |status: &str, code: &str| chv_stord_api::chv_stord_api::Result {
+            status: status.to_string(),
+            error_code: code.to_string(),
+            human_summary: "detail".to_string(),
+        };
+        assert!(map_image_result(Some(&result("OK", "")), "import_image").is_ok());
+        for code in [
+            "IMAGE_SIZE_MISMATCH",
+            "IMAGE_CHECKSUM_MISMATCH",
+            "INVALID_IMAGE_FORMAT",
+            "INSUFFICIENT_STORAGE",
+            "IMAGE_LOCAL_BACKEND_REQUIRED",
+            "UPLOAD_CANCELLED",
+        ] {
+            let err = map_image_result(Some(&result("FAILED", code)), "import_image").unwrap_err();
+            match err {
+                ChvError::Precondition { code: got, reason } => {
+                    assert_eq!(got, code);
+                    assert!(reason.contains(code), "{reason}");
+                }
+                other => panic!("expected precondition {code}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            map_image_result(Some(&result("FAILED", "UNIMPLEMENTED")), "import_image"),
+            Err(ChvError::Unimplemented { .. })
+        ));
+        assert!(matches!(
+            map_image_result(Some(&result("FAILED", "OUTCOME_UNKNOWN")), "import_image"),
+            Err(ChvError::OutcomeUnknown { .. })
+        ));
+        assert!(matches!(
+            map_image_result(None, "import_image"),
+            Err(ChvError::BackendUnavailable { .. })
+        ));
+
+        // Old stord / old agent returns gRPC Unimplemented -> typed
+        // Unimplemented that CP maps to 501 FEATURE_UNAVAILABLE.
+        let status = Status::unimplemented("image service missing");
+        assert!(matches!(
+            map_stord_stream_status(status, "import_image"),
+            ChvError::Unimplemented { .. }
+        ));
+        let status = Status::unavailable("down");
+        assert!(matches!(
+            map_stord_stream_status(status, "delete_image"),
+            ChvError::BackendUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn image_stord_methods_use_the_expected_deadline_routes() {
+        assert!(StordMethod::ImportImage.uses_copy_client());
+        assert!(!StordMethod::DeleteImage.uses_copy_client());
     }
 }
