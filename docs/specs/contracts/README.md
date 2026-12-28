@@ -18,6 +18,7 @@ ADR-021 (fabric) remain binding.
 |---|---|
 | Ratified | Implemented or accepted and binding. |
 | Proposed | Drafted for the `cluster-1.0` program; implementation epics consume it, but no capability is claimed until E13 qualification evidence. |
+| Draft | Design-only contract; not yet implemented or qualified. |
 | Superseded | Kept for history; do not implement. |
 
 ## Existing contracts
@@ -34,6 +35,7 @@ ADR-021 (fabric) remain binding.
 | [`chv-monitoring-vsock-v1.md`](chv-monitoring-vsock-v1.md) | Ratified | Monitoring vsock relay. |
 | [`chv-vm-boot-contract-v1.md`](chv-vm-boot-contract-v1.md) | Ratified | VM boot contract. |
 | [`chv-volume-backend-v1.md`](chv-volume-backend-v1.md) | Ratified (amended) | Volume backend; the `nfs` class amendment and E11 snapshot ownership are recorded in §3.3 and §9. |
+| [`chv-graphical-console-v1.md`](chv-graphical-console-v1.md) | Draft | Graphical console WebSocket proxy (VNC/RDP); design only, not implemented or qualified. |
 
 ## cluster-1.0 contracts
 
@@ -52,7 +54,7 @@ do not claim the capability before E13.
 | [`chv-control-plane-replication-v1.md`](chv-control-plane-replication-v1.md) | ADR-051, ADR-011/ADR-030 amendments | E14 |
 | [`chv-ha-policy-v1.md`](chv-ha-policy-v1.md) | **Superseded** by ADR-051 (historical ADR-034) | E12 (superseded) |
 
-## ADR 030–036 and ADR-051 cross-reference
+## ADR 030–036, ADR-051, and ADR-057 cross-reference
 
 | ADR | Spec | Contract(s) | Epic |
 |---|---|---|---|
@@ -64,6 +66,7 @@ do not claim the capability before E13.
 | [034 — HA fencing and failure recovery](../adr/034-ha-fencing-and-failure-recovery.md) (superseded by ADR-051) | [`ha-failover-spec.md`](../cluster/ha-failover-spec.md) (superseded) | [`chv-ha-policy-v1.md`](chv-ha-policy-v1.md) (superseded) | E12 (superseded) |
 | [035 — Rolling upgrade and cluster compatibility](../adr/035-rolling-upgrade-and-cluster-compatibility.md) | [`rolling-upgrade-spec.md`](../cluster/rolling-upgrade-spec.md) | [`chv-cluster-compatibility-matrix-v1.md`](chv-cluster-compatibility-matrix-v1.md) | E10 |
 | [036 — Backup and restore architecture](../adr/036-backup-and-restore-architecture.md) | [`backup-restore-spec.md`](../cluster/backup-restore-spec.md) | [`chv-backup-restore-v1.md`](chv-backup-restore-v1.md) | E11 |
+| [057 — Graphical console proxy](../adr/057-graphical-console-proxy.md) | [`graphical-console-spec.md`](../component/graphical-console-spec.md) | [`chv-graphical-console-v1.md`](chv-graphical-console-v1.md) | — (Draft) |
 
 Qualification and claim boundaries are in
 [`cluster-qualification-spec.md`](../cluster/cluster-qualification-spec.md) and
