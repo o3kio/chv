@@ -22,7 +22,7 @@ serde-saphyr = { version = "2.0", default-features = false, features = ["seriali
 tokio = { version = "1", features = ["full"] }
 # Serial console (`chvctl vm console`): the agent console server requires the
 # short-lived ticket as the WebSocket subprotocol and rustls TLS for `wss://`.
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "connect", "handshake"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "connect", "handshake"] }
 futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 webpki-roots = "0.26"
