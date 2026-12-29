@@ -261,8 +261,16 @@ Only if you want the nginx edge or the serial console: install an edge proxy.
 The package ships a proxy-only example at
 `/usr/share/chv/examples/chv-example.conf`; it terminates HTTPS `:443`
 (TLSv1.2/1.3), redirects `:80` to HTTPS with 301, emits HSTS, forwards `/` to
-`127.0.0.1:8080`, and proxies `/ws/` over `wss://` to the agent console on
-`127.0.0.1:8444`. Provide `/etc/chv/certs/edge.{crt,key}` and pin
+`127.0.0.1:8080`, and proxies `/ws/` over `wss://` through the
+`map $request_uri $ws_backend` block to the agent console (single-host default
+`127.0.0.1:8444`). The standalone example keeps the map inline; on an
+`install.sh` host, put per-node mappings in the create-once drop-in
+`/etc/nginx/conf.d/chv-console-backends.conf` instead of editing the generated
+site file. Map values must be `IP:port` literals (no nginx resolver is
+configured; hostnames fail with 502 `no resolver defined`), and keys are PCRE
+regexes over raw `$request_uri` (escape `.` for installer-minted node ids or
+all PCRE metacharacters for hand-minted ids, validate with `nginx -t`, and use
+canonical unencoded node ids). Provide `/etc/chv/certs/edge.{crt,key}` and pin
 `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; do not set `[http_tls]` behind
 nginx. The
 [DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-nginx) serves static

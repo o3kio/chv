@@ -59,7 +59,11 @@ and a VM without it is fully usable).
 > configuration (`/usr/share/chv/examples/chv-example.conf`) is a
 > **proxy-only TLS** edge: it terminates HTTPS `:443` (TLSv1.2/1.3), redirects
 > `:80` to HTTPS with 301, emits HSTS, forwards to the control plane, and
-> proxies `/ws/` to the agent over `wss://`; it does not serve
+> proxies `/ws/` over `wss://` through its inline `map $request_uri
+> $ws_backend` block to the agent (single-host default `127.0.0.1:8444`; map
+> values are `IP:port` literals because no nginx `resolver` is configured,
+> and keys are PCRE regexes over raw `$request_uri`); it
+> does not serve
 > `/usr/share/chv/ui/` itself and expects `/etc/chv/certs/edge.{crt,key}`.
 > The binary-served `[webui]` path also supports `[http_tls]` on `:443`
 > (D7 default) and emits HSTS when configured. Serving the packaged tree this
@@ -239,7 +243,9 @@ first produces a failing deployment.
    `/etc/chv/controlplane.toml`; the package default `dir` is
    `/usr/share/chv/ui`. For the D7 TLS default, either put the packaged
    proxy-only nginx edge in front (it terminates HTTPS `:443`, redirects `:80`,
-   proxies to loopback `:8080`, and serves `/ws/` over `wss://`; provide
+   proxies to loopback `:8080`, and routes `/ws/` over `wss://` through
+   `map $request_uri $ws_backend` (values are `IP:port` literals; keys are
+   PCRE regexes over raw `$request_uri`); provide
    `/etc/chv/certs/edge.{crt,key}` and pin `CHV_COOKIE_SECURE=1` in
    `/etc/chv/webui.env`) or configure `[http_tls]` on the binary with
    `http_bind = "0.0.0.0:443"` and the same `/etc/chv/webui.env`. Do not use

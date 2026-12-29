@@ -268,6 +268,9 @@ else
   echo "TLS-EDGE-NGINX-TLS-BAD" >> "\$out"
 fi
 if grep -Fq 'map \$http_upgrade \$connection_upgrade' /tmp/tls-nginx.conf \
+    && grep -Fq 'map \$request_uri \$ws_backend' /tmp/tls-nginx.conf \
+    && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)\$ /vms/\$1 break;' /tmp/tls-nginx.conf \
+    && grep -Fq 'proxy_pass http://\$ws_backend;' /tmp/tls-nginx.conf \
     && grep -Fq 'proxy_set_header Upgrade \$http_upgrade;' /tmp/tls-nginx.conf \
     && grep -Fq 'proxy_set_header Connection \$connection_upgrade;' /tmp/tls-nginx.conf \
     && grep -Fq 'location ~ ^/ws/vms/' /tmp/tls-nginx.conf \

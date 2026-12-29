@@ -182,6 +182,19 @@ prints the applicable trust CA. The same `cp-server-ca.crt` is the node's
 `--control-plane-ca-cert` trust anchor. `INSTALL_CHV_PLAINTEXT_HTTP=1` is the
 explicit logged plaintext opt-out on fresh role installs.
 
+The role install also seeds the serial-console routing map at
+`/etc/nginx/conf.d/chv-console-backends.conf`. It is created only when absent,
+so installer reruns preserve operator mappings. Its default routes every
+`/ws/vms/...` path to the local loopback agent at `127.0.0.1:8444`; that
+default is inert on a control-plane-only host because no local agent runs
+there. For multi-host console routing, add one `node_id` -> console-backend
+mapping per node using an `IP:port` literal (see
+[Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing))
+and keep the agent console port restricted to the control-plane/management
+network, never public (ADR-029). The node role currently keeps its
+`console_bind` on loopback by default; cross-host loopback relay to the
+controller is tracked separately in #1348.
+
 ### 2. Mint one bootstrap credential and token per node
 
 On the control-plane host:
@@ -1001,6 +1014,14 @@ sudo nginx -t
 sudo systemctl restart nginx
 ```
 
+For multi-node serial-console routing with this manual example, edit the
+inline `map $request_uri $ws_backend` block in
+`/etc/nginx/sites-available/chv` (copied from
+`docs/examples/nginx/chv-ui.conf`). On a `scripts/install.sh` host, the site
+file is installer-managed and rewritten on reruns; edit the create-once
+`/etc/nginx/conf.d/chv-console-backends.conf` drop-in instead. See
+[Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing).
+
 ### 12. Start Services
 
 ```bash
@@ -1053,19 +1074,65 @@ nginx strips the `/ws/vms/{node_id}` prefix and forwards the request to the corr
 
 #### Configuring nginx for Multi-Node
 
-1. Open `/etc/nginx/sites-available/chv` (copied from `docs/examples/nginx/chv-ui.conf`).
+Both the installer and the example configurations use the same routed console
+contract: nginx matches `/ws/vms/{node_id}/...`, rewrites the path to
+`/vms/{vm_id}/console` (preserving query arguments), and proxies to the
+backend selected by `map $request_uri $ws_backend`.
 
-2. Edit the `map $request_uri $ws_backend` block near the top of the file.  Add one line per compute node:
+Where the map lives depends on how nginx was installed:
+
+- **`scripts/install.sh` hosts (all-in-one and control-plane roles):** the site
+  file `/etc/nginx/sites-available/chv` is installer-managed and rewritten on
+  every run. Do not put node mappings there. Edit the drop-in
+  `/etc/nginx/conf.d/chv-console-backends.conf` instead. The installer creates
+  it only when absent, with a single-host default of `127.0.0.1:8444`, and
+  never overwrites it on rerun, so operator mappings survive installer
+  reruns. The drop-in is included in nginx's `http` context (on
+  Debian/Ubuntu `conf.d` is loaded before `sites-enabled`) and must contain
+  exactly one `map $request_uri $ws_backend` block.
+- **Package/example hosts (`/usr/share/chv/examples/chv-example.conf` or
+  `docs/examples/nginx/chv-ui.conf`):** these standalone examples keep the
+  `map $request_uri $ws_backend` block inline near the top of the same file.
+  Edit that block, and do not also define a second `map $request_uri
+  $ws_backend` in another included file (for example the installer drop-in).
+
+1. Find the `node_id` for each compute node:
+
+   ```bash
+   sudo runuser -u chv -- sqlite3 /var/lib/chv/controlplane.db \
+     "SELECT node_id, agent_ws_address FROM nodes;"
+   ```
+
+2. Edit the map in the file appropriate for your install and add one line per
+   compute node:
 
    ```nginx
    map $request_uri $ws_backend {
        default              127.0.0.1:8444;
        ~^/ws/vms/node-1/   192.168.1.10:8444;
        ~^/ws/vms/node-2/   192.168.1.11:8444;
+       ~^/ws/vms/node\.3/  192.168.1.12:8444;
    }
    ```
 
    The `node_id` value must match the `node_id` stored in the CHV database.
+   Map values **must be `IP:port` literals** for the node's agent console
+   endpoint reachable from the nginx host: `proxy_pass http://$ws_backend`
+   has no nginx `resolver` configured, so a hostname value fails at request
+   time with 502 `no resolver defined`.
+
+   Map keys are PCRE regexes matched against the raw `$request_uri` (original
+   path plus query string), evaluated top-to-bottom. Node ids accepted by the
+   installers and minted by `scripts/gen-node-bootstrap-cert.sh` match
+   `^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`; among those characters only
+   `.` is a PCRE metacharacter, so escape it as `\.` (for example `node\.3`).
+   The control-plane `NodeId`/enrollment path does not enforce that character
+   set: for an existing or hand-minted node id containing other PCRE
+   metacharacters, escape every PCRE metacharacter in the map key and validate
+   with `nginx -t`. Use canonical unencoded node ids in URLs: percent-encoded
+   variants (for example `node%2D3`) do not match the regex entry and fall
+   through to `default`. Do not rely on the default backend as a security
+   boundary; restrict agent console ports with a firewall regardless.
 
 3. Test and reload nginx:
 
@@ -1074,11 +1141,25 @@ nginx strips the `/ws/vms/{node_id}` prefix and forwards the request to the corr
    sudo systemctl reload nginx
    ```
 
+#### Control-plane-only multi-host hosts
+
+A `--role=control-plane` install runs the nginx edge and creates
+`/etc/nginx/conf.d/chv-console-backends.conf` with the default loopback map,
+but no local agent listens on `127.0.0.1:8444`, so the default is inert until
+you add per-node entries. Map each enrolled `node_id` to that node's console
+endpoint reachable from the control-plane/edge host. The `--role=node`
+installer currently keeps the agent console bound to loopback by default; this
+routing change does not bind a new interface, expose new ports, or implement
+cross-host loopback relay (tracked separately in #1348). Do not work around
+that by exposing the console port publicly.
+
 #### Security Considerations
 
 - The example terminates TLS in nginx on `:443` by default, emits HSTS, and sets `X-Forwarded-Proto: https` so the BFF generates `wss://` URLs for direct mode.
-- In proxied mode, the WebSocket inherits nginx's TLS termination automatically because the browser connects to the same `wss://` origin.
-- Do **not** expose agent console ports (`:8444`) to untrusted networks unless you are using direct mode with mTLS or WSS.
+- In proxied mode, the WebSocket inherits nginx's TLS termination automatically because the browser connects to the same `wss://` origin. The short-lived console ticket travels in `Sec-WebSocket-Protocol` (#660), not the URL.
+- Per [ADR-029](specs/adr/029-multi-host-dispatch.md), the nginx edge remains the only browser-facing surface. Agent consoles are token-gated and **must never be public**; on multi-host the console belongs on a management address with access restricted to the trusted network.
+- Restrict the agent console port (`8444` by default) with a host firewall or network policy so only the nginx/control-plane host (or trusted management network) can reach it. Do not bind wildcard or expose `:8444` to untrusted networks, even in direct mode.
+- The nginx map routes traffic; it does not add TLS, authentication, or port isolation to the agent console listener. Cross-host loopback console relay to the controller is a separate security/design question tracked in #1348.
 
 #### Scaling Note
 
@@ -1188,20 +1269,27 @@ In proxied mode the BFF returns console URLs of the form
 `/ws/vms/{node_id}/{vm_id}/console`. The short-lived ticket is delivered
 separately and carried in the `Sec-WebSocket-Protocol` header (#660), not
 the query string. These URLs work only through an edge that proxies `/ws/`
-to the agent on `127.0.0.1:8444`: **the control plane binary does not proxy
-`/ws/`** (the #447 decision — documented, not implemented;
+through the `$ws_backend` map to the node's agent console listener (default
+single-host backend `127.0.0.1:8444`): **the control plane binary does not
+proxy `/ws/`** (the #447 decision — documented, not implemented;
 maintainer-ratified 2026-10-07; see the issue). The example configuration
-includes this proxy. Do not remove it; the VM serial console stops working
-without it.
+includes this proxy and map. Do not remove them; the VM serial console stops
+working without them. For multi-node mappings see
+[Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing).
 
 ### Notes
 
 - D7 is resolved: TLS is the default on both the nginx edge and the
   binary-served `[http_tls]` path; plaintext is an explicit opt-out. See
   [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §8 D7.
-- The example configuration mirrors the one written by
-  `scripts/install.sh` (both are proxy-only TLS edges since #447; the
-  binary owns static serving). The two copies can still drift.
+- The example configuration mirrors the routed console contract written by
+  `scripts/install.sh` (both are proxy-only TLS edges since #447; the binary
+  owns static serving; both route `/ws/vms/{node_id}/...` through
+  `map $request_uri $ws_backend` and `proxy_pass http://$ws_backend`). The
+  installer writes its 443/80 site template and keeps per-node mappings in
+  the create-once drop-in `/etc/nginx/conf.d/chv-console-backends.conf`,
+  while the standalone example keeps the map inline. The two copies can
+  still drift; contract tests pin the shared routing shape.
 - The tier label for serving-from-packages moved to
   [CONTAINER-VERIFIED] on 2026-10-08: the container package-smoke leg
   (#549) enables `[webui]`, starts the binary behind the packaged

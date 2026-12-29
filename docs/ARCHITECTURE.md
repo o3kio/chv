@@ -95,7 +95,8 @@ separately from the console URL; the UI offers it as the
 and audience, and enforces one-time-use replay prevention before bridging
 to the VM PTY. There is no gRPC hop on this path. In proxied mode the BFF
 returns `/ws/vms/{node_id}/{vm_id}/console` and an edge must forward `/ws/`
-to the agent listener; in direct mode it returns
+to that node's agent listener (nginx routes by `node_id` through the
+`$ws_backend` map); in direct mode it returns
 `ws(s)://{agent_ws_address}/vms/{vm_id}/console`.
 
 This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree

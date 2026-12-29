@@ -496,6 +496,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
 ### Fixed
+- **nginx multi-node console routing and installer rerun preservation (#1347).**
+  `scripts/install.sh` now routes `/ws/vms/{node_id}/...` through
+  `map $request_uri $ws_backend` + `proxy_pass http://$ws_backend` (path rewrite
+  preserving query args and WebSocket headers) in both TLS and plaintext site
+  templates instead of a hardcoded `127.0.0.1:8444` upstream. Per-node mappings
+  live in `/etc/nginx/conf.d/chv-console-backends.conf`, created once with a
+  single-host loopback default and never overwritten on installer reruns. The
+  packaged/example nginx configs share the same routed console contract and
+  mapping docs; the control-plane/all-in-one banners and docs explain multi-host
+  mapping, the ADR-029 management-network/firewall trust boundary, the
+  required `IP:port` literal map values (no nginx resolver is configured, so
+  hostnames fail with 502 `no resolver defined`), and PCRE map-key escaping
+  over raw `$request_uri` (escape `.` for installer-minted node ids and all
+  PCRE metacharacters for other hand-minted ids, validating with `nginx -t`;
+  percent-encoded variants fall through to default). Tests include a live
+  nginx routing contract
+  against mock upstreams in addition to generated TLS/plaintext config and
+  rerun-preservation checks (no new ports, no console bind changes, and #1348
+  cross-host relay remains separate).
 - **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
   snapshot create dialog now sends descriptions, and the WebUI plus
   `chvctl vm snapshot list` display them. Removed the misleading "Include
