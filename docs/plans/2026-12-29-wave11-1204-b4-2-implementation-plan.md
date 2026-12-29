@@ -53,7 +53,9 @@ refusal for running live compute changes.
   `ResizeVmRequest`, CAS validation, and core-managed resize-to-`UpdateVm`
   routing without repurposing existing fields or legacy generations.
 - Old-agent/support proof: require the B4.1 reservation support fence plus
-  internal default-false B4.2 live-execution support proof; no public token.
+  internal default-false B4.2 live-execution support proof
+  (`NodeInventory.live_compute_update_support = 23`), CP in-memory staleness
+  cache/gate, and pre-dispatch refusal; no public token.
 - Durable operation-scoped per-dimension progress events over the existing
   `events` table (`cpu`/`memory`; `send`/`verified`/`partial`/`ambiguous`) with
   idempotent reopen/replay and no secrets/host paths.
@@ -89,9 +91,13 @@ refusal for running live compute changes.
 - **No implicit lifecycle side effect:** no automatic stop, pause, resume,
   restart, respawn, reboot, or rebuild; no blind resend or automatic retry
   loop; no rollback across a VMM side effect.
-- **No legacy live feature:** legacy authority mode and the legacy direct
-  `ProcessCloudHypervisorAdapter::resize_vm` path remain non-live and receive
-  no fallback; the new path never reuses that adapter method.
+- **No new legacy live feature or fallback:** B4.2 adds no live gate, CAS,
+  progress, capability token, or fallback to legacy authority mode or the
+  pre-existing legacy direct `ProcessCloudHypervisorAdapter::resize_vm`
+  compatibility path, which is currently live-capable for some running-VM
+  cases and is not removed or redefined here. The new gated Core-managed live
+  path never reuses that adapter method and is not advertised through legacy
+  authority.
 - **No new operation kind or second authority:** `OperationKind::UpdateVm` /
   `MutationCommand::UpdateVm` remains the single authority operation.
 - **No migration slot:** B4.2 is JSON/events-first. Do not add or edit a Core
@@ -113,48 +119,65 @@ operation kind. Gates are all default false in production and fail closed:
 
 1. **Core admission gate (process-local, default false):** checked in Core
    `cellhv-core-operations` before journaling a live compute update. A missing
-   gate, legacy authority, unreserved VM, immutable reservation mismatch,
-   unsupported method, shrink, out-of-reservation target, missing CAS, or
-   unproven target support returns typed `Unsupported` / `FeatureDisabled` /
-   `Precondition` before any operation row, event, definition, or agent/VMM
-   side effect.
-2. **Executor re-check:** under the operation claim and per-VM lifecycle
+   gate, non-Core/legacy authority attempting the new Core-managed path,
+   unreserved VM, immutable reservation mismatch, unsupported method, shrink,
+   out-of-reservation target, missing CAS, or unproven target support returns
+   typed `Unsupported` / `FeatureDisabled` / `Precondition` before any
+   operation row, event, definition, or agent/VMM side effect.
+2. **CP pre-dispatch gate (in-memory support cache, default false):** checked
+   before CP journals/dispatches a live intent to an agent. Absent, false,
+   stale, restarted-without-fresh, or withdrawn support proof refuses typed
+   before journaling/dispatch and sends no wire request to the agent.
+3. **Executor re-check:** under the operation claim and per-VM lifecycle
    serialization, re-check the gate and capability before dispatch. Replay or
    restart recovery never dispatches a live VMM call without a claim.
-3. **Runtime re-check:** under the existing per-VM lifecycle lock, re-check
+4. **Runtime re-check:** under the existing per-VM lifecycle lock, re-check
    gate, policy configuration, durable reservation, and live observed state.
    A power-state race is resolved by runtime inspection, not a stale
    observation; refuse before `/vm.resize` on any non-running/unsupported
    state.
 
-CP/BFF operator enablement remains absent/disabled in B4.2. Production
-`HostCapabilities.live_update_vcpus` and `live_update_memory` remain `false`
-and tests must pin that no public token or capability advertisement appears.
+CP/BFF operator enablement remains absent/disabled in B4.2; the CP support
+gate above is an internal fail-closed fence, not an operator enable flag.
+Production `HostCapabilities.live_update_vcpus` and `live_update_memory` remain
+`false` and tests must pin that no public token or capability advertisement
+appears.
 
 ### 2.2 Old-agent and mixed-version support gate
 
 B4.1's internal `NodeInventory.compute_reservation_support = 22` fence remains
-required for reservation-bearing definitions. B4.2 adds a **separate internal
-default-false live-execution support proof**: the running Agent/Core runtime
-composition reports that it actually implements the gated live seam, durable
-progress, and CAS handling. If an additive internal carrier is needed across
-the agent/CP boundary, use an additive internal boolean field at the next free
-internal field number after `22` on `NodeInventory` (subject to ADR-014 review
-and workspace regeneration), never a public capability token. Core proves local
-runtime support through a process-local default-false report; tests/fakes
-default false unless explicitly enabled.
+required for reservation-bearing definitions. At this baseline `NodeInventory`
+uses field `22` for that bool and the next free field number is `23`; B4.2 pins
+an additive internal **`bool live_compute_update_support = 23;`** on
+`NodeInventory` (subject to ADR-014 review and workspace regeneration; never a
+public capability token). The running Agent/Core runtime composition reports
+`true` only when it actually carries the gated live seam, durable progress, and
+CAS handling. Absence/false withdraws support on the next inventory cycle (not
+COALESCEd).
+
+CP observes this internal fence only in its in-memory node admission cache (no
+CP migration). Every fresh inventory report replaces the cached value; CP
+restart, stale inventory, or an absent/false report makes support **unproven**
+(fail closed) until a fresh positive report arrives. The CP pre-dispatch gate
+is default false and refuses a live intent before journaling or dispatch with a
+typed refusal, sending no wire request to an older agent; dispatch rechecks
+withdrawal. Core proves local runtime support through a process-local
+default-false report; tests/fakes default false unless explicitly enabled.
 
 Refusal rules:
 
 - Non-default reserved spec still requires `compute_reservation_support`; a
-  live update additionally requires the B4.2 support proof and gate.
+  live update additionally requires `live_compute_update_support` and the
+  default-off gates.
 - Absent/false/stale proof, downgraded agent, or restarted CP with no fresh
   positive report is **unproven** and refuses typed before journaling/dispatch
   with no spec sent to an older agent and no VMM/config side effect.
 - An older agent must never receive a live-intent request that it could ignore
-  or misinterpret; both Core admission and runtime re-check the fence.
+  or misinterpret; CP pre-dispatch, Core admission, and runtime each re-check
+  the fence under their authority.
 - The proof is not advertised in `ServiceVersions.feature_capabilities`,
-  compatibility docs, BFF/API capabilities, or UI.
+  compatibility docs, BFF/API capabilities, or UI; it is not stored in
+  `node_feature_capabilities` and is not a compatibility-matrix token.
 
 ### 2.3 Additive `ResizeVmRequest` CAS
 
@@ -169,9 +192,11 @@ Refusal rules:
 - When present, the field is also enforced for the stopped/next-boot
   compatibility path; absent preserves existing stopped behavior until B4.4.
 - Core-managed `ResizeVm` routing translates to `UpdateVm` with the expected
-  Core version; legacy/absent authority remains fail-closed for live and
-  preserves stopped behavior. Do not route through
-  `ProcessCloudHypervisorAdapter::resize_vm`.
+  Core version and enforces the new gated path. Legacy/absent authority
+  receives no B4.2 gate, CAS, progress, token, or live-support claim, and
+  preserves its existing stopped behavior and pre-existing legacy direct-resize
+  compatibility behavior without redefinition or advertisement. The new gated
+  path does not route through `ProcessCloudHypervisorAdapter::resize_vm`.
 - Native Core API `PATCH /v1/vms/{id}` continues to require `If-Match` with
   the exact quoted positive resource version; live changes additionally
   require the internal gate/support proof and CAS semantics.
@@ -181,8 +206,11 @@ Refusal rules:
 ### 3.1 Durable progress events (no migration)
 
 Use existing Core operation events via `append_operation_event`; no new table
-or column. Operation-scoped additive events of kind
-`operation.live_compute.progress` carry only typed, bounded, non-secret data:
+or column. Operation-scoped additive events carry only typed, bounded,
+non-secret data and use two explicit kinds so dimension-specific and
+operation-level semantics do not overlap:
+
+1. **`operation.live_compute.progress` — per-dimension progress:**
 
 ```json
 {
@@ -195,35 +223,71 @@ or column. Operation-scoped additive events of kind
 }
 ```
 
-- `dimension`: exactly `cpu` or `memory`.
-- `phase`: exactly `send`, `verified`, `partial`, or `ambiguous`.
-  - `send`: durable pre-send intent for the dimension before the VMM request.
-  - `verified`: post-send `vm.info` and persisted-config readback confirm the
-    target for that dimension.
-  - `partial`: at least one dimension is confirmed while the overall operation
-    is not complete (for example CPU verified, memory refused before send or
-    still pending). Non-terminal and retryable/inspectable.
-  - `ambiguous`: post-send timeout/lost reply or post-VMM config-write/readback
-    failure; non-terminal and inspect-required.
+   - `dimension`: exactly `cpu` or `memory`.
+   - `phase`: exactly `send`, `verified`, or `ambiguous`.
+     - `send`: durable pre-send intent for that dimension before its VMM
+       request.
+     - `verified`: post-send `vm.info` and persisted-config readback confirm
+       that dimension's target.
+     - `ambiguous`: dimension-specific post-send timeout/lost reply or
+       uncertainty for that dimension only (operation-wide uncertainty that
+       cannot be attributed to one dimension uses the result event below).
+   - This event never carries `partial` or `converged`; per-dimension state
+     alone is not operation completion.
+
+2. **`operation.live_compute.result` — operation-level result/terminal marker:**
+
+```json
+{
+  "schema_version": 1,
+  "phase": "partial",
+  "confirmed_dimensions": ["cpu"],
+  "targets": {"cpu": 8, "memory": 4294967296},
+  "attempt": 1
+}
+```
+
+   - `phase`: exactly `partial`, `ambiguous`, or `converged`.
+   - `partial`: at least one dimension is verified or already at target while
+     the overall operation is incomplete (for example CPU verified and memory
+     refused before send or still pending). Non-terminal and
+     retryable/inspectable.
+   - `ambiguous`: operation-wide uncertainty not safely attributable to one
+     dimension, including post-VMM persisted-config write/readback failure or
+     lost-reply/transport ambiguity; non-terminal and inspect-required.
+   - `converged`: the **sole terminal completion marker**. It may be recorded
+     only after every required dimension is verified or already observed at
+     target and the persisted config has converged and passed readback. A
+     malformed, premature, or partial-state `converged` event is not valid
+     convergence.
+   - `confirmed_dimensions` is a bounded subset of `cpu`/`memory`; `targets`
+     carries checked numeric compute values only.
+
 - Optional fields may include typed error code and bounded sanitized reason;
   never include secrets, credentials, environment values, tokens, raw host
   paths, raw hypervisor stderr, or unbounded free text.
-- `target`/`observed` carry numeric compute values (vCPUs or bytes as
-  applicable); reject malformed/unknown payloads on reopen/replay.
-- Event IDs are deterministic per operation/dimension/phase/target/attempt (or
-  an equivalent idempotency key) so replay/retry cannot append duplicate state
-  or conflict silently. Conflicting reuse fails closed.
-- Latest valid state per dimension is authoritative for retry decisions. A
-  retry inspects durable events plus live `vm.info`; it never repeats a
-  `verified` dimension. Overall operation success requires every required
-  dimension to be verified (or already observed at target) and durable config
-  convergence; otherwise the operation remains retryable/inspectable, never
-  succeeded.
-- A terminal overall-completion marker may be recorded only after all
-  dimensions and config are verified. It must be reconciled with the B4.1
-  `has_pending_resize_or_live_compute_progress` predicate so `send`, `partial`,
-  `ambiguous`, and unverified per-dimension progress remain pending; do not
-  weaken migration refusal.
+- Reopen/replay validation rejects unknown kinds/fields/phases/dimensions,
+  malformed or incoherent payloads (including `partial` on a progress event or
+  a `converged` result missing required dimension/config proof), and keeps
+  unknown `operation.live_compute.*` events fail-closed as pending.
+- Event IDs are deterministic per operation/kind/dimension (if present)/phase/
+  target/attempt (or an equivalent idempotency key) so replay/retry cannot
+  append duplicate state or conflict silently; conflicting reuse fails closed.
+- Latest valid progress per dimension plus the latest valid result event are
+  authoritative for retry decisions. A retry inspects durable events and live
+  `vm.info`; it never repeats a `verified` dimension. Overall operation
+  success requires every required dimension to be verified/at-target, durable
+  config convergence, and a valid `converged` result; otherwise the operation
+  remains retryable/inspectable, never succeeded.
+- **B4.1 predicate reconciliation:** `has_pending_resize_or_live_compute_progress`
+  scans `kind LIKE 'operation.live_compute.%'` and treats phases other than
+  `converged`/`succeeded`/`complete`/`completed`/`applied` as pending. Under
+  this schema, progress phases (`send`, `verified`, `ambiguous`) and result
+  phases (`partial`, `ambiguous`) remain pending; only a validated
+  `operation.live_compute.result` with `phase=converged` is terminal. B4.2 must
+  align the predicate with the exact validated schema (treat malformed or
+  unknown events as pending) and must not let a malformed/premature terminal
+  event hide unresolved progress; do not weaken migration refusal.
 
 ### 3.2 Same-desired no-op inspection and retry semantics
 
@@ -276,14 +340,18 @@ Failure and ambiguity rules:
 
 - **Pre-send deterministic refusal:** no VMM side effect, no config write,
   typed failure; admission refusals leave no journal row.
-- **Post-send lost reply/timeout:** record `ambiguous`; executor keeps the
-  operation non-terminal (`Running` / `InspectRequired`) with subject
-  quarantine; no blind resend, success claim, or automatic retry loop.
-- **Post-VMM config-write/readback failure:** ambiguous/inspect-required, not
-  success; never repair/strip reservation or report convergence.
-- **Partial success:** durable progress records confirmed dimension; operation
-  remains retryable/inspectable, never terminal succeeded; retry converges only
-  the remaining dimension.
+- **Post-send lost reply/timeout:** record a dimension-specific `ambiguous`
+  progress event when the dimension is known, otherwise a result `ambiguous`
+  event; executor keeps the operation non-terminal (`Running` /
+  `InspectRequired`) with subject quarantine; no blind resend, success claim,
+  or automatic retry loop.
+- **Post-VMM config-write/readback failure:** record an operation-level result
+  `ambiguous` event (not a dimension-specific success); ambiguous/
+  inspect-required, not success; never repair/strip reservation or report
+  convergence.
+- **Partial success:** durable result event records `partial` with confirmed
+  dimensions; operation remains retryable/inspectable, never terminal
+  succeeded; retry converges only the remaining dimension.
 - **Restart recovery:** inspect durable progress and live state, never resend
   blindly; inspect-required remains until operator resolution.
 - **Host memory pressure/unsupported target:** typed truthful failure; not
@@ -293,15 +361,15 @@ Failure and ambiguity rules:
 
 | Surface | B4.2 bounded work | Explicit non-change / deferral |
 |---|---|---|
-| Proto (`proto/controlplane/control-plane-node.proto`, `gen/rust`) | Additive `optional uint64 expected_generation = 7` on `ResizeVmRequest`; internal live-support report field only if required and separately reviewed under ADR-014; workspace regeneration | No other request/response field repurposed; no public token; no hand-edited generated code; no `CoreOperationObservation` change unless durability requires a reviewed additive field |
-| Model/types (`crates/cellhv-core-types`) | Typed live progress phase/dimension and refusal/event helpers if extracted; `UpdateVmEffect` classification only if needed; keep reservation model unchanged | `HostCapabilities.live_update_vcpus/live_update_memory` remain `false`; no token constants; no reservation bounds changes |
-| Core store (`crates/cellhv-core-store`) | Reopen/replay validation and idempotent append for live-progress events; align pending-resize query with B4.2 phases; no schema change | No migration/table/column; no slot reservation; existing `events` table only |
+| Proto (`proto/controlplane/control-plane-node.proto`, `gen/rust`) | Additive `optional uint64 expected_generation = 7` on `ResizeVmRequest`; additive internal `bool live_compute_update_support = 23` on `NodeInventory` (field 22 is `compute_reservation_support`), both subject to ADR-014 review and workspace regeneration | No other request/response field repurposed; no public token or compatibility-matrix token; no hand-edited generated code; no `CoreOperationObservation` change unless durability requires a reviewed additive field |
+| Model/types (`crates/cellhv-core-types`) | Typed live progress/result event kinds, phases, dimensions, and refusal helpers if extracted; `UpdateVmEffect` classification only if needed; keep reservation model unchanged | `HostCapabilities.live_update_vcpus/live_update_memory` remain `false`; no token constants; no reservation bounds changes |
+| Core store (`crates/cellhv-core-store`) | Reopen/replay validation and idempotent append for validated live-progress/result events; align pending-resize predicate with exact schema and terminal `result`/`converged` only; no schema change | No migration/table/column; no slot reservation; existing `events` table only |
 | Core operations/admission (`crates/cellhv-core-operations`) | Default-false gate/support proof; CAS; reservation/growth checks; same-desired no-op inspection/retry classification; durable progress writes; migration pending/reserved refusal preserved | No new operation kind; no reservation change; no CP/BFF enablement; no migration capability |
 | Core native API (`crates/cellhv-core-api`) | Preserve `If-Match`/strict parsing and map live gate/CAS/reservation/progress refusals to stable typed API errors; expose desired vs observed/progress inspection fields only if needed for truthfulness | No live capability advertisement; no `HostCapabilities` flag flip; no public token; no API claim of qualification |
 | Core executor (`crates/cellhv-core-executor`) | Pre-send typed terminal refusal; post-send ambiguous/partial non-terminal `InspectRequired`/quarantine; restart inspect-not-resend; replay no-dispatch | No auto-retry loop; no rollback across VMM side effects; no lifecycle side effects |
-| Agent core/adapter (`crates/chv-agent-core`) | Carry CAS/live intent through core-managed `ResizeVm` -> `UpdateVm`; report internal live support only when capable; preserve stopped path | Legacy authority/mode has no live feature or fallback; no public token; no direct legacy `resize_vm` live path |
+| Agent core/adapter (`crates/chv-agent-core`) | Carry CAS/live intent through core-managed `ResizeVm` -> `UpdateVm`; report internal `compute_reservation_support` and `live_compute_update_support` only when capable; preserve stopped path | B4.2 adds no new live gate/CAS/progress/token/fallback to legacy authority/mode; keep pre-existing legacy direct `resize_vm` compatibility behavior unchanged and not advertised/claimed; new Core-managed live path never uses it |
 | Hypervisor API/runtime (`crates/chv-hypervisor-api`, `crates/chv-agent-runtime-ch`) | New reservation-aware live compute adapter method with default typed unsupported; runtime gate/reservation preflight; gated `/vm.resize` execution under lifecycle lock; per-dimension progress callbacks/outcomes; persisted config rewrite/readback ambiguity | No implicit restart/stop/respawn; no guest-online claim; no shrink/virtio-mem; existing unreserved/stopped behavior unchanged; no migration/snapshot support expansion |
-| CP/BFF (`crates/chv-controlplane-service`, `crates/chv-webui-bff`) | Compile/plumb additive proto field without enabling live admission; preserve reservation/pending-resize migration refusals | No CP migration; no live operator gate/allowance; no reservation/live BFF mutation; BFF `expected_generation` enforcement and 409 mapping stay B4.4 |
+| CP/BFF (`crates/chv-controlplane-service`, `crates/chv-webui-bff`) | Compile/plumb additive proto fields; CP maintains in-memory `live_compute_update_support` cache from fresh inventory (absent/false/stale/restart/withdrawal = unproven), enforces default-off pre-dispatch refusal before journaling/dispatch with no agent wire send, and rechecks withdrawal; preserve reservation/pending-resize migration refusals | No CP migration; no live operator gate/allowance; no reservation/live BFF mutation; BFF `expected_generation` enforcement and 409 mapping stay B4.4 |
 | UI (`ui/`) | None for live execution | No live controls, reservation editing, capability claim, or guest-usage claim; existing stopped-only message remains truthful |
 | CLI (`cmd/chvctl`) | None for live execution | No live flags or `--expected-generation` live flow until B4.4; stopped compatibility unchanged |
 | Docs/contracts (`docs/specs`, `docs/evidence`) | Plan/evidence and implementation disclosure only | No support-matrix, retirement row 7, ADR-050, or release claim until B4.3/B4.4 evidence |
@@ -323,13 +391,15 @@ changes with the existing typed unsupported behavior.
 - **Migration fail-closed:** any cross-host migration of a reservation-bearing
   VM or a VM with pending-resize/incomplete live-compute progress remains
   refused before journaling and before destination staging/dispatch with the
-  B4.1 typed refusal. B4.2 progress events (`send`, `partial`, `ambiguous`, and
-  non-terminal `verified` without overall convergence) must count as pending;
-  do not silently infer convergence or weaken the predicate.
-- **Snapshot/restore:** B4.1 reservation preserve-or-refuse remains unchanged;
-  snapshot/restore of a VM with unresolved live progress should fail closed
-  rather than snapshot an ambiguous compute state, unless separately reviewed
-  and qualified.
+  B4.1 typed refusal. B4.2 progress events (`send`, `verified`, `ambiguous`),
+  result events (`partial`, `ambiguous`), and any malformed/unknown
+  `operation.live_compute.*` event count as pending; only a validated result
+  `converged` event can be non-pending, and the predicate must never be
+  weakened or silently infer convergence.
+- **Snapshot/restore:** B4.1 reservation preserve-or-refuse behavior remains
+  unchanged. B4.2 adds no new snapshot/restore refusal, progress-aware snapshot
+  behavior, or support claim; any snapshot/restore qualification remains B4.3/
+  B4.4 scope.
 - **No migration rollback:** events/JSON need no schema migration version bump.
   Rollback is disabling the internal live gate and preserving durable desired
   state/reservation definitions, never stripping fields or rewriting capacity.
@@ -348,15 +418,16 @@ changes with the existing typed unsupported behavior.
 
 | Area | Required tests |
 |---|---|
-| Gates/support fence | Default-false gate/support proof refuses live update before journaling/events/VMM side effects; absent/stale/downgraded proof refuses; production `HostCapabilities` flags false; no public token advertised; Core/executor/runtime each re-check |
-| Proto/CAS | Additive `expected_generation = 7` round-trip/regeneration; live missing/zero/invalid/stale fails before journaling; positive matching succeeds; stopped compatibility enforces when present and preserves absent behavior; no field reuse; legacy authority fail-closed |
+| Gates/support fence | Default-false gate/support proof refuses live update before journaling/events/VMM side effects; absent/stale/downgraded proof refuses; production `HostCapabilities` flags false; no public token advertised; CP pre-dispatch/Core/executor/runtime each re-check |
+| CP support cache/pre-dispatch | Fresh positive internal `live_compute_update_support` report required; absent/false/stale/restarted/withdrawn report refuses typed before journaling/dispatch with **no agent wire request**; pre-dispatch and dispatch-withdrawal rechecks; no CP migration; no operator live enablement |
+| Proto/CAS | Additive `expected_generation = 7` and internal `live_compute_update_support = 23` round-trip/regeneration; live missing/zero/invalid/stale fails before journaling; positive matching succeeds; stopped compatibility enforces when present and preserves absent behavior; no field reuse; new Core-managed path refuses/non-advertises legacy authority; pre-existing legacy direct behavior unchanged |
 | Reservation/preflight | Unreserved, reservation mismatch, over-ceiling, shrink, `virtio-mem`, unsupported method/state, unaligned/unproven granularity, and malformed vm.info refuse before `/vm.resize` or config write |
-| Progress events | Deterministic thread-safe append/idempotency; reopen/replay preserves `cpu`/`memory` × `send`/`verified`/`partial`/`ambiguous`; no secrets/host paths; malformed/unknown rejected; conflict reuse fails closed; pending predicate treats nonterminal phases as pending |
+| Progress events | Deterministic thread-safe append/idempotency; reopen/replay preserves per-dimension `cpu`/`memory` × `send`/`verified`/`ambiguous` and result `partial`/`ambiguous`/`converged`; malformed/premature/unknown payloads rejected and remain pending; no secrets/host paths; conflict reuse fails closed; only validated result `converged` is terminal; B4.1 predicate alignment |
 | Same-desired/no-op | Unresolved marker prevents `MetadataOnly` false convergence; same desired with observed mismatch requires inspection/retry; fully observed target converges idempotently with no VMM call; duplicate operation/retry does not repeat verified dimension |
-| Runtime apply/ambiguity | CPU-then-memory ordering; per-dimension skip; only changed field sent; post-send timeout/lost reply records ambiguous/InspectRequired; post-VMM config write/readback failure ambiguous; partial progress persisted before return; no stop/pause/resume/restart/respawn/auto-retry; persisted config preserves reservation and readback verifies |
+| Runtime apply/ambiguity | CPU-then-memory ordering; per-dimension skip; only changed field sent; post-send timeout/lost reply records dimension/result ambiguous/InspectRequired; post-VMM config write/readback failure records operation-level result ambiguous; partial result persisted before return; no stop/pause/resume/restart/respawn/auto-retry; persisted config preserves reservation and readback verifies |
 | Recovery/replay | Restart recovery inspects instead of resending; replay never dispatches live VMM call; operator resolution path remains inspect-required until explicit action |
-| Migration/pending | Reservation-bearing and pending-resize/live-progress VMs refuse cross-host migration before journaling/staging/dispatch; completed non-pending control case; no destination downgrade |
-| Regression/non-claims | Existing stopped/next-boot compute convergence, B4.1 reservation create/payload/restore/migration-refusal tests stay green; legacy direct resize path unused for live; UI/CLI/CP no live enablement; docs make no qualification claim |
+| Migration/pending | Reservation-bearing and pending-resize/live-progress VMs refuse cross-host migration before journaling/staging/dispatch; non-terminal progress/result events pending; validated converged result non-pending control case; no destination downgrade |
+| Regression/non-claims | Existing stopped/next-boot compute convergence, B4.1 reservation create/payload/restore/migration-refusal tests stay green; new gated Core-managed live path never calls legacy direct `resize_vm` and legacy authority gains no B4.2 gate/CAS/progress/token/claim; UI/CLI/CP no live enablement; snapshot/restore behavior unchanged; docs make no qualification claim |
 
 ### 8.2 Validation gates before B4.2 merge
 
@@ -405,12 +476,17 @@ Link verification evidence in the PR, not just compilation.
 1. Plan scope is bounded to the default-off Core/runtime live path; production
    behavior and `HostCapabilities` live flags remain false with no public
    token.
-2. All gate/support/CAS/old-agent refusals happen before journaling or side
-   effects and are typed and tested; `ResizeVmRequest.expected_generation = 7`
-   is additive, enforced for live, and regenerated.
-3. Durable per-dimension progress events are idempotent, reopen/replay-safe,
-   free of secrets/host paths, and drive truthful partial/ambiguous/retry
-   semantics without repeating verified dimensions.
+2. All gate/support/CAS/old-agent refusals—including CP pre-dispatch
+   no-wire-send on absent/stale/restarted proof—happen before journaling or
+   side effects and are typed and tested;
+   `ResizeVmRequest.expected_generation = 7` and internal
+   `NodeInventory.live_compute_update_support = 23` are additive, enforced for
+   the gated path, and regenerated.
+3. Durable per-dimension progress and operation-result events are idempotent,
+   reopen/replay-safe, free of secrets/host paths, have a single validated
+   terminal marker (`result`/`converged`), align with the B4.1 pending
+   predicate, and drive truthful partial/ambiguous/retry semantics without
+   repeating verified dimensions.
 4. Same-desired no-op cannot falsely report convergence; unresolved progress
    requires inspection/retry; restart/replay inspect rather than resend.
 5. `/vm.resize` execution only occurs behind all gates under the lifecycle
