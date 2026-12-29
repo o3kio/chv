@@ -9005,6 +9005,11 @@ async fn vm_boot_log_remote_agent_path_row() {
     result.expect("remote boot-log through chvctl");
 
     let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env(
+            "XDG_CONFIG_HOME",
+            "/nonexistent/chvctl-remote-boot-log-test",
+        )
+        .env_remove("CHVCTL_CA_CERT")
         .args([
             "--server",
             &h.url,

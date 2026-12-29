@@ -1076,6 +1076,58 @@ async fn removed_node_console_log_is_typed_unavailable_and_never_local() {
 }
 
 #[tokio::test]
+async fn missing_owning_node_console_log_is_not_found_and_never_local() {
+    let mut state = build_state().await;
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let log_dir = runtime_dir.path().join("vms").join("abcdef");
+    std::fs::create_dir_all(&log_dir).expect("stale log dir");
+    std::fs::write(log_dir.join("console.log"), "STALE_LOCAL_BOOT_LOG\n").expect("stale log");
+    state.agent_runtime_dir = runtime_dir.path().to_path_buf();
+    let admin_token = seed_jwt_with_role(&state, "u-admin", "admin", "admin").await;
+    let owner_token = seed_jwt(&state).await;
+
+    // `vms.node_id` normally references `nodes` with ON DELETE SET NULL, so a
+    // dangling owning node requires an explicit FK-off fixture to exercise the
+    // missing-node route branch rather than the node-less local fallback.
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&state.pool)
+        .await
+        .expect("disable foreign keys for dangling node fixture");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'missing-node', 'VM on missing node', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm with dangling node");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&state.pool)
+        .await
+        .expect("re-enable foreign keys");
+    let node_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'missing-node'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("count missing node rows");
+    assert_eq!(node_count, 0, "fixture node row must be absent");
+
+    for token in [&admin_token, &owner_token] {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/vms/console",
+            serde_json::json!({ "vm_id": "abcdef" }),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+        assert!(
+            !body.to_string().contains("STALE_LOCAL_BOOT_LOG"),
+            "missing owning node must never fall back to a stale local log: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn missing_or_deleted_vm_console_log_is_not_found() {
     let state = build_state().await;
     let admin_token = seed_jwt_with_role(&state, "u-admin", "admin", "admin").await;
