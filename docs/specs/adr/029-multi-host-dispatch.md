@@ -181,7 +181,7 @@ dev-only compile-time feature and MUST be refused when
 | Control-plane gRPC | `127.0.0.1:8443` | operator-declared management `bind` | mTLS, node CA as client CA |
 | Control-plane HTTP/BFF | `127.0.0.1:8080` | unchanged | never exposed directly |
 | Agent gRPC | absent | operator-declared `bind` + `advertise_addr` | mTLS, control-plane client CA only |
-| Agent console | `127.0.0.1:8444` | management address, TLS | token-gated; never public |
+| Agent console | `127.0.0.1:8444` | unchanged loopback `127.0.0.1:8444`; no automatic exposure | legacy opt-in only; remote path is BFF → agent mTLS gRPC (§6.1) |
 | Agent metrics | loopback | unchanged | outbound reporting is the primary path |
 
 Rules:
@@ -359,22 +359,54 @@ NodeEndpoint = Unix { path } | Tcp { host, port, server_name }
 
 #### 6.1 Console
 
-Console is not multiplexed onto the gRPC listener.
+**Status: [CODE-SUPPORTED, UNQUALIFIED] (#1348).** The browser-facing console
+still terminates at the control-plane/BFF HTTP surface behind the nginx edge;
+it is not served by the agent gRPC listener. The **node** side of a serial
+console session and bounded boot-log reads are carried as RPCs on the existing
+agent mTLS gRPC listener (`AttachConsole`, `ReadBootLog`), so no new node port
+is opened and the browser never talks to `chv-agent` directly (ADR-044).
 
-- On multi-host, the agent console binds the management address with TLS and
-  the BFF dials `agent_ws_address`.
-- The console token MUST be CP-signed, short-lived, and audience-scoped to
-  `node:<node_id>`. The shared symmetric `jwt_secret` MUST NOT be the
-  cross-host trust root.
-- The nginx edge remains the only browser-facing surface.
-- Console token signing is still pending the P2 work described above; the
-  per-node dispatch credential below is separate and does not change console
-  authentication.
+- The managed remote path is: browser WebSocket → edge/BFF same-origin
+  `/ws/vms/{node_id}/{vm_id}/console` → existing `NodeClientPool` mTLS/UDS
+  dispatch → agent `ConsoleService`. `POST /v1/vms/console` boot-log reads use
+  the same agent `ReadBootLog` RPC instead of a CP-local file.
+- `console_bind` remains `127.0.0.1:8444` for all-in-one and node roles. It is
+  never exposed automatically or required for remote console access. Direct
+  non-loopback/TLS console bindings, `agent_ws_address` browser connections,
+  and nginx `$ws_backend`/`chv-console-backends.conf` mappings are
+  **legacy/direct mode** preserved only for explicit operator opt-in. The
+  managed installer/nginx route sends `/ws/vms/...` to the BFF at
+  `127.0.0.1:8080` and never falls back to dialling `:8444`.
+- Console and boot-log RPCs are defense-in-depth authenticated in addition to
+  the control-plane mTLS/per-node credential channel: the agent validates the
+  short-lived ticket signature, expiry (5 s leeway), audience
+  (`chv:console` vs `chv:console-log` domain separation), subject (`vm_id`),
+  required `jti`, and node binding. Ticket acceptance for the remote path uses
+  per-node signing material (derived from the node's per-node credential) or
+  a CP-only/asymmetric key with node verification; the fleet-wide shared
+  `jwt_secret`/`console_jwt` is not the cross-host trust root. The consumed
+  ticket set is keyed by `jti`, retained until expiry, and fails closed rather
+  than evicting unexpired tickets under pressure.
+- The agent applies per-VM connection rate limiting, bounded concurrency,
+  64 KiB frames, resize validation `1..=1000`, 300 s idle timeout, bounded
+  scrollback, lossy live lag, and VM stop/delete/shutdown drain semantics.
+  Boot-log reads accept only `vm_id` plus bounded tail options, use shared id
+  validation, reject path escape/symlink surprises, and cap output at 256 KiB
+  / 500 lines with truncation metadata.
+- Inventory capability advertisement gates the BFF bridge: a node that does
+  not advertise console RPC support produces a typed
+  `CONSOLE_ROUTE_UNAVAILABLE` refusal, never a silent fallback to `:8444`.
+- The nginx edge remains the only browser-facing surface; `:9443` (or the
+  single-host Unix socket) remains the existing management transport only and
+  must be restricted to the control-plane/management network. Qualification
+  evidence (separate-host revocation/rotation/cross-node refusal/drain/no-8444
+  firewall) is still pending Slice 5; do not claim `MULTI-HOST-VERIFIED`.
 - Nodes enrolled through the online add-host/join-token paths start with
-  `console_enabled = false`, do not write or materialize `/etc/chv/jwt.secret`,
-  and explicitly report the console as unavailable until this per-node console
-  trust model is implemented. Skipping the console secret materialization is
-  deliberate; it is not a silent fallback to the shared symmetric secret.
+  `console_enabled = false` and do not write or materialize
+  `/etc/chv/jwt.secret`; hardened console access requires the configured
+  CP/agent console key material, never the shared symmetric secret. Skipping
+  the console secret materialization is deliberate and is not a silent
+  fallback to the shared symmetric secret.
 
 #### 6.2 Per-node agent dispatch credential (implemented, #1054)
 
@@ -470,8 +502,11 @@ it refuses `[agent.grpc]` unless its own config declares
    the next dispatch.
 8. **I8** — `deployment.topology = multi-host` refuses to start when any
    required listener, certificate, or advertised address is missing.
-9. **I9** — Console tokens are audience-scoped; no cross-host symmetric
-   secret is accepted.
+9. **I9** — Console tokens are audience-scoped (`chv:console` vs
+   `chv:console-log`), node-bound, carry a required `jti`, and use per-node
+   signing material; no cross-host symmetric secret is accepted. Remote
+   console/boot-log traffic rides the existing agent mTLS gRPC listener/UDS
+   through the BFF, never a new node port or a `:8444` fallback.
 10. **I10** — Every negative identity case has a test that fails closed
     (peer agent, wrong CN, expired cert, revoked serial, wrong CA).
 11. **I11** — The §3.1 listener table in `DEPLOYMENT-ARCHITECTURE.md` is
