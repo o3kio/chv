@@ -46,9 +46,11 @@ refusal for running live compute changes.
 - Extend existing Core `UpdateVm` authority operation and execution
   convergence; no new operation kind, daemon, controller, or browser-to-VMM
   path.
-- Internal default-false live-compute gates at Core admission, executor claim,
-  and runtime per-VM lifecycle lock; check before journaling/side effects and
-  re-check under authority.
+- Internal default-false live-compute gates at Core admission, CP pre-dispatch
+  support fence, executor claim, and runtime per-VM lifecycle lock; check
+  before journaling/side effects and re-check under authority. The existing
+  unconditional CP stopped-only compute-resize gate remains ahead of the CP
+  fence for public requests.
 - Additive `optional uint64 expected_generation = 7` on proto
   `ResizeVmRequest`, CAS validation, and core-managed resize-to-`UpdateVm`
   routing without repurposing existing fields or legacy generations.
@@ -57,7 +59,8 @@ refusal for running live compute changes.
   (`NodeInventory.live_compute_update_support = 23`), CP in-memory staleness
   cache/gate, and pre-dispatch refusal; no public token.
 - Durable operation-scoped per-dimension progress events over the existing
-  `events` table (`cpu`/`memory`; `send`/`verified`/`partial`/`ambiguous`) with
+  `events` table (`cpu`/`memory`; `send`/`verified`/`ambiguous`) plus an
+  operation-level result event (`partial`/`ambiguous`/`converged`) with
   idempotent reopen/replay and no secrets/host paths.
 - Same-desired no-op inspection/retry semantics: never report convergence while
   observed state differs or unresolved live progress exists.
@@ -124,10 +127,19 @@ operation kind. Gates are all default false in production and fail closed:
    out-of-reservation target, missing CAS, or unproven target support returns
    typed `Unsupported` / `FeatureDisabled` / `Precondition` before any
    operation row, event, definition, or agent/VMM side effect.
-2. **CP pre-dispatch gate (in-memory support cache, default false):** checked
-   before CP journals/dispatches a live intent to an agent. Absent, false,
-   stale, restarted-without-fresh, or withdrawn support proof refuses typed
-   before journaling/dispatch and sends no wire request to the agent.
+2. **CP pre-dispatch support fence (in-memory support cache, default false):**
+   the existing unconditional stopped-only
+   `ensure_vm_stopped_for_compute_resize` gate remains first and unchanged for
+   public/operator CP compute resizes. B4.2 does not bypass, weaken, or make it
+   conditional, so production CP still refuses every running compute resize.
+   Independently, CP adds a default-false internal support-cache fence at the
+   pre-journal/pre-dispatch boundary for any live compute intent: absent,
+   false, stale, restarted-without-fresh, or withdrawn support proof refuses
+   typed before journaling/dispatch and sends no wire request to the agent;
+   dispatch rechecks withdrawal. Hermetic tests exercise this fence through an
+   internal CP helper/test seam (including positive cached support and a
+   dispatch-withdrawal race) without making a public CP live flow reachable;
+   CP/BFF live flows remain B4.4.
 3. **Executor re-check:** under the operation claim and per-VM lifecycle
    serialization, re-check the gate and capability before dispatch. Replay or
    restart recovery never dispatches a live VMM call without a claim.
@@ -158,11 +170,14 @@ COALESCEd).
 CP observes this internal fence only in its in-memory node admission cache (no
 CP migration). Every fresh inventory report replaces the cached value; CP
 restart, stale inventory, or an absent/false report makes support **unproven**
-(fail closed) until a fresh positive report arrives. The CP pre-dispatch gate
+(fail closed) until a fresh positive report arrives. The CP pre-dispatch fence
 is default false and refuses a live intent before journaling or dispatch with a
 typed refusal, sending no wire request to an older agent; dispatch rechecks
-withdrawal. Core proves local runtime support through a process-local
-default-false report; tests/fakes default false unless explicitly enabled.
+withdrawal. Public CP compute resizes remain behind the unchanged
+stopped-only gate above, so this fence is defense-in-depth for the bounded
+internal surface and is tested via the internal CP helper/test seam. Core
+proves local runtime support through a process-local default-false report;
+tests/fakes default false unless explicitly enabled.
 
 Refusal rules:
 
@@ -369,7 +384,7 @@ Failure and ambiguity rules:
 | Core executor (`crates/cellhv-core-executor`) | Pre-send typed terminal refusal; post-send ambiguous/partial non-terminal `InspectRequired`/quarantine; restart inspect-not-resend; replay no-dispatch | No auto-retry loop; no rollback across VMM side effects; no lifecycle side effects |
 | Agent core/adapter (`crates/chv-agent-core`) | Carry CAS/live intent through core-managed `ResizeVm` -> `UpdateVm`; report internal `compute_reservation_support` and `live_compute_update_support` only when capable; preserve stopped path | B4.2 adds no new live gate/CAS/progress/token/fallback to legacy authority/mode; keep pre-existing legacy direct `resize_vm` compatibility behavior unchanged and not advertised/claimed; new Core-managed live path never uses it |
 | Hypervisor API/runtime (`crates/chv-hypervisor-api`, `crates/chv-agent-runtime-ch`) | New reservation-aware live compute adapter method with default typed unsupported; runtime gate/reservation preflight; gated `/vm.resize` execution under lifecycle lock; per-dimension progress callbacks/outcomes; persisted config rewrite/readback ambiguity | No implicit restart/stop/respawn; no guest-online claim; no shrink/virtio-mem; existing unreserved/stopped behavior unchanged; no migration/snapshot support expansion |
-| CP/BFF (`crates/chv-controlplane-service`, `crates/chv-webui-bff`) | Compile/plumb additive proto fields; CP maintains in-memory `live_compute_update_support` cache from fresh inventory (absent/false/stale/restart/withdrawal = unproven), enforces default-off pre-dispatch refusal before journaling/dispatch with no agent wire send, and rechecks withdrawal; preserve reservation/pending-resize migration refusals | No CP migration; no live operator gate/allowance; no reservation/live BFF mutation; BFF `expected_generation` enforcement and 409 mapping stay B4.4 |
+| CP/BFF (`crates/chv-controlplane-service`, `crates/chv-webui-bff`) | Compile/plumb additive proto fields; CP maintains in-memory `live_compute_update_support` cache from fresh inventory (absent/false/stale/restart/withdrawal = unproven), adds default-off internal pre-dispatch support fence exercised via helper/test seam (typed refusal before journaling/dispatch, no agent wire send, dispatch withdrawal recheck), while preserving the existing unconditional stopped-only compute-resize refusal ahead of that fence; preserve reservation/pending-resize migration refusals | No CP migration; no live operator gate/allowance; no bypass/weakening/conditionalization of the stopped-only gate and no public CP live execution; no reservation/live BFF mutation; BFF `expected_generation` enforcement and 409 mapping stay B4.4 |
 | UI (`ui/`) | None for live execution | No live controls, reservation editing, capability claim, or guest-usage claim; existing stopped-only message remains truthful |
 | CLI (`cmd/chvctl`) | None for live execution | No live flags or `--expected-generation` live flow until B4.4; stopped compatibility unchanged |
 | Docs/contracts (`docs/specs`, `docs/evidence`) | Plan/evidence and implementation disclosure only | No support-matrix, retirement row 7, ADR-050, or release claim until B4.3/B4.4 evidence |
@@ -419,7 +434,7 @@ changes with the existing typed unsupported behavior.
 | Area | Required tests |
 |---|---|
 | Gates/support fence | Default-false gate/support proof refuses live update before journaling/events/VMM side effects; absent/stale/downgraded proof refuses; production `HostCapabilities` flags false; no public token advertised; CP pre-dispatch/Core/executor/runtime each re-check |
-| CP support cache/pre-dispatch | Fresh positive internal `live_compute_update_support` report required; absent/false/stale/restarted/withdrawn report refuses typed before journaling/dispatch with **no agent wire request**; pre-dispatch and dispatch-withdrawal rechecks; no CP migration; no operator live enablement |
+| CP support cache/pre-dispatch | Public CP running compute resize still hits the unchanged stopped-only refusal before journaling/dispatch and sends **no agent wire request**; internal helper/test seam for the default-off support fence requires a fresh positive internal `live_compute_update_support` report, refuses absent/false/stale/restarted/withdrawn proof typed before journaling/dispatch with **no agent wire request**, and tests positive cached support plus pre-dispatch and dispatch-withdrawal rechecks; no CP migration; no public CP live flow; no operator live enablement |
 | Proto/CAS | Additive `expected_generation = 7` and internal `live_compute_update_support = 23` round-trip/regeneration; live missing/zero/invalid/stale fails before journaling; positive matching succeeds; stopped compatibility enforces when present and preserves absent behavior; no field reuse; new Core-managed path refuses/non-advertises legacy authority; pre-existing legacy direct behavior unchanged |
 | Reservation/preflight | Unreserved, reservation mismatch, over-ceiling, shrink, `virtio-mem`, unsupported method/state, unaligned/unproven granularity, and malformed vm.info refuse before `/vm.resize` or config write |
 | Progress events | Deterministic thread-safe append/idempotency; reopen/replay preserves per-dimension `cpu`/`memory` × `send`/`verified`/`ambiguous` and result `partial`/`ambiguous`/`converged`; malformed/premature/unknown payloads rejected and remain pending; no secrets/host paths; conflict reuse fails closed; only validated result `converged` is terminal; B4.1 predicate alignment |
@@ -477,8 +492,9 @@ Link verification evidence in the PR, not just compilation.
    behavior and `HostCapabilities` live flags remain false with no public
    token.
 2. All gate/support/CAS/old-agent refusals—including CP pre-dispatch
-   no-wire-send on absent/stale/restarted proof—happen before journaling or
-   side effects and are typed and tested;
+   no-wire-send on absent/stale/restarted proof via the internal seam while
+   public CP stays behind the unchanged stopped-only gate—happen before
+   journaling or side effects and are typed and tested;
    `ResizeVmRequest.expected_generation = 7` and internal
    `NodeInventory.live_compute_update_support = 23` are additive, enforced for
    the gated path, and regenerated.
