@@ -12,7 +12,9 @@
 # redirects to HTTPS, D7):
 #   0. GET http://127.0.0.1:80/   -> 301 Location https://... (redirect only)
 #   1. GET /                      -> 200 over HTTPS, HTML shell, no-cache header,
-#                                    HSTS header (Strict-Transport-Security)
+#                                    HSTS header (Strict-Transport-Security),
+#                                    CSP authorizing the inline bootstrap hash
+#                                    without script-src 'unsafe-inline'
 #      login via BFF /v1/auth/login -> Secure HttpOnly SameSite session cookie
 #   2. GET /_app/immutable/...    -> 200, 1-year immutable cache header
 #   3. GET /observability         -> 200, HTML shell (hard-load, the
@@ -318,6 +320,18 @@ grep -qi '^cache-control: no-cache, no-store, must-revalidate' "${TMP}/h" \
 grep -qi '^strict-transport-security:.*max-age=31536000' "${TMP}/h" \
     && pass "HTTPS edge carries HSTS header" \
     || error "HTTPS edge missing Strict-Transport-Security header"
+CSP_HEADER="$(sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy:[[:space:]]*//p' "${TMP}/h" | tr -d '\r' | head -n1)"
+CSP_SCRIPT_SRC="$(printf '%s\n' "${CSP_HEADER}" | tr ';' '\n' | sed -E 's/^[[:space:]]+//' | grep -i '^script-src' | head -n1 || true)"
+if printf '%s\n' "${CSP_SCRIPT_SRC}" | grep -Eq "'sha256-[A-Za-z0-9+/]{43}='"; then
+    pass "GET / CSP allows the inline bootstrap script by SHA-256 hash"
+else
+    error "GET / CSP is missing a well-formed inline bootstrap script hash (#1345; script-src: ${CSP_SCRIPT_SRC:-none})"
+fi
+if printf '%s\n' "${CSP_SCRIPT_SRC}" | grep -qi "'unsafe-inline'"; then
+    error "GET / CSP weakens script-src with 'unsafe-inline'"
+else
+    pass "GET / CSP script-src does not use 'unsafe-inline'"
+fi
 
 # 2. Immutable asset ---------------------------------------------------------
 IMMUTABLE="$(sed -n 's/.*\(\/_app\/immutable\/[^"]*\).*/\1/p' "${TMP}/b" | head -n1)"

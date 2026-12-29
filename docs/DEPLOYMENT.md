@@ -1253,13 +1253,26 @@ requires an explicit replacement configuration.
   from `dir`; unmatched ones fall back to `index.html` (the SPA
   fallback, `try_files $uri $uri/ /index.html`). Reserved prefixes
   keep the JSON 404 — an API miss stays machine-readable.
-- Cache posture mirrors the previous nginx edge: `index.html` (and
-  the SPA fallback) is served `no-cache, no-store, must-revalidate`;
+- Cache posture mirrors the previous nginx edge: HTML shell routes
+  (`/`, `/index.html`, percent-encoded equivalents, nested directory
+  indexes, any `text/html` fallback response, and their conditional `304`
+  responses) are served `no-cache, no-store, must-revalidate`;
   `/_app/immutable/` (SvelteKit's content-hashed assets) is served
   `public, max-age=31536000, immutable`; other assets carry no
   `Cache-Control`.
 - The router's security headers (CSP, `x-content-type-options`,
-  `x-frame-options`, `referrer-policy`) apply to served assets.
+  `x-frame-options`, `referrer-policy`) apply to served assets. The UI
+  shell's CSP authorizes SvelteKit's inline bootstrap scripts with the exact
+  SHA-256 hashes computed from `index.html` once when the control plane
+  starts; `script-src` does not use `'unsafe-inline'`. The same hash-bearing
+  CSP applies to shell routes (`/`, `/index.html`, percent-encoded
+  equivalents, nested directory indexes, any `text/html` fallback response,
+  and conditional `304` responses for those HTML routes); non-HTML asset
+  `304`s keep the base CSP. The installed UI tree is treated as immutable
+  until a control-plane restart, so replacing `index.html` on disk requires
+  restarting the service to recompute the hashes and pick up the new asset
+  filenames. API and health responses carry the base CSP without UI script
+  hashes.
 - Static assets are unauthenticated (the login page must load before
   login); every API route keeps its existing auth and CSRF posture.
 
