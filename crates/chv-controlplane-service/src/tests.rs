@@ -20089,18 +20089,126 @@ async fn late_network_fragment_cannot_resurrect_a_deleted_network() {
 // Static Web UI serving (issue #447 — decision D3 target)
 // ---------------------------------------------------------------------------
 
-/// A minimal built-UI-tree fixture: the SPA shell, one content-hashed
+/// The inline bootstrap script in the fixture shell, matching the
+/// multiline, indented classic `<script>` SvelteKit emits in
+/// `ui/build/index.html`. Its exact SHA-256 hash (computed independently)
+/// is pinned in the CSP regression tests.
+const WEBUI_FIXTURE_INLINE_SCRIPT: &str = "\n      {\n        __sveltekit_1fixture = {\n          base: new URL(\".\", location).pathname.slice(0, -1),\n          env: {}\n        };\n\n        const element = document.currentScript.parentElement;\n        Promise.all([\n          import(\"./_app/immutable/entry/start.HASH1234.js\"),\n          import(\"./_app/immutable/entry/app.HASH1234.js\")\n        ]).then(([start, app]) => {\n          const node = document.getElementById(\"svelte\");\n          start.start({ app, target: node });\n        });\n      }\n    ";
+const WEBUI_FIXTURE_INLINE_SCRIPT_HASH: &str =
+    "sha256-mce364qKVDj7l5EQ4Si7A4XQj8RiPV2XrtYFkM1ttao=";
+const WEBUI_FIXTURE_BASE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+
+fn csp_script_src_directive(csp: &str) -> &str {
+    csp.split(';')
+        .map(str::trim)
+        .find(|directive| directive.starts_with("script-src"))
+        .expect("CSP must contain a script-src directive")
+}
+
+fn test_base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(a >> 2) as usize] as char);
+        out.push(ALPHABET[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(c & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn test_sha256_csp_hash(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(content.as_bytes());
+    format!("sha256-{}", test_base64(digest.as_slice()))
+}
+
+/// Independent test-side extractor for the known fixture body. It does
+/// not call the router's scanner or reimplement its full HTML tokenizer:
+/// it strips comments, finds plain `<script>...</script>` pairs, skips
+/// tags carrying `src=`, normalizes line endings, and SHA-256/base64-hashes
+/// the exact response-body content. The fixture deliberately includes a
+/// commented-out script and an external module script so omissions are
+/// caught.
+fn independent_inline_script_hashes(html: &str) -> Vec<String> {
+    let mut uncommented = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        uncommented.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    uncommented.push_str(rest);
+
+    let lower = uncommented.to_ascii_lowercase();
+    let mut hashes = Vec::new();
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find("<script") {
+        let start = cursor + offset;
+        let Some(open_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let content_start = start + open_gt + 1;
+        let open_tag = &lower[start..content_start];
+        let Some(close_offset) = lower[content_start..].find("</script>") else {
+            break;
+        };
+        let content_end = content_start + close_offset;
+        if !open_tag.contains("src=") && content_end > content_start {
+            let content = uncommented[content_start..content_end]
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            hashes.push(test_sha256_csp_hash(&content));
+        }
+        cursor = content_end + "</script>".len();
+    }
+    hashes
+}
+
+/// A minimal built-UI-tree fixture: the SPA shell (with a realistic
+/// SvelteKit-style inline bootstrap script, a commented-out script that
+/// must be ignored, and an external module script), one content-hashed
 /// immutable asset, and one plain asset — enough to pin the ServeDir
-/// route, the SPA fallback, and both Cache-Control postures without a
-/// real `ui/build` (which is gitignored, hence ServeDir-from-disk
-/// rather than rust-embed in the first place).
+/// route, the SPA fallback, CSP inline-script hashing, and both
+/// Cache-Control postures without a real `ui/build` (which is
+/// gitignored, hence ServeDir-from-disk rather than rust-embed in the
+/// first place).
 fn fixture_ui_tree() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("ui tempdir");
-    std::fs::write(
-        dir.path().join("index.html"),
-        "<!doctype html><html><body>chv-ui-fixture-shell</body></html>",
-    )
-    .expect("write index.html");
+    let index_html = format!(
+        "<!doctype html>\n<html lang=\"en\">\n  <head>\n    \
+         <meta charset=\"utf-8\" />\n    \
+         <link rel=\"icon\" href=\"./favicon.svg\" />\n    \
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    \
+         <title>CHV</title>\n    \
+         <!-- <script>commented-out-bootstrap</script> -->\n    \
+         <script>{WEBUI_FIXTURE_INLINE_SCRIPT}</script>\n    \
+         <script type=\"module\" src=\"/_app/immutable/entry/start.HASH1234.js\"></script>\n  \
+         </head>\n  <body>\n    <div id=\"svelte\">chv-ui-fixture-shell</div>\n  </body>\n</html>\n"
+    );
+    std::fs::write(dir.path().join("index.html"), index_html).expect("write index.html");
+    let nested = dir.path().join("nested");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    std::fs::copy(dir.path().join("index.html"), nested.join("index.html"))
+        .expect("copy nested index.html");
     let immutable = dir.path().join("_app").join("immutable");
     std::fs::create_dir_all(&immutable).expect("mkdir _app/immutable");
     std::fs::write(
@@ -20394,6 +20502,455 @@ async fn webui_assets_get_the_security_headers() {
         Some("DENY")
     );
     assert!(headers.get("referrer-policy").is_some());
+}
+
+#[tokio::test]
+async fn webui_shell_csp_hashes_inline_scripts_without_unsafe_inline() {
+    use axum::http::StatusCode;
+    use std::collections::BTreeSet;
+    use tower::ServiceExt;
+
+    let ui = fixture_ui_tree();
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        webui_enabled_at(ui.path()),
+    );
+
+    // Every route that serves the HTML shell — `/`, `/index.html`, its
+    // percent-encoded form, a nested directory index, and the SPA fallback —
+    // must authorize each inline script in the actual response body by
+    // exact per-build SHA-256 hash — never by weakening script-src with
+    // 'unsafe-inline' (#1345).
+    for path in [
+        "/",
+        "/index.html",
+        "/index%2Ehtml",
+        "/nested/",
+        "/vms/some-vm/console-history",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("served UI shell must carry a CSP")
+            .to_owned();
+        let script_src = csp_script_src_directive(&csp).to_owned();
+        assert!(
+            !script_src.contains("'unsafe-inline'"),
+            "GET {path} must not weaken script-src with 'unsafe-inline'"
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("chv-ui-fixture-shell"));
+
+        // Independently extract and hash every inline script from the
+        // response body, then require the policy to authorize exactly those
+        // hashes. This does not reuse the router's scanner.
+        let expected_hashes: BTreeSet<String> =
+            independent_inline_script_hashes(text).into_iter().collect();
+        assert_eq!(
+            expected_hashes,
+            BTreeSet::from([WEBUI_FIXTURE_INLINE_SCRIPT_HASH.to_string()]),
+            "GET {path} body must expose the realistic SvelteKit bootstrap script"
+        );
+        let emitted_hashes: BTreeSet<String> = script_src
+            .split_whitespace()
+            .filter_map(|source| source.strip_prefix('\''))
+            .filter_map(|source| source.strip_suffix('\''))
+            .filter(|source| source.starts_with("sha256-"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            emitted_hashes, expected_hashes,
+            "GET {path} script-src must allow every inline script hash from the served HTML"
+        );
+        for hash in &emitted_hashes {
+            assert_eq!(
+                hash.len(),
+                "sha256-".len() + 44,
+                "GET {path} emitted malformed SHA-256 CSP hash {hash:?}"
+            );
+        }
+        assert!(
+            script_src.starts_with("script-src 'self'"),
+            "GET {path} must keep script-src 'self'"
+        );
+        // The external <script src> has no inline content and must not
+        // contribute the empty-string hash to the policy.
+        assert!(
+            !script_src.contains("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+            "GET {path} must not hash external script elements"
+        );
+    }
+}
+
+#[tokio::test]
+async fn webui_shell_csp_hashes_are_snapshotted_at_router_construction() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let ui = fixture_ui_tree();
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        webui_enabled_at(ui.path()),
+    );
+
+    // The installed UI tree is treated as immutable until the control plane
+    // restarts: replacing index.html on disk must not trigger a per-request
+    // hash recomputation (which would race ServeDir and block the async
+    // path). The shell body may change, but the CSP hash snapshot stays the
+    // startup value until restart.
+    let changed_script = "const replacement = true;";
+    std::fs::write(
+        ui.path().join("index.html"),
+        format!(
+            "<!doctype html><html><head><script>{changed_script}</script></head>\
+             <body>replaced-shell</body></html>"
+        ),
+    )
+    .expect("replace index.html");
+
+    let response = app
+        .oneshot(
+            axum::http::Request::get("/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let csp = response
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("served UI shell must carry a CSP");
+    let script_src = csp_script_src_directive(csp);
+    assert!(
+        script_src.contains(&format!("'{WEBUI_FIXTURE_INLINE_SCRIPT_HASH}'")),
+        "CSP must keep the startup snapshot hash, got {script_src}"
+    );
+    assert!(
+        !script_src.contains(&format!("'{}'", test_sha256_csp_hash(changed_script))),
+        "CSP must not re-read index.html per request"
+    );
+    assert!(!script_src.contains("'unsafe-inline'"));
+}
+
+#[tokio::test]
+async fn webui_shell_conditional_304_keeps_csp_hashes_and_cache_headers() {
+    use axum::http::{header, StatusCode};
+    use tower::ServiceExt;
+
+    let ui = fixture_ui_tree();
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        webui_enabled_at(ui.path()),
+    );
+
+    for path in [
+        "/",
+        "/index.html",
+        "/index%2Ehtml",
+        "/nested/",
+        "/nested/index.html",
+        "/vms/some-vm/console-history",
+    ] {
+        let initial = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK, "GET {path}");
+        let last_modified = initial
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .expect("fixture shell must carry Last-Modified")
+            .to_owned();
+        let etag = initial
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("fixture shell must carry ETag")
+            .to_owned();
+
+        for (condition, value) in [
+            (header::IF_MODIFIED_SINCE, last_modified.clone()),
+            (header::IF_NONE_MATCH, etag.clone()),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(path)
+                        .header(condition, value)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_MODIFIED,
+                "conditional GET {path}"
+            );
+            assert!(
+                response.headers().get(header::CONTENT_TYPE).is_none(),
+                "304 GET {path} intentionally has no Content-Type"
+            );
+            let csp = response
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok())
+                .expect("304 shell response must carry a CSP");
+            let script_src = csp_script_src_directive(csp);
+            assert_eq!(
+                script_src,
+                format!("script-src 'self' '{WEBUI_FIXTURE_INLINE_SCRIPT_HASH}'"),
+                "304 GET {path} must retain the inline script hash"
+            );
+            assert!(
+                !script_src.contains("'unsafe-inline'"),
+                "304 GET {path} must not use 'unsafe-inline'"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-cache, no-store, must-revalidate"),
+                "304 GET {path} must retain the shell cache posture"
+            );
+        }
+    }
+
+    // SPA fallback: ETag match still yields 304, and RFC precedence keeps a
+    // stale If-None-Match from being overridden by a matching
+    // If-Modified-Since (both headers forwarded to the fallback shell).
+    let spa_path = "/vms/some-vm/console-history";
+    let initial = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(spa_path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK, "GET {spa_path}");
+    let etag = initial
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("SPA fallback shell must carry ETag")
+        .to_owned();
+    let last_modified = initial
+        .headers()
+        .get(header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .expect("SPA fallback shell must carry Last-Modified")
+        .to_owned();
+
+    let matched = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(spa_path)
+                .header(header::IF_NONE_MATCH, etag)
+                .header(header::IF_MODIFIED_SINCE, "Fri, 09 Aug 1996 14:21:40 GMT")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        matched.status(),
+        StatusCode::NOT_MODIFIED,
+        "matching If-None-Match must win over a stale If-Modified-Since"
+    );
+    let csp = matched
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("SPA fallback 304 must carry a CSP");
+    assert_eq!(
+        csp_script_src_directive(csp),
+        format!("script-src 'self' '{WEBUI_FIXTURE_INLINE_SCRIPT_HASH}'")
+    );
+    assert_eq!(
+        matched
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
+
+    let stale = app
+        .oneshot(
+            axum::http::Request::get(spa_path)
+                .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                .header(header::IF_MODIFIED_SINCE, last_modified)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale.status(),
+        StatusCode::OK,
+        "stale If-None-Match must take precedence over matching If-Modified-Since"
+    );
+    let csp = stale
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("SPA fallback 200 must carry a CSP");
+    assert_eq!(
+        csp_script_src_directive(csp),
+        format!("script-src 'self' '{WEBUI_FIXTURE_INLINE_SCRIPT_HASH}'")
+    );
+    assert_eq!(
+        stale
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
+}
+
+#[tokio::test]
+async fn webui_non_html_conditional_304_keeps_base_csp() {
+    use axum::http::{header, StatusCode};
+    use tower::ServiceExt;
+
+    let ui = fixture_ui_tree();
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        webui_enabled_at(ui.path()),
+    );
+
+    for (path, expected_cache_control) in [
+        ("/favicon.svg", None),
+        (
+            "/_app/immutable/app.HASH1234.js",
+            Some("public, max-age=31536000, immutable"),
+        ),
+    ] {
+        let initial = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK, "GET {path}");
+        let last_modified = initial
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .expect("fixture asset must carry Last-Modified")
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .header(header::IF_MODIFIED_SINCE, last_modified)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_MODIFIED,
+            "conditional GET {path}"
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("every response must carry a CSP");
+        assert_eq!(
+            csp, WEBUI_FIXTURE_BASE_CSP,
+            "304 GET {path} must keep the base CSP without UI script hashes"
+        );
+        assert!(!csp.contains("sha256-"));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            expected_cache_control,
+            "304 GET {path} must keep its asset cache posture"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_and_health_responses_keep_base_csp_without_ui_script_hashes() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let ui = fixture_ui_tree();
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let app = crate::api::router::admin_router(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        webui_enabled_at(ui.path()),
+    );
+
+    for (path, expected_status) in [
+        ("/health", StatusCode::OK),
+        ("/api/v1/version", StatusCode::OK),
+        ("/v1/does-not-exist", StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "GET {path}");
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("every response must carry a CSP");
+        assert_eq!(
+            csp, WEBUI_FIXTURE_BASE_CSP,
+            "GET {path} must keep the base CSP without UI script hashes"
+        );
+        assert!(!csp.contains("sha256-"));
+    }
 }
 
 #[tokio::test]

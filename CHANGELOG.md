@@ -554,6 +554,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #1348/#1347. The console listener is plain HTTP/WS only (no built-in TLS;
   TLS/WSS must be terminated by an external proxy/LB) and must be restricted
   to the trusted management network.
+- **WebUI CSP allows SvelteKit's inline bootstrap (#1345).** The control
+  plane now computes the SHA-256 hashes of inline `<script>` content from
+  `index.html` once at startup and adds them to `script-src` on HTML shell
+  responses (`/`, `/index.html`, percent-encoded equivalents, nested
+  directory indexes, any `text/html` fallback response, the SPA fallback,
+  and conditional `304` responses for those HTML routes), without using
+  `'unsafe-inline'`; non-HTML asset `304`s keep the base CSP, and replacing
+  the UI tree on disk requires a restart to recompute the hashes. API and
+  health responses keep the base CSP, and the screenshot edge proxy no
+  longer strips the CSP header as a workaround.
 - **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
   snapshot create dialog now sends descriptions, and the WebUI plus
   `chvctl vm snapshot list` display them. Removed the misleading "Include
