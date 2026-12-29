@@ -2740,6 +2740,300 @@ async fn inject_nmi_vm_serializes_same_vm_operations() {
     stop(f).await;
 }
 
+/// ADR-053 O2a online resize holds the same per-VM single-writer lock as
+/// StopVm/StartVm/DeleteVm, so a lifecycle transition accepted concurrently
+/// cannot interleave with storage/device mutation. A deterministic
+/// generation refusal among the racing operations still terminalizes with
+/// its typed contract error (never quarantine/InspectRequired).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_resize_serializes_with_same_vm_lifecycle_and_delete() {
+    struct LifecycleRaceRuntime {
+        active: Mutex<std::collections::HashMap<OperationId, Vec<OperationSubject>>>,
+        overlaps: Mutex<Vec<String>>,
+        seen_locks: Mutex<std::collections::HashMap<String, Vec<OperationSubject>>>,
+        active_total: AtomicUsize,
+        max_total: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for LifecycleRaceRuntime {
+        async fn execute(
+            &self,
+            op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let request = CanonicalRequest::try_from_value(&op.request)
+                .expect("canonical request")
+                .expect("canonical envelope");
+            let locks = request.command.lock_subjects();
+            {
+                let mut active = self.active.lock().unwrap();
+                for (other_id, other_locks) in active.iter() {
+                    for lock in &locks {
+                        if other_locks.contains(lock) {
+                            self.overlaps.lock().unwrap().push(format!(
+                                "{} overlapped {} on {lock:?}",
+                                op.operation.id, other_id
+                            ));
+                        }
+                    }
+                }
+                active.insert(op.operation.id.clone(), locks.clone());
+            }
+            self.seen_locks
+                .lock()
+                .unwrap()
+                .insert(op.operation.id.to_string(), locks);
+            let total = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_total.fetch_max(total, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active_total.fetch_sub(1, Ordering::SeqCst);
+            self.active.lock().unwrap().remove(&op.operation.id);
+            if matches!(
+                &request.command,
+                MutationCommand::ResizeVolume { volume_id, .. } if volume_id.as_str() == "vol-b"
+            ) {
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    let vm_id = VmId::new("vm-a").unwrap();
+    f.authority
+        .submit(submit("vm-a", "create-vm"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_attach_volume(
+            "vm-a",
+            "disk-a",
+            "vol-a",
+            "attach-vol-a",
+        ))
+        .await
+        .unwrap();
+    let mut second_attach = submit_attach_volume("vm-a", "disk-b", "vol-b", "attach-vol-b");
+    second_attach.expected_vm_version = Some(ResourceVersion::new(2).unwrap());
+    f.authority.submit(second_attach).await.unwrap();
+    f.authority
+        .submit(submit_start_version("vm-a", "start-vm", 3))
+        .await
+        .unwrap();
+    f.authority
+        .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Running)
+        .await
+        .unwrap();
+    let setup_runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let setup_executor = JournalExecutor::start(f.execution.clone(), setup_runtime, 1, 8).unwrap();
+    let setup_scan = setup_executor.scan_ready().await.unwrap();
+    assert_eq!(setup_scan.scheduled.len(), 4);
+    let setup_report = setup_executor.shutdown().await.unwrap();
+    assert_eq!(setup_report.completed, 4);
+    assert!(setup_report.failures.is_empty());
+
+    let version = f
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .unwrap()
+        .resource_version
+        .get();
+    let resize_submission = |volume: &str, attachment: &str, op: &str| SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: format!("external-{op}"),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::ResizeVolume {
+            volume_id: VolumeId::new(volume).unwrap(),
+            source_generation: ResourceVersion::new(3).unwrap(),
+            expected_generation: ResourceVersion::new(3).unwrap(),
+            backend_class: "local".to_owned(),
+            size_bytes: 8192,
+            current_size_bytes: 4096,
+            image_type: Some("raw".to_owned()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_owned(),
+            volume_kind: "data".to_owned(),
+            attached_vm_id: Some(vm_id.clone()),
+            online: true,
+            attachment_id: Some(attachment.to_owned()),
+        },
+    };
+    f.authority
+        .submit(resize_submission("vol-a", "disk-a", "resize-vol-a"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(resize_submission("vol-b", "disk-b", "resize-vol-b"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: OperationId::new("stop-vm").unwrap(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("stop-vm").unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(version).unwrap()),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-stop-vm".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::StopVm {
+                vm_id: vm_id.clone(),
+            },
+        })
+        .await
+        .unwrap();
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: OperationId::new("start-vm-race").unwrap(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("start-vm-race").unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(version + 1).unwrap()),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-start-vm-race".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+        })
+        .await
+        .unwrap();
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: OperationId::new("delete-vm-race").unwrap(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("delete-vm-race").unwrap(),
+            expected_vm_version: Some(ResourceVersion::new(version + 2).unwrap()),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-delete-vm-race".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::DeleteVm {
+                vm_id: vm_id.clone(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(LifecycleRaceRuntime {
+        active: Mutex::new(std::collections::HashMap::new()),
+        overlaps: Mutex::new(Vec::new()),
+        seen_locks: Mutex::new(std::collections::HashMap::new()),
+        active_total: AtomicUsize::new(0),
+        max_total: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 4, 8).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(
+        scan.scheduled.len(),
+        5,
+        "both resizes plus stop/start/delete are scheduled"
+    );
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(
+        report.completed, 5,
+        "all racing operations terminalize: {report:?}"
+    );
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert!(
+        runtime.overlaps.lock().unwrap().is_empty(),
+        "online resize must never overlap stop/start/delete on the same VM: {:?}",
+        runtime.overlaps.lock().unwrap()
+    );
+    assert_eq!(
+        runtime.max_total.load(Ordering::SeqCst),
+        1,
+        "every racing operation shares the VM single-writer lock"
+    );
+    let vm_lock = OperationSubject::Vm(vm_id);
+    let vol_a = OperationSubject::Volume(VolumeId::new("vol-a").unwrap());
+    let vol_b = OperationSubject::Volume(VolumeId::new("vol-b").unwrap());
+    {
+        let seen = runtime.seen_locks.lock().unwrap();
+        assert_eq!(
+            seen.get("resize-vol-a"),
+            Some(&vec![vm_lock.clone(), vol_a]),
+            "resize locks the attached VM and its own backing volume"
+        );
+        assert_eq!(
+            seen.get("resize-vol-b"),
+            Some(&vec![vm_lock.clone(), vol_b]),
+            "second resize has an independent volume lock but shares the VM lock"
+        );
+        for op in ["stop-vm", "start-vm-race", "delete-vm-race"] {
+            assert_eq!(
+                seen.get(op),
+                Some(&vec![vm_lock.clone()]),
+                "{op} must lock the same VM subject"
+            );
+        }
+    }
+    let resize_a = f
+        .authority
+        .operation(OperationId::new("resize-vol-a").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resize_a.operation.status, OperationStatus::Succeeded);
+    let resize_b = f
+        .authority
+        .operation(OperationId::new("resize-vol-b").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resize_b.operation.status, OperationStatus::Failed);
+    assert!(resize_b.recovery_assessment.is_none());
+    assert_eq!(
+        resize_b.error,
+        Some(serde_json::json!({"code": "VOLUME_GENERATION_MISMATCH"})),
+        "stale generation must fail closed with its typed error under the race"
+    );
+    for op in ["stop-vm", "start-vm-race", "delete-vm-race"] {
+        assert_eq!(
+            f.authority
+                .operation(OperationId::new(op).unwrap())
+                .await
+                .unwrap()
+                .operation
+                .status,
+            OperationStatus::Succeeded,
+            "{op} must succeed after serialized execution"
+        );
+    }
+    let resumed = JournalExecutor::start(
+        f.execution.clone(),
+        Arc::new(Counting {
+            calls: AtomicUsize::new(0),
+            result: None,
+        }),
+        1,
+        2,
+    )
+    .unwrap();
+    let scan = resumed.scan_ready().await.unwrap();
+    assert!(scan.scheduled.is_empty());
+    assert!(scan.inspect_required.is_empty());
+    assert!(scan.quarantined.is_empty());
+    resumed.shutdown().await.unwrap();
+    stop(f).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_operations_serialize_by_volume() {
     struct VolumeConcurrency {
