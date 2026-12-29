@@ -2076,6 +2076,9 @@ impl CloudHypervisorCoreRuntime {
         };
 
         let config = VmConfig {
+            max_vcpus: definition.compute.max_vcpus,
+            max_memory_bytes: definition.compute.max_memory_bytes,
+            memory_hotplug_method: definition.compute.memory_hotplug_method,
             vm_id: vm_id.to_string(),
             cpus: definition.compute.vcpus,
             memory_bytes: definition.compute.memory_bytes,
@@ -7980,6 +7983,46 @@ impl CloudHypervisorCoreRuntime {
         RuntimeFailure::Internal
     }
 
+    /// #1204 B4.1: require the persisted payload's compute reservation to
+    /// equal the durable Core definition exactly before any restore marker
+    /// write or hypervisor effect. Authority-less in-process executor tests
+    /// remain unchanged; production Core-managed runtimes bind the authority.
+    async fn validate_restore_compute_reservation_against_durable_definition(
+        &self,
+        vm_id: &VmId,
+        persisted: &serde_json::Value,
+        op_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        let Some(authority) = self.bound_migration_authority() else {
+            return Ok(());
+        };
+        let definition = match authority.vm(vm_id.clone()).await {
+            Ok(definition) => definition,
+            Err(error) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = %error,
+                    "refusing snapshot restore: durable VM definition is unavailable"
+                );
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        };
+        restore_marker::validate_persisted_compute_reservation_matches_definition(
+            persisted,
+            &definition.compute,
+        )
+        .map_err(|reason| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                reason = %reason,
+                "refusing snapshot restore: persisted compute reservation does not match durable definition"
+            );
+            RuntimeFailure::InvalidRequest
+        })
+    }
+
     /// Execute a Core-managed VM snapshot restore (Row 4).
     ///
     /// The snapshot artifacts are validated read-only under the VM's confined
@@ -8119,6 +8162,10 @@ impl CloudHypervisorCoreRuntime {
             );
             RuntimeFailure::InvalidRequest
         })?;
+        self.validate_restore_compute_reservation_against_durable_definition(
+            &vm_id, &persisted, op_id,
+        )
+        .await?;
         let inspected = restore_marker::inspect_confined_snapshot(
             &self.runtime_dir,
             vm_id.as_str(),
@@ -12745,6 +12792,9 @@ impl CloudHypervisorCoreRuntime {
             .unwrap_or_default();
         overrides.serial_mode = Some("Off".to_string());
         let config = VmConfig {
+            max_vcpus: definition.compute.max_vcpus,
+            max_memory_bytes: definition.compute.max_memory_bytes,
+            memory_hotplug_method: definition.compute.memory_hotplug_method,
             balloon: definition.balloon,
             vm_id: vm_id.as_str().to_string(),
             cpus: definition.compute.vcpus,

@@ -805,6 +805,9 @@ mod tests {
 
     fn vm_config(vm_id: &str, vm_dir: &Path) -> VmConfig {
         VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: vm_id.to_string(),
             cpus: 1,

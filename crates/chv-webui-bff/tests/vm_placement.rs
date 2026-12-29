@@ -697,3 +697,60 @@ async fn fresh_agent_warning_renders_degraded() {
     );
     assert_eq!(node["schedulable"], serde_json::json!(false));
 }
+
+#[tokio::test]
+async fn create_vm_rejects_reservation_fields_before_placement_or_journaling() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    // Deliberately seed no nodes: if a reservation key were ignored the
+    // handler would fail placement with a different code instead of the
+    // durable-carrier refusal.
+    for extra in [
+        r#","max_vcpus":4"#,
+        r#","max_memory_bytes":4194304"#,
+        r#","memory_hotplug_method":"acpi""#,
+        r#","max_vcpus":null"#,
+    ] {
+        let (status, body) = create_vm(&state, &token, &payload("vm-res", extra)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{extra}: {body}");
+        assert_eq!(
+            body["code"], "COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE",
+            "{extra}: {body}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
+}
+
+#[tokio::test]
+async fn template_create_and_clone_reject_reservation_fields_before_write() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vm-templates",
+        &token,
+        r#"{"name":"tpl-res","vcpu":1,"memory_mb":512,"max_vcpus":4}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["code"], "COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE",
+        "{body}"
+    );
+    assert_eq!(count(&state, "vm_templates").await, 0);
+
+    seed_node(&state, "n-a", 8, 8 * 1024 * 1024 * 1024).await;
+    seed_template(&state).await;
+    let (status, body) = clone_template(
+        &state,
+        &token,
+        r#"{"name":"inst-res","max_memory_bytes":4194304}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["code"], "COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE",
+        "{body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}

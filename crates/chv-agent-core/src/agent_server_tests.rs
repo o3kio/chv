@@ -4605,6 +4605,9 @@ async fn delete_vm_cleans_up_storage_and_network_resources() {
 
     let runtime = VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default()));
     let config = VmConfig {
+        max_vcpus: None,
+        max_memory_bytes: None,
+        memory_hotplug_method: None,
         balloon: None,
         vm_id: "vm-1".to_string(),
         cpus: 1,
@@ -4691,6 +4694,9 @@ async fn delete_vm_removes_cached_desired_state() {
     }
 
     let config = VmConfig {
+        max_vcpus: None,
+        max_memory_bytes: None,
+        memory_hotplug_method: None,
         balloon: None,
         vm_id: "vm-1".to_string(),
         cpus: 1,
@@ -10386,6 +10392,9 @@ async fn seeded_runtime(
 ) -> VmRuntime {
     let runtime = VmRuntime::new(adapter);
     let config = VmConfig {
+        max_vcpus: None,
+        max_memory_bytes: None,
+        memory_hotplug_method: None,
         balloon: None,
         vm_id: "vm-1".to_string(),
         cpus: 1,

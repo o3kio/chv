@@ -7,6 +7,7 @@ mod bff_mutations;
 pub mod circuit_breaker;
 pub mod cluster_metrics;
 pub mod compat;
+mod compute_reservation;
 mod container;
 pub mod convergence_metrics;
 mod denial_audit;
@@ -64,6 +65,7 @@ pub use monitoring_ingest::{
 pub use backup_shipper::{shipper_from_destination, BackupShipper, NullShipper};
 pub use backup_worker::BackupWorker;
 pub use bff_mutations::ControlPlaneMutationService;
+pub use compute_reservation::NodeComputeReservationSupportCache;
 pub use container::{ControlPlaneComponents, ControlPlaneRuntime, ControlPlaneService};
 pub use convergence_metrics::{ConvergenceMetrics, SharedConvergenceMetrics};
 pub use enrollment::{

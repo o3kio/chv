@@ -5442,13 +5442,25 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }
             None => None,
         };
+        let compute = cellhv_core_types::ComputeSpec::new_with_reservation(
+            vm_spec.cpus,
+            vm_spec.memory_bytes,
+            cpu_placement.topology,
+            cpu_placement.core_scheduling,
+            vm_spec.max_vcpus,
+            vm_spec.max_memory_bytes,
+            vm_spec.memory_hotplug_method,
+        )?;
         let config = VmConfig {
+            max_vcpus: compute.max_vcpus,
+            max_memory_bytes: compute.max_memory_bytes,
+            memory_hotplug_method: compute.memory_hotplug_method,
             balloon: vm_spec.balloon,
             vm_id: vm.vm_id.clone(),
-            cpus: vm_spec.cpus,
-            memory_bytes: vm_spec.memory_bytes,
-            topology: cpu_placement.topology,
-            core_scheduling: cpu_placement.core_scheduling,
+            cpus: compute.vcpus,
+            memory_bytes: compute.memory_bytes,
+            topology: compute.topology,
+            core_scheduling: compute.core_scheduling,
             kernel_path: resolved_boot.kernel_path,
             firmware_path: resolved_boot.firmware_path,
             disks,

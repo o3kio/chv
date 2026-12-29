@@ -2440,6 +2440,7 @@ struct ComputeUpdateTarget {
     cpus: u32,
     memory_bytes: u64,
     placement: PersistedPlacementUpdate,
+    reservation: PersistedReservationUpdate,
 }
 
 struct ComputeUpdateReconcile<'a> {
@@ -5557,7 +5558,7 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     fn validate_vm_config(&self, config: &VmConfig) -> Result<(), ChvError> {
-        validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
+        validate_vm_compute_reservation(config)?;
         validate_vm_hugepage_config(config)?;
         if !self.chv_binary.exists() {
             return Err(ChvError::InvalidArgument {
@@ -5764,32 +5765,41 @@ fn validate_vm_hugepage_config(config: &VmConfig) -> Result<(), ChvError> {
     })
 }
 
-fn validate_cpu_placement_fields(
-    cpus: u32,
-    topology: Option<&chv_common::hypervisor::CpuTopology>,
-) -> Result<(), ChvError> {
-    chv_common::hypervisor::validate_vcpu_count(cpus).map_err(|reason| {
-        ChvError::InvalidArgument {
-            field: "cpus".to_string(),
-            reason,
+fn validate_vm_compute_reservation(
+    config: &VmConfig,
+) -> Result<cellhv_core_types::ComputeSpec, ChvError> {
+    // Shares the canonical #1204 B4.1 model validation: bounds, positive
+    // headroom, 1 TiB memory ceiling, topology sized against the effective
+    // ceiling, method coherence, and typed `virtio-mem` refusal. Unreserved
+    // configs preserve the historical vcpus/memory behavior.
+    cellhv_core_types::ComputeSpec::new_with_reservation(
+        config.cpus,
+        config.memory_bytes,
+        config.topology,
+        config.core_scheduling,
+        config.max_vcpus,
+        config.max_memory_bytes,
+        config.memory_hotplug_method,
+    )
+    .map_err(|error| match error {
+        ChvError::InvalidArgument { field, reason } => {
+            let field = match field.as_str() {
+                "compute.vcpus" => "cpus".to_string(),
+                "compute.topology" => "cpus.topology".to_string(),
+                _ => field,
+            };
+            ChvError::InvalidArgument { field, reason }
         }
-    })?;
-    if let Some(topology) = topology {
-        chv_common::hypervisor::validate_cpu_topology(topology, cpus).map_err(|reason| {
-            ChvError::InvalidArgument {
-                field: "cpus.topology".to_string(),
-                reason,
-            }
-        })?;
-    }
-    Ok(())
+        other => other,
+    })
 }
 
 fn build_cpus_config(config: &VmConfig) -> serde_json::Value {
     let hv = config.hypervisor_overrides.as_ref();
+    let effective_max_vcpus = config.max_vcpus.unwrap_or(config.cpus);
     let mut cpus = serde_json::json!({
         "boot_vcpus": config.cpus,
-        "max_vcpus": config.cpus,
+        "max_vcpus": effective_max_vcpus,
     });
     if let Some(true) = hv.and_then(|h| h.cpu_amx) {
         cpus["features"] = serde_json::json!({ "amx": true });
@@ -5804,7 +5814,7 @@ fn build_cpus_config(config: &VmConfig) -> serde_json::Value {
     } else if let Some(true) = hv.and_then(|h| h.cpu_nested) {
         cpus["topology"] = serde_json::json!({
             "threads_per_core": 1,
-            "cores_per_die": config.cpus,
+            "cores_per_die": effective_max_vcpus,
             "dies_per_package": 1,
             "packages": 1,
         });
@@ -7309,6 +7319,7 @@ pub(crate) fn load_validated_persisted_boot_config(
     media_roots: &[PathBuf],
 ) -> Result<String, ChvError> {
     let (body, payload) = read_persisted_vm_config_object_strict(vm_dir)?;
+    let _ = validate_persisted_compute_reservation(&payload, &vm_config_file(vm_dir))?;
     validate_persisted_media_boot_state_with_payload(vm_dir, media_roots, &payload)?;
     Ok(body)
 }
@@ -8014,7 +8025,7 @@ fn build_vm_create_payload(
     seed_iso_path: Option<&std::path::Path>,
     vm_runtime_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ChvError> {
-    validate_cpu_placement_fields(config.cpus, config.topology.as_ref())?;
+    let compute_spec = validate_vm_compute_reservation(config)?;
     validate_vm_hugepage_config(config)?;
     // #1250: validate the identity and VM-id serial before mutating the
     // payload so an invalid identity can never reach a partial/config payload.
@@ -8184,6 +8195,30 @@ fn build_vm_create_payload(
     let cpus = build_cpus_config(config);
 
     let mut memory = serde_json::json!({ "size": config.memory_bytes });
+    // #1204 B4.1: reserved memory emits the pinned Cloud Hypervisor ACPI
+    // spelling and exact checked headroom. Unreserved configs omit both keys
+    // byte-identically and never emit `hotplugged_size`.
+    if let Some(hotplug_size) = compute_spec.checked_memory_hotplug_headroom_bytes()? {
+        match compute_spec.memory_hotplug_method {
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi) => {
+                memory["hotplug_method"] = serde_json::json!(
+                    cellhv_core_types::MemoryHotplugMethod::Acpi.cloud_hypervisor_spelling()
+                );
+                memory["hotplug_size"] = serde_json::json!(hotplug_size);
+            }
+            Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem) => {
+                return Err(ChvError::Precondition {
+                    code: cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+                    reason: "virtio-mem is unsupported in B4.1".to_string(),
+                });
+            }
+            None => {
+                return Err(ChvError::Internal {
+                    reason: "validated memory reservation has no canonical method".to_string(),
+                });
+            }
+        }
+    }
     if let Some(v) = hv.and_then(|h| h.memory_mergeable) {
         memory["mergeable"] = serde_json::json!(v);
     }
@@ -9619,6 +9654,382 @@ fn persisted_compute_from_payload(payload: &serde_json::Value) -> Option<(u32, u
     Some((cpus, memory_bytes))
 }
 
+/// Canonical persisted `vm-config.json` reservation extracted from the
+/// Cloud Hypervisor payload shape. `None` fields mean unreserved; persisted
+/// `max_vcpus == boot_vcpus` and absent memory hotplug keys are the historical
+/// unreserved representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersistedComputeReservation {
+    max_vcpus: Option<u32>,
+    max_memory_bytes: Option<u64>,
+    memory_hotplug_method: Option<cellhv_core_types::MemoryHotplugMethod>,
+}
+
+impl PersistedComputeReservation {
+    fn from_compute_spec(compute: &cellhv_core_types::ComputeSpec) -> Result<Self, ChvError> {
+        compute.validate()?;
+        Ok(Self {
+            max_vcpus: compute.max_vcpus,
+            max_memory_bytes: compute.max_memory_bytes,
+            memory_hotplug_method: compute.memory_hotplug_method,
+        })
+    }
+
+    fn effective_max_vcpus(self, boot_vcpus: u32) -> u32 {
+        self.max_vcpus.unwrap_or(boot_vcpus)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistedReservationUpdate {
+    /// Legacy compute update: preserve whatever reservation the persisted
+    /// payload already carries (never add, strip, or alter it).
+    PreserveExisting,
+    /// Core `UpdateVm` desired definition: the persisted reservation must
+    /// exactly equal the durable definition's immutable reservation fields.
+    Replace(PersistedComputeReservation),
+}
+
+fn persisted_config_error(path: &Path, detail: impl std::fmt::Display) -> ChvError {
+    ChvError::Internal {
+        reason: format!(
+            "persisted vm-config {} has an invalid compute reservation: {detail}",
+            path.display()
+        ),
+    }
+}
+
+/// Parse the persisted CPU reservation pair from a `vm.create` `cpus`
+/// object. A `max_vcpus == boot_vcpus` pair is the historical unreserved
+/// representation; lower values are malformed.
+fn persisted_cpu_reservation_from_object(
+    cpus: &serde_json::Map<String, serde_json::Value>,
+    path: &Path,
+) -> Result<(u32, Option<u32>), ChvError> {
+    let boot_vcpus = cpus
+        .get("boot_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            persisted_config_error(path, "cpus.boot_vcpus is missing or out of range")
+        })?;
+    if boot_vcpus == 0 {
+        return Err(persisted_config_error(
+            path,
+            "cpus.boot_vcpus must be greater than zero",
+        ));
+    }
+    chv_common::hypervisor::validate_vcpu_count(boot_vcpus)
+        .map_err(|reason| persisted_config_error(path, format!("cpus.boot_vcpus {reason}")))?;
+    let max_vcpus = cpus
+        .get("max_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| persisted_config_error(path, "cpus.max_vcpus is missing or out of range"))?;
+    if max_vcpus < boot_vcpus {
+        return Err(persisted_config_error(
+            path,
+            "cpus.max_vcpus must not be below cpus.boot_vcpus",
+        ));
+    }
+    if max_vcpus > cellhv_core_types::MAX_SUPPORTED_VCPUS {
+        return Err(persisted_config_error(
+            path,
+            "cpus.max_vcpus exceeds the supported architecture ceiling",
+        ));
+    }
+    Ok((boot_vcpus, (max_vcpus > boot_vcpus).then_some(max_vcpus)))
+}
+
+/// Parse the persisted memory reservation from a `vm.create` `memory`
+/// object. Historical CH fixtures may retain `hotplug_method: null` with
+/// `hotplug_size: 0`, or Cloud Hypervisor's default `hotplug_method: "Acpi"`
+/// with absent/null `hotplug_size`; both carry no reservation and normalize
+/// to absent, while positive hotplug size without Acpi, explicit zero ACPI
+/// size, `VirtioMem`, and `hotplugged_size` fail closed.
+fn persisted_memory_reservation_from_object(
+    memory: &serde_json::Map<String, serde_json::Value>,
+    memory_bytes: u64,
+    path: &Path,
+) -> Result<(Option<u64>, Option<cellhv_core_types::MemoryHotplugMethod>), ChvError> {
+    if memory_bytes == 0 {
+        return Err(persisted_config_error(
+            path,
+            "memory.size must be greater than zero",
+        ));
+    }
+    if memory
+        .get("hotplugged_size")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(persisted_config_error(
+            path,
+            "memory.hotplugged_size is never valid for create-time ACPI reservation carriage",
+        ));
+    }
+    let hotplug_method = match memory.get("hotplug_method") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => Some(value.as_str()),
+        Some(_) => {
+            return Err(persisted_config_error(
+                path,
+                "memory.hotplug_method must be a string",
+            ))
+        }
+    };
+    let hotplug_size = match memory.get("hotplug_size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            persisted_config_error(path, "memory.hotplug_size must be an unsigned integer")
+        })?),
+    };
+    match (hotplug_method, hotplug_size) {
+        (None, None) | (None, Some(0)) | (Some("Acpi"), None) => Ok((None, None)),
+        (Some("VirtioMem"), _) => Err(ChvError::Precondition {
+            code: cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+            reason: format!(
+                "persisted vm-config {} requests unsupported memory hotplug method VirtioMem",
+                path.display()
+            ),
+        }),
+        (Some("Acpi"), Some(hotplug_size)) if hotplug_size > 0 => {
+            let max_memory_bytes = memory_bytes
+                .checked_add(hotplug_size)
+                .filter(|max| *max <= cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES)
+                .ok_or_else(|| {
+                    persisted_config_error(
+                        path,
+                        "memory reservation ceiling overflows or exceeds 1 TiB",
+                    )
+                })?;
+            Ok((
+                Some(max_memory_bytes),
+                Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            ))
+        }
+        (Some("Acpi"), _) => Err(persisted_config_error(
+            path,
+            "memory.hotplug_method Acpi requires positive memory.hotplug_size",
+        )),
+        (Some(other), _) => Err(persisted_config_error(
+            path,
+            format!("unsupported persisted memory.hotplug_method {other:?}"),
+        )),
+        (None, Some(_)) => Err(persisted_config_error(
+            path,
+            "memory.hotplug_size requires memory.hotplug_method Acpi",
+        )),
+    }
+}
+
+/// Strictly parse the persisted compute pair and reservation from a
+/// `vm.create` payload. Legacy unreserved payloads (`max_vcpus == boot_vcpus`
+/// with no memory hotplug keys) normalize to an unreserved reservation; any
+/// malformed, partial, `VirtioMem`, or `hotplugged_size` ACPI shape fails
+/// closed rather than being guessed or stripped.
+fn persisted_compute_reservation_from_payload(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<(u32, u64, PersistedComputeReservation), ChvError> {
+    let cpus = payload
+        .get("cpus")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| persisted_config_error(path, "cpus object is missing"))?;
+    let (boot_vcpus, max_vcpus) = persisted_cpu_reservation_from_object(cpus, path)?;
+    let memory = payload
+        .get("memory")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| persisted_config_error(path, "memory object is missing"))?;
+    let memory_bytes = memory
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            persisted_config_error(path, "memory.size is missing or not an unsigned integer")
+        })?;
+    let (max_memory_bytes, memory_hotplug_method) =
+        persisted_memory_reservation_from_object(memory, memory_bytes, path)?;
+    Ok((
+        boot_vcpus,
+        memory_bytes,
+        PersistedComputeReservation {
+            max_vcpus,
+            max_memory_bytes,
+            memory_hotplug_method,
+        },
+    ))
+}
+
+fn resolve_persisted_reservation_update(
+    payload: &serde_json::Value,
+    path: &Path,
+    update: PersistedReservationUpdate,
+) -> Result<(u32, u64, PersistedComputeReservation), ChvError> {
+    let (boot_vcpus, memory_bytes, existing) =
+        persisted_compute_reservation_from_payload(payload, path)?;
+    let reservation = match update {
+        PersistedReservationUpdate::PreserveExisting => existing,
+        PersistedReservationUpdate::Replace(expected) => {
+            if existing != expected {
+                return Err(ChvError::Precondition {
+                    code: cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH.to_string(),
+                    reason: format!(
+                        "persisted vm-config {} reservation {:?} does not match the durable definition reservation {:?}",
+                        path.display(),
+                        existing,
+                        expected
+                    ),
+                });
+            }
+            expected
+        }
+    };
+    Ok((boot_vcpus, memory_bytes, reservation))
+}
+
+/// Validate a target current compute against the immutable reservation. A
+/// reserved ceiling requires strict positive headroom because create-time
+/// reservations forbid explicit zero headroom and ACPI requires positive
+/// `hotplug_size`; unreserved configs keep the historical unconstrained-target
+/// behavior apart from basic bounds.
+fn validate_target_compute_for_reservation(
+    cpus: u32,
+    memory_bytes: u64,
+    reservation: PersistedComputeReservation,
+) -> Result<(), ChvError> {
+    chv_common::hypervisor::validate_vcpu_count(cpus).map_err(|reason| {
+        ChvError::InvalidArgument {
+            field: "cpus".to_string(),
+            reason,
+        }
+    })?;
+    if let Some(ceiling) = reservation.max_vcpus {
+        if cpus >= ceiling {
+            return Err(ChvError::InvalidArgument {
+                field: "compute.max_vcpus".to_string(),
+                reason: format!(
+                    "target vcpus {cpus} must remain below the immutable reservation ceiling {ceiling}"
+                ),
+            });
+        }
+    }
+    if memory_bytes == 0 {
+        return Err(ChvError::InvalidArgument {
+            field: "memory_bytes".to_string(),
+            reason: "must be greater than zero".to_string(),
+        });
+    }
+    match (
+        reservation.max_memory_bytes,
+        reservation.memory_hotplug_method,
+    ) {
+        (None, None) => {}
+        (Some(ceiling), Some(cellhv_core_types::MemoryHotplugMethod::Acpi)) => {
+            let headroom = ceiling.checked_sub(memory_bytes).ok_or_else(|| {
+                ChvError::InvalidArgument {
+                    field: "compute.max_memory_bytes".to_string(),
+                    reason: format!(
+                        "target memory_bytes {memory_bytes} exceeds the immutable reservation ceiling {ceiling}"
+                    ),
+                }
+            })?;
+            if headroom == 0 {
+                return Err(ChvError::InvalidArgument {
+                    field: "compute.max_memory_bytes".to_string(),
+                    reason: format!(
+                        "target memory_bytes {memory_bytes} must remain below the immutable reservation ceiling {ceiling} with positive hotplug headroom"
+                    ),
+                });
+            }
+        }
+        (Some(_), Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem)) => {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+                reason: "memory_hotplug_method 'virtio-mem' is unsupported in B4.1".to_string(),
+            })
+        }
+        _ => {
+            return Err(ChvError::Internal {
+                reason: "persisted memory reservation has incoherent method/ceiling".to_string(),
+            })
+        }
+    }
+    Ok(())
+}
+
+/// Strict validation of a persisted/restart compute reservation before any
+/// VMM replay. Rejects malformed bounds, method incoherence, `VirtioMem`, and
+/// topology that does not match the effective reservation ceiling.
+fn validate_persisted_compute_reservation(
+    payload: &serde_json::Value,
+    path: &Path,
+) -> Result<PersistedComputeReservation, ChvError> {
+    let Some(cpus) = payload.get("cpus").and_then(serde_json::Value::as_object) else {
+        // Minimal historical respawn fixtures may omit the compute pair
+        // entirely (or carry a non-object placeholder); with no memory
+        // reservation object either, there is nothing reservation-bearing to
+        // validate and the payload stays unreserved.
+        if payload
+            .get("memory")
+            .and_then(serde_json::Value::as_object)
+            .is_none()
+        {
+            return Ok(PersistedComputeReservation {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
+            });
+        }
+        return Err(persisted_config_error(path, "cpus object is missing"));
+    };
+    let (boot_vcpus, max_vcpus) = persisted_cpu_reservation_from_object(cpus, path)?;
+    let (memory_bytes, max_memory_bytes, memory_hotplug_method) =
+        match payload.get("memory").and_then(serde_json::Value::as_object) {
+            Some(memory) => {
+                let memory_bytes = memory
+                    .get("size")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        persisted_config_error(
+                            path,
+                            "memory.size is missing or not an unsigned integer",
+                        )
+                    })?;
+                let (max_memory_bytes, method) =
+                    persisted_memory_reservation_from_object(memory, memory_bytes, path)?;
+                (memory_bytes, max_memory_bytes, method)
+            }
+            // Historical media lifecycle fixtures carry a cpus object without
+            // memory; absence of the memory object cannot carry a reservation
+            // and stays unreserved.
+            None => (1, None, None),
+        };
+    let reservation = PersistedComputeReservation {
+        max_vcpus,
+        max_memory_bytes,
+        memory_hotplug_method,
+    };
+    validate_target_compute_for_reservation(boot_vcpus, memory_bytes, reservation)?;
+    if let Some(topology_value) = payload
+        .pointer("/cpus/topology")
+        .filter(|value| !value.is_null())
+    {
+        let parts = persisted_topology_parts(topology_value)?;
+        let (threads_per_core, cores_per_die, dies_per_package, packages) = parts;
+        let topology = chv_common::hypervisor::CpuTopology {
+            threads_per_core,
+            cores_per_die,
+            dies_per_package,
+            packages,
+        };
+        chv_common::hypervisor::validate_cpu_topology(
+            &topology,
+            reservation.effective_max_vcpus(boot_vcpus),
+        )
+        .map_err(|reason| persisted_config_error(path, format!("cpus.topology {reason}")))?;
+    }
+    Ok(reservation)
+}
+
 /// Rewrite the compute fields of a persisted `vm.create` payload and, when
 /// the boot vCPU count changes, reconcile every data disk and NIC entry to
 /// the queueing derived from the target boot vCPUs. Disks, NICs, boot, vsock,
@@ -9711,7 +10122,7 @@ fn persisted_topology_with_product(
 
 fn persisted_placement_matches(
     cpus_object: &serde_json::Map<String, serde_json::Value>,
-    existing_boot_vcpus: u32,
+    existing_effective_max_vcpus: u32,
     placement: PersistedPlacementUpdate,
 ) -> Result<bool, ChvError> {
     let PersistedPlacementUpdate::Replace {
@@ -9725,7 +10136,8 @@ fn persisted_placement_matches(
     let topology_matches = match topology {
         Some(target) => match existing_topology {
             Some(value) => {
-                let (parts, _) = persisted_topology_with_product(value, existing_boot_vcpus)?;
+                let (parts, _) =
+                    persisted_topology_with_product(value, existing_effective_max_vcpus)?;
                 parts
                     == (
                         target.threads_per_core,
@@ -9739,7 +10151,7 @@ fn persisted_placement_matches(
         None => match existing_topology {
             None => true,
             Some(value) => {
-                let _ = persisted_topology_with_product(value, existing_boot_vcpus)?;
+                let _ = persisted_topology_with_product(value, existing_effective_max_vcpus)?;
                 false
             }
         },
@@ -9761,7 +10173,6 @@ fn persisted_placement_matches(
 
 fn persisted_placement_matches_config_file(
     vm_dir: &Path,
-    existing_boot_vcpus: u32,
     placement: PersistedPlacementUpdate,
 ) -> Result<bool, ChvError> {
     if matches!(placement, PersistedPlacementUpdate::Preserve) {
@@ -9781,13 +10192,19 @@ fn persisted_placement_matches_config_file(
                 path.display()
             ),
         })?;
+    let _ = validate_persisted_compute_reservation(&payload, &path)?;
+    let (boot_vcpus, _, reservation) = persisted_compute_reservation_from_payload(&payload, &path)?;
     let cpus_object = payload
         .get("cpus")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| ChvError::Internal {
             reason: "persisted vm-config payload has no cpus object".to_string(),
         })?;
-    persisted_placement_matches(cpus_object, existing_boot_vcpus, placement)
+    persisted_placement_matches(
+        cpus_object,
+        reservation.effective_max_vcpus(boot_vcpus),
+        placement,
+    )
 }
 
 fn rewrite_persisted_compute_payload(
@@ -9797,12 +10214,26 @@ fn rewrite_persisted_compute_payload(
     cpus: u32,
     memory_bytes: u64,
     placement: PersistedPlacementUpdate,
+    reservation_update: PersistedReservationUpdate,
 ) -> Result<(), ChvError> {
     // #1254 / ADR-054: validate any persisted balloon object (canonical shape,
     // coherence against its current memory, and target < new memory) before
     // mutating or renaming vm-config.json.
     let config_path = vm_config_file(vm_dir);
     validate_persisted_balloon_for_memory(payload, &config_path, memory_bytes)?;
+    let (parsed_boot_vcpus, _, reservation) =
+        resolve_persisted_reservation_update(payload, &config_path, reservation_update)?;
+    if parsed_boot_vcpus != existing_boot_vcpus {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} boot vcpus changed during compute rewrite",
+                config_path.display()
+            ),
+        });
+    }
+    validate_target_compute_for_reservation(cpus, memory_bytes, reservation)?;
+    let effective_max_vcpus = reservation.max_vcpus.unwrap_or(cpus);
+    let existing_effective_max_vcpus = reservation.max_vcpus.unwrap_or(existing_boot_vcpus);
     let object = payload.as_object_mut().ok_or_else(|| ChvError::Internal {
         reason: "persisted vm-config payload is not a JSON object".to_string(),
     })?;
@@ -9820,8 +10251,9 @@ fn rewrite_persisted_compute_payload(
         PersistedPlacementUpdate::Preserve => match existing_topology {
             None => PersistedTopologyAction::Leave,
             Some(value) => {
-                let (_, product) = persisted_topology_with_product(value, existing_boot_vcpus)?;
-                if product != u64::from(cpus) {
+                let (_, product) =
+                    persisted_topology_with_product(value, existing_effective_max_vcpus)?;
+                if product != u64::from(effective_max_vcpus) {
                     return Err(ChvError::InvalidArgument {
                         field: "cpus.topology".to_string(),
                         reason: format!(
@@ -9834,15 +10266,24 @@ fn rewrite_persisted_compute_payload(
         },
         PersistedPlacementUpdate::Replace { topology, .. } => match topology {
             Some(target) => {
-                chv_common::hypervisor::validate_cpu_topology(&target, cpus).map_err(|reason| {
-                    ChvError::InvalidArgument {
+                chv_common::hypervisor::validate_cpu_topology(&target, effective_max_vcpus)
+                    .map_err(|reason| ChvError::InvalidArgument {
                         field: "cpus.topology".to_string(),
                         reason,
-                    }
-                })?;
+                    })?;
+                if let Some(existing) = existing_topology {
+                    let _ =
+                        persisted_topology_with_product(existing, existing_effective_max_vcpus)?;
+                }
                 PersistedTopologyAction::Set(target)
             }
-            None => PersistedTopologyAction::Remove,
+            None => {
+                if let Some(existing) = existing_topology {
+                    let _ =
+                        persisted_topology_with_product(existing, existing_effective_max_vcpus)?;
+                }
+                PersistedTopologyAction::Remove
+            }
         },
     };
     let core_scheduling_action = match placement {
@@ -9861,7 +10302,10 @@ fn rewrite_persisted_compute_payload(
             reason: "persisted vm-config payload has no cpus object".to_string(),
         })?;
     cpus_object.insert("boot_vcpus".to_string(), serde_json::Value::from(cpus));
-    cpus_object.insert("max_vcpus".to_string(), serde_json::Value::from(cpus));
+    cpus_object.insert(
+        "max_vcpus".to_string(),
+        serde_json::Value::from(reservation.max_vcpus.unwrap_or(cpus)),
+    );
     match topology_action {
         PersistedTopologyAction::Leave => {}
         PersistedTopologyAction::Set(target) => {
@@ -9898,6 +10342,49 @@ fn rewrite_persisted_compute_payload(
             reason: "persisted vm-config payload has no memory object".to_string(),
         })?;
     memory_object.insert("size".to_string(), serde_json::Value::from(memory_bytes));
+    match (
+        reservation.max_memory_bytes,
+        reservation.memory_hotplug_method,
+    ) {
+        (Some(ceiling), Some(cellhv_core_types::MemoryHotplugMethod::Acpi)) => {
+            let headroom = ceiling.checked_sub(memory_bytes).filter(|headroom| *headroom > 0)
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "compute.max_memory_bytes".to_string(),
+                    reason: format!(
+                        "target memory_bytes {memory_bytes} must remain below the immutable reservation ceiling {ceiling}"
+                    ),
+                })?;
+            memory_object.insert(
+                "hotplug_method".to_string(),
+                serde_json::Value::String(
+                    cellhv_core_types::MemoryHotplugMethod::Acpi
+                        .cloud_hypervisor_spelling()
+                        .to_string(),
+                ),
+            );
+            memory_object.insert(
+                "hotplug_size".to_string(),
+                serde_json::Value::from(headroom),
+            );
+            memory_object.remove("hotplugged_size");
+        }
+        (Some(_), Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem)) => {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+                reason: "memory_hotplug_method 'virtio-mem' is unsupported in B4.1".to_string(),
+            });
+        }
+        (None, None) => {
+            memory_object.remove("hotplug_method");
+            memory_object.remove("hotplug_size");
+            memory_object.remove("hotplugged_size");
+        }
+        _ => {
+            return Err(ChvError::Internal {
+                reason: "persisted memory reservation has incoherent method/ceiling".to_string(),
+            })
+        }
+    }
     if existing_boot_vcpus != cpus {
         rewrite_persisted_device_queues(payload, vm_dir, existing_boot_vcpus, cpus)?;
     }
@@ -10418,12 +10905,31 @@ fn update_persisted_compute_config_with_placement(
     platform: Option<&chv_common::platform::PlatformIdentity>,
     placement: PersistedPlacementUpdate,
 ) -> Result<(), ChvError> {
-    update_persisted_compute_config_with_writers_and_placement(
+    update_persisted_compute_config_with_placement_and_reservation(
         vm_dir,
         cpus,
         memory_bytes,
         platform,
         placement,
+        PersistedReservationUpdate::PreserveExisting,
+    )
+}
+
+fn update_persisted_compute_config_with_placement_and_reservation(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    platform: Option<&chv_common::platform::PlatformIdentity>,
+    placement: PersistedPlacementUpdate,
+    reservation_update: PersistedReservationUpdate,
+) -> Result<(), ChvError> {
+    update_persisted_compute_config_with_writers_and_placement_and_reservation(
+        vm_dir,
+        cpus,
+        memory_bytes,
+        platform,
+        placement,
+        reservation_update,
         write_vm_config_atomically,
         |vm_dir, document| {
             crate::vm_boot_identity::write_platform_identity_sidecar_sync(
@@ -10480,23 +10986,26 @@ where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
     S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
 {
-    update_persisted_compute_config_with_writers_and_placement(
+    update_persisted_compute_config_with_writers_and_placement_and_reservation(
         vm_dir,
         cpus,
         memory_bytes,
         platform,
         PersistedPlacementUpdate::Preserve,
+        PersistedReservationUpdate::PreserveExisting,
         write_config,
         write_sidecar,
     )
 }
 
-fn update_persisted_compute_config_with_writers_and_placement<W, S>(
+#[allow(clippy::too_many_arguments)]
+fn update_persisted_compute_config_with_writers_and_placement_and_reservation<W, S>(
     vm_dir: &Path,
     cpus: u32,
     memory_bytes: u64,
     platform: Option<&chv_common::platform::PlatformIdentity>,
     placement: PersistedPlacementUpdate,
+    reservation_update: PersistedReservationUpdate,
     mut write_config: W,
     mut write_sidecar: S,
 ) -> Result<(), ChvError>
@@ -10504,18 +11013,6 @@ where
     W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
     S: FnMut(&Path, &crate::vm_boot_identity::PersistedVmBootIdentity) -> Result<(), ChvError>,
 {
-    if let PersistedPlacementUpdate::Replace {
-        topology: Some(topology),
-        ..
-    } = placement
-    {
-        chv_common::hypervisor::validate_cpu_topology(&topology, cpus).map_err(|reason| {
-            ChvError::InvalidArgument {
-                field: "cpus.topology".to_string(),
-                reason,
-            }
-        })?;
-    }
     let platform_vm_id = match platform {
         Some(identity) => {
             let vm_id = vm_dir
@@ -10549,13 +11046,24 @@ where
                 path.display()
             ),
         })?;
-    let existing = persisted_compute_from_payload(&payload).ok_or_else(|| ChvError::Internal {
-        reason: format!(
-            "cannot update persisted compute: {} does not carry a verifiable cpus/memory shape",
-            path.display()
-        ),
-    })?;
-    let existing_boot_vcpus = existing.0;
+    let (existing_boot_vcpus, existing_memory_bytes, reservation) =
+        resolve_persisted_reservation_update(&payload, &path, reservation_update)?;
+    let _ = validate_persisted_compute_reservation(&payload, &path)?;
+    validate_target_compute_for_reservation(cpus, memory_bytes, reservation)?;
+    let effective_max_vcpus = reservation.max_vcpus.unwrap_or(cpus);
+    let existing_effective_max_vcpus = reservation.max_vcpus.unwrap_or(existing_boot_vcpus);
+    if let PersistedPlacementUpdate::Replace {
+        topology: Some(topology),
+        ..
+    } = placement
+    {
+        chv_common::hypervisor::validate_cpu_topology(&topology, effective_max_vcpus).map_err(
+            |reason| ChvError::InvalidArgument {
+                field: "cpus.topology".to_string(),
+                reason,
+            },
+        )?;
+    }
     // Validate the full persisted device projection before any no-op return,
     // memory-only rewrite, or vCPU queue rewrite. Malformed disks/NICs/queues
     // must fail closed even when the boot vCPU count does not change. This is
@@ -10566,7 +11074,7 @@ where
     // memory and the requested target memory before any no-op return or
     // rewrite/rename of vm-config.json.
     validate_persisted_balloon_for_memory(&payload, &path, memory_bytes)?;
-    let compute_matches = existing == (cpus, memory_bytes);
+    let compute_matches = existing_boot_vcpus == cpus && existing_memory_bytes == memory_bytes;
     let reconcile_device_queues = existing_boot_vcpus != cpus;
     let placement_matches = {
         let cpus_map = payload
@@ -10575,7 +11083,7 @@ where
             .ok_or_else(|| ChvError::Internal {
                 reason: "persisted vm-config payload has no cpus object".to_string(),
             })?;
-        persisted_placement_matches(cpus_map, existing_boot_vcpus, placement)?
+        persisted_placement_matches(cpus_map, existing_effective_max_vcpus, placement)?
     };
     let platform_matches = match (platform, platform_vm_id) {
         (Some(identity), Some(vm_id)) => {
@@ -10605,6 +11113,7 @@ where
             cpus,
             memory_bytes,
             placement,
+            reservation_update,
         )?;
     }
     if let (Some(identity), Some(vm_id)) = (platform, platform_vm_id) {
@@ -10619,10 +11128,21 @@ where
         serde_json::from_str(&serialized).map_err(|error| ChvError::Internal {
             reason: format!("updated vm-config payload does not reparse: {error}"),
         })?;
-    if persisted_compute_from_payload(&intended) != Some((cpus, memory_bytes)) {
+    let (intended_boot_vcpus, intended_memory_bytes, intended_reservation) =
+        persisted_compute_reservation_from_payload(&intended, &path).map_err(|error| {
+            ChvError::Internal {
+                reason: format!(
+                    "updated vm-config payload for {} does not carry a valid compute reservation: {error}",
+                    path.display()
+                ),
+            }
+        })?;
+    if (intended_boot_vcpus, intended_memory_bytes) != (cpus, memory_bytes)
+        || intended_reservation != reservation
+    {
         return Err(ChvError::Internal {
             reason: format!(
-                "updated vm-config payload for {} does not carry the target compute",
+                "updated vm-config payload for {} does not carry the target compute/reservation",
                 path.display()
             ),
         });
@@ -10634,7 +11154,11 @@ where
             .ok_or_else(|| ChvError::Internal {
                 reason: "updated vm-config payload has no cpus object".to_string(),
             })?;
-        if !persisted_placement_matches(intended_cpus, cpus, placement)? {
+        if !persisted_placement_matches(
+            intended_cpus,
+            reservation.max_vcpus.unwrap_or(cpus),
+            placement,
+        )? {
             return Err(ChvError::Internal {
                 reason: format!(
                     "updated vm-config payload for {} does not carry the target cpu placement",
@@ -10670,9 +11194,19 @@ where
                     readback_path.display()
                 )
             })?;
-        if persisted_compute_from_payload(&readback_payload) != Some((cpus, memory_bytes)) {
+        let (readback_boot_vcpus, readback_memory_bytes, readback_reservation) =
+            persisted_compute_reservation_from_payload(&readback_payload, readback_path)
+                .map_err(|error| {
+                    format!(
+                        "updated vm-config {} readback did not carry a valid compute reservation: {error}",
+                        readback_path.display()
+                    )
+                })?;
+        if (readback_boot_vcpus, readback_memory_bytes) != (cpus, memory_bytes)
+            || readback_reservation != reservation
+        {
             return Err(format!(
-                "updated vm-config {} readback did not converge to the target compute",
+                "updated vm-config {} readback did not converge to the target compute/reservation",
                 readback_path.display()
             ));
         }
@@ -10686,8 +11220,12 @@ where
                         readback_path.display()
                     )
                 })?;
-            let matches = persisted_placement_matches(readback_cpus, cpus, placement)
-                .map_err(|error| error.to_string())?;
+            let matches = persisted_placement_matches(
+                readback_cpus,
+                reservation.max_vcpus.unwrap_or(cpus),
+                placement,
+            )
+            .map_err(|error| error.to_string())?;
             if !matches {
                 return Err(format!(
                     "updated vm-config {} readback did not converge to the target cpu placement",
@@ -16115,6 +16653,10 @@ impl ProcessCloudHypervisorAdapter {
                     ),
                 },
             )?;
+        // #1204 B4.1: validate the persisted reservation (including the
+        // typed VirtioMem refusal, positive headroom, bounds, and topology
+        // ceiling coherence) before any stale-socket cleanup or VMM spawn.
+        let _ = validate_persisted_compute_reservation(&persisted_boot_config, &config_path)?;
         {
             let boot_vm_dir = vm_dir.clone();
             tokio::task::spawn_blocking(move || {
@@ -19660,24 +20202,27 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
         compute.validate()?;
+        let reservation = PersistedComputeReservation::from_compute_spec(compute)?;
         let placement = PersistedPlacementUpdate::Replace {
             topology: compute.topology,
             core_scheduling: compute.core_scheduling,
         };
-        self.update_vm_compute_with_persist_placement(
+        self.update_vm_compute_with_persist_placement_and_reservation(
             vm_id,
             compute.vcpus,
             compute.memory_bytes,
             platform,
             operation_id,
             placement,
-            |vm_dir, cpus, memory_bytes, platform, placement| {
-                update_persisted_compute_config_with_placement(
+            PersistedReservationUpdate::Replace(reservation),
+            |vm_dir, cpus, memory_bytes, platform, placement, reservation| {
+                update_persisted_compute_config_with_placement_and_reservation(
                     vm_dir,
                     cpus,
                     memory_bytes,
                     platform,
                     placement,
+                    reservation,
                 )
             },
         )
@@ -21766,6 +22311,7 @@ impl ProcessCloudHypervisorAdapter {
         cpus: u32,
         memory_bytes: u64,
         placement: PersistedPlacementUpdate,
+        reservation_update: PersistedReservationUpdate,
     ) -> Result<Option<PreparedNetTapReconciliation>, ChvError> {
         let config_path = vm_config_file(vm_dir);
         let body = std::fs::read_to_string(&config_path).map_err(|error| ChvError::Internal {
@@ -21781,13 +22327,24 @@ impl ProcessCloudHypervisorAdapter {
                     config_path.display()
                 ),
             })?;
-        let (existing_boot_vcpus, _) =
-            persisted_compute_from_payload(&payload).ok_or_else(|| ChvError::Internal {
-                reason: format!(
-                    "cannot reconcile persisted network TAP multi_queue for vm {vm_id}: {} does not carry a verifiable cpus/memory shape",
-                    config_path.display()
-                ),
-            })?;
+        let (existing_boot_vcpus, _, reservation) =
+            resolve_persisted_reservation_update(&payload, &config_path, reservation_update)?;
+        let _ = validate_persisted_compute_reservation(&payload, &config_path)?;
+        validate_target_compute_for_reservation(cpus, memory_bytes, reservation)?;
+        let effective_max_vcpus = reservation.max_vcpus.unwrap_or(cpus);
+        let existing_effective_max_vcpus = reservation.max_vcpus.unwrap_or(existing_boot_vcpus);
+        if let PersistedPlacementUpdate::Replace {
+            topology: Some(topology),
+            ..
+        } = placement
+        {
+            chv_common::hypervisor::validate_cpu_topology(&topology, effective_max_vcpus).map_err(
+                |reason| ChvError::InvalidArgument {
+                    field: "cpus.topology".to_string(),
+                    reason,
+                },
+            )?;
+        }
         // Validate the persisted device projection even when the boot vCPU
         // count is unchanged (memory-only/no-op update), so malformed devices
         // still fail closed before persistence or any no-op success.
@@ -21807,7 +22364,8 @@ impl ProcessCloudHypervisorAdapter {
                     .ok_or_else(|| ChvError::Internal {
                         reason: "persisted vm-config payload has no cpus object".to_string(),
                     })?;
-                let _ = persisted_placement_matches(cpus_map, existing_boot_vcpus, placement)?;
+                let _ =
+                    persisted_placement_matches(cpus_map, existing_effective_max_vcpus, placement)?;
             }
             return Ok(None);
         }
@@ -21828,6 +22386,7 @@ impl ProcessCloudHypervisorAdapter {
             cpus,
             memory_bytes,
             placement,
+            reservation_update,
         )?;
 
         let Some(net_value) = payload.get("net") else {
@@ -22059,6 +22618,7 @@ impl ProcessCloudHypervisorAdapter {
                 u64,
                 Option<&chv_common::platform::PlatformIdentity>,
                 PersistedPlacementUpdate,
+                PersistedReservationUpdate,
             ) -> Result<(), ChvError>
             + Send
             + Sync,
@@ -22076,6 +22636,7 @@ impl ProcessCloudHypervisorAdapter {
             target.cpus,
             target.memory_bytes,
             target.placement,
+            target.reservation,
         )?
         else {
             return persist(
@@ -22084,6 +22645,7 @@ impl ProcessCloudHypervisorAdapter {
                 target.memory_bytes,
                 platform,
                 target.placement,
+                target.reservation,
             );
         };
         let PreparedNetTapReconciliation {
@@ -22145,6 +22707,7 @@ impl ProcessCloudHypervisorAdapter {
             target.memory_bytes,
             platform,
             target.placement,
+            target.reservation,
         ) {
             Ok(()) => {
                 guard.disarm();
@@ -22450,6 +23013,45 @@ impl ProcessCloudHypervisorAdapter {
             + Send
             + Sync,
     {
+        self.update_vm_compute_with_persist_placement_and_reservation(
+            vm_id,
+            cpus,
+            memory_bytes,
+            platform,
+            operation_id,
+            placement,
+            PersistedReservationUpdate::PreserveExisting,
+            move |vm_dir, cpus, memory_bytes, platform, placement, _reservation| {
+                persist(vm_dir, cpus, memory_bytes, platform, placement)
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_vm_compute_with_persist_placement_and_reservation<F>(
+        &self,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+        placement: PersistedPlacementUpdate,
+        reservation: PersistedReservationUpdate,
+        persist: F,
+    ) -> Result<ComputeUpdateOutcome, ChvError>
+    where
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+                PersistedPlacementUpdate,
+                PersistedReservationUpdate,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
+    {
         let mut __guard = VmOpGuard::new("update");
         if let Some(identity) = platform {
             identity
@@ -22527,18 +23129,21 @@ impl ProcessCloudHypervisorAdapter {
                         matches!(state_key.as_str(), "running" | "paused" | "breakpoint");
                     if running_like {
                         if observed_cpus == cpus && observed_memory == memory_bytes {
-                            if !persisted_placement_matches_config_file(
-                                &vm_dir,
-                                observed_cpus,
-                                placement,
-                            )? {
+                            if !persisted_placement_matches_config_file(&vm_dir, placement)? {
                                 return Err(ChvError::Unimplemented {
                                     reason: format!(
                                         "live cpu topology/core_scheduling update for running vm {vm_id} is unsupported; stop the VM and retry for next-boot application"
                                     ),
                                 });
                             }
-                            persist(&vm_dir, cpus, memory_bytes, platform, placement)?;
+                            persist(
+                                &vm_dir,
+                                cpus,
+                                memory_bytes,
+                                platform,
+                                placement,
+                                reservation,
+                            )?;
                             __guard.succeeded = true;
                             return Ok(ComputeUpdateOutcome::AlreadyConverged);
                         }
@@ -22573,6 +23178,7 @@ impl ProcessCloudHypervisorAdapter {
                                 cpus,
                                 memory_bytes,
                                 placement,
+                                reservation,
                             },
                             platform,
                             operation_id,
@@ -22690,6 +23296,7 @@ impl ProcessCloudHypervisorAdapter {
                                     cpus,
                                     memory_bytes,
                                     placement,
+                                    reservation,
                                 },
                                 platform,
                                 operation_id,
@@ -22814,6 +23421,7 @@ impl ProcessCloudHypervisorAdapter {
                 cpus,
                 memory_bytes,
                 placement,
+                reservation,
             },
             platform,
             operation_id,
@@ -24370,6 +24978,9 @@ done
         // retained rather than reverting to extension inference.
         let persisted_disk = &persisted["disks"][0];
         let resumed = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
@@ -24506,6 +25117,9 @@ done
         // same serial (create and hot-add agree).
         let create_payload = build_vm_create_payload(
             &VmConfig {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
                 balloon: None,
                 vm_id: "vm-serial-hot".to_string(),
                 cpus: 1,
@@ -24653,6 +25267,9 @@ done
 
         let create_payload = build_vm_create_payload(
             &VmConfig {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
                 balloon: None,
                 vm_id: "vm-qos".to_string(),
                 cpus: 1,
@@ -38164,6 +38781,9 @@ done
 
         let adapter = ProcessCloudHypervisorAdapter::new(orphan_exe.clone());
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-live".to_string(),
             cpus: 1,
@@ -38215,6 +38835,9 @@ done
             }
         });
         let cfg_anon = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-anon".to_string(),
             cpus: 1,
@@ -38256,6 +38879,9 @@ done
         std::fs::write(&chv_bin, b"#!/bin/true").unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -38292,6 +38918,9 @@ done
         std::fs::write(&disk, b"disk").unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -38347,6 +38976,9 @@ done
 
         let vm_dir = dir.path().join("vms").join("vm-no-esp");
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-no-esp".to_string(),
             cpus: 1,
@@ -38397,6 +39029,9 @@ done
     fn vm_create_payload_carries_vsock_when_configured() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-vsock".to_string(),
             cpus: 1,
@@ -38448,6 +39083,9 @@ done
         // untouched.
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-plain".to_string(),
             cpus: 1,
@@ -38486,6 +39124,9 @@ done
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-direct");
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-direct".to_string(),
             cpus: 2,
@@ -38584,6 +39225,9 @@ done
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-image-type");
         let base = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-image-type".to_string(),
             cpus: 1,
@@ -38650,6 +39294,9 @@ done
         let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-serial")
             .expect("safe volume id");
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-serial".to_string(),
             cpus: 2,
@@ -38733,6 +39380,9 @@ done
         let vm_dir = dir.path().join("vms/vm-platform");
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
         let base = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-platform".to_string(),
             cpus: 2,
@@ -44865,6 +45515,9 @@ done
         tokio::fs::create_dir_all(&vm_dir).await.unwrap();
         let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id("vol-respawn").unwrap();
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-respawn".to_string(),
             cpus: 1,
@@ -45389,6 +46042,9 @@ done
         std::fs::create_dir_all(&vm_dir).unwrap();
 
         let base = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -45461,6 +46117,9 @@ done
     #[test]
     fn nested_cpu_config_includes_complete_topology_for_cloud_hypervisor_v51() {
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
@@ -49954,6 +50613,9 @@ while True:
 
         let adapter = ProcessCloudHypervisorAdapter::new(base.join("chv"));
         let linked_cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-real".to_string(),
             cpus: 1,
@@ -49994,6 +50656,9 @@ while True:
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
         let adapter = ProcessCloudHypervisorAdapter::new(exe);
         let cfg = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             api_socket_path: api_socket.clone(),
             ..linked_cfg
@@ -50238,6 +50903,9 @@ while True:
         let vm_dir = dir.path().join("vms/vm-multiqueue-payload");
         let seed_path = vm_dir.join("seed.iso");
         let base = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-multiqueue-payload".to_string(),
             cpus: 1,
@@ -51302,6 +51970,9 @@ while True:
 
     fn multiqueue_payload_config(vm_id: &str, cpus: u32, vm_dir: &Path) -> VmConfig {
         VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: vm_id.to_string(),
             cpus,
@@ -55161,6 +55832,9 @@ while True:
 
     fn boot_test_config(vm_dir: &Path) -> VmConfig {
         VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-boot".to_string(),
             cpus: 1,
@@ -55719,12 +56393,542 @@ while True:
         );
     }
 
+    #[test]
+    fn vm_create_payload_compute_reservation_golden_and_reserved_shapes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("vms").join("vm-reservation-create");
+
+        // Unreserved configs keep the historical cpus/memory objects
+        // byte-identically: max_vcpus == boot_vcpus and no memory hotplug keys.
+        let mut base = boot_test_config(&vm_dir);
+        base.cpus = 4;
+        base.memory_bytes = 4096;
+        let payload = build_vm_create_payload(&base, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["cpus"],
+            serde_json::json!({"boot_vcpus": 4, "max_vcpus": 4})
+        );
+        assert_eq!(payload["memory"], serde_json::json!({"size": 4096}));
+        assert!(payload["memory"].get("hotplug_method").is_none());
+        assert!(payload["memory"].get("hotplug_size").is_none());
+        assert!(payload["memory"].get("hotplugged_size").is_none());
+
+        // Reserved CPU emits max_vcpus at the ceiling; explicit topology is
+        // validated against the effective ceiling, not boot_vcpus.
+        let mut reserved_cpu = base.clone();
+        reserved_cpu.cpus = 2;
+        reserved_cpu.max_vcpus = Some(8);
+        reserved_cpu.topology = Some(chv_common::hypervisor::CpuTopology {
+            threads_per_core: 2,
+            cores_per_die: 2,
+            dies_per_package: 2,
+            packages: 1,
+        });
+        let payload = build_vm_create_payload(&reserved_cpu, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["cpus"],
+            serde_json::json!({
+                "boot_vcpus": 2,
+                "max_vcpus": 8,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 2,
+                    "packages": 1
+                }
+            })
+        );
+
+        // Legacy nested-CPU derived topology also scales to the reserved
+        // ceiling rather than boot vCPUs.
+        let mut nested_reserved = base.clone();
+        nested_reserved.cpus = 2;
+        nested_reserved.max_vcpus = Some(4);
+        nested_reserved.hypervisor_overrides = Some(HypervisorOverrides {
+            cpu_nested: Some(true),
+            ..Default::default()
+        });
+        let payload = build_vm_create_payload(&nested_reserved, None, &vm_dir).unwrap();
+        assert_eq!(payload["cpus"]["boot_vcpus"], 2);
+        assert_eq!(payload["cpus"]["max_vcpus"], 4);
+        assert_eq!(
+            payload["cpus"]["topology"],
+            serde_json::json!({
+                "threads_per_core": 1,
+                "cores_per_die": 4,
+                "dies_per_package": 1,
+                "packages": 1
+            })
+        );
+
+        // Reserved memory canonicalizes an omitted method to ACPI and emits
+        // the exact CH spelling + checked headroom, never hotplugged_size.
+        let mut reserved_memory = base.clone();
+        reserved_memory.cpus = 2;
+        reserved_memory.memory_bytes = 1024;
+        reserved_memory.max_memory_bytes = Some(4096);
+        let payload = build_vm_create_payload(&reserved_memory, None, &vm_dir).unwrap();
+        assert_eq!(
+            payload["memory"],
+            serde_json::json!({
+                "size": 1024,
+                "hotplug_method": "Acpi",
+                "hotplug_size": 3072
+            })
+        );
+        assert!(payload["memory"].get("hotplugged_size").is_none());
+
+        // Explicit ACPI produces the same exact projection.
+        let mut explicit_acpi = reserved_memory.clone();
+        explicit_acpi.memory_hotplug_method = Some(cellhv_core_types::MemoryHotplugMethod::Acpi);
+        assert_eq!(
+            build_vm_create_payload(&explicit_acpi, None, &vm_dir).unwrap()["memory"],
+            payload["memory"]
+        );
+
+        // VirtioMem is typed unsupported before payload construction.
+        let mut virtio_mem = reserved_memory.clone();
+        virtio_mem.memory_hotplug_method = Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem);
+        let error = build_vm_create_payload(&virtio_mem, None, &vm_dir)
+            .expect_err("virtio-mem must be refused before payload construction");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+            ),
+            "unexpected virtio-mem error: {error:?}"
+        );
+
+        // Explicit zero headroom, method without headroom, and topology that
+        // matches boot vCPUs but not the ceiling all fail closed.
+        let mut zero_headroom_vcpu = base.clone();
+        zero_headroom_vcpu.max_vcpus = Some(4);
+        assert!(build_vm_create_payload(&zero_headroom_vcpu, None, &vm_dir).is_err());
+        let mut zero_headroom_memory = reserved_memory.clone();
+        zero_headroom_memory.max_memory_bytes = Some(1024);
+        assert!(build_vm_create_payload(&zero_headroom_memory, None, &vm_dir).is_err());
+        let mut method_without_ceiling = base.clone();
+        method_without_ceiling.memory_hotplug_method =
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi);
+        assert!(build_vm_create_payload(&method_without_ceiling, None, &vm_dir).is_err());
+        let mut wrong_topology = reserved_cpu.clone();
+        wrong_topology.topology = Some(chv_common::hypervisor::CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 2,
+            dies_per_package: 1,
+            packages: 1,
+        });
+        let error = build_vm_create_payload(&wrong_topology, None, &vm_dir)
+            .expect_err("topology coherent with boot vCPUs but not ceiling must fail");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "cpus.topology"),
+            "unexpected topology error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_rewrite_preserves_reservation_and_recomputes_hotplug_size() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-reservation-rewrite";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config_path = vm_config_file(&vm_dir);
+        let original = serde_json::json!({
+            "cpus": {
+                "boot_vcpus": 2,
+                "max_vcpus": 8,
+                "topology": {
+                    "threads_per_core": 2,
+                    "cores_per_die": 2,
+                    "dies_per_package": 2,
+                    "packages": 1
+                }
+            },
+            "memory": {
+                "size": 1024,
+                "hotplug_method": "Acpi",
+                "hotplug_size": 3072
+            },
+            "payload": {"kernel": "/kernel"},
+            "disks": [],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"}
+        });
+        std::fs::write(&config_path, original.to_string()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        adapter.adopt_running_vms(dir.path()).await.unwrap();
+
+        // Legacy stopped rewrite preserves the immutable ceilings and
+        // recomputes ACPI headroom from the new current memory.
+        let outcome = adapter
+            .update_vm_compute(vm_id, 6, 2048, None, Some("op-reservation-rewrite"))
+            .await
+            .expect("within-ceiling rewrite must persist");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], 6);
+        assert_eq!(persisted["cpus"]["max_vcpus"], 8);
+        assert_eq!(persisted["cpus"]["topology"], original["cpus"]["topology"]);
+        assert_eq!(persisted["memory"]["size"], 2048);
+        assert_eq!(persisted["memory"]["hotplug_method"], "Acpi");
+        assert_eq!(persisted["memory"]["hotplug_size"], 2048);
+        assert!(persisted["memory"].get("hotplugged_size").is_none());
+
+        // At-ceiling target or zero headroom is refused before mutation.
+        let before_refusal = std::fs::read_to_string(&config_path).unwrap();
+        let error = adapter
+            .update_vm_compute(vm_id, 8, 2048, None, Some("op-reservation-vcpu-ceiling"))
+            .await
+            .expect_err("vCPU target at ceiling must be refused");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.max_vcpus"),
+            "unexpected vCPU ceiling error: {error:?}"
+        );
+        let error = adapter
+            .update_vm_compute(vm_id, 6, 4096, None, Some("op-reservation-mem-ceiling"))
+            .await
+            .expect_err("memory target at ceiling must be refused");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.max_memory_bytes"),
+            "unexpected memory ceiling error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before_refusal,
+            "ceiling refusals must leave persisted config unchanged"
+        );
+
+        // Unreserved rewrite retains max_vcpus == boot_vcpus and omits all
+        // memory hotplug keys byte-identically.
+        let unreserved_id = "vm-reservation-unreserved-rewrite";
+        let unreserved_dir = dir.path().join("vms").join(unreserved_id);
+        std::fs::create_dir_all(&unreserved_dir).unwrap();
+        let unreserved_path = vm_config_file(&unreserved_dir);
+        let unreserved = serde_json::json!({
+            "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+            "memory": {"size": 1024},
+            "payload": {"kernel": "/kernel"},
+            "disks": [],
+            "net": [],
+            "serial": {"mode": "Off"},
+            "console": {"mode": "Off"}
+        });
+        std::fs::write(&unreserved_path, unreserved.to_string()).unwrap();
+        adapter
+            .update_vm_compute(unreserved_id, 4, 2048, None, Some("op-unreserved-rewrite"))
+            .await
+            .expect("unreserved rewrite must persist");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&unreserved_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["cpus"],
+            serde_json::json!({"boot_vcpus": 4, "max_vcpus": 4})
+        );
+        assert_eq!(persisted["memory"], serde_json::json!({"size": 2048}));
+    }
+
+    #[test]
+    fn persisted_compute_reservation_strict_validation_rejects_malformed_shapes() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let base_payload = |cpus: serde_json::Value, memory: serde_json::Value| {
+            serde_json::json!({
+                "cpus": cpus,
+                "memory": memory,
+                "payload": {"kernel": "/kernel"}
+            })
+        };
+        let path = dir.path().join("vm-config.json");
+
+        // Valid reserved and historical unreserved shapes pass strict validation.
+        let reserved = base_payload(
+            serde_json::json!({"boot_vcpus": 2, "max_vcpus": 4}),
+            serde_json::json!({"size": 1024, "hotplug_method": "Acpi", "hotplug_size": 3072}),
+        );
+        super::validate_persisted_compute_reservation(&reserved, &path).unwrap();
+        let unreserved = base_payload(
+            serde_json::json!({"boot_vcpus": 2, "max_vcpus": 2}),
+            serde_json::json!({"size": 1024}),
+        );
+        super::validate_persisted_compute_reservation(&unreserved, &path).unwrap();
+        for (label, memory) in [
+            (
+                "legacy default ACPI without hotplug_size",
+                serde_json::json!({"size": 1024, "hotplug_method": "Acpi"}),
+            ),
+            (
+                "legacy default ACPI with null hotplug_size",
+                serde_json::json!({"size": 1024, "hotplug_method": "Acpi", "hotplug_size": null}),
+            ),
+        ] {
+            let legacy = base_payload(serde_json::json!({"boot_vcpus": 2, "max_vcpus": 2}), memory);
+            let parsed = super::validate_persisted_compute_reservation(&legacy, &path)
+                .unwrap_or_else(|error| panic!("{label}: must stay unreserved: {error:?}"));
+            assert_eq!(parsed.max_memory_bytes, None, "{label}");
+            assert_eq!(parsed.memory_hotplug_method, None, "{label}");
+        }
+
+        let malformed = [
+            (
+                "virtio-mem",
+                base_payload(
+                    serde_json::json!({"boot_vcpus": 2, "max_vcpus": 4}),
+                    serde_json::json!({
+                        "size": 1024,
+                        "hotplug_method": "VirtioMem",
+                        "hotplug_size": 3072
+                    }),
+                ),
+            ),
+            (
+                "hotplug_size without method",
+                base_payload(
+                    serde_json::json!({"boot_vcpus": 2, "max_vcpus": 2}),
+                    serde_json::json!({"size": 1024, "hotplug_size": 3072}),
+                ),
+            ),
+            (
+                "hotplugged_size present",
+                base_payload(
+                    serde_json::json!({"boot_vcpus": 2, "max_vcpus": 4}),
+                    serde_json::json!({
+                        "size": 1024,
+                        "hotplug_method": "Acpi",
+                        "hotplug_size": 3072,
+                        "hotplugged_size": 1024
+                    }),
+                ),
+            ),
+            (
+                "max_vcpus below boot",
+                base_payload(
+                    serde_json::json!({"boot_vcpus": 4, "max_vcpus": 2}),
+                    serde_json::json!({"size": 1024}),
+                ),
+            ),
+            (
+                "memory zero headroom",
+                base_payload(
+                    serde_json::json!({"boot_vcpus": 4, "max_vcpus": 4}),
+                    serde_json::json!({"size": 1024, "hotplug_method": "Acpi", "hotplug_size": 0}),
+                ),
+            ),
+            (
+                "topology tied to boot rather than ceiling",
+                serde_json::json!({
+                    "cpus": {
+                        "boot_vcpus": 2,
+                        "max_vcpus": 4,
+                        "topology": {
+                            "threads_per_core": 1,
+                            "cores_per_die": 2,
+                            "dies_per_package": 1,
+                            "packages": 1
+                        }
+                    },
+                    "memory": {"size": 1024}
+                }),
+            ),
+        ];
+        for (label, payload) in malformed {
+            let error = super::validate_persisted_compute_reservation(&payload, &path)
+                .expect_err(&format!("{label} must fail strict persisted validation"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Internal { .. }
+                        | ChvError::InvalidArgument { .. }
+                        | ChvError::Precondition { .. }
+                ),
+                "{label}: unexpected error {error:?}"
+            );
+        }
+
+        // ACPI ceiling overflow/above 1 TiB fails closed with checked math.
+        let overflow = base_payload(
+            serde_json::json!({"boot_vcpus": 2, "max_vcpus": 2}),
+            serde_json::json!({
+                "size": cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES,
+                "hotplug_method": "Acpi",
+                "hotplug_size": 1
+            }),
+        );
+        assert!(super::validate_persisted_compute_reservation(&overflow, &path).is_err());
+    }
+
+    #[tokio::test]
+    async fn respawn_vmm_below_ceiling_preserves_reservation_and_rejects_tampering() {
+        for (label, payload) in [
+            (
+                "legacy-default-acpi-unreserved",
+                serde_json::json!({
+                    "cpus": {"boot_vcpus": 2, "max_vcpus": 2},
+                    "memory": {
+                        "size": 1024,
+                        "hotplug_method": "Acpi"
+                    },
+                    "payload": {"kernel": "/tmp/kernel"},
+                    "disks": [],
+                    "net": [],
+                    "serial": {"mode": "Off"},
+                    "console": {"mode": "Off"}
+                }),
+            ),
+            (
+                "reserved",
+                serde_json::json!({
+                    "cpus": {"boot_vcpus": 2, "max_vcpus": 4},
+                    "memory": {
+                        "size": 1024,
+                        "hotplug_method": "Acpi",
+                        "hotplug_size": 3072
+                    },
+                    "payload": {"kernel": "/tmp/kernel"},
+                    "disks": [],
+                    "net": [],
+                    "serial": {"mode": "Off"},
+                    "console": {"mode": "Off"}
+                }),
+            ),
+            (
+                "reserved-cpu-nested",
+                serde_json::json!({
+                    "cpus": {
+                        "boot_vcpus": 2,
+                        "max_vcpus": 4,
+                        "topology": {
+                            "threads_per_core": 1,
+                            "cores_per_die": 4,
+                            "dies_per_package": 1,
+                            "packages": 1
+                        }
+                    },
+                    "memory": {"size": 1024},
+                    "payload": {"kernel": "/tmp/kernel"},
+                    "disks": [],
+                    "net": [],
+                    "serial": {"mode": "Off"},
+                    "console": {"mode": "Off"}
+                }),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let runtime_root = base.join("runtime");
+            let vm_id = format!("vm-respawn-reservation-{label}");
+            let vm_dir = runtime_root.join("vms").join(&vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let persisted = serde_json::to_string(&payload).unwrap();
+            std::fs::write(vm_config_file(&vm_dir), &persisted).unwrap();
+            let bin = write_fake_ch_binary(&base);
+            let adapter = ProcessCloudHypervisorAdapter::new(bin);
+            adapter.adopt_running_vms(&runtime_root).await.unwrap();
+            insert_dead_respawn_entry(&adapter, &vm_id, &vm_dir).await;
+            write_fake_mode(&vm_dir, serde_json::json!({}));
+
+            adapter
+                .respawn_vmm(&vm_id, Some("op-respawn-reservation"))
+                .await
+                .unwrap_or_else(|error| panic!("{label}: respawn failed: {error:?}"));
+            let requests = fake_requests(&vm_dir);
+            let creates: Vec<_> = requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.create")
+                .collect();
+            assert_eq!(creates.len(), 1, "{label}: {requests:?}");
+            assert_eq!(
+                creates[0].2, persisted,
+                "{label}: respawn must preserve the reservation payload verbatim"
+            );
+            assert_eq!(
+                std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
+                persisted,
+                "{label}: respawn must not rewrite persisted reservation"
+            );
+            cleanup_adapter_vm(&adapter, &vm_id).await;
+        }
+
+        // Tampered reservation-bearing persisted configs fail closed before
+        // spawn or vm.create side effects.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        for (label, memory) in [
+            (
+                "virtio-mem",
+                serde_json::json!({
+                    "size": 1024,
+                    "hotplug_method": "VirtioMem",
+                    "hotplug_size": 3072
+                }),
+            ),
+            (
+                "hotplugged-size",
+                serde_json::json!({
+                    "size": 1024,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 3072,
+                    "hotplugged_size": 1024
+                }),
+            ),
+            (
+                "zero-headroom",
+                serde_json::json!({
+                    "size": 1024,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 0
+                }),
+            ),
+        ] {
+            let vm_id = format!("vm-respawn-reservation-bad-{label}");
+            let vm_dir = runtime_root.join("vms").join(&vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let payload = serde_json::json!({
+                "cpus": {"boot_vcpus": 2, "max_vcpus": 4},
+                "memory": memory,
+                "payload": {"kernel": "/tmp/kernel"},
+                "disks": [],
+                "net": [],
+                "serial": {"mode": "Off"},
+                "console": {"mode": "Off"}
+            });
+            std::fs::write(vm_config_file(&vm_dir), payload.to_string()).unwrap();
+            let bin = write_fake_ch_binary(&base);
+            let adapter = ProcessCloudHypervisorAdapter::new(bin);
+            adapter.adopt_running_vms(&runtime_root).await.unwrap();
+            insert_dead_respawn_entry(&adapter, &vm_id, &vm_dir).await;
+            let error = adapter
+                .respawn_vmm(&vm_id, Some("op-respawn-bad"))
+                .await
+                .expect_err(&format!("{label}: tampered reservation must be refused"));
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Internal { .. }
+                        | ChvError::InvalidArgument { .. }
+                        | ChvError::Precondition { .. }
+                ),
+                "{label}: unexpected error {error:?}"
+            );
+            assert!(
+                fake_requests(&vm_dir).is_empty(),
+                "{label}: refusal must emit no CH API request"
+            );
+            cleanup_adapter_vm(&adapter, &vm_id).await;
+        }
+    }
+
     // ---------------------------------------------------------------------
     // #1254: virtio-balloon create payload, persistence, live retarget
     // ---------------------------------------------------------------------
 
     fn balloon_test_vm_config(vm_id: &str, vm_dir: &Path) -> VmConfig {
         VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: vm_id.to_string(),
             cpus: 2,

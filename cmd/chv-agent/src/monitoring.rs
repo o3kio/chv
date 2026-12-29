@@ -906,6 +906,9 @@ mod tests {
         *adapter.counters_result.lock().unwrap() = Some(counters);
         let runtime = chv_agent_core::vm_runtime::VmRuntime::new(Arc::new(adapter));
         let config = chv_hypervisor_api::VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -1138,6 +1141,9 @@ mod tests {
         // The qualification shape (G0b/G1): 2 vCPU, 512 MiB, firmware
         // boot, one READ-ONLY disk — the pinned image is never written.
         let config = chv_hypervisor_api::VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "g2-vm".to_string(),
             cpus: 2,

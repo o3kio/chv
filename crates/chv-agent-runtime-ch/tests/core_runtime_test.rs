@@ -21,9 +21,9 @@ use cellhv_core_operations::{
 };
 use cellhv_core_types::{
     BootSpec, ComputeSpec, HostId, HostIdentity, HypervisorTuning, IdempotencyKey,
-    NetworkAttachmentRef, ObservedPowerState, Operation, OperationId, OperationKind,
-    OperationRequestMetadata, OperationStatus, OperationSubject, RequestedPowerState,
-    ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
+    MemoryHotplugMethod, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
+    OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::adapter::ComputeUpdateOutcome;
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
@@ -3160,7 +3160,12 @@ async fn stale_observed_running_or_paused_refuses_restore_materialization_withou
         h.runtime
             .bind_migration_authority(fixture.authority.clone())
             .await;
-        let snapshot_dir = seed_snapshot_restore(&h, &vm_id, "snap-1");
+        let snapshot_dir = seed_snapshot_restore_with_config(
+            &h,
+            &vm_id,
+            "snap-1",
+            restore_config_with_compute(&h, &vm_id, 2, 16 * 1024 * 1024),
+        );
         let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
         let canonical_text = canonical.to_string_lossy().into_owned();
         if let Some(phase) = phase {
@@ -6653,6 +6658,64 @@ async fn update_vm_running_changed_is_typed_unsupported_without_mutation() {
         "refusal must happen before any config mutation"
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_running_reserved_compute_change_is_unsupported_and_never_restarted() {
+    let h = harness(None);
+    let vm_id = "vm-update-running-reserved";
+    h.adapter.seed_vm(vm_id, "Running");
+    {
+        let mut vms = h.adapter.vms.lock().unwrap();
+        let config = vms.get_mut(vm_id).expect("seeded vm");
+        config.cpus = 2;
+        config.memory_bytes = 1024;
+        config.max_vcpus = Some(4);
+        config.max_memory_bytes = Some(4096);
+        config.memory_hotplug_method = Some(MemoryHotplugMethod::Acpi);
+    }
+    let mut definition = update_definition(vm_id, 2, 1024);
+    definition.compute = ComputeSpec::new_with_reservation(
+        3,
+        2048,
+        None,
+        None,
+        Some(4),
+        Some(4096),
+        Some(MemoryHotplugMethod::Acpi),
+    )
+    .unwrap();
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-running-reserved",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Unsupported)),
+        "running reserved live compute change must remain typed Unsupported: {result:?}"
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (2, 1024));
+    assert_eq!(config.max_vcpus, Some(4));
+    assert_eq!(config.max_memory_bytes, Some(4096));
+    assert_eq!(
+        config.memory_hotplug_method,
+        Some(MemoryHotplugMethod::Acpi)
+    );
+    assert!(
+        h.adapter.start_calls.lock().unwrap().is_empty(),
+        "running live compute refusal must never implicitly restart the VM"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "no host resource side effects are allowed: {:?}",
+        calls(&h.controller)
+    );
 }
 
 #[tokio::test]
@@ -14428,10 +14491,19 @@ use chv_agent_runtime_ch::restore_marker::{
 };
 
 fn restore_config(h: &Harness, vm_id: &str) -> serde_json::Value {
+    restore_config_with_compute(h, vm_id, 1, 1024)
+}
+
+fn restore_config_with_compute(
+    h: &Harness,
+    vm_id: &str,
+    boot_vcpus: u32,
+    memory_bytes: u64,
+) -> serde_json::Value {
     let vm_dir = vm_dir_path(h, vm_id);
     serde_json::json!({
-        "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
-        "memory": { "size": 1024 },
+        "cpus": { "boot_vcpus": boot_vcpus, "max_vcpus": boot_vcpus },
+        "memory": { "size": memory_bytes },
         "payload": { "kernel": "/kernel" },
         "disks": [],
         "net": [],
@@ -14444,10 +14516,18 @@ fn restore_config(h: &Harness, vm_id: &str) -> serde_json::Value {
 }
 
 fn seed_snapshot_restore(h: &Harness, vm_id: &str, artifact: &str) -> PathBuf {
+    seed_snapshot_restore_with_config(h, vm_id, artifact, restore_config(h, vm_id))
+}
+
+fn seed_snapshot_restore_with_config(
+    h: &Harness,
+    vm_id: &str,
+    artifact: &str,
+    config: serde_json::Value,
+) -> PathBuf {
     let vm_dir = vm_dir_path(h, vm_id);
     let snapshot_dir = vm_dir.join("snapshots").join(artifact);
     std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
-    let config = restore_config(h, vm_id);
     std::fs::write(
         vm_config_file(&vm_dir),
         serde_json::to_vec(&config).unwrap(),
@@ -14877,6 +14957,279 @@ async fn restore_snapshot_executes_fresh_restore_and_records_restored_paused_mar
             restore_options: Default::default(),
         })
     );
+}
+
+async fn authority_bound_restore_fixture(vm_id: &str, compute: ComputeSpec) -> OnlineAuthority {
+    let vm_id = vm_id.to_string();
+    OnlineAuthority::with_seed(move |service| {
+        service.set_compute_reservation_support(true);
+        let mut def = definition(&vm_id, 0, 0);
+        def.compute = compute;
+        service
+            .submit(online_seed_submission(
+                MutationCommand::CreateVm {
+                    definition: def.clone(),
+                },
+                &format!("seed-restore-authority-{vm_id}"),
+                &format!("seed-restore-authority-key-{vm_id}"),
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create restore authority VM");
+        service
+            .persist_observed_vm_state(&def.id, ObservedPowerState::Stopped)
+            .expect("observed stopped");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restore_snapshot_authority_bound_preserves_matching_reserved_configuration() {
+    let h = harness(None);
+    let vm_id = "vm-restore-reserved-ok";
+    let compute = ComputeSpec::new_with_reservation(
+        2,
+        4096,
+        None,
+        None,
+        Some(4),
+        Some(8192),
+        Some(MemoryHotplugMethod::Acpi),
+    )
+    .unwrap();
+    let fixture = authority_bound_restore_fixture(vm_id, compute).await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let mut config = restore_config_with_compute(&h, vm_id, 2, 4096);
+    config["cpus"]["max_vcpus"] = serde_json::json!(4);
+    config["memory"]["hotplug_method"] = serde_json::json!("Acpi");
+    config["memory"]["hotplug_size"] = serde_json::json!(4096);
+    let snapshot_dir = seed_snapshot_restore_with_config(&h, vm_id, "snap-1", config);
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-reserved-ok",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "matching durable reservation must restore: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[(
+            vm_id.to_string(),
+            canonical.to_string_lossy().into_owned(),
+            Some("op-restore-reserved-ok".to_string()),
+        )]
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id))
+            .expect("read marker")
+            .expect("restored marker")
+            .phase,
+        RestorePhase::RestoredPaused
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn restore_snapshot_authority_bound_restores_legacy_default_acpi_unreserved_config() {
+    for (label, include_null_size) in [("absent_size", false), ("null_size", true)] {
+        let h = harness(None);
+        let vm_id = format!("vm-restore-legacy-acpi-{label}");
+        let fixture =
+            authority_bound_restore_fixture(&vm_id, ComputeSpec::new(2, 4096).unwrap()).await;
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        let mut config = restore_config_with_compute(&h, &vm_id, 2, 4096);
+        config["memory"]["hotplug_method"] = serde_json::json!("Acpi");
+        if include_null_size {
+            config["memory"]["hotplug_size"] = serde_json::Value::Null;
+        }
+        let snapshot_dir = seed_snapshot_restore_with_config(&h, &vm_id, "snap-1", config);
+        let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                &vm_id,
+                &format!("op-restore-legacy-acpi-{label}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            result.is_ok(),
+            "{label}: legacy default ACPI unreserved config must restore: {result:?}"
+        );
+        assert_eq!(
+            h.adapter
+                .restore_snapshot_fresh_calls
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[(
+                vm_id.clone(),
+                canonical.to_string_lossy().into_owned(),
+                Some(format!("op-restore-legacy-acpi-{label}")),
+            )]
+        );
+        assert_eq!(
+            read_marker(&vm_dir_path(&h, &vm_id))
+                .expect("read marker")
+                .expect("restored marker")
+                .phase,
+            RestorePhase::RestoredPaused
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_authority_bound_refuses_reservation_mismatch_without_side_effects() {
+    // Durable definition reserved; persisted/snapshot config tries to strip
+    // (unreserved) or alter the ceiling.
+    for (label, persisted_patch) in [
+        ("stripped", None),
+        (
+            "altered_ceiling",
+            Some(serde_json::json!({
+                "max_vcpus": 4,
+                "hotplug_method": "Acpi",
+                "hotplug_size": 2048
+            })),
+        ),
+    ] {
+        let h = harness(None);
+        let vm_id = format!("vm-restore-reserved-mismatch-{label}");
+        let compute = ComputeSpec::new_with_reservation(
+            2,
+            4096,
+            None,
+            None,
+            Some(4),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        let fixture = authority_bound_restore_fixture(&vm_id, compute).await;
+        h.runtime
+            .bind_migration_authority(fixture.authority.clone())
+            .await;
+        let mut config = restore_config_with_compute(&h, &vm_id, 2, 4096);
+        match persisted_patch {
+            None => {}
+            Some(patch) => {
+                config["cpus"]["max_vcpus"] = patch["max_vcpus"].clone();
+                config["memory"]["hotplug_method"] = patch["hotplug_method"].clone();
+                config["memory"]["hotplug_size"] = patch["hotplug_size"].clone();
+            }
+        }
+        let _ = seed_snapshot_restore_with_config(&h, &vm_id, "snap-1", config);
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                &vm_id,
+                &format!("op-restore-reserved-mismatch-{label}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{label}: durable reservation mismatch must fail closed: {result:?}"
+        );
+        assert!(
+            h.adapter
+                .restore_snapshot_fresh_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{label}: mismatch must precede adapter restore"
+        );
+        assert!(
+            read_marker(&vm_dir_path(&h, &vm_id))
+                .expect("read marker")
+                .is_none(),
+            "{label}: mismatch must not write a restore marker"
+        );
+        fixture.finish().await;
+    }
+
+    // Durable definition unreserved; persisted config cannot gain a
+    // reservation even when snapshot and persisted agree with each other.
+    let h = harness(None);
+    let vm_id = "vm-restore-unreserved-gain";
+    let fixture = authority_bound_restore_fixture(vm_id, ComputeSpec::new(2, 4096).unwrap()).await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let mut config = restore_config_with_compute(&h, vm_id, 2, 4096);
+    config["cpus"]["max_vcpus"] = serde_json::json!(4);
+    let _ = seed_snapshot_restore_with_config(&h, vm_id, "snap-1", config);
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-unreserved-gain",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "unreserved definition must not gain reservation on restore: {result:?}"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(read_marker(&vm_dir_path(&h, vm_id))
+        .expect("read marker")
+        .is_none());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn restore_snapshot_authority_bound_refuses_missing_durable_definition() {
+    let h = harness(None);
+    let vm_id = "vm-restore-authority-missing";
+    let fixture = OnlineAuthority::with_seed(|_| {}).await;
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let _ = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-authority-missing",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "missing durable definition must fail closed: {result:?}"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(read_marker(&vm_dir_path(&h, vm_id))
+        .expect("read marker")
+        .is_none());
+    fixture.finish().await;
 }
 
 #[tokio::test]

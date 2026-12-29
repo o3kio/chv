@@ -933,6 +933,18 @@ fn projected_vm_spec(
     if let Some(core_scheduling) = def.compute.core_scheduling {
         projected["core_scheduling"] = serde_json::json!(core_scheduling);
     }
+    // #1204 B4.1: preserve additive create-time reservation fields across
+    // projection and legacy-cache import; absent stays absent so historical
+    // cache bytes remain unchanged.
+    if let Some(max_vcpus) = def.compute.max_vcpus {
+        projected["max_vcpus"] = serde_json::json!(max_vcpus);
+    }
+    if let Some(max_memory_bytes) = def.compute.max_memory_bytes {
+        projected["max_memory_bytes"] = serde_json::json!(max_memory_bytes);
+    }
+    if let Some(memory_hotplug_method) = def.compute.memory_hotplug_method {
+        projected["memory_hotplug_method"] = serde_json::json!(memory_hotplug_method);
+    }
     // #1250: preserve the resolved platform identity across projection and
     // legacy-cache import; absent stays absent for old no-identity configs.
     if let Some(platform) = &def.platform {
@@ -3723,16 +3735,19 @@ mod tests {
         }];
         def.cloud_init_userdata = Some("#cloud-config".to_string());
         let placement_topology = cellhv_core_types::CpuTopology {
-            threads_per_core: 1,
+            threads_per_core: 2,
             cores_per_die: 2,
             dies_per_package: 1,
             packages: 1,
         };
-        def.compute = cellhv_core_types::ComputeSpec::new_with_placement(
+        def.compute = cellhv_core_types::ComputeSpec::new_with_reservation(
             2,
             1_073_741_824,
             Some(placement_topology),
             Some(cellhv_core_types::CoreScheduling::Off),
+            Some(4),
+            Some(2_147_483_648),
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
         )
         .unwrap();
         def.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
@@ -3772,6 +3787,12 @@ mod tests {
             spec.core_scheduling,
             Some(Some(cellhv_core_types::CoreScheduling::Off))
         );
+        assert_eq!(spec.max_vcpus, Some(4));
+        assert_eq!(spec.max_memory_bytes, Some(2_147_483_648));
+        assert_eq!(
+            spec.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
+        );
         let overrides = spec.hypervisor_overrides.as_ref().unwrap();
         assert_eq!(overrides.cpu_nested, Some(true));
         assert_eq!(overrides.rng_src.as_deref(), Some("/dev/hwrng"));
@@ -3809,6 +3830,12 @@ mod tests {
         assert_eq!(
             definition.compute.core_scheduling,
             Some(cellhv_core_types::CoreScheduling::Off)
+        );
+        assert_eq!(definition.compute.max_vcpus, Some(4));
+        assert_eq!(definition.compute.max_memory_bytes, Some(2_147_483_648));
+        assert_eq!(
+            definition.compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
         );
         let tuning = definition.hypervisor_tuning.as_ref().unwrap();
         assert_eq!(tuning.cpu_nested, Some(true));
@@ -6026,5 +6053,30 @@ mod tests {
             before_observed_power,
             "stale CreateVm projection must not overwrite power evidence"
         );
+    }
+    #[test]
+    fn projected_unreserved_vm_spec_omits_reservation_and_imports_unreserved() {
+        let mut def = projected_definition("vm-unreserved");
+        def.networks.clear();
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(&def, "1700000000000".to_string(), "requester".to_string());
+        let frag = cache.get_fragment("vm", "vm-unreserved").unwrap();
+        let projected: serde_json::Value = serde_json::from_slice(&frag.spec_json).unwrap();
+        assert!(projected.get("max_vcpus").is_none());
+        assert!(projected.get("max_memory_bytes").is_none());
+        assert!(projected.get("memory_hotplug_method").is_none());
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.max_vcpus, None);
+        assert_eq!(spec.max_memory_bytes, None);
+        assert_eq!(spec.memory_hotplug_method, None);
+
+        let bytes = serde_json::to_vec(&cache).unwrap();
+        let plan = cellhv_nodecache_migration::plan(&bytes).unwrap();
+        let imported = &plan.definitions()[0];
+        assert_eq!(imported.compute.max_vcpus, None);
+        assert_eq!(imported.compute.max_memory_bytes, None);
+        assert_eq!(imported.compute.memory_hotplug_method, None);
+        assert!(!imported.compute.has_reservation());
     }
 }

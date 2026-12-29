@@ -1010,6 +1010,10 @@ pub struct LifecycleServiceImplementation {
     /// fail-closed admission ordering. Online NIC attach never falls back to
     /// the stopped B1 seam or legacy `AddNet`/`add_net`.
     online_nic_attach_enabled: bool,
+    /// #1204 B4.1 internal support-fence cache shared with inventory. `None`
+    /// keeps every reservation-bearing CP boundary fail-closed.
+    compute_reservation_support_cache:
+        Option<std::sync::Arc<crate::compute_reservation::NodeComputeReservationSupportCache>>,
 }
 
 /// Process-wide serialization for the five synchronous control-plane-only node
@@ -1656,7 +1660,17 @@ impl LifecycleServiceImplementation {
             online_volume_resize_enabled: false,
             online_volume_attach_enabled: false,
             online_nic_attach_enabled: false,
+            compute_reservation_support_cache: None,
         }
+    }
+
+    /// Wire the shared process-local compute-reservation support cache.
+    pub fn with_compute_reservation_support_cache(
+        mut self,
+        cache: std::sync::Arc<crate::compute_reservation::NodeComputeReservationSupportCache>,
+    ) -> Self {
+        self.compute_reservation_support_cache = Some(cache);
+        self
     }
 
     /// ADR-053 O2a hermetic-test hook for the default-off online-resize gate.
@@ -9233,6 +9247,16 @@ impl LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<RehomeCoreAdmissionOutcome, ControlPlaneServiceError> {
         let migration_id = format!("mig-{}", operation_id);
+        // #1204 B4.1: refuse fresh cross-host migration of reservation-bearing
+        // or pending-resize VMs before any observation, report, journal, or
+        // destination staging. Persisted replays are handled by the caller's
+        // replay path before this admission helper is invoked.
+        crate::compute_reservation::refuse_cp_vm_migration_compute_progress(
+            self.operation_repo.pool(),
+            vm_id.as_str(),
+        )
+        .await
+        .map_err(Self::map_core_migration_preflight_error)?;
         let operation_ids = crate::migration_core::core_operation_ids(&migration_id)
             .map_err(Self::map_core_migration_preflight_error)?;
 
@@ -9378,6 +9402,24 @@ impl LifecycleServiceImplementation {
                 ChvError::Precondition {
                     code: "MIGRATION_PRECONDITION_FAILED".to_string(),
                     reason: "canonical destination definition VM id mismatch".to_string(),
+                },
+            ));
+        }
+        // #1204 B4.1 defense-in-depth: the CP destination definition is derived
+        // from existing DB columns only; if it ever carries reservation fields,
+        // refuse before report persistence/acceptance/staging.
+        if definition.compute.has_reservation()
+            || cellhv_core_types::json_bytes_have_compute_reservation_fields(
+                definition_json.as_bytes(),
+            )
+        {
+            return Err(Self::map_core_migration_preflight_error(
+                ChvError::Precondition {
+                    code: cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+                        .to_string(),
+                    reason: format!(
+                        "vm {vm_id} canonical destination definition carries create-time compute reservation fields; cross-host migration is refused in B4.1"
+                    ),
                 },
             ));
         }
@@ -9948,6 +9990,21 @@ impl LifecycleService for LifecycleServiceImplementation {
             .vm
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing vm".into()))?;
         let vm_id = Self::parse_vm_id(vm.vm_id)?;
+
+        // #1204 B4.1: raw reservation keys must be detected before the tolerant
+        // `VmSpec` deserializer can silently drop them. The CP has no durable
+        // reservation carrier, so refusal happens before journaling or any
+        // desired-state/audit write.
+        if cellhv_core_types::json_bytes_have_compute_reservation_fields(&vm.vm_spec_json) {
+            return Err(
+                crate::compute_reservation::refuse_reservation_bearing_cp_spec(
+                    Some(node_id.as_str()),
+                    self.compute_reservation_support_cache.as_ref(),
+                    Self::now_ms(),
+                    "vm create",
+                ),
+            );
+        }
 
         let spec: VmSpec = if vm.vm_spec_json.is_empty() {
             VmSpec {
@@ -15003,6 +15060,15 @@ impl LifecycleService for LifecycleServiceImplementation {
         // expire while the caller retries, and §6.1 requires the replay to
         // return the accepted operation.
         if !replay_of_accepted_request {
+            // #1204 B4.1: fresh cross-host migration of a reservation-bearing
+            // or pending-resize VM refuses before preflight/journaling; an
+            // exact accepted replay above keeps its replay semantics.
+            crate::compute_reservation::refuse_cp_vm_migration_compute_progress(
+                self.operation_repo.pool(),
+                vm_id.as_str(),
+            )
+            .await
+            .map_err(Self::map_core_migration_preflight_error)?;
             let total_timeout_seconds = request
                 .config
                 .as_ref()

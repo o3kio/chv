@@ -134,6 +134,15 @@ pub struct VmConfig {
     pub vm_id: String,
     pub cpus: u32,
     pub memory_bytes: u64,
+    /// #1204 B4.1 create-time vCPU reservation ceiling. `None` preserves the
+    /// historical unreserved (`max_vcpus == cpus`) payload bytes.
+    pub max_vcpus: Option<u32>,
+    /// #1204 B4.1 create-time memory reservation ceiling. `None` preserves
+    /// historical unreserved payload bytes (no memory hotplug keys).
+    pub max_memory_bytes: Option<u64>,
+    /// #1204 B4.1 create-time memory hotplug method. `VirtioMem` is
+    /// recognized by the type but rejected by runtime validation in B4.1.
+    pub memory_hotplug_method: Option<cellhv_core_types::MemoryHotplugMethod>,
     /// ADR-055 slice 1 explicit `cpus.topology`; `None` preserves historical
     /// payload bytes (unless the nested-CPU override synthesizes one).
     pub topology: Option<chv_common::hypervisor::CpuTopology>,
@@ -795,6 +804,16 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         if compute.topology.is_some() || compute.core_scheduling.is_some() {
             return Err(ChvError::Unimplemented {
                 reason: "topology/core_scheduling compute updates are unsupported by this hypervisor adapter".to_string(),
+            });
+        }
+        if compute.max_vcpus.is_some()
+            || compute.max_memory_bytes.is_some()
+            || compute.memory_hotplug_method.is_some()
+        {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN.to_string(),
+                reason: "compute reservation fields are unsupported by this hypervisor adapter; refusing to strip or apply them through the legacy compute update path"
+                    .to_string(),
             });
         }
         self.update_vm_compute(

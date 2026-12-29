@@ -581,6 +581,9 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
     // NIC (the production seed builder turns it into cloud-init
     // static network-config) and the cloud-config userdata.
     let config = chv_hypervisor_api::VmConfig {
+        max_vcpus: None,
+        max_memory_bytes: None,
+        memory_hotplug_method: None,
         balloon: None,
         vm_id: VM_ID.to_string(),
         cpus: 2,

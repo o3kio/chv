@@ -648,6 +648,12 @@ pub async fn build_service(
         .map(chv_controlplane_service::MigrationTlsPolicy::from_issuer)
         .unwrap_or_else(chv_controlplane_service::MigrationTlsPolicy::unconfigured);
 
+    // #1204 B4.1: one process-local internal support-report cache shared by
+    // inventory reporting and every CP reservation admission boundary. Restart
+    // starts empty (fail closed); no CP durable carrier/migration is added.
+    let compute_reservation_support_cache =
+        Arc::new(chv_controlplane_service::NodeComputeReservationSupportCache::new());
+
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
             node_repo.clone(),
@@ -655,6 +661,7 @@ pub async fn build_service(
             event_repo.clone(),
             desired_state_repo.clone(),
         )
+        .with_compute_reservation_support_cache(compute_reservation_support_cache.clone())
         .with_node_egress(node_client_pool.clone(), agent_transport.clone())
         // E09 §5.7: parsed once at startup; unset stays valid and refuses every
         // shared-storage migration at preflight (fail closed). The lifecycle
@@ -1015,7 +1022,8 @@ pub async fn build_service(
         vtep_repo.clone(),
         NfsMountRepository::new(pool.clone()),
     )
-    .with_deployment_topology(config.deployment.topology);
+    .with_deployment_topology(config.deployment.topology)
+    .with_compute_reservation_support_cache(compute_reservation_support_cache.clone());
     let volume_lease_service =
         VolumeLeaseServiceImplementation::new(VolumeLeaseRepository::new(pool.clone()));
     let telemetry_service = TelemetryServiceImplementation::new(
@@ -1039,7 +1047,8 @@ pub async fn build_service(
         observed_state_repo.clone(),
         operation_repo.clone(),
     )
-    .with_network_features(config.network.clone());
+    .with_network_features(config.network.clone())
+    .with_compute_reservation_support_cache(compute_reservation_support_cache.clone());
 
     let mut tls_config = None;
     if let (Some(cert_path), Some(key_path)) =
@@ -1194,7 +1203,8 @@ pub async fn build_service(
     .with_migration_network_cidr(migrations_network_cidr)
     .with_migration_tls_policy(migration_tls_policy)
     .with_legacy_copy_config(config.orchestrator.legacy_copy.clone())
-    .with_node_rehome_service(node_rehome_service.clone());
+    .with_node_rehome_service(node_rehome_service.clone())
+    .with_compute_reservation_support_cache(compute_reservation_support_cache);
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));
 
     let backup_staging_dir = config.runtime_dir.join("backups");

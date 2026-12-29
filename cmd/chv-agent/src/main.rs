@@ -457,6 +457,9 @@ where
         .set_hugepage_probe_provider(std::sync::Arc::new(
             chv_agent_core::inventory::probe_core_hugepage_snapshot,
         ));
+    activated
+        .service_mut()
+        .set_compute_reservation_support(true);
     // Refuse ineligible authorities BEFORE any pre-start work mutates
     // on-disk state: the startup rebuild below persists a rebuilt cache,
     // and it must not clobber the live cache of an authority the runtime
@@ -722,6 +725,9 @@ async fn start_core_native(
         .set_hugepage_probe_provider(std::sync::Arc::new(
             chv_agent_core::inventory::probe_core_hugepage_snapshot,
         ));
+    activated
+        .service_mut()
+        .set_compute_reservation_support(true);
     let _ = register_configured_firmware(config);
     let process_adapter =
         chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
@@ -2134,6 +2140,7 @@ async fn attempt_enrollment(
         .with_authority_mode(config.authority_mode.clone())
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
+        .with_compute_reservation_support(true)
         .with_migration_advertise_addr(migration_address);
     // Best-effort fabric identity (ADR-021): nwd may not be up yet during
     // enrollment; the empty identity is reported then and re-sent on the
@@ -4195,6 +4202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_authority_mode(config.authority_mode.clone())
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
+        .with_compute_reservation_support(true)
         .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
         .with_migration_tls_paths(initial_migration_tls_paths);
     let mut tick_count = 0u64;

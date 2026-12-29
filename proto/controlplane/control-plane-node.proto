@@ -95,6 +95,12 @@ message NodeInventory {
   // or non-OK withdraws persisted facts so stale pools can never look
   // eligible. Additive field; older control planes ignore it.
   HugepageInventory hugepage_inventory = 21;
+  // #1204 B4.1: internal support-report fence proving the agent/runtime
+  // composition carries create-time compute reservation fields. This is NOT a
+  // compatibility-matrix feature capability token. Default false; older
+  // control planes ignore it; absence/false withdraws support on the next
+  // inventory cycle and makes reservation admission fail closed.
+  bool compute_reservation_support = 22;
 }
 
 // #1256 slice 2: status of the agent's host hugepage probe.

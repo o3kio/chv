@@ -82,6 +82,12 @@ pub struct InventoryReporter {
     /// so rotation can update the paths without rebuilding the reporter;
     /// inventory reads and reports only public certificate metadata.
     migration_tls_paths: Arc<RwLock<Option<crate::migration_tls::MigrationIdentityPaths>>>,
+    /// #1204 B4.1 internal support-report fence. Default false: only the
+    /// production agent composition that carries reservation-aware spec,
+    /// adapter, Core runtime and CH payload carriage reports true. This is
+    /// not a public compatibility-matrix token and is withdrawn immediately
+    /// on downgrade/absence because every inventory replaces the cached fact.
+    compute_reservation_support: bool,
 }
 
 impl InventoryReporter {
@@ -95,6 +101,7 @@ impl InventoryReporter {
             migration_advertise_addr: None,
             network_features: chv_config::NetworkFeatures::default(),
             migration_tls_paths: Arc::new(RwLock::new(None)),
+            compute_reservation_support: false,
         }
     }
 
@@ -158,6 +165,14 @@ impl InventoryReporter {
     /// the configured unicast address and port over TCP.
     pub fn with_agent_grpc(mut self, agent_grpc: Option<AgentGrpcConfig>) -> Self {
         self.agent_grpc = agent_grpc;
+        self
+    }
+
+    /// Set the internal #1204 B4.1 compute-reservation support report. Only
+    /// production composition that actually carries reservation-aware spec,
+    /// adapter, Core runtime and CH payload carriage may pass `true`.
+    pub fn with_compute_reservation_support(mut self, supported: bool) -> Self {
+        self.compute_reservation_support = supported;
         self
     }
 
@@ -307,6 +322,7 @@ impl InventoryReporter {
             legacy_copy_replay_v1: matches!(self.authority_mode, AgentAuthorityMode::Legacy),
             migration_tls,
             hugepage_inventory: Some(probe_hugepage_inventory()),
+            compute_reservation_support: self.compute_reservation_support,
         }
     }
 
@@ -1182,5 +1198,39 @@ mod tests {
             core_hugepage_snapshot_from_proto(&unknown).status,
             cellhv_core_operations::HugePageProbeStatus::Unavailable
         );
+    }
+    #[test]
+    fn inventory_reports_internal_reservation_support_without_advertising_a_token() {
+        let default = InventoryReporter::new("n", "h").build_inventory();
+        assert!(!default.compute_reservation_support);
+        let capable = InventoryReporter::new("n", "h")
+            .with_compute_reservation_support(true)
+            .build_inventory();
+        assert!(capable.compute_reservation_support);
+        let explicit_false = InventoryReporter::new("n", "h")
+            .with_compute_reservation_support(false)
+            .build_inventory();
+        assert!(!explicit_false.compute_reservation_support);
+
+        // Internal support report is not a public capability token in any
+        // authority mode.
+        for mode in [
+            AgentAuthorityMode::Legacy,
+            AgentAuthorityMode::CoreManaged,
+            AgentAuthorityMode::CoreNative,
+        ] {
+            let versions = InventoryReporter::new("n", "h")
+                .with_authority_mode(mode)
+                .with_compute_reservation_support(true)
+                .build_versions();
+            assert!(
+                versions
+                    .feature_capabilities
+                    .iter()
+                    .all(|token| !token.to_ascii_lowercase().contains("reservation")),
+                "must not advertise a reservation token: {:?}",
+                versions.feature_capabilities
+            );
+        }
     }
 }

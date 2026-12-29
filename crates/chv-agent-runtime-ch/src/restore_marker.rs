@@ -831,7 +831,12 @@ fn snapshot_memory_ranges_max_bytes(config_bytes: &[u8]) -> Result<u64, String> 
     let size = size.as_u64().ok_or_else(|| {
         "snapshot config.json memory.size must be a non-negative integer".to_string()
     })?;
-    let mut bound = size.max(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
+    // #1204 B4.1: the reserved region is `size + hotplug_size`; add it with
+    // checked arithmetic before clamping to the reviewed absolute ceiling.
+    // `hotplugged_size` is tolerated here only so malformed/untrusted configs
+    // cannot under-bound artifact inspection; strict normalization rejects it
+    // during restore validation.
+    let mut total = size;
     for key in ["hotplug_size", "hotplugged_size"] {
         let Some(value) = object.get(key) else {
             continue;
@@ -842,10 +847,11 @@ fn snapshot_memory_ranges_max_bytes(config_bytes: &[u8]) -> Result<u64, String> 
         let extra = value.as_u64().ok_or_else(|| {
             format!("snapshot config.json memory.{key} must be a non-negative integer")
         })?;
-        bound = bound
+        total = total
             .checked_add(extra)
             .ok_or_else(|| "snapshot memory-ranges size bound overflow".to_string())?;
     }
+    let bound = total.max(MAX_SNAPSHOT_MEMORY_RANGES_BYTES);
     Ok(bound.min(MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES))
 }
 
@@ -3345,6 +3351,9 @@ fn normalize_cpus(value: &serde_json::Value, label: &str) -> Result<serde_json::
         .get("max_vcpus")
         .ok_or_else(|| format!("{path}.max_vcpus is required"))
         .and_then(|value| expect_u32(value, &format!("{path}.max_vcpus")))?;
+    if boot_vcpus == 0 {
+        return Err(format!("{path}.boot_vcpus must be greater than zero"));
+    }
     if max_vcpus < boot_vcpus {
         return Err(format!(
             "{path}.max_vcpus must be greater than or equal to boot_vcpus"
@@ -3544,6 +3553,9 @@ fn normalize_memory(value: &serde_json::Value, label: &str) -> Result<serde_json
         .get("size")
         .ok_or_else(|| format!("{path}.size is required"))
         .and_then(|value| expect_u64(value, &format!("{path}.size")))?;
+    if size == 0 {
+        return Err(format!("{path}.size must be greater than zero"));
+    }
     let mut out = serde_json::Map::new();
     out.insert("size".to_string(), serde_json::Value::Number(size.into()));
     for (key, default) in [
@@ -3558,26 +3570,93 @@ fn normalize_memory(value: &serde_json::Value, label: &str) -> Result<serde_json
             insert_bool_with_default(&mut out, key, value, default, &format!("{path}.{key}"))?;
         }
     }
-    if let Some(value) = object.get("hotplug_method") {
-        let method = expect_string(value, &format!("{path}.hotplug_method"))?;
-        if !matches!(method, "Acpi" | "VirtioMem") {
-            return Err(format!("{path}.hotplug_method has an unsupported value"));
+    // #1204 B4.1 strict create-time reservation normalization. Unreserved
+    // configs carry no hotplug keys; Cloud Hypervisor's legacy/default memory
+    // serialization also emits `hotplug_method: "Acpi"` without `hotplug_size`,
+    // which normalizes to the same unreserved shape by omitting both keys.
+    // A reserved ACPI config carries an explicit "Acpi" method and positive
+    // checked `hotplug_size` whose sum is the reserved ceiling. `VirtioMem`,
+    // `hotplugged_size`, explicit zero sizes, and partial/unknown shapes fail
+    // closed.
+    let hotplug_method = match object.get("hotplug_method") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let method = expect_string(value, &format!("{path}.hotplug_method"))?;
+            match method {
+                "Acpi" => Some("Acpi"),
+                "VirtioMem" => {
+                    return Err(format!(
+                        "{path}.hotplug_method VirtioMem is recognized but unsupported in B4.1 ({}); refusing restore",
+                        cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "{path}.hotplug_method has an unsupported value"
+                    ))
+                }
+            }
         }
-        if method != "Acpi" {
+    };
+    let hotplug_size = match object.get("hotplug_size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(expect_u64(value, &format!("{path}.hotplug_size"))?),
+    };
+    if object
+        .get("hotplugged_size")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "{path}.hotplugged_size is not valid for B4.1 create-time ACPI reservation carriage"
+        ));
+    }
+    match (hotplug_method, hotplug_size) {
+        (None, None) | (Some("Acpi"), None) => {
+            // Unreserved, including CH's default ACPI method key without a
+            // hotplug size; omit both keys from normalized output.
+        }
+        (Some("Acpi"), Some(hotplug_size)) if hotplug_size > 0 => {
+            size.checked_add(hotplug_size)
+                .filter(|max| *max <= cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES)
+                .ok_or_else(|| {
+                    format!(
+                        "{path} ACPI reservation ceiling overflows or exceeds the reviewed 1 TiB ceiling"
+                    )
+                })?;
             out.insert(
                 "hotplug_method".to_string(),
-                serde_json::Value::String(method.to_string()),
+                serde_json::Value::String("Acpi".to_string()),
+            );
+            out.insert(
+                "hotplug_size".to_string(),
+                serde_json::Value::Number(hotplug_size.into()),
             );
         }
+        (Some("Acpi"), _) => {
+            return Err(format!(
+                "{path}.hotplug_method Acpi requires positive {path}.hotplug_size"
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "{path}.hotplug_size requires explicit {path}.hotplug_method Acpi"
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "{path} carries incoherent memory hotplug reservation keys"
+            ))
+        }
     }
-    for key in ["hotplug_size", "hotplugged_size", "hugepage_size"] {
-        if let Some(value) = object.get(key) {
-            match value {
-                serde_json::Value::Null => {}
-                _ => {
-                    let number = expect_u64(value, &format!("{path}.{key}"))?;
-                    out.insert(key.to_string(), serde_json::Value::Number(number.into()));
-                }
+    if let Some(value) = object.get("hugepage_size") {
+        match value {
+            serde_json::Value::Null => {}
+            _ => {
+                let number = expect_u64(value, &format!("{path}.hugepage_size"))?;
+                out.insert(
+                    "hugepage_size".to_string(),
+                    serde_json::Value::Number(number.into()),
+                );
             }
         }
     }
@@ -5531,6 +5610,123 @@ fn validate_normalized_platform_matches_identity(
             Ok(())
         }
     }
+}
+
+/// Strictly parsed compute reservation carried by a Cloud Hypervisor payload
+/// config (`vm-config.json` or snapshot `config.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigComputeReservation {
+    pub vcpus: u32,
+    pub memory_bytes: u64,
+    pub max_vcpus: u32,
+    pub max_memory_bytes: u64,
+    pub memory_hotplug_method: Option<cellhv_core_types::MemoryHotplugMethod>,
+}
+
+impl ConfigComputeReservation {
+    pub const fn has_reservation(self) -> bool {
+        self.max_vcpus > self.vcpus
+            || self.max_memory_bytes > self.memory_bytes
+            || self.memory_hotplug_method.is_some()
+    }
+}
+
+/// Parse and strictly validate the compute reservation from a Cloud
+/// Hypervisor payload config without accepting or stripping any reservation
+/// field. Unreserved historical configs (`max_vcpus == boot_vcpus`, no memory
+/// hotplug keys, or Cloud Hypervisor's default `hotplug_method: "Acpi"`
+/// without `hotplug_size`) normalize to an unreserved result.
+pub fn persisted_compute_reservation_from_config(
+    config: &serde_json::Value,
+) -> Result<ConfigComputeReservation, String> {
+    let object = as_object(config, "vm config")?;
+    let cpus_value = object
+        .get("cpus")
+        .ok_or_else(|| "vm config.cpus is required".to_string())?;
+    let memory_value = object
+        .get("memory")
+        .ok_or_else(|| "vm config.memory is required".to_string())?;
+    let cpus = normalize_cpus(cpus_value, "vm config")?;
+    let memory = normalize_memory(memory_value, "vm config")?;
+    let vcpus = cpus
+        .get("boot_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| "vm config.cpus.boot_vcpus is invalid".to_string())?;
+    let max_vcpus = cpus
+        .get("max_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| "vm config.cpus.max_vcpus is invalid".to_string())?;
+    let memory_bytes = memory
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "vm config.memory.size is invalid".to_string())?;
+    let hotplug_size = memory
+        .get("hotplug_size")
+        .and_then(serde_json::Value::as_u64);
+    let memory_hotplug_method = memory
+        .get("hotplug_method")
+        .map(|value| match value.as_str() {
+            Some("Acpi") => Ok(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            Some("VirtioMem") => Err(format!(
+                "vm config.memory.hotplug_method VirtioMem is unsupported in B4.1 ({})",
+                cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+            )),
+            _ => Err("vm config.memory.hotplug_method is invalid".to_string()),
+        })
+        .transpose()?;
+    let max_memory_bytes = match (hotplug_size, memory_hotplug_method) {
+        (None, None) => memory_bytes,
+        (Some(hotplug_size), Some(cellhv_core_types::MemoryHotplugMethod::Acpi)) => memory_bytes
+            .checked_add(hotplug_size)
+            .filter(|max| *max <= cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES)
+            .ok_or_else(|| {
+                "vm config ACPI reservation ceiling overflows or exceeds the reviewed 1 TiB ceiling"
+                    .to_string()
+            })?,
+        _ => {
+            return Err(
+                "vm config memory reservation has incoherent method/hotplug_size".to_string(),
+            )
+        }
+    };
+    Ok(ConfigComputeReservation {
+        vcpus,
+        memory_bytes,
+        max_vcpus,
+        max_memory_bytes,
+        memory_hotplug_method,
+    })
+}
+
+/// Require the persisted `vm-config.json` compute reservation to equal the
+/// durable Core definition exactly. Used by Core snapshot restore before any
+/// marker write or hypervisor effect; never repairs or downgrades capacity.
+pub fn validate_persisted_compute_reservation_matches_definition(
+    persisted_config: &serde_json::Value,
+    compute: &cellhv_core_types::ComputeSpec,
+) -> Result<(), String> {
+    compute
+        .validate()
+        .map_err(|error| format!("durable compute definition is invalid: {error}"))?;
+    let parsed = persisted_compute_reservation_from_config(persisted_config)?;
+    let expected = ConfigComputeReservation {
+        vcpus: compute.vcpus,
+        memory_bytes: compute.memory_bytes,
+        max_vcpus: compute.effective_max_vcpus(),
+        max_memory_bytes: compute.effective_max_memory_bytes(),
+        memory_hotplug_method: compute.memory_hotplug_method,
+    };
+    if parsed != expected {
+        return Err(format!(
+            "{}: persisted vm config compute reservation {:?} does not match durable definition compute reservation {:?}",
+            cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH,
+            parsed,
+            expected
+        ));
+    }
+    Ok(())
 }
 
 /// Cross-check a restored snapshot's `config.json` against the VM's authorized
@@ -7960,6 +8156,412 @@ mod tests {
             validate_snapshot_config_against_persisted(&memory_optional, &persisted, &vm_dir),
             Ok(())
         );
+    }
+
+    #[test]
+    fn snapshot_compute_reservation_normalization_equality_and_fail_closed() {
+        let (_dir, vm_dir) = config_vm_fixture();
+
+        // Reserved ACPI snapshot and persisted configs with CH defaults
+        // normalize to equal reservation bytes; the reservation is preserved.
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["cpus"] = json!({ "boot_vcpus": 2, "max_vcpus": 4 });
+        persisted["memory"] = json!({
+            "size": 1024,
+            "hotplug_method": "Acpi",
+            "hotplug_size": 3072,
+        });
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["cpus"]["boot_vcpus"] = json!(2);
+        snapshot["cpus"]["max_vcpus"] = json!(4);
+        snapshot["cpus"]["topology"]["cores_per_die"] = json!(4);
+        snapshot["memory"]["size"] = json!(1024);
+        snapshot["memory"]["hotplug_method"] = json!("Acpi");
+        snapshot["memory"]["hotplug_size"] = json!(3072);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+        let normalized =
+            normalize_config(&snapshot, ConfigSource::Snapshot, "snapshot config").unwrap();
+        assert_eq!(normalized["cpus"]["boot_vcpus"], json!(2));
+        assert_eq!(normalized["cpus"]["max_vcpus"], json!(4));
+        assert_eq!(normalized["memory"]["hotplug_method"], json!("Acpi"));
+        assert_eq!(normalized["memory"]["hotplug_size"], json!(3072));
+
+        // Reservation mismatch in either direction fails closed; restore never
+        // strips, repairs, or downgrades reserved capacity.
+        let mut mismatch_cases = Vec::new();
+        let mut lower_cpu_ceiling = persisted.clone();
+        lower_cpu_ceiling["cpus"]["max_vcpus"] = json!(2);
+        mismatch_cases.push(("persisted lost cpu ceiling", lower_cpu_ceiling));
+        let mut higher_cpu_ceiling = persisted.clone();
+        higher_cpu_ceiling["cpus"]["max_vcpus"] = json!(8);
+        mismatch_cases.push(("persisted raised cpu ceiling", higher_cpu_ceiling));
+        let mut lower_mem_ceiling = persisted.clone();
+        lower_mem_ceiling["memory"]["hotplug_size"] = json!(2048);
+        mismatch_cases.push(("persisted lowered memory ceiling", lower_mem_ceiling));
+        let mut stripped_memory = persisted.clone();
+        stripped_memory["memory"] = json!({ "size": 1024 });
+        mismatch_cases.push(("persisted stripped memory reservation", stripped_memory));
+        let mut stripped_cpu = persisted.clone();
+        stripped_cpu["cpus"] = json!({ "boot_vcpus": 2, "max_vcpus": 2 });
+        mismatch_cases.push(("persisted stripped cpu reservation", stripped_cpu));
+        for (label, changed) in mismatch_cases {
+            assert!(
+                validate_snapshot_config_against_persisted(&snapshot, &changed, &vm_dir).is_err(),
+                "{label}: snapshot/persisted mismatch must fail closed"
+            );
+        }
+
+        // An unreserved snapshot cannot gain reservation fields, and a
+        // reserved snapshot cannot silently match an unreserved persisted VM.
+        let unreserved_persisted = base_persisted(&vm_dir);
+        let unreserved_snapshot = full_ch_default_config(&vm_dir);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &unreserved_snapshot,
+                &unreserved_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let normalized_legacy = normalize_config(
+            &unreserved_snapshot,
+            ConfigSource::Snapshot,
+            "snapshot config",
+        )
+        .unwrap();
+        assert!(
+            normalized_legacy["memory"].get("hotplug_method").is_none(),
+            "legacy default ACPI method without hotplug_size must normalize away"
+        );
+        assert!(
+            normalized_legacy["memory"].get("hotplug_size").is_none(),
+            "legacy default ACPI memory must not gain hotplug_size"
+        );
+        let mut gained_cpu = unreserved_snapshot.clone();
+        gained_cpu["cpus"]["boot_vcpus"] = json!(1);
+        gained_cpu["cpus"]["max_vcpus"] = json!(4);
+        assert!(
+            validate_snapshot_config_against_persisted(&gained_cpu, &unreserved_persisted, &vm_dir)
+                .is_err(),
+            "unreserved snapshot cannot gain a cpu ceiling"
+        );
+        let mut gained_memory = unreserved_snapshot.clone();
+        gained_memory["memory"]["hotplug_method"] = json!("Acpi");
+        gained_memory["memory"]["hotplug_size"] = json!(1024);
+        assert!(
+            validate_snapshot_config_against_persisted(
+                &gained_memory,
+                &unreserved_persisted,
+                &vm_dir
+            )
+            .is_err(),
+            "unreserved snapshot cannot gain an ACPI memory reservation"
+        );
+        assert!(
+            validate_snapshot_config_against_persisted(&unreserved_snapshot, &persisted, &vm_dir)
+                .is_err(),
+            "reserved VM cannot restore an unreserved snapshot"
+        );
+
+        // Unknown, partial, inconsistent ACPI, hotplugged_size, and
+        // virtio-mem shapes fail closed during strict normalization.
+        let malformed_memory = [
+            (
+                "virtio-mem",
+                json!({
+                    "size": 1024,
+                    "hotplug_method": "VirtioMem",
+                    "hotplug_size": 3072,
+                }),
+            ),
+            (
+                "unknown method spelling",
+                json!({
+                    "size": 1024,
+                    "hotplug_method": "acpi",
+                    "hotplug_size": 3072,
+                }),
+            ),
+            (
+                "acpi zero hotplug_size",
+                json!({
+                    "size": 1024,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 0,
+                }),
+            ),
+            (
+                "hotplug_size without method",
+                json!({ "size": 1024, "hotplug_size": 3072 }),
+            ),
+            (
+                "hotplugged_size non-null",
+                json!({
+                    "size": 1024,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 3072,
+                    "hotplugged_size": 1024,
+                }),
+            ),
+            (
+                "unknown reservation key",
+                json!({
+                    "size": 1024,
+                    "max_memory_bytes": 4096,
+                }),
+            ),
+            (
+                "ceiling above 1 TiB",
+                json!({
+                    "size": cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 1,
+                }),
+            ),
+        ];
+        for (label, memory) in malformed_memory {
+            let mut bad_snapshot = snapshot.clone();
+            bad_snapshot["memory"] = memory;
+            assert!(
+                validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir)
+                    .is_err(),
+                "{label}: malformed snapshot memory reservation must fail closed"
+            );
+        }
+        let mut unknown_cpu_key = snapshot.clone();
+        unknown_cpu_key["cpus"]["max_cpu_ceiling"] = json!(4);
+        assert!(
+            validate_snapshot_config_against_persisted(&unknown_cpu_key, &persisted, &vm_dir)
+                .is_err()
+        );
+        let mut inconsistent_topology = snapshot.clone();
+        inconsistent_topology["cpus"]["topology"] = json!({
+            "threads_per_core": 1,
+            "cores_per_die": 2,
+            "dies_per_package": 1,
+            "packages": 1,
+        });
+        assert!(
+            validate_snapshot_config_against_persisted(&inconsistent_topology, &persisted, &vm_dir)
+                .is_err(),
+            "topology tied to boot vCPUs rather than the reservation ceiling must fail"
+        );
+    }
+
+    #[test]
+    fn legacy_unreserved_default_acpi_config_without_hotplug_size_validates() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["memory"]["hotplug_method"] = json!("Acpi");
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["memory"]["hotplug_method"] = json!("Acpi");
+
+        for (label, candidate) in [
+            ("absent hotplug_size", persisted.clone()),
+            (
+                "null hotplug_size",
+                json!({
+                    "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+                    "memory": {
+                        "size": 1024,
+                        "hotplug_method": "Acpi",
+                        "hotplug_size": null,
+                    },
+                    "payload": { "kernel": "/kernel" },
+                    "disks": [],
+                    "net": [],
+                    "serial": {
+                        "mode": "Socket",
+                        "socket": vm_dir.join("serial.sock").to_string_lossy(),
+                    },
+                    "console": { "mode": "Off" },
+                }),
+            ),
+        ] {
+            let normalized =
+                normalize_config(&candidate, ConfigSource::Persisted, "persisted vm config")
+                    .unwrap_or_else(|error| {
+                        panic!("{label}: legacy config must normalize: {error}")
+                    });
+            assert!(
+                normalized["memory"].get("hotplug_method").is_none(),
+                "{label}: default ACPI method must normalize away"
+            );
+            assert!(
+                normalized["memory"].get("hotplug_size").is_none(),
+                "{label}: absent/null hotplug_size must stay absent"
+            );
+            let parsed = persisted_compute_reservation_from_config(&candidate)
+                .unwrap_or_else(|error| panic!("{label}: legacy config must parse: {error}"));
+            assert!(!parsed.has_reservation(), "{label}: expected unreserved");
+            assert_eq!(parsed.max_memory_bytes, 1024, "{label}");
+            assert_eq!(parsed.memory_hotplug_method, None, "{label}");
+            let mut snapshot_candidate = snapshot.clone();
+            snapshot_candidate["memory"] = candidate["memory"].clone();
+            assert_eq!(
+                validate_snapshot_config_against_persisted(
+                    &snapshot_candidate,
+                    &candidate,
+                    &vm_dir
+                ),
+                Ok(()),
+                "{label}: legacy persisted + snapshot configs must validate"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_compute_reservation_matches_durable_definition_strictly() {
+        let mut config = json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 4 },
+            "memory": {
+                "size": 1024,
+                "hotplug_method": "Acpi",
+                "hotplug_size": 3072,
+            },
+        });
+        let reserved = cellhv_core_types::ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            Some(4),
+            Some(4096),
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        validate_persisted_compute_reservation_matches_definition(&config, &reserved).unwrap();
+
+        // Different current values or ceilings fail with the stable mismatch
+        // code; never repair or strip the persisted config.
+        let unreserved = cellhv_core_types::ComputeSpec::new(2, 1024).unwrap();
+        let error = validate_persisted_compute_reservation_matches_definition(&config, &unreserved)
+            .expect_err("reserved config must not match an unreserved definition");
+        assert!(
+            error.contains(cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH),
+            "expected stable mismatch code, got: {error}"
+        );
+
+        config["cpus"]["max_vcpus"] = json!(8);
+        let error = validate_persisted_compute_reservation_matches_definition(&config, &reserved)
+            .expect_err("altered ceiling must fail");
+        assert!(
+            error.contains(cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH),
+            "expected stable mismatch code, got: {error}"
+        );
+
+        let unreserved_config = json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+            "memory": { "size": 1024 },
+        });
+        let error = validate_persisted_compute_reservation_matches_definition(
+            &unreserved_config,
+            &cellhv_core_types::ComputeSpec::new_with_reservation(
+                2,
+                1024,
+                None,
+                None,
+                Some(4),
+                Some(4096),
+                Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            )
+            .unwrap(),
+        )
+        .expect_err("unreserved config cannot satisfy a reserved definition");
+        assert!(
+            error.contains(cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH),
+            "expected stable mismatch code, got: {error}"
+        );
+        validate_persisted_compute_reservation_matches_definition(&unreserved_config, &unreserved)
+            .unwrap();
+
+        // Cloud Hypervisor's default/legacy unreserved serialization carries
+        // `hotplug_method: "Acpi"` without `hotplug_size`; it matches an
+        // unreserved durable definition but never a reserved one.
+        let legacy_unreserved_config = json!({
+            "cpus": { "boot_vcpus": 2, "max_vcpus": 2 },
+            "memory": { "size": 1024, "hotplug_method": "Acpi" },
+        });
+        validate_persisted_compute_reservation_matches_definition(
+            &legacy_unreserved_config,
+            &unreserved,
+        )
+        .unwrap();
+        let error = validate_persisted_compute_reservation_matches_definition(
+            &legacy_unreserved_config,
+            &cellhv_core_types::ComputeSpec::new_with_reservation(
+                2,
+                1024,
+                None,
+                None,
+                Some(4),
+                Some(4096),
+                Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            )
+            .unwrap(),
+        )
+        .expect_err("legacy default ACPI config cannot satisfy a reserved definition");
+        assert!(
+            error.contains(cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH),
+            "expected stable mismatch code, got: {error}"
+        );
+    }
+
+    #[test]
+    fn snapshot_memory_ranges_bound_includes_reserved_region_and_clamps_safely() {
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(
+                br#"{"memory":{"size":1024,"hotplug_method":"Acpi","hotplug_size":3072}}"#
+            )
+            .unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+            "small reserved configs keep the reviewed minimum bound"
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(
+                br#"{"memory":{"size":1073741824,"hotplug_method":"Acpi","hotplug_size":1073741824}}"#
+            )
+            .unwrap(),
+            2 * 1024 * 1024 * 1024
+        );
+        // An untrusted reserved ceiling above 1 TiB clamps to the reviewed
+        // absolute memory-ranges bound rather than under- or over-flowing.
+        let oversized_reserved = format!(
+            r#"{{"memory":{{"size":{},"hotplug_method":"Acpi","hotplug_size":{}}}}}"#,
+            cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES,
+            cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES
+        );
+        assert_eq!(
+            snapshot_memory_ranges_max_bytes(oversized_reserved.as_bytes()).unwrap(),
+            MAX_SNAPSHOT_MEMORY_RANGES_ABSOLUTE_BYTES
+        );
+        assert!(snapshot_memory_ranges_max_bytes(
+            br#"{"memory":{"size":18446744073709551615,"hotplug_method":"Acpi","hotplug_size":1}}"#
+        )
+        .is_err());
+
+        // Artifact inspection accepts the full reserved region (size +
+        // hotplug_size) and rejects one page beyond it.
+        let ctx = snapshot_ctx("vm-1");
+        let config_path = ctx.snapshot.join(SNAPSHOT_CONFIG_FILE);
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let two_gib = 2u64 * 1024 * 1024 * 1024;
+        config["cpus"] = json!({ "boot_vcpus": 2, "max_vcpus": 4 });
+        config["memory"] = json!({
+            "size": two_gib,
+            "hotplug_method": "Acpi",
+            "hotplug_size": two_gib,
+        });
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let memory = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        memory.set_len(2 * two_gib).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_ok());
+        memory.set_len(2 * two_gib + 1).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
     }
 
     #[test]

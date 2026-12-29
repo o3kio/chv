@@ -198,21 +198,28 @@ fn convert_vm(
     // migration keeps it; the definition validator re-checks the
     // enabled marker).
     let vsock = spec.vsock;
-    let placement = cellhv_core_types::resolve_cpu_placement(
-        spec.cpus,
-        spec.profile,
-        spec.topology,
-        spec.core_scheduling,
-    )
-    .map_err(|error| match error {
-        cellhv_core_types::ChvError::InvalidArgument { field, reason } => {
-            malformed(&format!("VM {id} {field}: {reason}"))
+    let placement = if spec.profile.is_some() {
+        cellhv_core_types::resolve_cpu_placement(
+            spec.cpus,
+            spec.profile,
+            spec.topology,
+            spec.core_scheduling,
+        )
+        .map_err(|error| match error {
+            cellhv_core_types::ChvError::InvalidArgument { field, reason } => {
+                malformed(&format!("VM {id} {field}: {reason}"))
+            }
+            cellhv_core_types::ChvError::Unimplemented { reason } => {
+                unsupported(&format!("vm_fragments.{id}.spec_json.profile: {reason}"))
+            }
+            other => malformed(&format!("VM {id} cpu placement: {other}")),
+        })?
+    } else {
+        cellhv_core_types::ResolvedCpuPlacement {
+            topology: spec.topology,
+            core_scheduling: spec.core_scheduling,
         }
-        cellhv_core_types::ChvError::Unimplemented { reason } => {
-            unsupported(&format!("vm_fragments.{id}.spec_json.profile: {reason}"))
-        }
-        other => malformed(&format!("VM {id} cpu placement: {other}")),
-    })?;
+    };
     let requested_power_state = match spec.desired_state.as_str() {
         "Running" => RequestedPowerState::Running,
         "Stopped" => RequestedPowerState::Stopped,
@@ -419,13 +426,25 @@ fn convert_vm(
         labels: std::collections::BTreeMap::new(),
         name: spec.name,
         boot,
-        compute: ComputeSpec::new_with_placement(
+        compute: ComputeSpec::new_with_reservation(
             spec.cpus,
             spec.memory_bytes,
             placement.topology,
             placement.core_scheduling,
+            spec.max_vcpus,
+            spec.max_memory_bytes,
+            spec.memory_hotplug_method,
         )
-        .map_err(|error| malformed(&error.to_string()))?,
+        .map_err(|error| match error {
+            cellhv_core_types::ChvError::Precondition { ref code, .. }
+                if code == cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED =>
+            {
+                unsupported(&format!(
+                    "vm_fragments.{id}.spec_json.memory_hotplug_method"
+                ))
+            }
+            other => malformed(&other.to_string()),
+        })?,
         storage,
         networks,
         requested_power_state,
@@ -847,6 +866,15 @@ struct LegacyVmSpec {
     topology: Option<CpuTopology>,
     #[serde(default)]
     core_scheduling: Option<CoreScheduling>,
+    /// #1204 B4.1 additive create-time reservation fields. Absent stays
+    /// unreserved; supplied values are validated and carried into Core (or
+    /// fail the import closed rather than being dropped).
+    #[serde(default)]
+    max_vcpus: Option<u32>,
+    #[serde(default)]
+    max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    memory_hotplug_method: Option<cellhv_core_types::MemoryHotplugMethod>,
     /// Named profile input; resolved to the explicit fields above.
     #[serde(default)]
     profile: Option<PerformanceProfile>,
@@ -1654,5 +1682,64 @@ mod tests {
             error.to_string().contains("not implemented in slice 1"),
             "unexpected error: {error}"
         );
+    }
+    #[test]
+    fn compute_reservation_round_trips_and_absent_stays_unreserved_on_import() {
+        // Absent historical specs import unreserved.
+        let legacy = plan(&source("3")).unwrap();
+        let compute = &legacy.definitions()[0].compute;
+        assert_eq!(compute.max_vcpus, None);
+        assert_eq!(compute.max_memory_bytes, None);
+        assert_eq!(compute.memory_hotplug_method, None);
+        assert!(!compute.has_reservation());
+
+        let mut value: serde_json::Value = serde_json::from_slice(&source("6")).unwrap();
+        let spec = serde_json::to_vec(&json!({
+            "name":"legacy-vm", "cpus":2, "memory_bytes":1073741824_u64,
+            "kernel_path":"/var/lib/chv/vmlinux", "disks":[], "nics":[],
+            "desired_state":"Running",
+            "max_vcpus":8,
+            "max_memory_bytes":2147483648_u64
+        }))
+        .unwrap();
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(spec);
+        let imported = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let compute = &imported.definitions()[0].compute;
+        assert_eq!(compute.max_vcpus, Some(8));
+        assert_eq!(compute.max_memory_bytes, Some(2_147_483_648));
+        assert_eq!(
+            compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            "omitted method with positive headroom canonicalizes to acpi"
+        );
+        assert!(compute.has_reservation());
+
+        // Unsupported virtio-mem fails closed typed as unsupported data
+        // rather than silently importing or dropping the field.
+        let virtio_spec = serde_json::to_vec(&json!({
+            "name":"legacy-vm", "cpus":2, "memory_bytes":1073741824_u64,
+            "kernel_path":"/var/lib/chv/vmlinux", "disks":[], "nics":[],
+            "max_memory_bytes":2147483648_u64,
+            "memory_hotplug_method":"virtio-mem"
+        }))
+        .unwrap();
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(virtio_spec);
+        let error = plan(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        assert!(
+            matches!(error, MigrationError::Unsupported(ref path) if path.contains("memory_hotplug_method")),
+            "{error:?}"
+        );
+
+        // Unknown reservation keys are rejected by deny_unknown_fields.
+        let unknown_spec = serde_json::to_vec(&json!({
+            "name":"legacy-vm", "cpus":2, "memory_bytes":1073741824_u64,
+            "kernel_path":"/var/lib/chv/vmlinux", "disks":[], "nics":[],
+            "memory_hotplug_method":"acpi",
+            "hotplug_size":4096
+        }))
+        .unwrap();
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(unknown_spec);
+        let error = plan(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        assert!(matches!(error, MigrationError::Malformed(_)), "{error:?}");
     }
 }

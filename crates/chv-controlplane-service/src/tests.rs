@@ -3900,6 +3900,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -4163,6 +4164,7 @@ async fn test_enrollment_registers_fabric_identity() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -4249,6 +4251,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
                 hugepage_inventory: None,
+                compute_reservation_support: false,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -4325,6 +4328,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -4430,6 +4434,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -4507,6 +4512,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -4566,6 +4572,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
                 hugepage_inventory: None,
+                compute_reservation_support: false,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -6900,6 +6907,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -19349,6 +19357,7 @@ async fn report_node_inventory_persists_authority_mode() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
     };
 
@@ -19561,6 +19570,7 @@ fn nfs_inventory_report(
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
     }
 }
@@ -26658,6 +26668,7 @@ fn endpoint_inventory_report(
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
     }
 }
@@ -26842,6 +26853,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),
@@ -43082,4 +43094,527 @@ async fn media_boot_none_accept_rechecks_stopped_state_inside_store_transaction(
     .await
     .unwrap();
     assert_eq!(count, 0, "refused race must journal no operation");
+}
+
+// ---------------------------------------------------------------------------
+// #1204 B4.1: create-time compute reservation admission fence (CP)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn compute_reservation_inventory_report_replaces_process_local_support_cache() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let cache = Arc::new(crate::compute_reservation::NodeComputeReservationSupportCache::new());
+    let service =
+        nfs_test_service(pool.clone()).with_compute_reservation_support_cache(cache.clone());
+
+    let mut report = nfs_inventory_report("node-res-cache", None);
+    report
+        .inventory
+        .as_mut()
+        .unwrap()
+        .compute_reservation_support = true;
+    crate::inventory::InventoryService::report_node_inventory(&service, report.clone(), None)
+        .await
+        .expect("positive reservation support inventory report must be accepted");
+    assert!(cache.is_supported("node-res-cache", chv_common::now_unix_ms()));
+
+    // The internal support fence is process-local only: no durable capability
+    // token is written for it.
+    let capabilities: Option<String> = sqlx::query_scalar(
+        "SELECT capabilities_json FROM node_feature_capabilities WHERE node_id = ?",
+    )
+    .bind("node-res-cache")
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !capabilities
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("reservation"),
+        "the internal support fence must not be advertised as a feature token"
+    );
+
+    // A fresh false report withdraws prior support (never COALESCEd).
+    report
+        .inventory
+        .as_mut()
+        .unwrap()
+        .compute_reservation_support = false;
+    report.meta.as_mut().unwrap().operation_id = "op-res-cache-false".into();
+    crate::inventory::InventoryService::report_node_inventory(&service, report, None)
+        .await
+        .expect("false reservation support report must still be accepted");
+    assert!(!cache.is_supported("node-res-cache", chv_common::now_unix_ms()));
+}
+
+#[tokio::test]
+async fn compute_reservation_cp_create_refuses_before_journaling_without_durable_carrier() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-res-create";
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cache = Arc::new(crate::compute_reservation::NodeComputeReservationSupportCache::new());
+    let service = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_compute_reservation_support_cache(cache.clone());
+    let request = || proto::CreateVmRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: String::new(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        vm: Some(proto::VmMutationSpec {
+            vm_id: "vm-res-create".into(),
+            vm_spec_json: br#"{"cpu_count":2,"memory_bytes":1024,"max_vcpus":4}"#.to_vec(),
+        }),
+    };
+
+    let unproven = service
+        .create_vm(request(), None)
+        .await
+        .expect_err("absent support report must refuse reservation-bearing create");
+    match unproven {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN
+            );
+        }
+        other => panic!("expected SUPPORT_UNPROVEN refusal, got {other:?}"),
+    }
+
+    cache.record_report(node_id, true, chv_common::now_unix_ms());
+    let no_carrier = service
+        .create_vm(request(), None)
+        .await
+        .expect_err("proven support still cannot preserve reservation in CP");
+    match no_carrier {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE
+            );
+        }
+        other => panic!("expected DURABLE_CARRIER refusal, got {other:?}"),
+    }
+
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let desired: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0, "refusal must not journal an operation");
+    assert_eq!(desired, 0, "refusal must not write desired state");
+}
+
+#[tokio::test]
+async fn compute_reservation_cp_reconcile_refuses_raw_reservation_keys_before_writes() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-res-reconcile";
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cache = Arc::new(crate::compute_reservation::NodeComputeReservationSupportCache::new());
+    let service = ReconcileServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+    )
+    .with_compute_reservation_support_cache(cache.clone());
+    let request = || proto::ApplyVmDesiredStateRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-res-reconcile".into(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        vm_id: "vm-res-reconcile".into(),
+        fragment: Some(proto::DesiredStateFragment {
+            id: "vm-res-reconcile".into(),
+            kind: "Vm".into(),
+            generation: "1".into(),
+            spec_json: br#"{"cpu_count":2,"memory_bytes":1024,"max_memory_bytes":2048}"#.to_vec(),
+            policy_json: vec![],
+            updated_at: String::new(),
+            updated_by: "test-user".into(),
+        }),
+    };
+
+    let unproven = service
+        .apply_vm_desired_state(request(), None)
+        .await
+        .expect_err("absent support report must refuse reservation-bearing desired state");
+    match unproven {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN
+            );
+        }
+        other => panic!("expected SUPPORT_UNPROVEN refusal, got {other:?}"),
+    }
+
+    cache.record_report(node_id, true, chv_common::now_unix_ms());
+    let no_carrier = service
+        .apply_vm_desired_state(request(), None)
+        .await
+        .expect_err("proven support still cannot durably carry CP reservation");
+    match no_carrier {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE
+            );
+        }
+        other => panic!("expected DURABLE_CARRIER refusal, got {other:?}"),
+    }
+
+    let desired: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(desired, 0, "refusal must not write desired state");
+    assert_eq!(events, 0, "refusal must not emit an event");
+}
+
+#[tokio::test]
+async fn compute_reservation_cp_migration_gate_refuses_durable_evidence_before_journaling() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_local_precopy_admission_fixture(&pool).await;
+    let service = lifecycle_service_for_migration_test(&pool)
+        .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+    let request = || {
+        migrate_vm_request(
+            "node-656-a",
+            Some(proto::MigrationConfig {
+                pause_first: true,
+                ..Default::default()
+            }),
+        )
+    };
+
+    // 1. Durable operation evidence carrying reservation keys refuses even
+    //    when the operation itself is terminal.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, correlation_id) \
+         VALUES ('op-res-evidence', 'op-res-evidence', 'vm', 'vm-656', 'UpdateVm', \
+                 'Succeeded', '{\"max_vcpus\":4}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = service
+        .migrate_vm(request(), None)
+        .await
+        .expect_err("reservation evidence must refuse migration");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            );
+        }
+        other => panic!("expected MIGRATION_UNSUPPORTED, got {other:?}"),
+    }
+    sqlx::query("DELETE FROM operations WHERE operation_id = 'op-res-evidence'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 2. Non-terminal UpdateVm is pending-resize and refuses.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-pending-resize', 'op-pending-resize', 'vm', 'vm-656', 'UpdateVm', 'Accepted')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = service
+        .migrate_vm(request(), None)
+        .await
+        .expect_err("pending-resize operation must refuse migration");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            );
+        }
+        other => panic!("expected MIGRATION_UNSUPPORTED, got {other:?}"),
+    }
+    sqlx::query("DELETE FROM operations WHERE operation_id = 'op-pending-resize'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 3. Durable event evidence carrying reservation keys refuses.
+    sqlx::query(
+        "INSERT INTO events \
+         (event_id, event_type, severity, resource_kind, resource_id, message, details) \
+         VALUES ('ev-res-evidence', 'VmSpecObserved', 'Info', 'vm', 'vm-656', \
+                 'observed', '{\"max_memory_bytes\":2048}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = service
+        .migrate_vm(request(), None)
+        .await
+        .expect_err("reservation-bearing event evidence must refuse migration");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            );
+        }
+        other => panic!("expected MIGRATION_UNSUPPORTED, got {other:?}"),
+    }
+    sqlx::query("DELETE FROM events WHERE event_id = 'ev-res-evidence'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 4. Incomplete live-compute progress event refuses.
+    sqlx::query(
+        "INSERT INTO events \
+         (event_id, event_type, severity, resource_kind, resource_id, message, details) \
+         VALUES ('ev-live-partial', 'operation.live_compute.cpu', 'Info', 'vm', 'vm-656', \
+                 'progress', '{\"phase\":\"partial\"}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = service
+        .migrate_vm(request(), None)
+        .await
+        .expect_err("incomplete live-compute progress must refuse migration");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            );
+        }
+        other => panic!("expected MIGRATION_UNSUPPORTED, got {other:?}"),
+    }
+    sqlx::query("DELETE FROM events WHERE event_id = 'ev-live-partial'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 5. Clearly terminal live-compute progress does not block migration.
+    sqlx::query(
+        "INSERT INTO events \
+         (event_id, event_type, severity, resource_kind, resource_id, message, details) \
+         VALUES ('ev-live-converged', 'operation.live_compute.cpu', 'Info', 'vm', 'vm-656', \
+                 'done', '{\"phase\":\"converged\"}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    service
+        .migrate_vm(request(), None)
+        .await
+        .expect("terminal live-compute event must not block migration");
+    let operations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'MigrateVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(operations, 1);
+}
+
+#[tokio::test]
+async fn compute_reservation_cp_core_migration_gate_refuses_before_live_observation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let (service, source_state, dest_state, _dir, source_server, dest_server) =
+        seed_core_migration_admission_fixture(
+            &pool,
+            proto::ObserveVmCoreStateStatus::Found,
+            proto::ObserveVmCoreStateStatus::Absent,
+            true,
+        )
+        .await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-core-pending', 'op-core-pending', 'vm', 'vm-656', 'ResizeVm', 'Pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = service
+        .migrate_vm(core_migrate_vm_request("core-res-fence"), None)
+        .await
+        .expect_err("pending-resize must refuse Core migration before observation");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(
+                code,
+                cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            );
+        }
+        other => panic!("expected MIGRATION_UNSUPPORTED, got {other:?}"),
+    }
+    assert_eq!(
+        source_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "migration fence must refuse before source observation"
+    );
+    assert_eq!(
+        dest_state
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "migration fence must refuse before destination observation"
+    );
+    let migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(migrations, 0, "refusal must journal no migration row");
+    source_server.abort();
+    dest_server.abort();
+}
+
+#[tokio::test]
+async fn compute_reservation_projected_maxima_are_charged_by_placement_without_overcommit() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node_id in ["n-small", "n-fit"] {
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+            .bind(node_id)
+            .bind(node_id)
+            .bind(node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+             VALUES (?, 1, 'TenantReady', 'healthy', 'Running', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (cpu, memory) = if node_id == "n-small" {
+            (4, 4096)
+        } else {
+            (8, 8192)
+        };
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(node_id)
+        .bind(cpu)
+        .bind(memory)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (cpu_count, memory_bytes) =
+        cellhv_core_types::project_placement_compute_demand(2, 1024, Some(8), Some(8192))
+            .expect("reservation max projection");
+    assert_eq!((cpu_count, memory_bytes), (8, 8192));
+
+    let repo = chv_controlplane_store::PlacementRepository::new(pool.clone());
+    let request_for =
+        |node_id: &str, cpu: i64, memory: i64| chv_controlplane_store::PlacementRequest {
+            vm_id: "vm-reserved".into(),
+            policy: chv_controlplane_store::PlacementPolicy::Explicit,
+            node_id: Some(node_id.into()),
+            anti_affinity_group: None,
+            cpu_count: cpu,
+            memory_bytes: memory,
+            storage_class: None,
+            required_architecture: None,
+            network_class: None,
+            network_uplink: None,
+            network_legacy_compatible: true,
+        };
+
+    // Reserved maxima do not fit n-small even though current demand would.
+    let error = repo
+        .decide(&request_for("n-small", cpu_count, memory_bytes))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            chv_controlplane_store::PlacementError::Refused(
+                chv_controlplane_store::PlacementRefusal::PlacementUnsatisfiable { reason }
+            ) if reason.contains("vCPU")
+        ),
+        "placement must charge reserved maxima: {error:?}"
+    );
+    let unreserved = repo
+        .decide(&request_for("n-small", 2, 1024))
+        .await
+        .expect("unreserved current demand still fits n-small");
+    assert_eq!(unreserved.chosen_node_id, "n-small");
+
+    // A node with the full reserved capacity is required; accounting charges
+    // the ceiling without promising allocation/overcommit beyond it.
+    let chosen = repo
+        .decide(&request_for("n-fit", cpu_count, memory_bytes))
+        .await
+        .expect("reserved maxima fit n-fit");
+    assert_eq!(chosen.chosen_node_id, "n-fit");
+    let candidate = chosen
+        .candidates
+        .iter()
+        .find(|candidate| candidate.node_id == "n-fit")
+        .expect("n-fit candidate");
+    assert_eq!(
+        (candidate.cpu_count, candidate.memory_bytes),
+        (8, 8192),
+        "candidate records charged reserved maxima"
+    );
 }
