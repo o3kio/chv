@@ -4012,6 +4012,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // #1348: validate the console/boot-log ticket verifier before any
+    // console listener or gRPC surface accepts tickets. A configured
+    // hardened key must parse; without one, single-host/loopback
+    // compatibility uses the domain-separated legacy HS256 secret.
+    let console_ticket_verifier = match config.console_ticket_verify_key_path() {
+        Some(path) => {
+            match chv_common::ConsoleTicketVerifier::from_ed25519_pem_file(&path, &config.node_id) {
+                Ok(verifier) => verifier,
+                Err(error) => {
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %error,
+                        "FATAL: invalid console ticket verification key"
+                    );
+                    process_adapter.drain_and_close_consoles().await;
+                    return Err(format!("invalid console ticket verification key: {error}").into());
+                }
+            }
+        }
+        None => chv_common::ConsoleTicketVerifier::legacy_hs256(
+            config.effective_console_jwt_secret(),
+            &config.node_id,
+        )
+        .map_err(|error| format!("invalid legacy console ticket secret: {error}"))?,
+    };
+    tracing::info!(
+        mode = console_ticket_verifier.mode_name(),
+        node_id = %config.node_id,
+        "console ticket verification configured"
+    );
+
     if config.console_enabled {
         let console_bind = config.console_bind.clone();
         let console_listener = match ConsoleServer::try_bind(&console_bind).await {
@@ -4031,7 +4062,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let console_server = ConsoleServer::new(
             vm_runtime.clone(),
-            config.effective_console_jwt_secret(),
+            console_ticket_verifier,
             config.runtime_dir.clone(),
         );
         tokio::spawn(async move {
@@ -4042,7 +4073,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         info!(
             "serial console is explicitly disabled for this node (console_enabled = false); \
-             console access is unavailable until per-node console trust is configured"
+             legacy console listener is unavailable and managed console requires configured \
+             per-node console trust"
         );
     }
 

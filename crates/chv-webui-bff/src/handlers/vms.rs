@@ -4380,8 +4380,14 @@ async fn fetch_remote_console_log(
     vm_id: &str,
     url: &str,
 ) -> Result<Json<Value>, BffError> {
-    let token = generate_console_log_token(vm_id, username, &state.console_jwt_secret)
-        .map_err(|e| BffError::Internal(format!("failed to generate console log token: {}", e)))?;
+    let token = generate_console_log_token(
+        vm_id,
+        username,
+        node_id,
+        &state.console_jwt_secret,
+        state.console_ticket_signer.as_deref(),
+    )
+    .map_err(|e| BffError::Internal(format!("failed to generate console log token: {}", e)))?;
     let client = REMOTE_CONSOLE_LOG_CLIENT
         .as_ref()
         .map_err(|e| BffError::Internal(format!("failed to build console log client: {e}")))?;
@@ -4709,56 +4715,53 @@ pub async fn get_vm_console(
     })))
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct ConsoleTokenClaims {
-    sub: String,
-    username: String,
-    aud: String,
-    exp: u64,
-    /// Unique per-mint nonce. The agent replay cache keys on the full token
-    /// string, so without a unique claim two tickets minted for the same
-    /// VM/user/audience within one second would be byte-identical and the
-    /// second request would be rejected as a replay.
-    jti: String,
-}
-
 fn generate_console_token_for_audience(
     vm_id: &str,
     username: &str,
+    node_id: &str,
     audience: &str,
     secret: &str,
-) -> Result<String, jsonwebtoken::errors::Error> {
-    let exp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(std::time::Duration::ZERO)
-        .as_secs()
-        + 60;
-    let claims = ConsoleTokenClaims {
-        sub: vm_id.to_string(),
-        username: username.to_string(),
-        aud: audience.to_string(),
-        exp,
-        jti: uuid::Uuid::new_v4().to_string(),
-    };
-    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    let encoding_key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())?;
-    jsonwebtoken::encode(&header, &claims, &encoding_key)
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<String, chv_common::ConsoleTicketError> {
+    match signer {
+        Some(signer) => signer.mint(vm_id, username, node_id, audience),
+        None => chv_common::ConsoleTicketSigner::legacy_hs256(secret)?
+            .mint(vm_id, username, node_id, audience),
+    }
 }
 
 fn generate_console_token(
     vm_id: &str,
     username: &str,
+    node_id: &str,
     secret: &str,
-) -> Result<String, jsonwebtoken::errors::Error> {
-    generate_console_token_for_audience(vm_id, username, chv_common::CONSOLE_AUDIENCE, secret)
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<String, chv_common::ConsoleTicketError> {
+    generate_console_token_for_audience(
+        vm_id,
+        username,
+        node_id,
+        chv_common::CONSOLE_AUDIENCE,
+        secret,
+        signer,
+    )
 }
 
 fn generate_console_log_token(
     vm_id: &str,
     username: &str,
+    node_id: &str,
     secret: &str,
-) -> Result<String, jsonwebtoken::errors::Error> {
-    generate_console_token_for_audience(vm_id, username, chv_common::CONSOLE_LOG_AUDIENCE, secret)
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<String, chv_common::ConsoleTicketError> {
+    generate_console_token_for_audience(
+        vm_id,
+        username,
+        node_id,
+        chv_common::CONSOLE_LOG_AUDIENCE,
+        secret,
+        signer,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -4818,8 +4821,14 @@ pub async fn get_vm_console_url(
         });
     }
 
-    let token = generate_console_token(&vm_id, &claims.username, &state.console_jwt_secret)
-        .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
+    let token = generate_console_token(
+        &vm_id,
+        &claims.username,
+        &node_id,
+        &state.console_jwt_secret,
+        state.console_ticket_signer.as_deref(),
+    )
+    .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
 
     // Determine WebSocket scheme for scheme-less addresses based on incoming
     // request protocol. Use wss:// when the request arrived over HTTPS/WSS
@@ -5451,7 +5460,7 @@ pub(crate) fn generate_ip(vm_id: &str, network_id: &str, cidr: &str) -> Result<S
 mod console_log_route_tests {
     use super::{
         console_ws_base_url, generate_console_log_token, generate_console_token,
-        resolve_console_log_url,
+        generate_console_token_for_audience, resolve_console_log_url,
     };
     use chv_common::{CONSOLE_AUDIENCE, CONSOLE_LOG_AUDIENCE};
 
@@ -5617,7 +5626,8 @@ mod console_log_route_tests {
     #[test]
     fn bff_console_log_token_is_hs256_with_log_audience_and_vm_subject() {
         let secret = "console-secret-0123456789abcdef0123456789";
-        let token = generate_console_log_token("vm-1", "admin", secret).expect("mint log token");
+        let token = generate_console_log_token("vm-1", "admin", "node-a", secret, None)
+            .expect("mint log token");
 
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
         validation.set_audience(&[CONSOLE_LOG_AUDIENCE]);
@@ -5632,6 +5642,7 @@ mod console_log_route_tests {
         assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::HS256);
         assert_eq!(decoded.claims["sub"], "vm-1");
         assert_eq!(decoded.claims["aud"], CONSOLE_LOG_AUDIENCE);
+        assert_eq!(decoded.claims["node_id"], "node-a");
         assert!(
             decoded.claims["jti"]
                 .as_str()
@@ -5659,7 +5670,8 @@ mod console_log_route_tests {
         )
         .is_err());
 
-        let interactive = generate_console_token("vm-2", "admin", secret).expect("mint console");
+        let interactive =
+            generate_console_token("vm-2", "admin", "node-a", secret, None).expect("mint console");
         let interactive = jsonwebtoken::decode::<serde_json::Value>(
             &interactive,
             &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
@@ -5684,14 +5696,9 @@ mod console_log_route_tests {
     #[test]
     fn rapid_same_second_console_tokens_have_unique_jti_for_both_audiences() {
         let secret = "console-secret-0123456789abcdef0123456789";
-        for (label, audience, mint) in [
-            (
-                "boot-log",
-                CONSOLE_LOG_AUDIENCE,
-                generate_console_log_token
-                    as fn(&str, &str, &str) -> Result<String, jsonwebtoken::errors::Error>,
-            ),
-            ("interactive", CONSOLE_AUDIENCE, generate_console_token),
+        for (label, audience) in [
+            ("boot-log", CONSOLE_LOG_AUDIENCE),
+            ("interactive", CONSOLE_AUDIENCE),
         ] {
             let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
             validation.set_audience(&[audience]);
@@ -5702,12 +5709,16 @@ mod console_log_route_tests {
             let mut tokens = Vec::new();
             let mut jtis = Vec::new();
             for _ in 0..8 {
-                let token = mint("vm-1", "admin", secret).expect("mint console token");
+                let token = generate_console_token_for_audience(
+                    "vm-1", "admin", "node-a", audience, secret, None,
+                )
+                .expect("mint console token");
                 let decoded = jsonwebtoken::decode::<serde_json::Value>(&token, &key, &validation)
                     .expect("token verifies with expected audience");
                 assert_eq!(decoded.claims["sub"], "vm-1");
                 assert_eq!(decoded.claims["username"], "admin");
                 assert_eq!(decoded.claims["aud"], audience);
+                assert_eq!(decoded.claims["node_id"], "node-a");
                 let jti = decoded.claims["jti"]
                     .as_str()
                     .expect("jti claim is a string")
@@ -5732,6 +5743,50 @@ mod console_log_route_tests {
             assert_eq!(unique_tokens, tokens.len(), "{label} tokens must be unique");
             assert_eq!(unique_jtis, jtis.len(), "{label} jti values must be unique");
         }
+    }
+
+    const TEST_ED_PRIVATE_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIDjqRHI5R6Itt2l90bJz3pcTRtmRoMCjoYgrJJ01eXz+\n\
+-----END PRIVATE KEY-----\n";
+    const TEST_ED_PUBLIC_PEM: &[u8] = b"-----BEGIN PUBLIC KEY-----\n\
+MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
+-----END PUBLIC KEY-----\n";
+
+    #[test]
+    fn hardened_signer_mints_eddsa_tickets_bound_to_node() {
+        let signer = chv_common::ConsoleTicketSigner::from_ed25519_pem(TEST_ED_PRIVATE_PEM)
+            .expect("valid test signing key");
+        let token = generate_console_token(
+            "vm-1",
+            "admin",
+            "node-a",
+            "legacy-secret-must-not-be-used-0123456789",
+            Some(&signer),
+        )
+        .expect("mint hardened ticket");
+        assert_eq!(
+            jsonwebtoken::decode_header(&token).unwrap().alg,
+            jsonwebtoken::Algorithm::EdDSA
+        );
+        let verifier =
+            chv_common::ConsoleTicketVerifier::from_ed25519_pem(TEST_ED_PUBLIC_PEM, "node-a")
+                .unwrap();
+        let claims = verifier
+            .validate(&token, CONSOLE_AUDIENCE)
+            .expect("verifies with node public key");
+        assert_eq!(claims.node_id, "node-a");
+        assert_eq!(claims.sub, "vm-1");
+        // A ticket for node-a is rejected on node-b and by the legacy path.
+        let other_node =
+            chv_common::ConsoleTicketVerifier::from_ed25519_pem(TEST_ED_PUBLIC_PEM, "node-b")
+                .unwrap();
+        assert!(other_node.validate(&token, CONSOLE_AUDIENCE).is_err());
+        let legacy = chv_common::ConsoleTicketVerifier::legacy_hs256(
+            "legacy-secret-must-not-be-used-0123456789",
+            "node-a",
+        )
+        .unwrap();
+        assert!(legacy.validate(&token, CONSOLE_AUDIENCE).is_err());
     }
 }
 

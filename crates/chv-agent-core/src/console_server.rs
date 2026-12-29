@@ -9,9 +9,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use lru::LruCache;
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,26 +19,22 @@ use tokio::net::TcpListener;
 
 nix::ioctl_write_ptr_bad!(set_winsize, nix::libc::TIOCSWINSZ, nix::libc::winsize);
 
-const MAX_TOKEN_LEN: usize = 8192;
+const MAX_TOKEN_LEN: usize = chv_common::CONSOLE_TOKEN_MAX_LEN;
 const MAX_VM_ID_LEN: usize = 256;
 /// Maximum tail of `console.log` served by the boot-log endpoint. Matches
 /// the BFF's local read so remote and local results have the same shape.
 const MAX_CONSOLE_LOG_BYTES: u64 = 256 * 1024;
 const MAX_CONSOLE_LOG_LINES: usize = 500;
-/// Small clock-skew allowance for console ticket `exp`/`nbf` validation.
-/// Deliberately much smaller than jsonwebtoken's 60-second default so a
-/// 60-second ticket cannot be replayed a full extra minute after expiry.
-const CONSOLE_TOKEN_LEEWAY_SECS: u64 = 5;
 
 #[derive(Clone)]
 pub struct ConsoleServer {
     vm_runtime: crate::vm_runtime::VmRuntime,
-    jwt_secret: String,
+    ticket_verifier: chv_common::ConsoleTicketVerifier,
     /// Agent runtime directory; boot logs live under
     /// `<runtime_dir>/vms/<vm_id>/console.log`.
     runtime_dir: PathBuf,
     rate_limiter: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
-    consumed_tokens: Arc<tokio::sync::Mutex<LruCache<String, Instant>>>,
+    consumed_tickets: Arc<tokio::sync::Mutex<chv_common::ConsumedTicketSet>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -64,35 +58,26 @@ const CONSOLE_AUDIENCE: &str = chv_common::CONSOLE_AUDIENCE;
 /// boot-log token cannot open the interactive WebSocket.
 const CONSOLE_LOG_AUDIENCE: &str = chv_common::CONSOLE_LOG_AUDIENCE;
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[allow(dead_code)]
-struct Claims {
-    sub: String,
-    username: String,
-    /// Domain-separation audience (#662): console tokens may only be
-    /// accepted by the console endpoint, never as a user session token.
-    aud: String,
-    exp: u64,
-    // The BFF also mints a unique `jti` claim per ticket so same-second
-    // tokens differ and the replay cache treats them as distinct single-use
-    // tickets. It is deliberately not required here so old tokens (and
-    // tests/fixtures without `jti`) remain valid; serde ignores it.
-}
+/// Shared claim shape (#1348): `sub` = vm_id, `aud` = exact domain-separated
+/// audience, `jti` = mandatory single-use nonce, `node_id` = owning-node
+/// binding. Both bounds are validated by the shared verifier before replay
+/// tracking.
+type Claims = chv_common::ConsoleTicketClaims;
 
 impl ConsoleServer {
     pub fn new(
         vm_runtime: crate::vm_runtime::VmRuntime,
-        jwt_secret: String,
+        ticket_verifier: chv_common::ConsoleTicketVerifier,
         runtime_dir: PathBuf,
     ) -> Self {
         Self {
             vm_runtime,
-            jwt_secret,
+            ticket_verifier,
             runtime_dir,
             rate_limiter: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            consumed_tokens: Arc::new(tokio::sync::Mutex::new(LruCache::new(
-                NonZeroUsize::MIN.saturating_add(2047),
-            ))),
+            consumed_tickets: Arc::new(tokio::sync::Mutex::new(
+                chv_common::ConsumedTicketSet::default(),
+            )),
         }
     }
 
@@ -106,9 +91,10 @@ impl ConsoleServer {
     }
 
     fn router(self) -> Router {
-        // Spawn periodic cleanup of rate limiter and consumed token cache
+        // Spawn periodic cleanup of the rate limiter and expired replay
+        // entries so idle agents do not retain expired tickets indefinitely.
         let rate_limiter = self.rate_limiter.clone();
-        let consumed_tokens = self.consumed_tokens.clone();
+        let consumed_tickets = self.consumed_tickets.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
@@ -118,15 +104,9 @@ impl ConsoleServer {
                 let mut limits = rate_limiter.lock().await;
                 limits.retain(|_, last| now.duration_since(*last) < cutoff);
                 drop(limits);
-                let mut tokens = consumed_tokens.lock().await;
-                let expired: Vec<String> = tokens
-                    .iter()
-                    .filter(|(_, last)| now.duration_since(**last) >= cutoff)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in expired {
-                    tokens.pop(&k);
-                }
+                let now_unix = chv_common::now_unix_secs();
+                let mut consumed = consumed_tickets.lock().await;
+                consumed.prune(now_unix);
             }
         });
 
@@ -164,15 +144,23 @@ impl ConsoleServer {
     }
 
     async fn check_replay(
-        token: &str,
-        consumed_tokens: &Arc<tokio::sync::Mutex<LruCache<String, Instant>>>,
+        claims: &Claims,
+        consumed_tickets: &Arc<tokio::sync::Mutex<chv_common::ConsumedTicketSet>>,
     ) -> Option<Response> {
-        let mut tokens = consumed_tokens.lock().await;
-        if tokens.contains(token) {
-            return Some(StatusCode::UNAUTHORIZED.into_response());
+        let now = chv_common::now_unix_secs();
+        let mut consumed = consumed_tickets.lock().await;
+        match consumed.consume(&claims.jti, claims.exp, now) {
+            Ok(()) => None,
+            Err(chv_common::ConsoleTicketConsumeError::Replayed) => {
+                Some(StatusCode::UNAUTHORIZED.into_response())
+            }
+            Err(chv_common::ConsoleTicketConsumeError::CapacityExhausted) => {
+                tracing::error!(
+                    "console ticket replay set is full of unexpired entries; failing closed"
+                );
+                Some(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            }
         }
-        tokens.put(token.to_string(), Instant::now());
-        None
     }
 
     /// Authenticated HTTP boot-log endpoint used by the control-plane BFF to
@@ -206,7 +194,7 @@ impl ConsoleServer {
             return StatusCode::UNAUTHORIZED.into_response();
         }
 
-        let claims = match validate_console_log_token(&token, &state.jwt_secret) {
+        let claims = match state.ticket_verifier.validate(&token, CONSOLE_LOG_AUDIENCE) {
             Ok(claims) => claims,
             Err(error) => {
                 tracing::warn!(error = %error, "console log token validation failed");
@@ -222,8 +210,8 @@ impl ConsoleServer {
             return StatusCode::UNAUTHORIZED.into_response();
         }
 
-        if let Some(response) = Self::check_replay(&token, &state.consumed_tokens).await {
-            tracing::warn!(vm_id = %vm_id, "console log token replay detected");
+        if let Some(response) = Self::check_replay(&claims, &state.consumed_tickets).await {
+            tracing::warn!(vm_id = %vm_id, "console log token replay rejected");
             return response;
         }
 
@@ -326,7 +314,7 @@ impl ConsoleServer {
             return StatusCode::UNAUTHORIZED.into_response();
         }
 
-        let claims = match validate_console_token(&token, &state.jwt_secret) {
+        let claims = match state.ticket_verifier.validate(&token, CONSOLE_AUDIENCE) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "console token validation failed");
@@ -343,8 +331,8 @@ impl ConsoleServer {
             return response;
         }
 
-        if let Some(response) = Self::check_replay(&token, &state.consumed_tokens).await {
-            tracing::warn!(vm_id = %vm_id, "console token replay detected");
+        if let Some(response) = Self::check_replay(&claims, &state.consumed_tickets).await {
+            tracing::warn!(vm_id = %vm_id, "console token replay rejected");
             return response;
         }
 
@@ -584,46 +572,6 @@ fn console_bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// Validate a console ticket against the given secret and expected audience
-/// using HS256.
-///
-/// `exp`, `aud`, and `sub` are mandatory, and the audience must match
-/// `expected_audience` exactly. Domain separation stops a session JWT or an
-/// interactive console ticket from being accepted by the boot-log endpoint
-/// (and vice versa). Returns Ok(Claims) if the token is valid and not
-/// expired, Err otherwise.
-fn validate_console_token_for_audience(
-    token: &str,
-    secret: &str,
-    expected_audience: &str,
-) -> Result<Claims, jsonwebtoken::errors::Error> {
-    let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?;
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-    validation.leeway = CONSOLE_TOKEN_LEEWAY_SECS;
-    validation.validate_nbf = true;
-    validation.set_audience(&[expected_audience]);
-    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
-    jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation).map(|d| d.claims)
-}
-
-/// Validate an interactive console ticket (`chv:console`) for the WebSocket
-/// endpoint (#660).
-fn validate_console_token(
-    token: &str,
-    secret: &str,
-) -> Result<Claims, jsonwebtoken::errors::Error> {
-    validate_console_token_for_audience(token, secret, CONSOLE_AUDIENCE)
-}
-
-/// Validate a read-only boot-log ticket (`chv:console-log`) for the HTTP log
-/// endpoint.
-fn validate_console_log_token(
-    token: &str,
-    secret: &str,
-) -> Result<Claims, jsonwebtoken::errors::Error> {
-    validate_console_token_for_audience(token, secret, CONSOLE_LOG_AUDIENCE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,8 +582,58 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::AsyncReadExt;
 
+    const TEST_NODE_ID: &str = "node-test";
+
     fn test_secret() -> String {
         "test-secret-do-not-use-in-production".to_string()
+    }
+
+    fn legacy_verifier(secret: &str) -> chv_common::ConsoleTicketVerifier {
+        chv_common::ConsoleTicketVerifier::legacy_hs256(secret, TEST_NODE_ID)
+            .expect("test secret is non-empty")
+    }
+
+    fn validate_console_token_for_audience(
+        token: &str,
+        secret: &str,
+        expected_audience: &str,
+    ) -> Result<Claims, chv_common::ConsoleTicketError> {
+        legacy_verifier(secret).validate(token, expected_audience)
+    }
+
+    fn validate_console_token(
+        token: &str,
+        secret: &str,
+    ) -> Result<Claims, chv_common::ConsoleTicketError> {
+        validate_console_token_for_audience(token, secret, CONSOLE_AUDIENCE)
+    }
+
+    fn validate_console_log_token(
+        token: &str,
+        secret: &str,
+    ) -> Result<Claims, chv_common::ConsoleTicketError> {
+        validate_console_token_for_audience(token, secret, CONSOLE_LOG_AUDIENCE)
+    }
+
+    fn encode_claims_with_jti(
+        sub: &str,
+        username: &str,
+        aud: &str,
+        exp: u64,
+        jti: &str,
+        secret: &str,
+    ) -> String {
+        encode_claims_value(
+            &serde_json::json!({
+                "sub": sub,
+                "username": username,
+                "aud": aud,
+                "exp": exp,
+                "jti": jti,
+                "node_id": TEST_NODE_ID,
+            }),
+            secret,
+        )
     }
 
     fn encode_claims(sub: &str, username: &str, exp: u64, secret: &str) -> String {
@@ -658,35 +656,14 @@ mod tests {
             username: username.to_string(),
             aud: aud.to_string(),
             exp,
+            jti: chv_common::gen_resource_id(),
+            node_id: TEST_NODE_ID.to_string(),
         };
-        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-        jsonwebtoken::encode(
-            &header,
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())
-                .expect("test secret is non-empty"),
-        )
-        .expect("encoding should succeed in tests")
-    }
-
-    fn encode_claims_with_jti(
-        sub: &str,
-        username: &str,
-        aud: &str,
-        exp: u64,
-        jti: &str,
-        secret: &str,
-    ) -> String {
-        encode_claims_value(
-            &serde_json::json!({
-                "sub": sub,
-                "username": username,
-                "aud": aud,
-                "exp": exp,
-                "jti": jti,
-            }),
-            secret,
-        )
+        let signer = chv_common::ConsoleTicketSigner::legacy_hs256(secret)
+            .expect("test secret is non-empty");
+        signer
+            .sign_claims(&claims)
+            .expect("encoding should succeed in tests")
     }
 
     fn now_secs() -> u64 {
@@ -757,6 +734,8 @@ mod tests {
             "username": "admin",
             "aud": CONSOLE_AUDIENCE,
             "exp": future_exp(),
+            "jti": "jti-nbf-future",
+            "node_id": TEST_NODE_ID,
             "nbf": now_secs() + 60,
         });
         let token = encode_claims_value(&claims, &test_secret());
@@ -773,6 +752,8 @@ mod tests {
             "username": "admin",
             "aud": CONSOLE_AUDIENCE,
             "exp": future_exp(),
+            "jti": "jti-nbf-past",
+            "node_id": TEST_NODE_ID,
             "nbf": now_secs() - 60,
         });
         let token = encode_claims_value(&claims, &test_secret());
@@ -829,6 +810,8 @@ mod tests {
             "sub": "user-1",
             "username": "admin",
             "exp": future_exp(),
+            "jti": "jti-missing-aud",
+            "node_id": TEST_NODE_ID,
         });
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
@@ -952,6 +935,59 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    const TEST_ED_PRIVATE_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIDjqRHI5R6Itt2l90bJz3pcTRtmRoMCjoYgrJJ01eXz+\n\
+-----END PRIVATE KEY-----\n";
+    const TEST_ED_PUBLIC_PEM: &[u8] = b"-----BEGIN PUBLIC KEY-----\n\
+MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
+-----END PUBLIC KEY-----\n";
+
+    fn test_console_server_with_verifier(
+        verifier: chv_common::ConsoleTicketVerifier,
+        runtime_dir: std::path::PathBuf,
+    ) -> ConsoleServer {
+        let adapter: Arc<dyn chv_agent_runtime_ch::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let vm_runtime = crate::vm_runtime::VmRuntime::new(adapter);
+        ConsoleServer::new(vm_runtime, verifier, runtime_dir)
+    }
+
+    #[tokio::test]
+    async fn console_log_rejects_cross_node_bound_ticket() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        let token = chv_common::ConsoleTicketSigner::legacy_hs256(test_secret())
+            .unwrap()
+            .mint("test-vm", "admin", "other-node", CONSOLE_LOG_AUDIENCE)
+            .unwrap();
+        let (status, _) = console_log_request(server, "test-vm", Some(&token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn hardened_verifier_accepts_eddsa_and_rejects_legacy_ticket() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let verifier =
+            chv_common::ConsoleTicketVerifier::from_ed25519_pem(TEST_ED_PUBLIC_PEM, TEST_NODE_ID)
+                .unwrap();
+        let server = test_console_server_with_verifier(verifier, runtime_dir.path().to_path_buf());
+        let signer =
+            chv_common::ConsoleTicketSigner::from_ed25519_pem(TEST_ED_PRIVATE_PEM).unwrap();
+        let eddsa = signer
+            .mint("test-vm", "admin", TEST_NODE_ID, CONSOLE_LOG_AUDIENCE)
+            .unwrap();
+        let (status, _) = console_log_request(server.clone(), "test-vm", Some(&eddsa)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let legacy = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, _) = console_log_request(server, "test-vm", Some(&legacy)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "hardened agent must refuse legacy HS256 tickets"
+        );
+    }
+
     #[tokio::test]
     async fn console_log_token_is_single_use() {
         let runtime_dir = tempfile::tempdir().unwrap();
@@ -1024,6 +1060,8 @@ mod tests {
                 "sub": "test-vm",
                 "username": "admin",
                 "aud": CONSOLE_LOG_AUDIENCE,
+                "jti": "jti-missing-exp",
+                "node_id": TEST_NODE_ID,
             }),
             &test_secret(),
         );
@@ -1032,6 +1070,8 @@ mod tests {
                 "sub": "test-vm",
                 "username": "admin",
                 "exp": future_exp(),
+                "jti": "jti-missing-aud-log",
+                "node_id": TEST_NODE_ID,
             }),
             &test_secret(),
         );
@@ -1040,6 +1080,8 @@ mod tests {
                 "username": "admin",
                 "aud": CONSOLE_LOG_AUDIENCE,
                 "exp": future_exp(),
+                "jti": "jti-missing-sub",
+                "node_id": TEST_NODE_ID,
             }),
             &test_secret(),
         );
@@ -1223,7 +1265,7 @@ mod tests {
         let adapter: Arc<dyn chv_agent_runtime_ch::CloudHypervisorAdapter> =
             Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let vm_runtime = crate::vm_runtime::VmRuntime::new(adapter);
-        ConsoleServer::new(vm_runtime, test_secret(), runtime_dir)
+        ConsoleServer::new(vm_runtime, legacy_verifier(&test_secret()), runtime_dir)
     }
 
     async fn console_log_request(
@@ -1398,26 +1440,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_prevention_blocks_reused_token() {
-        let consumed = Arc::new(tokio::sync::Mutex::new(LruCache::new(
-            NonZeroUsize::new(2048).unwrap(),
+    async fn replay_prevention_blocks_reused_jti_and_fails_closed_at_capacity() {
+        let consumed = Arc::new(tokio::sync::Mutex::new(chv_common::ConsumedTicketSet::new(
+            2,
         )));
-        let token = "token-abc";
+        let make_claims = |jti: &str| Claims {
+            sub: "test-vm".to_string(),
+            username: "admin".to_string(),
+            aud: CONSOLE_AUDIENCE.to_string(),
+            exp: future_exp(),
+            jti: jti.to_string(),
+            node_id: TEST_NODE_ID.to_string(),
+        };
+        let first = make_claims("jti-abc");
         // First use should pass
-        assert!(ConsoleServer::check_replay(token, &consumed)
+        assert!(ConsoleServer::check_replay(&first, &consumed)
             .await
             .is_none());
         // Reuse should be blocked
-        assert!(
-            ConsoleServer::check_replay(token, &consumed)
-                .await
-                .is_some(),
-            "reused token should be blocked"
+        let replay = ConsoleServer::check_replay(&first, &consumed).await;
+        assert_eq!(
+            replay.map(|response| response.status()),
+            Some(StatusCode::UNAUTHORIZED),
+            "reused ticket should be blocked"
         );
-        // Different token should pass
-        assert!(ConsoleServer::check_replay("token-def", &consumed)
+        // Different jti should pass
+        let second = make_claims("jti-def");
+        assert!(ConsoleServer::check_replay(&second, &consumed)
             .await
             .is_none());
+        // Set is full of unexpired entries: third ticket fails closed (503),
+        // never evicting a live replay record.
+        let third = make_claims("jti-ghi");
+        let failed = ConsoleServer::check_replay(&third, &consumed).await;
+        assert_eq!(
+            failed.map(|response| response.status()),
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "capacity exhaustion must fail closed"
+        );
     }
 
     // ---- WS live-view lag observability (issue #476) ------------------------
@@ -1794,7 +1854,12 @@ mod tests {
         let subscribed = Arc::new(tokio::sync::Notify::new());
         let adapter = LagPtyAdapter::new(live_tx.clone(), subscribed.clone());
         let vm_runtime = crate::vm_runtime::VmRuntime::new(Arc::new(adapter));
-        let app = ConsoleServer::new(vm_runtime, test_secret(), std::env::temp_dir()).router();
+        let app = ConsoleServer::new(
+            vm_runtime,
+            legacy_verifier(&test_secret()),
+            std::env::temp_dir(),
+        )
+        .router();
 
         let (client, server_io) = tokio::io::duplex(64);
         tokio::spawn(async move {

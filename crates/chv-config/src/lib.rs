@@ -892,6 +892,21 @@ pub struct SecretsConfig {
     /// `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`.
     #[serde(default)]
     pub credential_encryption_file: Option<PathBuf>,
+    /// Control-plane-only Ed25519 PKCS#8 public/private key file (PEM) used
+    /// to sign short-lived console and boot-log tickets (#1348). When set,
+    /// the control plane mints `EdDSA` tickets bound to the owning node and
+    /// the managed remote console relay becomes eligible to enable; when
+    /// unset, single-host/loopback compatibility keeps using the legacy
+    /// shared HS256 `console_jwt` secret. Agents verify with
+    /// `console_ticket_verify_key_path` and hold no signing material.
+    #[serde(default)]
+    pub console_ticket_signing_key_path: Option<PathBuf>,
+    /// Agent-side Ed25519 public key file (PEM) used to verify console and
+    /// boot-log tickets minted by the control plane's
+    /// `console_ticket_signing_key_path`. When set, the agent accepts only
+    /// `EdDSA` tickets signed by that key and refuses legacy HS256 tickets.
+    #[serde(default)]
+    pub console_ticket_verify_key_path: Option<PathBuf>,
 }
 
 // `AgentConfig` and `ControlPlaneConfig` derive `Debug` and embed this
@@ -926,6 +941,14 @@ impl std::fmt::Debug for SecretsConfig {
             .field(
                 "credential_encryption_file",
                 &presence_path(self.credential_encryption_file.as_ref()),
+            )
+            .field(
+                "console_ticket_signing_key_path",
+                &presence_path(self.console_ticket_signing_key_path.as_ref()),
+            )
+            .field(
+                "console_ticket_verify_key_path",
+                &presence_path(self.console_ticket_verify_key_path.as_ref()),
             )
             .finish()
     }
@@ -998,6 +1021,20 @@ impl SecretsConfig {
 
     fn credential_encryption_file(&self) -> Option<PathBuf> {
         self.credential_encryption_file
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+    }
+
+    fn console_ticket_signing_key_path(&self) -> Option<PathBuf> {
+        self.console_ticket_signing_key_path
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+    }
+
+    fn console_ticket_verify_key_path(&self) -> Option<PathBuf> {
+        self.console_ticket_verify_key_path
             .as_ref()
             .filter(|path| !path.as_os_str().is_empty())
             .cloned()
@@ -1912,6 +1949,13 @@ impl AgentConfig {
     /// single-host install.
     pub fn effective_console_jwt_secret(&self) -> String {
         self.secrets.console_jwt(&self.jwt_secret)
+    }
+
+    /// Optional path to the control-plane Ed25519 public key used to verify
+    /// hardened console/boot-log tickets (#1348). `None` keeps the legacy
+    /// shared HS256 loopback/single-host compatibility mode.
+    pub fn console_ticket_verify_key_path(&self) -> Option<PathBuf> {
+        self.secrets.console_ticket_verify_key_path()
     }
 
     /// Legacy shared bearer token retained for single-host compatibility
@@ -3665,6 +3709,14 @@ impl ControlPlaneConfig {
         self.secrets.console_jwt(&self.jwt_secret)
     }
 
+    /// Optional path to the control-plane-only Ed25519 private key used to
+    /// sign hardened console/boot-log tickets (#1348). `None` keeps the
+    /// legacy shared HS256 loopback/single-host compatibility mode and
+    /// keeps the managed BFF console relay gated off.
+    pub fn console_ticket_signing_key_path(&self) -> Option<PathBuf> {
+        self.secrets.console_ticket_signing_key_path()
+    }
+
     /// Legacy shared bearer token for single-host compatibility with
     /// nodes/agents that have no per-node credential (#1054). Explicit
     /// configuration wins; otherwise it is derived from the legacy master.
@@ -5075,6 +5127,12 @@ nonsense = true
             agent_auth_token: Some("agent-secret-value-never-in-logs".into()),
             credential_encryption: Some("credential-secret-value-never-in-logs".into()),
             credential_encryption_file: Some(PathBuf::from("/etc/chv/encryption.key")),
+            console_ticket_signing_key_path: Some(PathBuf::from(
+                "/etc/chv/certs/console-ticket-signing.key",
+            )),
+            console_ticket_verify_key_path: Some(PathBuf::from(
+                "/etc/chv/certs/console-ticket-verify.pub",
+            )),
         };
         let rendered = format!("{cfg:?}");
         for secret in [
@@ -5089,6 +5147,8 @@ nonsense = true
         assert!(rendered.contains("user_jwt"));
         assert!(rendered.contains("credential_encryption"));
         assert!(rendered.contains("credential_encryption_file"));
+        assert!(rendered.contains("console_ticket_signing_key_path"));
+        assert!(rendered.contains("console_ticket_verify_key_path"));
 
         let rendered = format!("{:?}", SecretsConfig::default());
         assert!(rendered.contains("<unset>"));
@@ -5146,6 +5206,31 @@ nonsense = true
         cfg.secrets.agent_auth_token = Some("shared-key-0123456789abcdef0123456789ab".into());
         let err = cfg.validate_secrets().unwrap_err().to_string();
         assert!(err.contains("distinct"), "{err}");
+    }
+
+    #[test]
+    fn console_ticket_key_paths_are_exposed_per_role_and_blank_is_unset() {
+        let mut control_plane = control_plane_with_master(TEST_MASTER);
+        assert_eq!(control_plane.console_ticket_signing_key_path(), None);
+        control_plane.secrets.console_ticket_signing_key_path =
+            Some(PathBuf::from("/etc/chv/certs/console-ticket-signing.key"));
+        assert_eq!(
+            control_plane.console_ticket_signing_key_path(),
+            Some(PathBuf::from("/etc/chv/certs/console-ticket-signing.key"))
+        );
+        control_plane.secrets.console_ticket_signing_key_path = Some(PathBuf::new());
+        assert_eq!(control_plane.console_ticket_signing_key_path(), None);
+
+        let mut agent = agent_with_master(TEST_MASTER);
+        assert_eq!(agent.console_ticket_verify_key_path(), None);
+        agent.secrets.console_ticket_verify_key_path =
+            Some(PathBuf::from("/etc/chv/certs/console-ticket-verify.pub"));
+        assert_eq!(
+            agent.console_ticket_verify_key_path(),
+            Some(PathBuf::from("/etc/chv/certs/console-ticket-verify.pub"))
+        );
+        agent.secrets.console_ticket_verify_key_path = Some(PathBuf::new());
+        assert_eq!(agent.console_ticket_verify_key_path(), None);
     }
 
     #[test]

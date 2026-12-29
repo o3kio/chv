@@ -132,6 +132,7 @@ pub mod balloon;
 pub mod boot;
 pub mod build_info;
 pub mod clock;
+pub mod console_ticket;
 pub mod datetime;
 pub mod disk_qos;
 pub mod firewall;
@@ -145,6 +146,11 @@ pub mod restore_pin;
 
 pub use boot::BootMode;
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use console_ticket::{
+    ConsoleTicketClaims, ConsoleTicketConsumeError, ConsoleTicketError, ConsoleTicketSigner,
+    ConsoleTicketVerifier, ConsumedTicketSet, CONSOLE_TOKEN_LEEWAY_SECS, CONSOLE_TOKEN_MAX_LEN,
+    CONSOLE_TOKEN_TTL_SECS, CONSUMED_CONSOLE_TICKET_CAPACITY,
+};
 
 /// Streaming SHA-256 helper used by bounded snapshot-artifact fingerprinting.
 pub struct Sha256Hasher {
@@ -205,6 +211,14 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(std::time::Duration::ZERO)
         .as_millis() as i64
+}
+
+/// Current wall-clock time in whole Unix seconds.
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(std::time::Duration::ZERO)
+        .as_secs()
 }
 
 /// Generate a 128-bit lowercase hex resource ID (32 characters).

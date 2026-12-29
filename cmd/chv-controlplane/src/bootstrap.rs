@@ -678,6 +678,30 @@ pub async fn build_service(
     let node_rehome_service =
         chv_controlplane_service::NodeRehomeService::new((*lifecycle_service).clone());
 
+    // #1348: hardened console/boot-log ticket signing key. A configured key
+    // must parse at startup (fail closed, never silently fall back to the
+    // shared HS256 secret); unset keeps legacy single-host/loopback minting
+    // and leaves the managed BFF console relay gated off.
+    let console_ticket_signer: Option<Arc<chv_common::ConsoleTicketSigner>> =
+        match config.console_ticket_signing_key_path() {
+            Some(path) => {
+                let signer = chv_common::ConsoleTicketSigner::from_ed25519_pem_file(&path)
+                    .map_err(|error| {
+                        ControlPlaneServiceError::Internal(format!(
+                            "invalid console ticket signing key {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                tracing::info!(
+                    key_path = %path.display(),
+                    mode = signer.mode_name(),
+                    "hardened console ticket signing configured"
+                );
+                Some(Arc::new(signer))
+            }
+            None => None,
+        };
+
     let bff_state = chv_webui_bff::AppState {
         network_vlan_enabled: config.network.vlan.enabled,
         pool: pool.clone(),
@@ -733,6 +757,7 @@ pub async fn build_service(
         monitoring_health: monitoring_health.clone(),
         jwt_secret: config.effective_user_jwt_secret(),
         console_jwt_secret: config.effective_console_jwt_secret(),
+        console_ticket_signer,
         agent_runtime_dir: config.agent_runtime_dir.clone(),
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(chv_common::SystemClock),

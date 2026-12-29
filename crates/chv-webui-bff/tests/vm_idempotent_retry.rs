@@ -222,6 +222,7 @@ async fn build_state_with_pool(pool: chv_controlplane_store::StorePool) -> AppSt
         mutations: Arc::new(NoopMutations),
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-secret".to_string(),
+        console_ticket_signer: None,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
         agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),

@@ -106,8 +106,15 @@ pub struct AppState {
     pub mutations: Arc<dyn MutationService>,
     pub jwt_secret: String,
     /// Separate signing key for short-lived console JWTs (#662). Never
-    /// used to validate user session tokens and vice versa.
+    /// used to validate user session tokens and vice versa. Retained as the
+    /// legacy single-host/loopback HS256 compatibility key; when
+    /// `console_ticket_signer` is set it is not used for minting.
     pub console_jwt_secret: String,
+    /// Hardened console/boot-log ticket signer (#1348). `Some` means the
+    /// control plane loaded its Ed25519 signing key and mints node-bound
+    /// `EdDSA` tickets; `None` keeps legacy HS256 minting. The managed
+    /// remote console relay is gated on this being configured.
+    pub console_ticket_signer: Option<Arc<chv_common::ConsoleTicketSigner>>,
     pub agent_runtime_dir: PathBuf,
     pub cache: BffCache,
     /// Native monitoring history store (ADR-027, #602). `None` ⇒
