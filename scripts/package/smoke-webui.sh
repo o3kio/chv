@@ -15,6 +15,9 @@
 #                                    HSTS header (Strict-Transport-Security),
 #                                    CSP authorizing the inline bootstrap hash
 #                                    without script-src 'unsafe-inline'
+#   1a. Browser (Playwright)      -> GET / through the TLS edge executes the
+#                                    SvelteKit inline bootstrap, renders the
+#                                    login form, and reports no CSP violations
 #      login via BFF /v1/auth/login -> Secure HttpOnly SameSite session cookie
 #   2. GET /_app/immutable/...    -> 200, 1-year immutable cache header
 #   3. GET /observability         -> 200, HTML shell (hard-load, the
@@ -41,13 +44,14 @@
 #                                    Sec-WebSocket-Protocol value; the
 #                                    query-string form is ignored.
 #
-# All requests run from INSIDE the stack container (engine exec,
+# All curl/API requests run from INSIDE the stack container (engine exec,
 # https://127.0.0.1 verified with /etc/chv/certs/ca.crt — never -k):
 # host-side port publishing is unreliable on locked-down hosts (rootless
 # podman without routed netns access), and the leg's contract is the
-# edge's single TLS front door, not the host mapping. The published host
-# ports (WEBUI_SMOKE_PORT / WEBUI_SMOKE_TLS_PORT) remain a debugging
-# convenience on hosts where they work.
+# edge's single TLS front door, not the host mapping. The browser login-page
+# render (1a) uses Playwright on the host against the published TLS port; it
+# requires ui/node_modules/@playwright/test and a Playwright Chromium browser.
+# Set WEBUI_SMOKE_SKIP_BROWSER=1 only for an explicit local skip.
 #
 # Usage: ./scripts/package/smoke-webui.sh [packages_dir]
 #   packages_dir defaults to dist/packages (make package-deb output).
@@ -68,8 +72,12 @@
 #                       manual debugging (default 18080; assertions do not
 #                       depend on it).
 #   WEBUI_SMOKE_TLS_PORT - host port mapped to the edge's :443 for manual
-#                       debugging (default 18443; assertions do not
-#                       depend on it).
+#                       debugging and the browser smoke (default 18443;
+#                       curl assertions run in-container and do not depend
+#                       on it).
+#   WEBUI_SMOKE_SKIP_BROWSER - set to 1 to skip the host Playwright login-page
+#                       render smoke (default 0; CI installs Chromium via
+#                       `cd ui && npx playwright install --with-deps chromium`).
 #   IMAGE              - image tag (default chv-webui-smoke:<version>).
 #   PACKAGE_VERSION    - exact package version to smoke (the CI
 #                       convention; default: newest by mtime).
@@ -185,17 +193,21 @@ ADMIN_ENV="${TMP}/admin.env"
 ) || { echo "ERROR: failed to stage the smoke admin credential" >&2; exit 1; }
 chmod 600 "${ADMIN_ENV}"
 
-# The host port publish is a DEBUGGING convenience only (assertions run
-# in-container); on hosts where publishing fails (locked-down rootless
-# setups), fall back to running unpublished rather than aborting. The
-# credential is passed with --env-file, never on the engine command line.
-info "running ${CONTAINER} (TLS edge on container :443, redirect on :80; host debug ports ${WEBUI_SMOKE_PORT}/${WEBUI_SMOKE_TLS_PORT})"
+# The curl/API assertions run in-container, but the host-side browser
+# smoke (1a) needs the published TLS port. On hosts where publishing fails
+# (locked-down rootless setups), fall back to running unpublished so the
+# in-container assertions still run; the browser step then fails unless
+# WEBUI_SMOKE_SKIP_BROWSER=1 is set explicitly. The credential is passed
+# with --env-file, never on the engine command line.
+info "running ${CONTAINER} (TLS edge on container :443, redirect on :80; host ports ${WEBUI_SMOKE_PORT}/${WEBUI_SMOKE_TLS_PORT})"
+PORTS_PUBLISHED=1
 if ! "${CONTAINER_ENGINE}" run -d --rm --name "${CONTAINER}" \
     -p "127.0.0.1:${WEBUI_SMOKE_PORT}:80" \
     -p "127.0.0.1:${WEBUI_SMOKE_TLS_PORT}:443" \
     --env-file "${ADMIN_ENV}" \
     "${IMAGE}" > /dev/null; then
-    info "port publish unavailable on this host; running without -p (assertions are in-container)"
+    info "port publish unavailable on this host; running without -p (curl assertions are in-container)"
+    PORTS_PUBLISHED=0
     "${CONTAINER_ENGINE}" run -d --rm --name "${CONTAINER}" \
         --env-file "${ADMIN_ENV}" \
         "${IMAGE}" > /dev/null
@@ -331,6 +343,23 @@ if printf '%s\n' "${CSP_SCRIPT_SRC}" | grep -qi "'unsafe-inline'"; then
     error "GET / CSP weakens script-src with 'unsafe-inline'"
 else
     pass "GET / CSP script-src does not use 'unsafe-inline'"
+fi
+
+# 1a. Browser login-page render through the TLS edge (#1345) -----------------
+if [ "${WEBUI_SMOKE_SKIP_BROWSER:-0}" = "1" ]; then
+    info "browser login-page smoke skipped (WEBUI_SMOKE_SKIP_BROWSER=1)"
+elif [ "${PORTS_PUBLISHED}" -ne 1 ]; then
+    error "browser login-page smoke needs the host-published TLS port (WEBUI_SMOKE_TLS_PORT=${WEBUI_SMOKE_TLS_PORT}); set WEBUI_SMOKE_SKIP_BROWSER=1 to skip explicitly"
+else
+    if WEBUI_SMOKE_URL="https://127.0.0.1:${WEBUI_SMOKE_TLS_PORT}" \
+        node "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+            > "${TMP}/browser.log" 2>&1; then
+        sed 's/^/[webui-smoke] /' "${TMP}/browser.log"
+        pass "browser rendered the login page through the TLS edge with no CSP violations"
+    else
+        sed 's/^/[webui-smoke] /' "${TMP}/browser.log" >&2 || true
+        error "browser login-page smoke failed (#1345): the SvelteKit inline bootstrap must execute under the served CSP"
+    fi
 fi
 
 # 2. Immutable asset ---------------------------------------------------------

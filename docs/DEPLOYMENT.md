@@ -669,6 +669,13 @@ acquire_timeout_secs = 5
 [tls]
 ca_cert_path = "/etc/chv/certs/ca.crt"
 ca_key_path = "/etc/chv/certs/ca.key"
+
+# The control plane binary serves the built UI itself (#447). nginx is not
+# required for basic WebUI/API access; the example nginx edge is proxy-only
+# and is used for the /ws/ serial-console proxy.
+[webui]
+enabled = true
+dir = "/opt/chv/ui"
 ```
 
 **`/etc/chv/agent.toml`**
@@ -999,12 +1006,23 @@ sudo chown chv:chv /var/lib/chv/controlplane.db /var/lib/chv/controlplane.db-wal
 sudo systemctl start chv-controlplane
 ```
 
-### 11. Web UI (nginx)
+### 11. Web UI edge (binary TLS or nginx)
+
+The control plane binary serves the built UI because `[webui] enabled = true`
+is set in `/etc/chv/controlplane.toml` above. Basic WebUI/API access does
+**not** require nginx: you can terminate TLS in the binary with `[http_tls]`
+and `http_bind = "0.0.0.0:443"` (see
+[Serving the Web UI in package mode](#serving-the-web-ui-in-package-mode)),
+or use the proxy-only nginx example below. nginx is needed only for the
+`/ws/` serial-console proxy, which the binary does not implement (#447).
 
 ```bash
 # Provide /etc/chv/certs/edge.crt (0644) and /etc/chv/certs/edge.key (0600)
 # before reloading nginx; the example terminates HTTPS on :443 by default and
-# redirects :80 to HTTPS with 301 + HSTS.
+# redirects :80 to HTTPS with 301 + HSTS. It proxies the UI/API to the
+# control plane binary on 127.0.0.1:8080 and routes /ws/ to the agent; it
+# serves no static files and sets no Content-Security-Policy header (the
+# binary emits the per-build hash-bearing CSP).
 printf 'CHV_COOKIE_SECURE=1\n' | sudo tee /etc/chv/webui.env >/dev/null
 sudo chmod 0600 /etc/chv/webui.env && sudo chown root:root /etc/chv/webui.env
 sudo cp docs/examples/nginx/chv-ui.conf /etc/nginx/sites-available/chv
@@ -1013,6 +1031,12 @@ sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t
 sudo systemctl restart nginx
 ```
+
+Do not add a static `root`/`try_files` or a hard-coded
+`Content-Security-Policy` override to nginx: the binary owns UI serving and
+computes the inline-bootstrap script hashes for the served `index.html`.
+After replacing the UI tree on disk, restart `chv-controlplane` so it
+recomputes those hashes.
 
 For multi-node serial-console routing with this manual example, edit the
 inline `map $request_uri $ws_backend` block in
@@ -1157,7 +1181,7 @@ that by exposing the console port publicly.
 
 - The example terminates TLS in nginx on `:443` by default, emits HSTS, and sets `X-Forwarded-Proto: https` so the BFF generates `wss://` URLs for direct mode.
 - In proxied mode, the WebSocket inherits nginx's TLS termination automatically because the browser connects to the same `wss://` origin. The short-lived console ticket travels in `Sec-WebSocket-Protocol` (#660), not the URL.
-- Per [ADR-029](specs/adr/029-multi-host-dispatch.md), the nginx edge remains the only browser-facing surface. Agent consoles are token-gated and **must never be public**; on multi-host the console belongs on a management address with access restricted to the trusted network.
+- Per [ADR-029](specs/adr/029-multi-host-dispatch.md), in this nginx-proxied topology the nginx edge is the only browser-facing surface (basic WebUI/API can also use the binary's `[http_tls]`). Agent consoles are token-gated and **must never be public**; on multi-host the console belongs on a management address with access restricted to the trusted network.
 - Restrict the agent console port (`8444` by default) with a host firewall or network policy so only the nginx/control-plane host (or trusted management network) can reach it. Do not bind wildcard or expose `:8444` to untrusted networks, even in direct mode.
 - The nginx map routes traffic; it does not add TLS, authentication, or port isolation to the agent console listener. Cross-host loopback console relay to the controller is a separate security/design question tracked in #1348.
 
@@ -1174,8 +1198,9 @@ The static `map` approach is production-standard for small-to-medium clusters (t
 > edge, from the `.deb` layout — is exercised end to end by the
 > container package-smoke leg (`scripts/package/smoke-webui.sh`, wired
 > into `package-pr.yml`; #549, passed 2026-10-08; updated for the D7 TLS
-> default). The operator still owns the edge configuration/certificate
-> material, and guest-level UI behavior is a separate surface (#355).
+> default and #1345's CSP/browser login-page render assertions). The
+> operator still owns the edge configuration/certificate material, and
+> guest-level UI behavior is a separate surface (#355).
 > `scripts/install.sh` remains the qualified deployment path.
 
 The `chv-controlplane` package ships the Web UI static tree at
@@ -1191,8 +1216,11 @@ then serves HTTPS/WSS (including `/v1/*` and `/api/*`) and emits HSTS.
 The package also ships an example proxy-only nginx configuration at
 `/usr/share/chv/examples/chv-example.conf` for operators who want an
 nginx edge (HTTPS `:443` + `:80` 301 redirect + HSTS + gzip + the `/ws/`
-console `wss://` proxy). The example is TLS-by-default; serving plaintext
-requires an explicit replacement configuration.
+console `wss://` proxy). Basic WebUI/API access does **not** require nginx;
+the nginx edge is needed only for the `/ws/` serial console. The example is
+TLS-by-default; serving plaintext requires an explicit replacement
+configuration. It serves no static files and must not add a CSP header
+override — the binary emits the per-build hash-bearing CSP for the UI shell.
 
 ### Prerequisites
 
@@ -1202,8 +1230,8 @@ requires an explicit replacement configuration.
    [PACKAGING.md](PACKAGING.md) "Post-Install Steps".
 2. Start the CHV services and verify the loopback listeners: the BFF
    on `127.0.0.1:8080`, the agent serial console on `127.0.0.1:8444`.
-   Do not expose either listener directly; an edge proxy is the only
-   supported front door.
+   Do not expose either listener directly; an nginx edge or the binary's
+   `[http_tls]` listener is the supported front door.
 
 ### Steps
 
@@ -1290,6 +1318,16 @@ includes this proxy and map. Do not remove them; the VM serial console stops
 working without them. For multi-node mappings see
 [Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing).
 
+Basic WebUI/API access has a supported nginx-free path through the binary's
+`[http_tls]` listener. For the serial console without an edge, the existing
+option is [Direct Mode](#direct-mode) (`agent_ws_address` configured, browser
+connects to the node agent directly); it is legacy/opt-in, exposes the node's
+console listener to the browser network, and that listener is plain HTTP/WS,
+so remote use needs a TLS-terminating proxy and a firewall-restricted
+management path. A controller-side relay over the existing control-plane →
+agent mTLS channel (no new node port exposure) is analyzed in #1348 and is
+not implemented here.
+
 ### Notes
 
 - D7 is resolved: TLS is the default on both the nginx edge and the
@@ -1297,18 +1335,23 @@ working without them. For multi-node mappings see
   [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §8 D7.
 - The example configuration mirrors the routed console contract written by
   `scripts/install.sh` (both are proxy-only TLS edges since #447; the binary
-  owns static serving; both route `/ws/vms/{node_id}/...` through
-  `map $request_uri $ws_backend` and `proxy_pass http://$ws_backend`). The
-  installer writes its 443/80 site template and keeps per-node mappings in
-  the create-once drop-in `/etc/nginx/conf.d/chv-console-backends.conf`,
-  while the standalone example keeps the map inline. The two copies can
-  still drift; contract tests pin the shared routing shape.
+  owns static serving and the hash-bearing CSP; both route
+  `/ws/vms/{node_id}/...` through `map $request_uri $ws_backend` and
+  `proxy_pass http://$ws_backend`). The installer writes its 443/80 site
+  template and keeps per-node mappings in the create-once drop-in
+  `/etc/nginx/conf.d/chv-console-backends.conf`, while the standalone examples
+  (`/usr/share/chv/examples/chv-example.conf` and
+  `docs/examples/nginx/chv-ui.conf`) keep the map inline. The copies can still
+  drift; contract tests pin the shared routing shape.
 - The tier label for serving-from-packages moved to
   [CONTAINER-VERIFIED] on 2026-10-08: the container package-smoke leg
   (#549) enables `[webui]`, starts the binary behind the packaged
   proxy-only edge in a clean container built from the `.deb`s, and
   asserts the UI is served (`scripts/package/smoke-webui.sh`, wired
-  into `package-pr.yml`).
+  into `package-pr.yml`). The same leg asserts the served CSP authorizes
+  the inline bootstrap hash without `'unsafe-inline'` and renders the
+  login page in Playwright through the TLS edge with no CSP violations
+  (#1345).
 
 ---
 
@@ -1452,8 +1495,18 @@ location /v1/ {
 ```
 
 ### Web UI Blank Page
-- Verify `npm run build` succeeded and `index.html` exists in `/opt/chv/ui/`
-- Check nginx `root` directive: `sudo nginx -T | grep root`
+- Verify `npm run build` succeeded, `index.html` exists in the configured UI
+  directory (`/opt/chv/ui/` for manual installs, `/usr/share/chv/ui/` for
+  packages), and `[webui] enabled = true` matches that `dir` in
+  `/etc/chv/controlplane.toml`.
+- Check the served `Content-Security-Policy` header and browser console. The
+  binary includes the SHA-256 hashes of the shell's inline `<script>` blocks;
+  if you replaced the UI tree on disk, restart `chv-controlplane` so it
+  recomputes them. Do not add an nginx `root`/`try_files` or a hard-coded CSP
+  hash override — the example nginx edge is proxy-only.
+- If `:8080` serves the UI but the `:443` edge does not, fix the edge/TLS
+  configuration (`sudo nginx -t && sudo systemctl restart nginx`) or use the
+  binary `[http_tls]` path; nginx is not required for basic WebUI/API access.
 
 ### Permission Denied on `/dev/kvm`
 - Ensure the `chv` user is in the `kvm` group: `groups chv`

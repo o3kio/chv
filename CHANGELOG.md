@@ -524,7 +524,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'unsafe-inline'`; non-HTML asset `304`s keep the base CSP, and replacing
   the UI tree on disk requires a restart to recompute the hashes. API and
   health responses keep the base CSP, and the screenshot edge proxy no
-  longer strips the CSP header as a workaround.
+  longer strips the CSP header as a workaround. The reference and
+  packaged nginx examples are proxy-only (nginx is scoped to the `/ws/`
+  console proxy; basic WebUI/API access can use binary `[http_tls]`), and
+  the packaged WebUI smoke also renders the login page in Chromium through
+  the TLS edge with no CSP violations.
 - **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
   snapshot create dialog now sends descriptions, and the WebUI plus
   `chvctl vm snapshot list` display them. Removed the misleading "Include

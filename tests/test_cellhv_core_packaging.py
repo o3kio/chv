@@ -297,6 +297,9 @@ class CellHvCorePackagingTests(unittest.TestCase):
             "docs/examples/nginx/chv-ui.conf",
         ):
             conf = (ROOT / relative).read_text()
+            active_conf = "\n".join(
+                line for line in conf.splitlines() if not line.lstrip().startswith("#")
+            )
             for needle in (
                 "listen 443 ssl;",
                 "ssl_certificate /etc/chv/certs/edge.crt;",
@@ -306,8 +309,17 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 "return 301 https://$host$request_uri;",
                 "location ^~ /internal/ {",
                 "proxy_set_header X-Forwarded-Proto $scheme;",
+                "proxy_pass http://127.0.0.1:8080;",
             ):
-                self.assertIn(needle, conf, relative)
+                self.assertIn(needle, active_conf, relative)
+            for forbidden in (
+                "root /opt/chv/ui;",
+                "root /usr/share/chv/ui;",
+                "try_files ",
+                "proxy_hide_header Content-Security-Policy",
+                "add_header Content-Security-Policy",
+            ):
+                self.assertNotIn(forbidden, active_conf, relative)
         for relative in (
             "packaging/nginx/chv-example.conf",
             "docs/examples/nginx/chv-ui.conf",
@@ -348,6 +360,9 @@ class CellHvCorePackagingTests(unittest.TestCase):
 
         example = (ROOT / "packaging/nginx/chv-example.conf").read_text()
         self.assertIn("map $http_upgrade $connection_upgrade", example)
+        docs_readme = (ROOT / "docs/examples/nginx/README.md").read_text()
+        for needle in ("does **not** require nginx", "proxy-only", "Content-Security-Policy"):
+            self.assertIn(needle, docs_readme)
         self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$", example)
 
         controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
@@ -666,6 +681,17 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("strict-transport-security", smoke)
         self.assertIn("chv_session=.*; Secure", smoke)
         self.assertIn("WEBUI_SMOKE_TLS_PORT", smoke)
+        self.assertIn("CSP_SCRIPT_SRC", smoke)
+        self.assertIn("unsafe-inline", smoke)
+        self.assertIn("webui-browser-smoke.mjs", smoke)
+        self.assertIn("WEBUI_SMOKE_URL=", smoke)
+        browser_smoke = (
+            ROOT / "scripts/package/webui-browser-smoke.mjs"
+        ).read_text()
+        self.assertIn("securitypolicyviolation", browser_smoke)
+        self.assertIn("authenticate session", browser_smoke)
+        workflow = (ROOT / ".github/workflows/package-pr.yml").read_text()
+        self.assertIn("playwright install --with-deps chromium", workflow)
         entrypoint = (ROOT / "packaging/container/webui-smoke-entrypoint.sh").read_text()
         self.assertIn("edge.crt", entrypoint)
         self.assertIn("CHV_COOKIE_SECURE=1", entrypoint)

@@ -64,13 +64,18 @@ and a VM without it is fully usable).
 > values are `IP:port` literals because no nginx `resolver` is configured,
 > and keys are PCRE regexes over raw `$request_uri`); it
 > does not serve
-> `/usr/share/chv/ui/` itself and expects `/etc/chv/certs/edge.{crt,key}`.
+> `/usr/share/chv/ui/` itself, does not set or override
+> `Content-Security-Policy` (the binary emits the per-build inline-bootstrap
+> hashes), and expects `/etc/chv/certs/edge.{crt,key}`.
 > The binary-served `[webui]` path also supports `[http_tls]` on `:443`
-> (D7 default) and emits HSTS when configured. Serving the packaged tree this
-> way is [CONTAINER-VERIFIED] (the container package-smoke leg — #549, passed
-> 2026-10-08, updated for TLS — `scripts/package/smoke-webui.sh`, wired into
-> `package-pr.yml`) with TLS-edge assertions. The operator's TLS, auth, and
-> edge provisioning remains unqualified around that contract. The qualified UI
+> (D7 default) and emits HSTS when configured. Basic WebUI/API access does
+> not require nginx; the edge is needed only for the `/ws/` serial console.
+> Serving the packaged tree this way is [CONTAINER-VERIFIED] (the container
+> package-smoke leg — #549, passed 2026-10-08, updated for TLS and #1345's
+> CSP/browser login-page assertions — `scripts/package/smoke-webui.sh`, wired
+> into `package-pr.yml`) with TLS-edge, CSP-hash, and browser assertions.
+> The operator's TLS, auth, and edge provisioning remains unqualified around
+> that contract. The qualified UI
 > path is still `scripts/install.sh`, which uses its own tree at
 > `/opt/chv/ui/`, enables `[webui]` for it, and configures nginx as a
 > proxy-only TLS edge.
