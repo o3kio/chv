@@ -4028,8 +4028,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(e.into());
         }
     };
-    let console_server =
-        ConsoleServer::new(vm_runtime.clone(), config.effective_console_jwt_secret());
+    let console_server = ConsoleServer::new(
+        vm_runtime.clone(),
+        config.effective_console_jwt_secret(),
+        config.runtime_dir.clone(),
+    );
     tokio::spawn(async move {
         if let Err(e) = console_server.run(console_listener).await {
             warn!(error = %e, bind = %console_bind, "console server exited");

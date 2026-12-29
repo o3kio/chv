@@ -22,6 +22,14 @@ pub const ACK_STATUS_FAILED: &str = "failed";
 /// Defined once so the BFF mint path and the agent validator cannot drift.
 pub const CONSOLE_AUDIENCE: &str = "chv:console";
 
+/// Audience bound into short-lived read-only boot-log tickets.
+///
+/// Domain-separated from [`CONSOLE_AUDIENCE`]: a boot-log token (`GET
+/// /vms/{vm_id}/console-log`) must not open an interactive console WebSocket,
+/// and an interactive console ticket must not be accepted by the boot-log
+/// endpoint. Both are single-use and subject to replay rejection.
+pub const CONSOLE_LOG_AUDIENCE: &str = "chv:console-log";
+
 /// Legacy shared application-layer credential the control plane presents on
 /// the control-plane → agent hop. Retained only for single-host
 /// backward compatibility with agents/control planes that predate #1054.

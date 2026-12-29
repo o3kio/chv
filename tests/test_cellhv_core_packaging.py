@@ -366,6 +366,8 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$", example)
 
         controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
+        grpc_tls = controlplane_example.split("\n[tls]\n", 1)[1].split("\n[", 1)[0]
+        self.assertIn('client_ca_path = "/etc/chv/certs/ca.crt"', grpc_tls)
         http_tls = controlplane_example.split("\n[http_tls]\n", 1)[1].split("\n[", 1)[0]
         self.assertIn("server_cert_path", http_tls)
         self.assertIn("server_key_path", http_tls)

@@ -54,6 +54,10 @@ tokio-util = { version = "0.7.18", features = ["io"] }
 moka = { workspace = true }
 # Notification test events carry a fresh uuid (PR-6).
 uuid = { workspace = true }
+# Internal HTTP fetch of remote node boot logs from the owning agent console
+# endpoint. Plain HTTP to the node agent (TLS is terminated at the UI edge);
+# same reqwest line as chv-controlplane-service (rustls, no default features).
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
 [dev-dependencies]
 chv-controlplane-store = { path = "../chv-controlplane-store", features = ["test-util"] }
