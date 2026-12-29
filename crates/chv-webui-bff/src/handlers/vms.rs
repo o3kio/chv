@@ -4451,6 +4451,29 @@ async fn fetch_remote_console_log(
         );
         console_route_unavailable(node_id, "agent returned invalid JSON")
     })?;
+    let payload_vm_id = payload
+        .get("vm_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            tracing::warn!(
+                vm_id = %vm_id,
+                node_id = %node_id,
+                "owning agent console log response missing vm_id"
+            );
+            console_route_unavailable(node_id, "agent response missing vm_id")
+        })?;
+    if payload_vm_id != vm_id {
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            payload_vm_id = %payload_vm_id,
+            "owning agent console log response vm_id mismatch"
+        );
+        return Err(console_route_unavailable(
+            node_id,
+            "agent response vm_id mismatch",
+        ));
+    }
     let content = payload
         .get("content")
         .and_then(Value::as_str)
@@ -4659,6 +4682,11 @@ struct ConsoleTokenClaims {
     username: String,
     aud: String,
     exp: u64,
+    /// Unique per-mint nonce. The agent replay cache keys on the full token
+    /// string, so without a unique claim two tickets minted for the same
+    /// VM/user/audience within one second would be byte-identical and the
+    /// second request would be rejected as a replay.
+    jti: String,
 }
 
 fn generate_console_token_for_audience(
@@ -4677,6 +4705,7 @@ fn generate_console_token_for_audience(
         username: username.to_string(),
         aud: audience.to_string(),
         exp,
+        jti: uuid::Uuid::new_v4().to_string(),
     };
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let encoding_key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())?;
@@ -5570,6 +5599,13 @@ mod console_log_route_tests {
         assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::HS256);
         assert_eq!(decoded.claims["sub"], "vm-1");
         assert_eq!(decoded.claims["aud"], CONSOLE_LOG_AUDIENCE);
+        assert!(
+            decoded.claims["jti"]
+                .as_str()
+                .is_some_and(|jti| !jti.is_empty()),
+            "boot-log token must carry a non-empty unique jti: {:?}",
+            decoded.claims
+        );
 
         let wrong_audience = jsonwebtoken::decode::<serde_json::Value>(
             &token,
@@ -5603,6 +5639,66 @@ mod console_log_route_tests {
         )
         .expect("interactive token keeps chv:console audience");
         assert_eq!(interactive.claims["aud"], CONSOLE_AUDIENCE);
+        assert!(
+            interactive.claims["jti"]
+                .as_str()
+                .is_some_and(|jti| !jti.is_empty()),
+            "interactive token must carry a non-empty unique jti: {:?}",
+            interactive.claims
+        );
+    }
+
+    #[test]
+    fn rapid_same_second_console_tokens_have_unique_jti_for_both_audiences() {
+        let secret = "console-secret-0123456789abcdef0123456789";
+        for (label, audience, mint) in [
+            (
+                "boot-log",
+                CONSOLE_LOG_AUDIENCE,
+                generate_console_log_token
+                    as fn(&str, &str, &str) -> Result<String, jsonwebtoken::errors::Error>,
+            ),
+            ("interactive", CONSOLE_AUDIENCE, generate_console_token),
+        ] {
+            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+            validation.set_audience(&[audience]);
+            validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+            let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
+                .expect("test secret is non-empty");
+
+            let mut tokens = Vec::new();
+            let mut jtis = Vec::new();
+            for _ in 0..8 {
+                let token = mint("vm-1", "admin", secret).expect("mint console token");
+                let decoded = jsonwebtoken::decode::<serde_json::Value>(&token, &key, &validation)
+                    .expect("token verifies with expected audience");
+                assert_eq!(decoded.claims["sub"], "vm-1");
+                assert_eq!(decoded.claims["username"], "admin");
+                assert_eq!(decoded.claims["aud"], audience);
+                let jti = decoded.claims["jti"]
+                    .as_str()
+                    .expect("jti claim is a string")
+                    .to_string();
+                assert!(!jti.is_empty(), "{label} jti must be non-empty");
+                tokens.push(token);
+                jtis.push(jti);
+            }
+
+            let unique_tokens = {
+                let mut sorted = tokens.clone();
+                sorted.sort();
+                sorted.dedup();
+                sorted.len()
+            };
+            let unique_jtis = {
+                let mut sorted = jtis.clone();
+                sorted.sort();
+                sorted.dedup();
+                sorted.len()
+            };
+            assert_eq!(unique_tokens, tokens.len(), "{label} tokens must be unique");
+            assert_eq!(unique_jtis, jtis.len(), "{label} jti values must be unique");
+        }
     }
 }
 

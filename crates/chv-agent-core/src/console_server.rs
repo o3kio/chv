@@ -73,6 +73,10 @@ struct Claims {
     /// accepted by the console endpoint, never as a user session token.
     aud: String,
     exp: u64,
+    // The BFF also mints a unique `jti` claim per ticket so same-second
+    // tokens differ and the replay cache treats them as distinct single-use
+    // tickets. It is deliberately not required here so old tokens (and
+    // tests/fixtures without `jti`) remain valid; serde ignores it.
 }
 
 impl ConsoleServer {
@@ -665,6 +669,26 @@ mod tests {
         .expect("encoding should succeed in tests")
     }
 
+    fn encode_claims_with_jti(
+        sub: &str,
+        username: &str,
+        aud: &str,
+        exp: u64,
+        jti: &str,
+        secret: &str,
+    ) -> String {
+        encode_claims_value(
+            &serde_json::json!({
+                "sub": sub,
+                "username": username,
+                "aud": aud,
+                "exp": exp,
+                "jti": jti,
+            }),
+            secret,
+        )
+    }
+
     fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -937,6 +961,42 @@ mod tests {
         assert_eq!(first_status, StatusCode::OK);
         let (second_status, _) = console_log_request(server, "test-vm", Some(&token)).await;
         assert_eq!(second_status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn console_log_accepts_same_second_tokens_with_unique_jti() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        let exp = future_exp();
+        let token_a = encode_claims_with_jti(
+            "test-vm",
+            "admin",
+            CONSOLE_LOG_AUDIENCE,
+            exp,
+            "6f1d7f0e-0f5a-4a4f-9b4e-1a2b3c4d5e6f",
+            &test_secret(),
+        );
+        let token_b = encode_claims_with_jti(
+            "test-vm",
+            "admin",
+            CONSOLE_LOG_AUDIENCE,
+            exp,
+            "7a2e8a1f-1a6b-4b5a-8c5f-2b3c4d5e6f70",
+            &test_secret(),
+        );
+        assert_ne!(token_a, token_b);
+
+        // Both unique tickets are accepted sequentially: the replay cache
+        // consumes each token string once, and the distinct jti makes the
+        // second ticket a fresh token rather than a replay.
+        let (first_status, _) =
+            console_log_request(server.clone(), "test-vm", Some(&token_a)).await;
+        assert_eq!(first_status, StatusCode::OK);
+        let (second_status, _) =
+            console_log_request(server.clone(), "test-vm", Some(&token_b)).await;
+        assert_eq!(second_status, StatusCode::OK);
+        let (replay_status, _) = console_log_request(server, "test-vm", Some(&token_a)).await;
+        assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -525,7 +525,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   8444), reads the JSON body with a bounded 2 MiB cap, and maps all
   owning-agent transport/HTTP/JSON/size failures to a typed
   `CONSOLE_ROUTE_UNAVAILABLE` 503 instead of silently falling back to a local
-  file. Removed nodes, nonblank invalid endpoints, and `tcp` (or other
+  file. Owning-agent responses must also carry a `vm_id` string matching the
+  requested VM; missing or mismatched values use the same typed 503. Each minted
+  console ticket (both `chv:console-log` and interactive `chv:console`) carries
+  a unique per-mint `jti` nonce so two tickets issued for the same VM/user/
+  audience within the same second are distinct and both remain single-use
+  rather than colliding in the agent replay cache. Removed nodes, nonblank
+  invalid endpoints, and `tcp` (or other
   non-`unix`) nodes without a routable endpoint are refused with the same
   typed 503 and never read a stale local log. Absent/deleted VMs return `404`
   for admins and the VM owner; non-admin non-owners receive `403` because the

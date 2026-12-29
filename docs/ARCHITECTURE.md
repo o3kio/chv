@@ -88,9 +88,9 @@ Browser ──► WebSocket <BFF-issued console URL> ──► chv-agent console
                  └─ proxied mode: edge proxies /ws/ to the agent
 ```
 
-The BFF mints a 60-second JWT with `aud = "chv:console"` and returns it
-separately from the console URL; the UI offers it as the
-`Sec-WebSocket-Protocol` header, never as a URL query parameter. The
+The BFF mints a 60-second JWT with `aud = "chv:console"` and a unique per-mint
+`jti` nonce and returns it separately from the console URL; the UI offers it as
+the `Sec-WebSocket-Protocol` header, never as a URL query parameter. The
 `chv-agent` console server terminates the WebSocket, validates the token
 and audience, and enforces one-time-use replay prevention before bridging
 to the VM PTY. There is no gRPC hop on this path. In proxied mode the BFF
@@ -102,12 +102,16 @@ to that node's agent listener (nginx routes by `node_id` through the
 Boot logs take a separate BFF path: `POST /v1/vms/console` resolves the VM's
 owning node and calls that node agent's `GET /vms/{vm_id}/console-log` over
 the console listener (default port 8444) with `Authorization: Bearer` minted
-as a 60-second JWT with `aud = "chv:console-log"` (5-second clock-skew leeway,
-`nbf` validated when present). The boot-log audience is domain-separated from
-the interactive `chv:console` ticket (each endpoint rejects the other's
-audience) and is single-use via the same replay cache. The agent returns a
-bounded tail (at most 256 KiB raw / 500 lines); the BFF reads the JSON body
-with a 2 MiB cap (covering worst-case escaping) and parses it once complete.
+as a 60-second JWT with `aud = "chv:console-log"` and a unique per-mint `jti`
+nonce (5-second clock-skew leeway, `nbf` validated when present). The boot-log
+audience is domain-separated from the interactive `chv:console` ticket (each
+endpoint rejects the other's audience) and is single-use via the same replay
+cache; the unique `jti` keeps same-second tickets distinct so sequential
+requests are not rejected as replays. The agent returns a bounded tail (at most
+256 KiB raw / 500 lines); the BFF reads the JSON body with a 2 MiB cap
+(covering worst-case escaping), parses it once complete, and requires the
+response `vm_id` to match the requested VM (missing or mismatched values are
+typed `503 CONSOLE_ROUTE_UNAVAILABLE`).
 Endpoint resolution tries `agent_ws_address` → `agent_advertise_addr` →
 `agent_grpc_address` (paths stripped; explicit http/ws uses port 80, https/wss
 uses port 443, scheme-less defaults to 8444). Removed nodes, nonblank invalid

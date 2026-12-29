@@ -8919,12 +8919,51 @@ async fn vm_boot_log_removed_node_is_typed_unavailable_row() {
     );
 }
 
+/// Bounded fake-agent request-head reader for the remote boot-log contract
+/// row: loops until `\r\n\r\n` (never assumes one read), caps the head at
+/// 64 KiB, and times out after 5 seconds so a stalled peer cannot hang the
+/// suite.
+async fn read_bounded_request_head(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let read = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .expect("read fake agent request head");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            assert!(
+                buf.len() <= MAX_HEAD_BYTES,
+                "fake agent request head exceeded {MAX_HEAD_BYTES} byte bound"
+            );
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        buf
+    };
+
+    let buf = tokio::time::timeout(READ_TIMEOUT, read)
+        .await
+        .expect("timed out reading fake agent request head after 5s");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// `chvctl vm boot-log <vm_id>` — remote agent path: the BFF fetches the
 /// owning agent's `/vms/{vm_id}/console-log` with a bearer boot-log ticket and
 /// the CLI renders the returned log.
 #[tokio::test]
 async fn vm_boot_log_remote_agent_path_row() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let h = Harness::start().await;
     h.seed_node().await;
@@ -8934,34 +8973,26 @@ async fn vm_boot_log_remote_agent_path_row() {
         .expect("bind fake agent console listener");
     let addr = listener.local_addr().expect("fake agent addr");
     let response_body = r#"{"vm_id":"a1","content":"remote boot\n","lines":1}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        response_body.len(),
+        response_body
+    )
+    .into_bytes();
+    let (head_tx, mut head_rx) = tokio::sync::mpsc::unbounded_channel();
     let agent = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept log request");
-        let mut head = Vec::new();
-        let mut chunk = [0u8; 1024];
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let n = stream.read(&mut chunk).await.expect("read request head");
-            if n == 0 {
-                break;
-            }
-            head.extend_from_slice(&chunk[..n]);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept log request");
+            let head = read_bounded_request_head(&mut stream).await;
+            stream.write_all(&response).await.expect("write response");
+            head_tx.send(head).expect("send captured request head");
         }
-        let head = String::from_utf8_lossy(&head).into_owned();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        stream
-            .write_all(response.as_bytes())
-            .await
-            .expect("write response");
-        head
     });
     h.set_node_agent_ws_address("n-1", &addr.to_string()).await;
     let token = h.seed_jwt_as("operator").await;
-    let client = h.client(Some(token));
+    let client = h.client(Some(token.clone()));
 
-    vm::execute(
+    let result = vm::execute(
         &client,
         vm::VmCommands::BootLog {
             vm_id: "a1".to_string(),
@@ -8970,24 +9001,83 @@ async fn vm_boot_log_remote_agent_path_row() {
         },
         &OutputFormat::Json,
     )
-    .await
-    .expect("remote boot-log through chvctl");
+    .await;
+    result.expect("remote boot-log through chvctl");
 
-    let head = agent.await.expect("fake agent task");
+    let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--output",
+            "json",
+            "--allow-version-mismatch",
+            "vm",
+            "boot-log",
+            "a1",
+        ])
+        .output()
+        .await
+        .expect("run chvctl vm boot-log");
     assert!(
-        head.starts_with("GET /vms/a1/console-log HTTP/1.1"),
-        "request head: {head}"
+        run.status.success(),
+        "chvctl vm boot-log failed; stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
     );
+    let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
-        head.lines().any(|line| {
-            line.to_ascii_lowercase()
-                .starts_with("authorization: bearer ")
-        }),
-        "request head must carry bearer boot-log ticket: {head}"
+        stdout.contains("remote boot"),
+        "CLI output must contain the remote log content: {stdout:?}"
+    );
+    let parsed: Value =
+        serde_json::from_str(&stdout).expect("boot-log stdout is one JSON document");
+    assert_eq!(parsed["vm_id"], "a1");
+    assert_eq!(parsed["content"], "remote boot\n");
+    assert_eq!(parsed["lines"], 1);
+
+    let first_head = head_rx.recv().await.expect("first captured request head");
+    let second_head = head_rx.recv().await.expect("second captured request head");
+    agent.await.expect("fake agent task");
+    let mut bearers = Vec::new();
+    for head in [first_head, second_head] {
+        assert!(
+            head.starts_with("GET /vms/a1/console-log HTTP/1.1"),
+            "request head: {head}"
+        );
+        let authorization = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .expect("request head must carry bearer boot-log ticket");
+        let bearer = authorization
+            .strip_prefix("Bearer ")
+            .unwrap_or_else(|| panic!("expected Bearer authorization, got {authorization:?}"));
+        let segments: Vec<&str> = bearer.split('.').collect();
+        assert_eq!(
+            segments.len(),
+            3,
+            "expected a three-segment JWT bearer value: {bearer:?}"
+        );
+        assert!(
+            segments.iter().all(|segment| !segment.is_empty()),
+            "JWT bearer segments must be non-empty: {bearer:?}"
+        );
+        bearers.push(bearer.to_string());
+    }
+    assert_ne!(
+        bearers[0], bearers[1],
+        "sequential requests must mint unique boot-log tickets"
     );
     assert_eq!(
         h.request_bodies("POST", "/v1/vms/console"),
-        vec![serde_json::json!({ "vm_id": "a1" })]
+        vec![
+            serde_json::json!({ "vm_id": "a1" }),
+            serde_json::json!({ "vm_id": "a1" })
+        ]
     );
 }
 

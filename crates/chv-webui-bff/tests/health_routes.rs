@@ -902,6 +902,94 @@ async fn remote_console_log_is_fetched_from_owning_agent() {
     assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::HS256);
     assert_eq!(decoded.claims["sub"], "abcdef");
     assert_eq!(decoded.claims["aud"], chv_common::CONSOLE_LOG_AUDIENCE);
+    assert!(
+        decoded.claims["jti"]
+            .as_str()
+            .is_some_and(|jti| !jti.is_empty()),
+        "boot-log ticket must carry a non-empty unique jti: {:?}",
+        decoded.claims
+    );
+}
+
+#[tokio::test]
+async fn remote_console_log_sequential_requests_mint_unique_tokens() {
+    use tokio::io::AsyncWriteExt;
+
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    let response_body = br#"{"vm_id":"abcdef","content":"remote boot\n","lines":1}"#;
+    let response = json_http_response("200 OK", response_body);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake agent console listener");
+    let addr = listener.local_addr().expect("fake agent addr");
+    let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept log request");
+            let head = read_request_head(&mut stream).await;
+            let _ = stream.write_all(&response).await;
+            let _ = request_tx.send(head);
+        }
+    });
+    seed_remote_vm_with_agent(&state, "remote", "abcdef", &addr.to_string()).await;
+
+    for _ in 0..2 {
+        let (status, body) = post_with_token(
+            state.clone(),
+            "/v1/vms/console",
+            serde_json::json!({ "vm_id": "abcdef" }),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["content"], "remote boot\n");
+    }
+
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&[chv_common::CONSOLE_LOG_AUDIENCE]);
+    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+    let key =
+        jsonwebtoken::DecodingKey::from_secret(b"test-secret").expect("test secret is non-empty");
+    let mut tokens = Vec::new();
+    let mut jtis = Vec::new();
+    for _ in 0..2 {
+        let request = request_rx.recv().await.expect("captured request head");
+        let authorization = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .expect("authorization header present");
+        let bearer = authorization
+            .strip_prefix("Bearer ")
+            .unwrap_or_else(|| panic!("expected Bearer auth, got {authorization:?}"));
+        let segments: Vec<&str> = bearer.split('.').collect();
+        assert_eq!(
+            segments.len(),
+            3,
+            "expected a three-segment JWT: {bearer:?}"
+        );
+        assert!(
+            segments.iter().all(|segment| !segment.is_empty()),
+            "JWT segments must be non-empty: {bearer:?}"
+        );
+        let decoded = jsonwebtoken::decode::<serde_json::Value>(bearer, &key, &validation)
+            .expect("sequential remote request must carry a valid boot-log JWT");
+        assert_eq!(decoded.claims["aud"], chv_common::CONSOLE_LOG_AUDIENCE);
+        let jti = decoded.claims["jti"]
+            .as_str()
+            .expect("jti claim is a string")
+            .to_string();
+        assert!(!jti.is_empty());
+        tokens.push(bearer.to_string());
+        jtis.push(jti);
+    }
+    agent_task.await.expect("fake agent task");
+    assert_ne!(tokens[0], tokens[1], "sequential tokens must differ");
+    assert_ne!(jtis[0], jtis[1], "sequential jti values must differ");
 }
 
 #[tokio::test]
@@ -1308,6 +1396,8 @@ async fn remote_console_log_invalid_json_is_typed_unavailable() {
 #[tokio::test]
 async fn remote_console_log_missing_fields_is_typed_unavailable() {
     for response_body in [
+        r#"{"content":"x","lines":1}"#.as_bytes(),
+        r#"{"vm_id":"othervm","content":"x","lines":1}"#.as_bytes(),
         r#"{"vm_id":"abcdef","content":"x"}"#.as_bytes(),
         r#"{"vm_id":"abcdef","lines":1}"#.as_bytes(),
     ] {
