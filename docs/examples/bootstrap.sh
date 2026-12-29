@@ -117,6 +117,12 @@ acquire_timeout_secs = 5
 [tls]
 ca_cert_path = "${CHV_CONFIG_DIR}/certs/ca.crt"
 ca_key_path = "${CHV_CONFIG_DIR}/certs/ca.key"
+
+# The control plane binary serves the built UI itself (#447); nginx is
+# proxy-only and is needed only for the /ws/ serial-console proxy.
+[webui]
+enabled = true
+dir = "${CHV_UI_DIR}"
 EOF
 chmod 640 "$CHV_CONFIG_DIR/controlplane.toml"
 chown root:"$CHV_USER" "$CHV_CONFIG_DIR/controlplane.toml"
@@ -175,7 +181,10 @@ echo "  1. Start services:"
 echo "       systemctl enable --now chv-controlplane chv-stord chv-nwd"
 echo "       systemctl enable --now chv-agent"
 echo ""
-echo "  2. Install nginx and configure proxy:"
+echo "  2. Optional nginx proxy-only TLS edge (the binary already serves UI/API on"
+echo "     127.0.0.1:8080 and supports [http_tls] for nginx-free HTTPS; nginx is"
+echo "     needed only for the /ws/ serial console):"
+echo "       install /etc/chv/certs/edge.{crt,key}, then:"
 echo "       cp docs/examples/nginx/chv-ui.conf /etc/nginx/sites-available/chv"
 echo "       ln -sf /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv"
 echo "       systemctl restart nginx"
