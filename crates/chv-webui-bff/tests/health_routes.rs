@@ -730,3 +730,131 @@ async fn removed_node_console_url_is_typed_unavailable() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
     assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
 }
+
+#[tokio::test]
+async fn proxied_console_url_defaults_for_node_without_ws_address() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "remote", Some("healthy")).await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Proxied VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = get_with_token(state, "/v1/vms/abcdef/console-url", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["node_id"], "remote");
+    assert_eq!(body["url"], "/ws/vms/remote/abcdef/console");
+    assert!(
+        body["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn remote_console_log_is_fetched_from_owning_agent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "remote", Some("healthy")).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake agent console listener");
+    let addr = listener.local_addr().expect("fake agent addr");
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept log request");
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.expect("read log request");
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = r#"{"vm_id":"abcdef","content":"remote boot\n","lines":1}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write log response");
+        let _ = request_tx.send(head);
+    });
+
+    sqlx::query("UPDATE nodes SET agent_ws_address = ? WHERE node_id = 'remote'")
+        .bind(addr.to_string())
+        .execute(&state.pool)
+        .await
+        .expect("set agent ws address");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Remote VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["vm_id"], "abcdef");
+    assert_eq!(body["content"], "remote boot\n");
+    assert_eq!(body["lines"], 1);
+
+    let request = request_rx.await.expect("captured request head");
+    assert!(
+        request.starts_with("GET /vms/abcdef/console-log HTTP/1.1"),
+        "request: {request}"
+    );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer "),
+        "request: {request}"
+    );
+    server.await.expect("fake agent server");
+}
+
+#[tokio::test]
+async fn unreachable_node_console_log_is_typed_unavailable() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "remote", Some("healthy")).await;
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let closed_addr = closed.local_addr().expect("closed addr");
+    drop(closed);
+    sqlx::query("UPDATE nodes SET agent_ws_address = ? WHERE node_id = 'remote'")
+        .bind(closed_addr.to_string())
+        .execute(&state.pool)
+        .await
+        .expect("set closed agent address");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Remote VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+}

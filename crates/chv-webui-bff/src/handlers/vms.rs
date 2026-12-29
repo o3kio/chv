@@ -4137,6 +4137,195 @@ pub async fn mutate_vm(
     Ok(Json(body))
 }
 
+/// Default agent serial-console listen port (also used for the authenticated
+/// boot-log HTTP endpoint on the same console listener).
+const AGENT_CONSOLE_PORT: u16 = 8444;
+/// Upper bound on a remote console-log JSON response accepted from an agent.
+const MAX_CONSOLE_LOG_RESPONSE_BYTES: usize = 1024 * 1024;
+
+static REMOTE_CONSOLE_LOG_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn console_authority_has_port(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        authority.rsplit_once("]:").is_some()
+    } else {
+        authority.matches(':').count() == 1
+    }
+}
+
+/// Turn a node's `agent_ws_address` (host:port or ws/wss/http/https URL) into
+/// an HTTP(S) origin for the agent console listener.
+fn console_log_origin_from_ws_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("http", trimmed),
+    };
+    let http_scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "http",
+        "https" | "wss" => "https",
+        _ => return None,
+    };
+    let authority = rest
+        .split('/')
+        .next()
+        .map(str::trim)
+        .filter(|authority| !authority.is_empty())?;
+    let authority = if console_authority_has_port(authority) {
+        authority.to_string()
+    } else if authority.starts_with('[') {
+        format!("{authority}:{AGENT_CONSOLE_PORT}")
+    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{authority}]:{AGENT_CONSOLE_PORT}")
+    } else {
+        format!("{authority}:{AGENT_CONSOLE_PORT}")
+    };
+    Some(format!("{http_scheme}://{authority}"))
+}
+
+/// Turn an advertised node address (no port) into an HTTP origin on the
+/// default agent console port.
+fn console_log_origin_from_agent_address(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty() {
+        return None;
+    }
+    if host.contains("://") {
+        return console_log_origin_from_ws_address(host);
+    }
+    let authority = if console_authority_has_port(host) {
+        host.to_string()
+    } else if host.starts_with('[') {
+        format!("{host}:{AGENT_CONSOLE_PORT}")
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{AGENT_CONSOLE_PORT}")
+    } else {
+        // Plain hostname or IPv4 without a port.
+        format!("{host}:{AGENT_CONSOLE_PORT}")
+    };
+    Some(format!("http://{authority}"))
+}
+
+fn resolve_console_log_url(
+    agent_ws_address: Option<&str>,
+    agent_advertise_addr: Option<&str>,
+    agent_grpc_address: Option<&str>,
+    vm_id: &str,
+) -> Option<String> {
+    let origin = agent_ws_address
+        .and_then(console_log_origin_from_ws_address)
+        .or_else(|| agent_advertise_addr.and_then(console_log_origin_from_agent_address))
+        .or_else(|| agent_grpc_address.and_then(console_log_origin_from_agent_address))?;
+    Some(format!("{origin}/vms/{vm_id}/console-log"))
+}
+
+async fn fetch_remote_console_log(
+    state: &AppState,
+    username: &str,
+    node_id: &str,
+    vm_id: &str,
+    url: &str,
+) -> Result<Json<Value>, BffError> {
+    let token = generate_console_token(vm_id, username, &state.console_jwt_secret)
+        .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
+    let client = REMOTE_CONSOLE_LOG_CLIENT
+        .as_ref()
+        .map_err(|e| BffError::Internal(format!("failed to build console log client: {e}")))?;
+
+    let response = client
+        .get(url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                vm_id = %vm_id,
+                node_id = %node_id,
+                error = %error,
+                "failed to fetch remote console log from owning agent"
+            );
+            BffError::ClusterApi {
+                status: 503,
+                code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+                message: format!("console log unavailable: node {node_id} agent is unreachable"),
+            }
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            %status,
+            "owning agent rejected remote console log request"
+        );
+        return Err(BffError::Internal(
+            "failed to read console log from owning node agent".into(),
+        ));
+    }
+
+    let bytes = response.bytes().await.map_err(|error| {
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            error = %error,
+            "failed to read remote console log response body"
+        );
+        BffError::ClusterApi {
+            status: 503,
+            code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+            message: format!("console log unavailable: node {node_id} agent response failed"),
+        }
+    })?;
+    if bytes.len() > MAX_CONSOLE_LOG_RESPONSE_BYTES {
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            bytes = bytes.len(),
+            "remote console log response exceeded size limit"
+        );
+        return Err(BffError::Internal(
+            "remote console log response too large".into(),
+        ));
+    }
+
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            error = %error,
+            "owning agent returned invalid console log JSON"
+        );
+        BffError::Internal("owning agent returned invalid console log".into())
+    })?;
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BffError::Internal("owning agent console log missing content".into()))?;
+    let lines = payload
+        .get("lines")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| BffError::Internal("owning agent console log missing lines".into()))?;
+
+    Ok(Json(json!({
+        "vm_id": vm_id,
+        "content": content,
+        "lines": lines,
+    })))
+}
+
+type ConsoleLogNodeRoute = (Option<String>, Option<String>, Option<String>, i64);
+
 pub async fn get_vm_console(
     State(state): State<AppState>,
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
@@ -4157,6 +4346,47 @@ pub async fn get_vm_console(
         .await
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     require_vm_owner(&mut conn, vm_id, &claims.sub, claims.role == "admin").await?;
+
+    // Resolve the VM's owning node and, when it advertises a reachable agent
+    // console endpoint, fetch the boot log directly from that agent instead of
+    // reading a local file that only exists on the control-plane host.
+    let node_remote_log = match sqlx::query_scalar::<_, Option<String>>(
+        "SELECT node_id FROM live_vms WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to look up vm node: {e}")))?
+    .flatten()
+    {
+        Some(node_id) => {
+            let route: Option<ConsoleLogNodeRoute> = sqlx::query_as(
+                "SELECT agent_ws_address, agent_advertise_addr, agent_grpc_address, \
+                     CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END \
+                     FROM nodes WHERE node_id = ?",
+            )
+            .bind(&node_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up node route: {e}")))?;
+            match route {
+                Some((ws, advertise, grpc, 0)) => resolve_console_log_url(
+                    ws.as_deref(),
+                    advertise.as_deref(),
+                    grpc.as_deref(),
+                    vm_id,
+                )
+                .map(|url| (node_id, url)),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    drop(conn);
+
+    if let Some((node_id, url)) = node_remote_log {
+        return fetch_remote_console_log(&state, &claims.username, &node_id, vm_id, &url).await;
+    }
 
     let log_path = state
         .agent_runtime_dir
@@ -4309,8 +4539,17 @@ pub async fn get_vm_console_url(
     // the URL. The UI passes it as the WebSocket subprotocol
     // (`new WebSocket(url, [token])`), keeping it out of browser history,
     // Referer headers, and proxy access logs.
-    let console_url = match agent_ws_address {
-        Some(addr) if !addr.is_empty() && query.proxied != Some(true) => {
+    // Missing or blank `agent_ws_address` is the normal proxied-mode
+    // configuration: the browser connects to the UI edge and nginx routes
+    // `/ws/vms/{node_id}/...` to the agent. Only a removed node is refused
+    // (handled above); a live node without a direct address is routable
+    // through the proxy map.
+    let direct_ws_address = agent_ws_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty());
+    let console_url = match (direct_ws_address, query.proxied == Some(true)) {
+        (Some(addr), false) => {
             if !is_tls {
                 tracing::warn!(
                     vm_id = %vm_id,
@@ -4320,14 +4559,7 @@ pub async fn get_vm_console_url(
             }
             format!("{}://{}/vms/{}/console", ws_scheme, addr, vm_id)
         }
-        Some(_) => format!("/ws/vms/{}/{}/console", node_id, vm_id),
-        None => {
-            return Err(BffError::ClusterApi {
-                status: 503,
-                code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
-                message: format!("node {} has no routable agent address", node_id),
-            })
-        }
+        _ => format!("/ws/vms/{}/{}/console", node_id, vm_id),
     };
     let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
 
@@ -4906,6 +5138,61 @@ pub(crate) fn cidrs_overlap(a: &str, b: &str) -> bool {
 /// Delegates to the shared helper used by the control-plane attachment IPAM.
 pub(crate) fn generate_ip(vm_id: &str, network_id: &str, cidr: &str) -> Result<String, String> {
     chv_common::generate_ipv4_address(vm_id, network_id, cidr)
+}
+
+#[cfg(test)]
+mod console_log_route_tests {
+    use super::resolve_console_log_url;
+
+    #[test]
+    fn ws_address_takes_precedence_and_supports_ws_schemes() {
+        assert_eq!(
+            resolve_console_log_url(
+                Some("ws://192.0.2.10:9444/"),
+                Some("192.0.2.11"),
+                Some("192.0.2.12"),
+                "vm-1",
+            ),
+            Some("http://192.0.2.10:9444/vms/vm-1/console-log".to_string())
+        );
+        assert_eq!(
+            resolve_console_log_url(Some("wss://node.example"), None, None, "vm-1"),
+            Some("https://node.example:8444/vms/vm-1/console-log".to_string())
+        );
+    }
+
+    #[test]
+    fn advertise_and_grpc_addresses_fall_back_to_console_port() {
+        assert_eq!(
+            resolve_console_log_url(None, Some("192.0.2.11"), Some("192.0.2.12"), "vm-1"),
+            Some("http://192.0.2.11:8444/vms/vm-1/console-log".to_string())
+        );
+        assert_eq!(
+            resolve_console_log_url(None, None, Some("192.0.2.12"), "vm-1"),
+            Some("http://192.0.2.12:8444/vms/vm-1/console-log".to_string())
+        );
+    }
+
+    #[test]
+    fn ipv6_addresses_are_bracketed_and_keep_explicit_ports() {
+        assert_eq!(
+            resolve_console_log_url(None, Some("2001:db8::1"), None, "vm-1"),
+            Some("http://[2001:db8::1]:8444/vms/vm-1/console-log".to_string())
+        );
+        assert_eq!(
+            resolve_console_log_url(None, Some("[2001:db8::1]:9000"), None, "vm-1"),
+            Some("http://[2001:db8::1]:9000/vms/vm-1/console-log".to_string())
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_addresses_return_none() {
+        assert_eq!(resolve_console_log_url(None, None, None, "vm-1"), None);
+        assert_eq!(
+            resolve_console_log_url(Some("ftp://192.0.2.10"), None, None, "vm-1"),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

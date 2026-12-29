@@ -1,26 +1,40 @@
 use axum::{
     extract::{Path, State, WebSocketUpgrade},
-    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderMap, StatusCode},
+    http::{
+        header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
+        HeaderMap, StatusCode,
+    },
     response::{IntoResponse, Response},
     routing::get,
-    Router,
+    Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 nix::ioctl_write_ptr_bad!(set_winsize, nix::libc::TIOCSWINSZ, nix::libc::winsize);
+
+const MAX_TOKEN_LEN: usize = 8192;
+const MAX_VM_ID_LEN: usize = 256;
+/// Maximum tail of `console.log` served by the boot-log endpoint. Matches
+/// the BFF's local read so remote and local results have the same shape.
+const MAX_CONSOLE_LOG_BYTES: u64 = 256 * 1024;
+const MAX_CONSOLE_LOG_LINES: usize = 500;
 
 #[derive(Clone)]
 pub struct ConsoleServer {
     vm_runtime: crate::vm_runtime::VmRuntime,
     jwt_secret: String,
+    /// Agent runtime directory; boot logs live under
+    /// `<runtime_dir>/vms/<vm_id>/console.log`.
+    runtime_dir: PathBuf,
     rate_limiter: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     consumed_tokens: Arc<tokio::sync::Mutex<LruCache<String, Instant>>>,
 }
@@ -54,10 +68,15 @@ struct Claims {
 }
 
 impl ConsoleServer {
-    pub fn new(vm_runtime: crate::vm_runtime::VmRuntime, jwt_secret: String) -> Self {
+    pub fn new(
+        vm_runtime: crate::vm_runtime::VmRuntime,
+        jwt_secret: String,
+        runtime_dir: PathBuf,
+    ) -> Self {
         Self {
             vm_runtime,
             jwt_secret,
+            runtime_dir,
             rate_limiter: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             consumed_tokens: Arc::new(tokio::sync::Mutex::new(LruCache::new(
                 NonZeroUsize::MIN.saturating_add(2047),
@@ -101,6 +120,7 @@ impl ConsoleServer {
 
         Router::new()
             .route("/vms/:vm_id/console", get(Self::ws_handler))
+            .route("/vms/:vm_id/console-log", get(Self::console_log_handler))
             .with_state(self)
     }
 
@@ -143,15 +163,124 @@ impl ConsoleServer {
         None
     }
 
+    /// Authenticated HTTP boot-log endpoint used by the control-plane BFF to
+    /// read the serial log of a VM hosted on this node. Authenticates with the
+    /// same short-lived console JWT as the WebSocket endpoint, carried in the
+    /// `Authorization: Bearer` header (never in the URL). Read-only, so it is
+    /// not subject to the console replay cache or connection rate limit.
+    async fn console_log_handler(
+        State(state): State<ConsoleServer>,
+        Path(vm_id): Path<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        if vm_id.len() > MAX_VM_ID_LEN || chv_common::validate_safe_id(&vm_id).is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+
+        let token = match console_bearer_token_from_headers(&headers) {
+            Some(token) => token,
+            None => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    "console log token missing from Authorization header"
+                );
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+        };
+        if token.len() > MAX_TOKEN_LEN {
+            tracing::warn!(token_len = token.len(), "console log token too long");
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+
+        let claims = match validate_console_token(&token, &state.jwt_secret) {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(error = %error, "console log token validation failed");
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+        };
+        if claims.sub != vm_id {
+            tracing::warn!(
+                claims_sub = %claims.sub,
+                vm_id = %vm_id,
+                "console log token subject mismatch"
+            );
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+
+        let log_path = state
+            .runtime_dir
+            .join("vms")
+            .join(&vm_id)
+            .join("console.log");
+        let log_content = match tokio::fs::File::open(&log_path).await {
+            Ok(mut file) => {
+                let metadata = match file.metadata().await {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %log_path.display(),
+                            error = %error,
+                            "failed to read console log metadata"
+                        );
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                };
+                let offset = metadata.len().saturating_sub(MAX_CONSOLE_LOG_BYTES);
+                if offset > 0 {
+                    if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                        tracing::warn!(
+                            path = %log_path.display(),
+                            error = %error,
+                            "failed to seek console log"
+                        );
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+                let mut buf = Vec::new();
+                if let Err(error) = file.take(MAX_CONSOLE_LOG_BYTES).read_to_end(&mut buf).await {
+                    tracing::warn!(
+                        path = %log_path.display(),
+                        error = %error,
+                        "failed to read console log"
+                    );
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                tracing::warn!(
+                    path = %log_path.display(),
+                    error = %error,
+                    "failed to open console log"
+                );
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+
+        let lines: Vec<&str> = log_content.lines().collect();
+        let line_count = lines.len();
+        let tail = if line_count > MAX_CONSOLE_LOG_LINES {
+            lines[line_count - MAX_CONSOLE_LOG_LINES..].join("\n")
+        } else {
+            log_content
+        };
+
+        Json(serde_json::json!({
+            "vm_id": vm_id,
+            "content": tail,
+            "lines": line_count,
+        }))
+        .into_response()
+    }
+
     async fn ws_handler(
         State(state): State<ConsoleServer>,
         Path(vm_id): Path<String>,
         headers: HeaderMap,
         ws: WebSocketUpgrade,
     ) -> Response {
-        const MAX_TOKEN_LEN: usize = 8192;
-        const MAX_VM_ID_LEN: usize = 256;
-
         if vm_id.len() > MAX_VM_ID_LEN {
             tracing::warn!(vm_id_len = vm_id.len(), "vm_id too long");
             return StatusCode::UNAUTHORIZED.into_response();
@@ -423,6 +552,19 @@ fn console_token_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Extract a console ticket from an HTTP `Authorization: Bearer` header. Used
+/// by the boot-log endpoint (the WebSocket handshake has no custom-header
+/// channel and uses the subprotocol instead).
+fn console_bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 /// Validate a console ticket against the given secret using HS256.
 ///
 /// The token must carry exactly the `chv:console` audience (#660): a normal
@@ -622,6 +764,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_log_requires_console_bearer_token() {
+        let (status, _) = console_log_request(test_console_server(), "test-vm", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let wrong_aud = encode_claims_with_aud(
+            "test-vm",
+            "admin",
+            "chv:session",
+            future_exp(),
+            &test_secret(),
+        );
+        let (status, _) =
+            console_log_request(test_console_server(), "test-vm", Some(&wrong_aud)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn console_log_rejects_subject_mismatch() {
+        let token = encode_claims("other-vm", "admin", future_exp(), &test_secret());
+        let (status, _) = console_log_request(test_console_server(), "test-vm", Some(&token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn console_log_returns_tail_and_line_count() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let log_dir = runtime_dir.path().join("vms").join("test-vm");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("console.log"), "line one\nline two\n").unwrap();
+        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, body) = console_log_request(
+            test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
+            "test-vm",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["vm_id"], "test-vm");
+        assert_eq!(body["content"], "line one\nline two\n");
+        assert_eq!(body["lines"], 2);
+    }
+
+    #[tokio::test]
+    async fn console_log_missing_file_is_empty() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, body) = console_log_request(
+            test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
+            "test-vm",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], "");
+        assert_eq!(body["lines"], 0);
+    }
+
+    #[tokio::test]
+    async fn console_log_caps_tail_at_500_lines() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let log_dir = runtime_dir.path().join("vms").join("test-vm");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let contents = (0..600)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log_dir.join("console.log"), contents).unwrap();
+        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, body) = console_log_request(
+            test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
+            "test-vm",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lines"], 600);
+        let content = body["content"].as_str().unwrap();
+        assert!(content.starts_with("line 100\n"));
+        assert!(content.ends_with("line 599"));
+        assert!(!content.contains("line 99\n"));
+    }
+
+    #[tokio::test]
     async fn try_bind_fails_when_port_in_use() {
         // Bind a temporary listener to occupy the port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -643,10 +868,37 @@ mod tests {
     }
 
     fn test_console_server() -> ConsoleServer {
+        test_console_server_with_runtime_dir(std::env::temp_dir())
+    }
+
+    fn test_console_server_with_runtime_dir(runtime_dir: std::path::PathBuf) -> ConsoleServer {
         let adapter: Arc<dyn chv_agent_runtime_ch::CloudHypervisorAdapter> =
             Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let vm_runtime = crate::vm_runtime::VmRuntime::new(adapter);
-        ConsoleServer::new(vm_runtime, test_secret())
+        ConsoleServer::new(vm_runtime, test_secret(), runtime_dir)
+    }
+
+    async fn console_log_request(
+        server: ConsoleServer,
+        vm_id: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let app = server.router();
+        let mut builder = axum::http::Request::builder().uri(format!("/vms/{vm_id}/console-log"));
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, body)
     }
 
     /// A raw HTTP/1.1 WebSocket upgrade request. Needed for assertions that
@@ -1174,7 +1426,7 @@ mod tests {
         let subscribed = Arc::new(tokio::sync::Notify::new());
         let adapter = LagPtyAdapter::new(live_tx.clone(), subscribed.clone());
         let vm_runtime = crate::vm_runtime::VmRuntime::new(Arc::new(adapter));
-        let app = ConsoleServer::new(vm_runtime, test_secret()).router();
+        let app = ConsoleServer::new(vm_runtime, test_secret(), std::env::temp_dir()).router();
 
         let (client, server_io) = tokio::io::duplex(64);
         tokio::spawn(async move {
