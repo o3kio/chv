@@ -82,6 +82,27 @@ enum TapRestoreAction {
     Up(bool),
 }
 
+/// Kernel queue mode of an existing VM TAP. This must match `multi_queue` on
+/// `ip tuntap del` because TUNSETIFF rejects mismatched flags with EINVAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapQueueMode {
+    Plain,
+    MultiQueue,
+}
+
+impl TapQueueMode {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Plain => Self::MultiQueue,
+            Self::MultiQueue => Self::Plain,
+        }
+    }
+
+    fn is_multi_queue(self) -> bool {
+        matches!(self, Self::MultiQueue)
+    }
+}
+
 /// Successful NIC attach plus everything needed to compensate it if a later
 /// step of the overall attach (eBPF load, policy refresh) fails. Fresh taps
 /// are deleted on rollback; reused taps are restored (never deleted), and the
@@ -745,6 +766,49 @@ impl LinuxExecutor {
             .any(|pair| pair[0] == "state" && pair[1] == "DOWN")
     }
 
+    /// Whether `ip -d -o link show dev <tap>` reports an `IFF_MULTI_QUEUE`
+    /// tap. iproute2 prints the tun-specific flags as whitespace-separated
+    /// tokens in the `tun type tap ...` block (`multi_queue numqueues 0 ...`),
+    /// sometimes wrapped with `\` continuations. Match whole tokens only, and
+    /// only inside that tun block, stopping before post-kind `alias`/`altname`
+    /// fields, so `numtxqueues`/`numrxqueues` or alias values such as
+    /// `alias foo multi_queue bar` cannot be mistaken for the flag.
+    fn parse_tap_multi_queue(detail: &str) -> bool {
+        let tokens: Vec<&str> = detail
+            .split_whitespace()
+            .map(|token| token.trim_end_matches('\\'))
+            .collect();
+        let Some(tun_idx) = tokens
+            .windows(3)
+            .position(|triple| triple[0] == "tun" && triple[1] == "type" && triple[2] == "tap")
+        else {
+            return false;
+        };
+        let tun_details = &tokens[tun_idx + 3..];
+        let details_end = tun_details
+            .iter()
+            .position(|token| *token == "alias" || *token == "altname")
+            .unwrap_or(tun_details.len());
+        tun_details[..details_end].contains(&"multi_queue")
+    }
+
+    /// Whether stderr from `ip` reports that the link does not exist. This is
+    /// used only to classify an explicit absence; permission and other host
+    /// failures must never be mistaken for an absent/deleted tap.
+    fn is_tap_absent_stderr(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("cannot find device")
+            || lower.contains("no such device")
+            || lower.contains("does not exist")
+    }
+
+    /// Whether stderr from `ip tuntap del` is the kernel's EINVAL rejection
+    /// caused by a queue-mode mismatch (`IFF_MULTI_QUEUE` vs plain tap).
+    fn is_tap_invalid_argument_stderr(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("invalid argument") || lower.contains("einval")
+    }
+
     /// Whether `ip -o addr show` reports any globally routable address on the
     /// device. IPv4 addresses (including link-local 169.254/16) and non
     /// link-local IPv6 addresses mean the interface is already carrying host
@@ -1226,6 +1290,138 @@ impl LinuxExecutor {
             args.push("multi_queue".to_string());
         }
         args
+    }
+
+    /// Arguments for deleting an existing VM TAP. The kernel's TUNSETIFF
+    /// delete ioctl requires the same `IFF_MULTI_QUEUE` flag the tap was
+    /// created with; deleting a multiqueue tap without `multi_queue` (or a
+    /// plain tap with it) fails with EINVAL and leaks the link.
+    fn tap_delete_args(tap_name: &str, multi_queue: bool) -> Vec<String> {
+        let mut args = vec![
+            "tuntap".to_string(),
+            "del".to_string(),
+            "dev".to_string(),
+            tap_name.to_string(),
+            "mode".to_string(),
+            "tap".to_string(),
+        ];
+        if multi_queue {
+            args.push("multi_queue".to_string());
+        }
+        args
+    }
+
+    /// Detect the queue mode of an existing TAP from `ip -d -o link show`.
+    /// `Ok(None)` is returned only when ip explicitly reports the device does
+    /// not exist; every other query failure is an error so it is never
+    /// mistaken for a successful detach or an absent tap.
+    async fn query_tap_queue_mode_with_program(
+        program: &str,
+        tap_name: &str,
+    ) -> Result<Option<TapQueueMode>, ChvError> {
+        let out = Command::new(program)
+            .args(["-d", "-o", "link", "show", "dev", tap_name])
+            .output()
+            .await
+            .map_err(|e| ChvError::Io {
+                path: program.to_string(),
+                source: e,
+            })?;
+        if out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stdout);
+            return Ok(Some(if Self::parse_tap_multi_queue(&detail) {
+                TapQueueMode::MultiQueue
+            } else {
+                TapQueueMode::Plain
+            }));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if Self::is_tap_absent_stderr(&stderr) {
+            return Ok(None);
+        }
+        Err(ChvError::NetworkUnavailable {
+            resource: "ip".to_string(),
+            reason: format!(
+                "ip -d -o link show dev {tap_name} failed: {}",
+                stderr.trim()
+            ),
+        })
+    }
+
+    /// Delete a VM TAP using the kernel-required queue flag, shared by normal
+    /// NIC detach and attach-failure compensation.
+    ///
+    /// Already-absent taps are a successful no-op. If the TAP details cannot
+    /// be queried (a race or unexpected `ip -d` failure), deletion is still
+    /// attempted with bounded fallback: the alternate queue mode is tried only
+    /// when the kernel rejects the first attempt with EINVAL. All other
+    /// failures (permission errors, command failures, etc.) are returned
+    /// fail-closed.
+    async fn delete_tap(tap_name: &str) -> Result<(), ChvError> {
+        Self::delete_tap_with_program("ip", tap_name).await
+    }
+
+    async fn delete_tap_with_program(program: &str, tap_name: &str) -> Result<(), ChvError> {
+        let first_mode = match Self::query_tap_queue_mode_with_program(program, tap_name).await {
+            Ok(Some(mode)) => mode,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                warn!(
+                    tap = %tap_name,
+                    error = %error,
+                    "failed to query TAP queue mode; attempting bounded delete fallback"
+                );
+                TapQueueMode::Plain
+            }
+        };
+
+        let mut first_error = None;
+        for (attempt, mode) in [first_mode, first_mode.reversed()].into_iter().enumerate() {
+            let args = Self::tap_delete_args(tap_name, mode.is_multi_queue());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = Command::new(program)
+                .args(&arg_refs)
+                .output()
+                .await
+                .map_err(|e| ChvError::Io {
+                    path: program.to_string(),
+                    source: e,
+                })?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if Self::is_tap_absent_stderr(&stderr) {
+                return Ok(());
+            }
+            let reason = format!(
+                "ip tuntap del dev {} mode tap{} failed: {}",
+                tap_name,
+                if mode.is_multi_queue() {
+                    " multi_queue"
+                } else {
+                    ""
+                },
+                stderr.trim()
+            );
+            if attempt == 0 && Self::is_tap_invalid_argument_stderr(&stderr) {
+                warn!(
+                    tap = %tap_name,
+                    first_mode = ?first_mode,
+                    "TAP delete rejected queue mode; retrying with alternate mode"
+                );
+                first_error = Some(reason);
+                continue;
+            }
+            return Err(ChvError::NetworkUnavailable {
+                resource: "ip".to_string(),
+                reason,
+            });
+        }
+        Err(ChvError::NetworkUnavailable {
+            resource: "ip".to_string(),
+            reason: first_error.unwrap_or_else(|| format!("ip tuntap del dev {tap_name} failed")),
+        })
     }
 
     async fn run_nft(args: &[&str]) -> Result<(), ChvError> {
@@ -1940,23 +2136,8 @@ impl LinuxExecutor {
     ) -> Result<(), ChvError> {
         let mut errors = Vec::new();
         if tap_created {
-            match Command::new("ip")
-                .args(["tuntap", "del", "dev", tap_name, "mode", "tap"])
-                .output()
-                .await
-            {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !(stderr.contains("cannot find device") || stderr.contains("No such device"))
-                    {
-                        errors.push(format!(
-                            "delete created tap {tap_name} failed: {}",
-                            stderr.trim()
-                        ));
-                    }
-                }
-                Err(e) => errors.push(format!("ip tuntap del dev {tap_name} failed: {e}")),
+            if let Err(e) = Self::delete_tap(tap_name).await {
+                errors.push(format!("delete created tap {tap_name} failed: {e}"));
             }
         } else if let Some(prior) = prior_tap {
             if let Err(e) = self.restore_tap_state(tap_name, prior).await {
@@ -2635,29 +2816,7 @@ impl NetworkExecutor for LinuxExecutor {
             });
         }
         let tap_handle = Self::tap_name_for_nic(nic_id);
-        let out = Command::new("ip")
-            .args(["tuntap", "del", "dev", &tap_handle, "mode", "tap"])
-            .output()
-            .await
-            .map_err(|e| ChvError::Io {
-                path: "ip".to_string(),
-                source: e,
-            })?;
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("cannot find device") || stderr.contains("No such device") {
-                return Ok(());
-            }
-            return Err(ChvError::NetworkUnavailable {
-                resource: "ip".to_string(),
-                reason: format!(
-                    "ip tuntap del dev {} mode tap failed: {}",
-                    tap_handle, stderr
-                ),
-            });
-        }
-
+        Self::delete_tap(&tap_handle).await?;
         info!(tap = %tap_handle, "detached VM NIC");
         Ok(())
     }
@@ -4120,6 +4279,342 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tap_delete_args_select_multiqueue_only_for_multiqueue_taps() {
+        assert_eq!(
+            LinuxExecutor::tap_delete_args("tap-12ab", true),
+            vec![
+                "tuntap".to_string(),
+                "del".to_string(),
+                "dev".to_string(),
+                "tap-12ab".to_string(),
+                "mode".to_string(),
+                "tap".to_string(),
+                "multi_queue".to_string(),
+            ],
+            "deleting an IFF_MULTI_QUEUE tap without multi_queue fails with \
+             EINVAL and leaks the tap"
+        );
+        assert_eq!(
+            LinuxExecutor::tap_delete_args("tap-12ab", false),
+            vec![
+                "tuntap".to_string(),
+                "del".to_string(),
+                "dev".to_string(),
+                "tap-12ab".to_string(),
+                "mode".to_string(),
+                "tap".to_string(),
+            ],
+            "plain taps must keep the plain delete arguments"
+        );
+    }
+
+    #[test]
+    fn parse_tap_multi_queue_handles_plain_multiqueue_and_continuation_formats() {
+        let plain = r#"2: tapPlain: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default qlen 1000\    link/ether 66:69:6f:f7:95:36 brd ff:ff:ff:ff:ff:ff promiscuity 0  allmulti 0 \    tun type tap pi off vnet_hdr off persist on addrgenmode eui64 numtxqueues 1 numrxqueues 1 gso_max_size 65536 "#;
+        assert!(
+            !LinuxExecutor::parse_tap_multi_queue(plain),
+            "plain tap detail must not be detected as multiqueue"
+        );
+
+        let multi = r#"3: tapMulti: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default qlen 1000\    link/ether 0e:b8:b0:a8:03:75 brd ff:ff:ff:ff:ff:ff promiscuity 0  allmulti 0 \    tun type tap pi off vnet_hdr off multi_queue numqueues 0 numdisabled 0 persist on addrgenmode eui64 numtxqueues 256 numrxqueues 256 "#;
+        assert!(
+            LinuxExecutor::parse_tap_multi_queue(multi),
+            "multiqueue tap detail must be detected from the multi_queue token"
+        );
+
+        let multiline = "4: tapq: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n    link/ether aa:bb:cc:dd:ee:ff\n    tun type tap pi off vnet_hdr off\n      multi_queue numqueues 0 numdisabled 0 persist on\n";
+        assert!(LinuxExecutor::parse_tap_multi_queue(multiline));
+
+        let wrapped_token = "5: tapq: <BROADCAST,MULTICAST>\n    tun type tap pi off vnet_hdr off multi_queue\\\n      numqueues 0\n";
+        assert!(LinuxExecutor::parse_tap_multi_queue(wrapped_token));
+
+        let alias_before_tun = "6: tapq: <BROADCAST,MULTICAST> alias multi_queue\n    tun type tap pi off vnet_hdr off persist on numtxqueues 1 numrxqueues 1\n";
+        assert!(
+            !LinuxExecutor::parse_tap_multi_queue(alias_before_tun),
+            "non-tun tokens must not be mistaken for the multi_queue flag"
+        );
+
+        // Real iproute2 6.x prints alias/altname AFTER the tun block; an alias
+        // string containing `multi_queue` must not misclassify a plain tap.
+        let alias_after_tun = r#"7: tapq: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default qlen 1000\    link/ether 02:00:00:00:00:07 brd ff:ff:ff:ff:ff:ff promiscuity 0  allmulti 0 minmtu 68 maxmtu 65521 \    tun type tap pi off vnet_hdr off persist on addrgenmode eui64 numtxqueues 1 numrxqueues 1 gso_max_size 65536 gso_max_segs 65535 \    alias foo multi_queue bar"#;
+        assert!(
+            !LinuxExecutor::parse_tap_multi_queue(alias_after_tun),
+            "alias containing multi_queue after the tun block must not be parsed as the flag"
+        );
+        let altname_after_tun = r#"8: tapq: <BROADCAST,MULTICAST> mtu 1500\    tun type tap pi off vnet_hdr off persist on numtxqueues 1 numrxqueues 1 \    altname multi_queue"#;
+        assert!(
+            !LinuxExecutor::parse_tap_multi_queue(altname_after_tun),
+            "altname after the tun block must not be parsed as the flag"
+        );
+        let multi_with_alias = r#"9: tapq: <BROADCAST,MULTICAST> mtu 1500\    tun type tap pi off vnet_hdr off multi_queue numqueues 0 numdisabled 0 persist on numtxqueues 256 numrxqueues 256 \    alias foo multi_queue bar"#;
+        assert!(
+            LinuxExecutor::parse_tap_multi_queue(multi_with_alias),
+            "real multi_queue flag before the alias block must still be detected"
+        );
+        assert!(!LinuxExecutor::parse_tap_multi_queue(
+            "10: tapq: <BROADCAST,MULTICAST> mtu 1500"
+        ));
+    }
+
+    #[test]
+    fn tap_delete_stderr_classification_keeps_real_failures_fail_closed() {
+        assert!(LinuxExecutor::is_tap_absent_stderr(
+            "Device \"tap-12ab\" does not exist."
+        ));
+        assert!(LinuxExecutor::is_tap_absent_stderr(
+            "Cannot find device \"tap-12ab\""
+        ));
+        assert!(LinuxExecutor::is_tap_absent_stderr(
+            "ioctl(TUNSETIFF): No such device"
+        ));
+        let permission = "RTNETLINK answers: Operation not permitted";
+        assert!(!LinuxExecutor::is_tap_absent_stderr(permission));
+        assert!(!LinuxExecutor::is_tap_invalid_argument_stderr(permission));
+        assert!(LinuxExecutor::is_tap_invalid_argument_stderr(
+            "ioctl(TUNSETIFF): Invalid argument"
+        ));
+        assert!(LinuxExecutor::is_tap_invalid_argument_stderr(
+            "ioctl(TUNSETIFF): EINVAL"
+        ));
+    }
+
+    fn write_fake_ip(dir: &tempfile::TempDir, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.path().join("fake-ip");
+        let script = format!(
+            "#!/bin/sh\nlog_path=\"${{0}}.calls\"\nprintf '%s\\n' \"$*\" >> \"$log_path\"\n{body}\n"
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.to_string_lossy().into_owned()
+    }
+
+    fn read_fake_ip_calls(program: &str) -> Vec<String> {
+        std::fs::read_to_string(format!("{program}.calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn delete_tap_retries_alternate_mode_once_after_invalid_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-race")
+    printf '%s\n' '3: tap-race: <BROADCAST,MULTICAST> tun type tap pi off multi_queue numqueues 0'
+    exit 0
+    ;;
+  "tuntap del dev tap-race mode tap multi_queue")
+    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-race mode tap")
+    exit 0
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        LinuxExecutor::delete_tap_with_program(&program, "tap-race")
+            .await
+            .expect("EINVAL alternate-mode retry must succeed");
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec![
+                "-d -o link show dev tap-race".to_string(),
+                "tuntap del dev tap-race mode tap multi_queue".to_string(),
+                "tuntap del dev tap-race mode tap".to_string(),
+            ],
+            "must query once, try the detected mode once, then one alternate retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tap_query_failure_uses_bounded_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-qfail")
+    printf '%s\n' 'RTNETLINK answers: Operation not permitted' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-qfail mode tap")
+    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-qfail mode tap multi_queue")
+    exit 0
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        LinuxExecutor::delete_tap_with_program(&program, "tap-qfail")
+            .await
+            .expect("query failure must fall back to bounded delete retry");
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec![
+                "-d -o link show dev tap-qfail".to_string(),
+                "tuntap del dev tap-qfail mode tap".to_string(),
+                "tuntap del dev tap-qfail mode tap multi_queue".to_string(),
+            ],
+            "query failure must not be treated as absence; plain then EINVAL retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tap_real_failures_stay_fail_closed_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-perm")
+    printf '%s\n' '2: tap-perm: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1'
+    exit 0
+    ;;
+  "tuntap del dev tap-perm mode tap")
+    printf '%s\n' 'RTNETLINK answers: Operation not permitted' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-perm mode tap multi_queue")
+    exit 0
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        let err = LinuxExecutor::delete_tap_with_program(&program, "tap-perm")
+            .await
+            .expect_err("permission failure must not be masked");
+        assert!(
+            matches!(err, ChvError::NetworkUnavailable { .. }),
+            "expected NetworkUnavailable, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("Operation not permitted"),
+            "permission stderr must surface: {err}"
+        );
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec![
+                "-d -o link show dev tap-perm".to_string(),
+                "tuntap del dev tap-perm mode tap".to_string(),
+            ],
+            "non-EINVAL failure must not retry the alternate queue mode"
+        );
+
+        // Query failure + both delete attempts EINVAL must stop after exactly
+        // one alternate retry and return an error (no infinite loop).
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-einval")
+    printf '%s\n' 'RTNETLINK answers: Operation not supported' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-einval mode tap")
+    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
+    exit 1
+    ;;
+  "tuntap del dev tap-einval mode tap multi_queue")
+    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
+    exit 1
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        let err = LinuxExecutor::delete_tap_with_program(&program, "tap-einval")
+            .await
+            .expect_err("exhausted bounded retries must return an error");
+        assert!(
+            matches!(err, ChvError::NetworkUnavailable { .. }),
+            "expected NetworkUnavailable, got {err:?}"
+        );
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec![
+                "-d -o link show dev tap-einval".to_string(),
+                "tuntap del dev tap-einval mode tap".to_string(),
+                "tuntap del dev tap-einval mode tap multi_queue".to_string(),
+            ],
+            "must stop after one alternate-mode retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tap_treats_absent_tap_as_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-absent")
+    printf '%s\n' 'Device "tap-absent" does not exist.' >&2
+    exit 1
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        LinuxExecutor::delete_tap_with_program(&program, "tap-absent")
+            .await
+            .expect("query-confirmed absence must be Ok");
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec!["-d -o link show dev tap-absent".to_string()],
+            "absent query must not issue a delete"
+        );
+
+        // Race where the tap disappears between query and delete: delete's
+        // explicit absence stderr is also Ok, without alternate-mode retry.
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake_ip(
+            &dir,
+            r#"case "$*" in
+  "-d -o link show dev tap-gone")
+    printf '%s\n' '2: tap-gone: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1'
+    exit 0
+    ;;
+  "tuntap del dev tap-gone mode tap")
+    printf '%s\n' 'Cannot find device "tap-gone"' >&2
+    exit 1
+    ;;
+  *)
+    printf 'unexpected fake ip args: %s\n' "$*" >&2
+    exit 42
+    ;;
+esac"#,
+        );
+        LinuxExecutor::delete_tap_with_program(&program, "tap-gone")
+            .await
+            .expect("delete-confirmed absence must be Ok");
+        assert_eq!(
+            read_fake_ip_calls(&program),
+            vec![
+                "-d -o link show dev tap-gone".to_string(),
+                "tuntap del dev tap-gone mode tap".to_string(),
+            ],
+            "delete absence must not be retried"
+        );
+    }
+
     // ---- fabric plan present but unrealizable (m6) -------------------------
 
     fn vxlan_spec_with_fabric(vni: u32, overlay_type: i32) -> TopologySpec {
@@ -4470,6 +4965,179 @@ mod tests {
         let mut expected = vec![br.clone(), veth_name.clone()];
         expected.sort();
         assert_eq!(owned, expected, "owned set must be exactly {{br, veth}}");
+    }
+
+    /// End-to-end proof against real iproute2/kernel that the shared TAP
+    /// deletion helper detaches both multiqueue and plain taps through
+    /// `detach_vm_nic` and `compensate_attach` without leaking. Requires root
+    /// + `ip`; run ONLY inside an isolated network namespace, e.g.:
+    ///   unshare -n cargo test -p chv-nwd-core --lib \
+    ///     executor::tests::tap_delete_detaches_real_multiqueue_and_plain_taps \
+    ///     -- --ignored --exact
+    #[tokio::test]
+    #[ignore = "requires root + iproute2; run inside isolated netns (unshare -n)"]
+    async fn tap_delete_detaches_real_multiqueue_and_plain_taps() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command as StdCommand;
+
+        // Safety: refuse to create/delete any links unless this process is in
+        // its own network namespace (e.g. accidental host `--ignored` run).
+        {
+            let self_ns =
+                std::fs::metadata("/proc/self/ns/net").expect("read /proc/self/ns/net metadata");
+            let init_ns =
+                std::fs::metadata("/proc/1/ns/net").expect("read /proc/1/ns/net metadata");
+            assert_ne!(
+                (self_ns.dev(), self_ns.ino()),
+                (init_ns.dev(), init_ns.ino()),
+                "refusing to run real TAP test in the initial network namespace; \
+                 run inside an isolated `unshare -n` namespace"
+            );
+        }
+
+        fn sh(args: &[&str]) {
+            let status = StdCommand::new("ip")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn ip");
+            assert!(status.success(), "ip {:?} failed with {:?}", args, status);
+        }
+
+        fn link_exists(name: &str) -> bool {
+            StdCommand::new("ip")
+                .args(["link", "show", "dev", name])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+
+        // Collision-averse nic IDs derive distinct IFNAMSIZ-safe tap names.
+        let u = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            format!("{:04x}{:04x}", std::process::id() & 0xffff, nanos & 0xffff)
+        };
+        let multi_nic = format!("tap-test-multi-{u}");
+        let plain_nic = format!("tap-test-plain-{u}");
+        let multi_tap = LinuxExecutor::tap_name_for_nic(&multi_nic);
+        let plain_tap = LinuxExecutor::tap_name_for_nic(&plain_nic);
+        assert!(multi_tap.len() <= 15 && plain_tap.len() <= 15);
+        assert!(!link_exists(&multi_tap), "pre-existing link {multi_tap}");
+        assert!(!link_exists(&plain_tap), "pre-existing link {plain_tap}");
+
+        // Best-effort cleanup on panic/success. Use `ip link del`, which
+        // removes either queue mode, so a failed assertion cannot leak a tap.
+        struct Cleanup {
+            links: Vec<String>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for link in self.links.iter().rev() {
+                    let _ = StdCommand::new("ip")
+                        .args(["link", "del", "dev", link])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            links: vec![multi_tap.clone(), plain_tap.clone()],
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let executor = LinuxExecutor::new(dir.path().join("runtime"));
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-tap-detach".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+
+        // 1. detach_vm_nic: real multiqueue TAP created with tap_create_args.
+        let create_multi = LinuxExecutor::tap_create_args(&multi_tap, true);
+        let create_multi_refs: Vec<&str> = create_multi.iter().map(String::as_str).collect();
+        sh(&create_multi_refs);
+        assert_eq!(
+            LinuxExecutor::query_tap_queue_mode_with_program("ip", &multi_tap)
+                .await
+                .unwrap(),
+            Some(TapQueueMode::MultiQueue),
+            "live query must detect IFF_MULTI_QUEUE"
+        );
+        executor
+            .detach_vm_nic(&multi_nic, ownership.clone())
+            .await
+            .expect("detach_vm_nic must delete a live multiqueue tap");
+        assert!(!link_exists(&multi_tap), "multiqueue tap leaked");
+        assert_eq!(
+            LinuxExecutor::query_tap_queue_mode_with_program("ip", &multi_tap)
+                .await
+                .unwrap(),
+            None,
+            "detached tap query must report absent"
+        );
+        executor
+            .detach_vm_nic(&multi_nic, ownership.clone())
+            .await
+            .expect("detaching an already-absent tap must stay Ok");
+
+        // 2. detach_vm_nic: plain TAP preserves existing behavior. Give it a
+        // real alias containing `multi_queue` (iproute2 prints alias after
+        // the tun block) to prove the parser does not misclassify it.
+        let create_plain = LinuxExecutor::tap_create_args(&plain_tap, false);
+        let create_plain_refs: Vec<&str> = create_plain.iter().map(String::as_str).collect();
+        sh(&create_plain_refs);
+        sh(&[
+            "link",
+            "set",
+            "dev",
+            &plain_tap,
+            "alias",
+            "foo multi_queue bar",
+        ]);
+        assert_eq!(
+            LinuxExecutor::query_tap_queue_mode_with_program("ip", &plain_tap)
+                .await
+                .unwrap(),
+            Some(TapQueueMode::Plain),
+            "plain tap alias containing multi_queue must not be misclassified"
+        );
+        executor
+            .detach_vm_nic(&plain_nic, ownership)
+            .await
+            .expect("detach_vm_nic must delete a live plain tap");
+        assert!(!link_exists(&plain_tap), "plain tap leaked");
+
+        // 3. compensate_attach rollback of a freshly created multiqueue tap.
+        sh(&create_multi_refs);
+        executor
+            .compensate_attach(&multi_tap, true, None, None)
+            .await
+            .expect("compensate_attach must delete a created multiqueue tap");
+        assert!(
+            !link_exists(&multi_tap),
+            "compensated multiqueue tap leaked"
+        );
+        executor
+            .compensate_attach(&multi_tap, true, None, None)
+            .await
+            .expect("compensating an already-absent tap must stay Ok");
+
+        // 4. compensate_attach rollback of a freshly created plain tap.
+        sh(&create_plain_refs);
+        executor
+            .compensate_attach(&plain_tap, true, None, None)
+            .await
+            .expect("compensate_attach must delete a created plain tap");
+        assert!(!link_exists(&plain_tap), "compensated plain tap leaked");
     }
 
     #[tokio::test]
