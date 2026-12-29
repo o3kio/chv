@@ -846,6 +846,108 @@ async fn vm_sort_power_state_uses_fail_closed_fallback() {
     assert_fields(stopped, "Stopped", "Running", None, "unknown");
 }
 
+/// #1256 Wave 9 L4a: immediate BFF projection after the Core-managed
+/// parallel-start winner converges. The winner row is stamped Running at the
+/// accepted generation (health stays unknown/honest); the refused VM keeps
+/// its stale non-Running observation; a genuinely unknown runtime observation
+/// remains fail-closed Unknown.
+#[tokio::test]
+async fn vm_projection_shows_immediate_start_winner_running_and_keeps_refused_unknown_fail_closed()
+{
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    for (vm_id, observed_generation, runtime_status, health_status, observed_power) in [
+        (
+            "vm-immediate-winner",
+            42_i64,
+            "Running",
+            None,
+            Some("Running"),
+        ),
+        (
+            "vm-immediate-refused",
+            41_i64,
+            "Stopped",
+            Some("Unknown"),
+            Some("Stopped"),
+        ),
+        (
+            "vm-immediate-unknown",
+            41_i64,
+            "unknown",
+            Some("Unknown"),
+            None,
+        ),
+    ] {
+        seed_vm(&state, vm_id, "Running").await;
+        sqlx::query("UPDATE vm_desired_state SET desired_generation = 42 WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(&state.pool)
+            .await
+            .expect("bump desired generation");
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, ?, ?, ?, 'n-1', ?)",
+        )
+        .bind(vm_id)
+        .bind(observed_generation)
+        .bind(runtime_status)
+        .bind(health_status)
+        .bind(observed_power)
+        .execute(&state.pool)
+        .await
+        .expect("seed observed row");
+    }
+
+    let (status, list) = post_with_token(
+        state.clone(),
+        "/v1/vms",
+        &token,
+        r#"{"page":1,"page_size":50}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm list body: {list}");
+    let items = list["items"].as_array().expect("items array");
+    let find = |vm_id: &str| {
+        items
+            .iter()
+            .find(|vm| vm["vm_id"] == vm_id)
+            .unwrap_or_else(|| panic!("VM {vm_id} missing: {items:?}"))
+    };
+
+    let winner = find("vm-immediate-winner");
+    assert_fields(winner, "Running", "Running", Some("Running"), "observed");
+    assert_eq!(winner["runtime_status"], "Running");
+    assert_eq!(winner["desired_generation"], 42);
+
+    let refused = find("vm-immediate-refused");
+    assert_fields(refused, "Stopped", "Running", Some("Stopped"), "observed");
+    assert_eq!(refused["runtime_status"], "Stopped");
+
+    let unknown = find("vm-immediate-unknown");
+    assert_fields(unknown, "Unknown", "Running", None, "unknown");
+    assert_eq!(unknown["runtime_status"], "unknown");
+
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/vms/get",
+        &token,
+        r#"{"vm_id":"vm-immediate-winner"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm detail body: {detail}");
+    assert_fields(
+        &detail["summary"],
+        "Running",
+        "Running",
+        Some("Running"),
+        "observed",
+    );
+}
+
 async fn seed_network_with_nic_row(state: &AppState, network_id: &str) {
     sqlx::query(
         "INSERT INTO networks \

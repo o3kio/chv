@@ -1686,8 +1686,78 @@ mod tests {
                 crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap())
                     .unwrap();
             assert_eq!(spec.desired_state, expected_state);
+            let evidence = cache
+                .vm_power_state_evidence("vm-a")
+                .expect("projected lifecycle power evidence");
+            assert_eq!(
+                evidence.desired_power_state,
+                expected_state.to_ascii_lowercase(),
+                "lifecycle projection must carry the accepted desired state"
+            );
+            assert_eq!(
+                evidence.observed_power_state,
+                expected_state.to_ascii_lowercase(),
+                "a succeeded Core StartVm/lifecycle projection must expose the observed state immediately"
+            );
             drop(cache);
         }
+    }
+
+    /// #1256 Wave 9 L4a: a failed/refused Core StartVm never reaches the
+    /// post-success projection arm, so the agent cache must keep its prior
+    /// non-Running observation and generation instead of fabricating Running.
+    #[tokio::test]
+    async fn failed_core_start_projection_does_not_fabricate_running() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            let mut def = definition("vm-start-failed");
+            def.observed_power_state = ObservedPowerState::Stopped;
+            cache.project_vm_with_generation(
+                &def,
+                "41".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+            cache.update_vm_observed_power_state("vm-start-failed", "Stopped");
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Err(
+            RuntimeFailure::RuntimeUnavailable,
+        )]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let mut journal = entry(
+            OperationKind::StartVm,
+            "vm-start-failed",
+            envelope(MutationCommand::StartVm {
+                vm_id: VmId::new("vm-start-failed").unwrap(),
+            }),
+        );
+        journal.request_metadata = Some(OperationRequestMetadata {
+            requested_by: "cp".to_string(),
+            external_operation_id: "external-failed-start".to_string(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: Some(42),
+        });
+        let outcome = wrapper.execute(journal).await;
+        assert!(matches!(outcome, Err(RuntimeFailure::RuntimeUnavailable)));
+        assert_eq!(stub.calls(), 1);
+        let cache = f.cache.lock().await;
+        let evidence = cache
+            .vm_power_state_evidence("vm-start-failed")
+            .expect("prior projected evidence");
+        assert_eq!(
+            evidence.observed_power_state, "stopped",
+            "a failed StartVm must not fabricate a Running observation"
+        );
+        assert_eq!(
+            cache.get_generation("vm", "vm-start-failed"),
+            Some(&"41".to_string()),
+            "a failed StartVm must not advance the projected generation"
+        );
     }
 
     #[tokio::test]
