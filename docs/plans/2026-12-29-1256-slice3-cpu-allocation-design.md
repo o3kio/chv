@@ -1,10 +1,21 @@
 # #1256 Slice 3 CPU Affinity, Dedicated Allocation, and Host Topology Design Gate
 
-**Status:** design/planning gate only (2026-12-29). This document changes no
-production code, proto/generated Rust, database migration, capability
-advertisement/enablement, qualification claim, issue state, or release status.
+**Status:** design/planning gate only (2026-12-29), **accepted by maintainer
+decision 2026-12-29**. This document changes no production code,
+proto/generated Rust, database migration, capability advertisement/enablement,
+qualification claim, issue state, or release status.
 [#1256](https://github.com/o3kio/chv/issues/1256) stays open; slices 3–4 remain
 unimplemented and slice 2 remains unqualified.
+
+**Recorded maintainer decisions (2026-12-29):** the slice-3 design gate is
+accepted; one additive CP carrier migration is approved in principle at
+implementation time (no Core migration, no concrete slot reserved; coordinate
+with `#974`); slice 3 is scheduled only with dedicated capacity that does not
+displace P0/P1 qualification lanes; slice 4 NUMA/zones is deferred; 1 GiB
+hugepage and cross-node gaps stay explicit and `cpu-allocation` stays
+default-off/unadvertised. See
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§3.6. This decision authorizes no implementation start by itself.
 
 **Baseline:** `origin/main@a34553a4`. Current migration heads are Core
 `0020_iso_media_boot_order_operations.sql` and CP
@@ -376,9 +387,10 @@ are explicitly out of scope (§6).
     preserving resolved topology, `core_scheduling`, and SMT/isolation policy.
     Neither mode falls back to `standard` or loses its mode in destination
     rebuild/restore validation.
-- **Interaction with `max_vcpus`/ADR-052 B4 reservations.** B4.1 is
-  decision-blocked and not implemented in the baseline. Slice 3 must not assume
-  it. Until an approved B4 implementation defines the hotplug ceiling/affinity
+- **Interaction with `max_vcpus`/ADR-052 B4 reservations.** B4.1 is not
+  implemented in the baseline (its §6 rulings were recorded 2026-12-29, but
+  implementation remains separately gated). Slice 3 must not assume it. Until
+  an approved B4 implementation defines the hotplug ceiling/affinity
   contract, any create/update carrying an affinity/dedicated placement together
   with a reservation ceiling above boot `vcpus` is refused typed
   `CPU_AFFINITY_RESERVATION_UNSUPPORTED` (or `FEATURE_UNAVAILABLE` if the
@@ -625,9 +637,13 @@ are explicitly out of scope (§6).
 ### 2.6 CP desired-state and migration carrier decision
 
 **Decision: existing JSON carriers do not suffice for CP desired state; an
-additive CP migration will be required before slice-3 implementation. No slot
-is taken or reserved now; the exact schema below is pinned, and the slot is
-taken only in the accepted implementation plan/PR.**
+additive CP migration will be required before slice-3 implementation. The
+2026-12-29 maintainer decision approves this CP additive carrier migration in
+principle at implementation time (no Core migration; no concrete slot is
+reserved now). The exact schema below is pinned, and slice 3b must take the
+then-next free CP slot when implementation is scheduled, coordinate with
+`#974`'s CP migration requirement, update the migration table, and pin the
+immutable migration before use.**
 
 - **Core carrier suffices without a migration.** Core `vms.definition_json`
   already persists the full `VmDefinition`; the additive optional
@@ -650,10 +666,11 @@ taken only in the accepted implementation plan/PR.**
   placement, and migrated/created VMs would lose exact placement semantics if
   JSON were shoehorned into audit rows.
 - **Pinned CP additive migration design (not authored or reserved here).**
-  The slice-3 implementation PR must take the then-next free CP slot (current
-  head is `0116`, so `0117` if no other lane reserves it first), update the
-  phase-D migration table, and add the following additive schema; it must not
-  edit any historical migration or pinned hash:
+  The future slice-3 implementation PR, when scheduled with dedicated capacity,
+  must take the then-next free CP slot at that time (baseline head is `0116`,
+  so `0117` only if no other lane such as `#974` reserves it first), coordinate
+  with `#974`, update the phase-D migration table, and add the following
+  additive schema; it must not edit any historical migration or pinned hash:
   - **Per-VM placement table** `vm_cpu_placement` (one row per VM only when
     placement is present; absent row means no placement for pre-change rows):
 
@@ -906,15 +923,19 @@ taken only in the accepted implementation plan/PR.**
 
 ## 3. Staged implementation slices (post-acceptance; not started)
 
-No slice starts until this design is accepted and any CP migration slot is
-explicitly reserved per §5 of the Wave 9 plan. The implementation may land in
-separate reviewed PRs only if each intermediate state remains fail-closed and
-does not claim partial capability.
+The design gate is accepted by the 2026-12-29 maintainer decision. Slice 3 is
+scheduled only with dedicated capacity that does not displace the P0/P1
+qualification lanes (`#1246`, `#1208`, `#1213`, `#1203`, `#1253`), and no slice
+starts until the CP migration slot is explicitly reserved per §5 of the Wave 9
+plan at implementation time. The implementation may land in separate reviewed
+PRs only if each intermediate state remains fail-closed and does not claim
+partial capability. Slice 4 NUMA/zones is deferred until slice 3 is qualified
+and `numa-aligned` remains refused/default-off.
 
 | Stage | Scope | Key surfaces | Gate |
 |---|---|---|---|
 | 3a — model/contract/restore schema | `CpuAffinity` (exactly one host CPU), `CpuAllocationMode` (`explicit`/`exclusive`), `CpuAllocation` (`mode`, `assignments`, `quarantined_host_cpus`, `topology_fingerprint`), strict validation/coherence/SMT/dedicated-derivation rules, additive `ComputeSpec`/`VmSpec`/`VmConfig`/definition fields, absent-byte preservation, restore-normalizer bounds/compare hooks, additive proto field 22 and token constant defined but unadvertised | `chv-common`, `cellhv-core-types`, `chv-agent-core/spec`, `chv-hypervisor-api`, `chv-agent-runtime-ch/restore_marker`, `proto/controlplane/control-plane-node.proto` | model/absent bytes/restore/refusal tests; `dedicated` and affinity requests still typed unsupported/`FEATURE_UNAVAILABLE` until later stages |
-| 3b — host inventory + CP persistence | strict agent CPU topology/SMT/offline/isolated probe, proto field 22 emission only under default-off gate, CP additive migration (`vm_cpu_placement`, `node_cpu_inventory`, `node_cpu_topology` exactly per §2.6; slot only reserved in accepted implementation PR) + inventory repository withdrawal/freshness | `chv-agent-core/inventory`, CP migration/`chv-controlplane-store`, `chv-controlplane-service/inventory`, proto generated by build | sysfs/proc parser, malformed/missing/withdrawal/freshness, migration immutability/pinning tests; no token advertisement |
+| 3b — host inventory + CP persistence | strict agent CPU topology/SMT/offline/isolated probe, proto field 22 emission only under default-off gate, CP additive migration (`vm_cpu_placement`, `node_cpu_inventory`, `node_cpu_topology` exactly per §2.6; slot reserved only in the scheduled implementation PR, coordinated with `#974`) + inventory repository withdrawal/freshness | `chv-agent-core/inventory`, CP migration/`chv-controlplane-store`, `chv-controlplane-service/inventory`, proto generated by build | sysfs/proc parser, malformed/missing/withdrawal/freshness, migration immutability/pinning tests; no token advertisement |
 | 3c — Core durable allocation/admission | durable `ComputeSpec.allocation` in Core definition (no Core migration), node-local serialized projection across all states/tombstones/staging, atomic `BEGIN IMMEDIATE` create/update/delete delta, mode semantics, non-live update contract, materialization/fingerprint revalidation, legacy direct refusal, read-only node preflight for CP | `cellhv-core-types`, `cellhv-core-store`, `cellhv-core-operations`, `chv-agent-runtime-ch/core_runtime`, `chv-agent-core/legacy_core_adapter`, agent RPC/preflight | projection/state/parallel/tombstone/rollback/update contract/mode/fingerprint/legacy refusal tests; no Core migration |
 | 3d — runtime payload + persistence + restore | exact CH `cpus.affinity` emission only when configured, validation before HTTP, `vm-config.json` atomic persist/readback/clear and next-boot/live refusal, stop/start/respawn reuse after admission, restore admission before marker with durable mode/fingerprint checks | `chv-agent-runtime-ch/process`, `restore_marker`, `vm-config` paths | golden payload bytes, stop/start/respawn, restore mismatch/topology-change/offline tests |
 | 3e — CP/BFF/placement/migration carriers | CP/BFF patching of new placement fields with tri-state validation, `vm_cpu_placement` persistence, placement fast-fail + node preflight refusal before journal/desired mutation, destination definition rebuild preserving `allocation_mode`/semantics and re-pinning using destination preflight, staging allocation/promotion/source release, complete `MIGRATION_CPU_*` codes in migration contract/terminal classification | `chv-controlplane-store`, `chv-controlplane-service/{orchestrator,migration_core,migration_shared,migration,lifecycle}`, `chv-webui-bff`, `chv-live-migration-v1`, compatibility/contract docs | carrier/migration repository tests, BFF/CP tri-state and refusal-before-mutation tests, migration preflight/staging/cutover/rollback tests, terminal classification |
@@ -1011,7 +1032,8 @@ changed by this gate.
 
 ## 5. Acceptance criteria
 
-**Design gate acceptance:** this document is merged with exact scope, fixed
+**Design gate acceptance (recorded 2026-12-29):** this document is accepted
+with exact scope, fixed
 decisions for inventory/validation/ownership/admission/profile/carriers/
 migration/restore/capability, explicit CP migration decision (required; exact
 schema pinned; no slot reserved), staged slices, tests/validation gates,
@@ -1022,13 +1044,16 @@ and currently resolves only once `#1333` lands); all other links resolve on
 the current branch; independent review reaches `NO FINDINGS`.
 
 **Future slice-3 implementation acceptance (not satisfied by this document):**
-all stages 3a–3e implement the fixed semantics with focused tests; CP
-migration is additive, reviewed, pinned, and reserved before coding; `dedicated`
-resolution is enabled only after full semantics; capability token remains
-default-off/unadvertised until qualification/enablement decision; bounded
-nested-KVM/host-thread evidence is recorded with explicit gaps; no silent
-fallback, overcommit, sibling sharing, unpinned acceptance, or dropped
-placement; `#1256` stays open for slice 4 (and any missing slice-2 evidence).
+slice 3 is scheduled only with dedicated capacity not displacing P0/P1
+qualification; all stages 3a–3e implement the fixed semantics with focused
+tests; the CP migration is additive, reviewed, coordinated with `#974`,
+pinned, and reserved on the then-next free CP slot before coding (no Core
+migration); `dedicated` resolution is enabled only after full semantics;
+capability token remains default-off/unadvertised until qualification/enablement
+decision; bounded nested-KVM/host-thread evidence is recorded with explicit
+gaps; no silent fallback, overcommit, sibling sharing, unpinned acceptance, or
+dropped placement; `#1256` stays open for deferred slice 4 (and any missing
+slice-2 evidence).
 
 ## 6. Remaining slice-2 gaps and explicit non-claims
 

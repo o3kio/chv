@@ -1,6 +1,16 @@
 # #974 safe never-materialised boot-volume reclamation plan
 
 **Status:** execution plan (2026-12-24), recorded before implementation; docs-only.
+**Recorded maintainer decisions (2026-12-29):** Option A (standard terminal
+`DeleteVolume` tombstone), narrow boot-kind `DeleteVolume` authority only on
+Core-managed nodes with the durable create-transaction marker and
+never-materialised proof, legacy/absent-authority behavior unchanged or typed
+refusal until separately qualified, #792 retention unchanged, and one additive
+CP migration approved at implementation time (no concrete slot reserved) are
+recorded in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.2. Implementation remains a separate reviewed slice; this plan implements
+nothing.
 **Issue:** #974 (`bug`, `p2`, `data-protection`).
 **Baseline:** `/root/chv-open-issues-batch2-plan` at `f1cd078a` (CP migrations
 end at `0107_node_feature_capabilities.sql`; Core migrations end at
@@ -24,7 +34,7 @@ This is an execution plan for a bounded post-stable data-protection slice. It
 does not implement #974, close #974/#1031, change release branches/tags, or
 claim runtime/lab evidence.
 
-## 1. Scope, non-claims, and mandatory product decision
+## 1. Scope, non-claims, and recorded product decision
 
 ### 1.1 In scope
 
@@ -34,8 +44,10 @@ claim runtime/lab evidence.
 - Trigger reclamation from the create terminal-failure correction transaction,
   not from an observed-state re-drive scan and not from a VM-wide predicate.
 - Add exact, durable boot-volume identity/provenance at BFF VM-create time.
-- Route partial materialisation and legacy/Core-managed nodes through journaled
+- Route partial materialisation on **Core-managed nodes** through journaled
   `DeleteVolume` (idempotent absent-artifact success; never blind row delete).
+  Legacy/absent-authority behavior remains unchanged or typed refusal until
+  separately qualified; do not widen normal `DeleteVolume` to all boot volumes.
 - Preserve #792 detach-and-retain for materialised volumes and successful VM
   deletes, #1015/#1036 `BOOT_DID_NOT_EXECUTE` retention, and #1081 lease
   authority. Any lease row vetoes automatic reclaim.
@@ -57,21 +69,25 @@ claim runtime/lab evidence.
 - No P7-5/P7-6 migration or migration-orchestration edits; no edits to CP
   `0107`, `0108`, or `0109`.
 
-### 1.3 Product/data-protection decision required BEFORE code
+### 1.3 Recorded product/data-protection decision
 
-The Phase 5 plan §7.4 gate remains open. Implementation must not start until
-maintainers record one disposition for a never-materialised boot volume whose
-journaled `DeleteVolume` reached terminal `Succeeded`:
+Maintainers recorded the disposition on 2026-12-29 in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.2. For a never-materialised boot volume whose journaled `DeleteVolume`
+reached terminal `Succeeded`:
 
 | Option | Disposition after `DeleteVolume` Succeeded | Assessment |
 |---|---|---|
-| **A (recommended)** | Retain the `volumes`/`volume_desired_state` rows as the standard terminal `DeleteVolume` tombstone (`desired_status='Deleting'`, succeeded operation; excluded from `live_volumes`). | Consistent with every other volume delete, preserves idempotency/audit/history, avoids cascading lease/observed rows, and requires no hard-delete policy. |
+| **A (recorded)** | Retain the `volumes`/`volume_desired_state` rows as the standard terminal `DeleteVolume` tombstone (`desired_status='Deleting'`, succeeded operation; excluded from `live_volumes`). | Consistent with every other volume delete, preserves idempotency/audit/history, avoids cascading lease/observed rows, and requires no hard-delete policy. |
 | B | Hard-delete the volume row after successful `DeleteVolume`. | Smaller residue, but destroys history/lease evidence and needs explicit cascade/audit policy. Not part of the minimal fix; do not ship without a separate ruling. |
 
-Also require maintainer confirmation of the narrow boot-kind `DeleteVolume`
-qualification in §4.3 (Core-managed and legacy nodes), because normal
-`DeleteVolume` remains `volume_kind='data'`-only. High-risk data-protection
-disclosure and linked tests are required in the implementation PR.
+The recorded decision also confirms the narrow boot-kind `DeleteVolume`
+qualification in §4.3 **only on Core-managed nodes** with the durable immutable
+create-transaction ownership marker and proven never-materialised evidence,
+because normal `DeleteVolume` remains `volume_kind='data'`-only.
+Legacy/absent-authority behavior remains unchanged or typed refusal until
+separately qualified. High-risk data-protection disclosure and linked
+tests/evidence are required in the implementation PR.
 
 ## 2. Verified baseline and why #1031/current release is insufficient
 
@@ -122,12 +138,14 @@ detach/delete ordering. A durable marker is therefore required.
   migration is not safe** with the current schema; if maintainers require zero
   schema change, only an operator-only repair path is acceptable and automatic
   reclaim must not ship on a heuristic predicate.
-- Slot rule: P7-5 owns CP `0108`, P7-6 owns CP `0109`. If #974 needs a
-  migration, the next free slot is **CP `0110`** (after `0109`), recorded in
-  the Day-2 Phase D slot table before use and pinned in
-  `tests/fixtures/immutable-migrations.sha256`. Do not create `0110` in a
-  branch before its `0107`–`0109` predecessors exist on the base branch, or
-  sequence the branch after P7-5/P7-6.
+- Slot rule: the 2026-12-29 recorded decision approves **one additive CP
+  migration at implementation time** for the nullable immutable
+  create-transaction marker (no Core migration). No concrete slot is reserved
+  by the decision record. The implementation plan must take the then-next free
+  CP slot, coordinate with `#1256` slice 3's CP carrier migration requirement,
+  record the slot in the Day-2 Phase D migration table before use, and pin the
+  immutable migration in `tests/fixtures/immutable-migrations.sha256`. Do not
+  edit any historical migration or pinned hash.
 
 ### 3.2 Exact identity and never-materialised evidence
 
@@ -241,9 +259,12 @@ transactions, not an observed-state re-drive pass:
 ### 4.3 Execution qualification and absent-artifact proof
 
 Normal volume delete remains strictly `volume_kind='data'`-only. Add a narrow,
-durable-qualified path for create-reclaim boot volume deletion only:
+durable-qualified path for create-reclaim boot volume deletion only on
+Core-managed nodes; legacy/absent-authority behavior remains unchanged or
+typed refusal until separately qualified:
 
-- **CP orchestrator `DeleteVolume` arm:** accept a non-`data` volume only when
+- **CP orchestrator `DeleteVolume` arm:** on a Core-managed node, accept a
+  non-`data` volume only when
   the operation is exactly the deterministic create-reclaim operation, its
   durable volume row has matching `create_operation_id` + `device_name='vda'`,
   the create operation is terminal `Failed`/corrected-failed, the tombstone
@@ -253,18 +274,21 @@ durable-qualified path for create-reclaim boot volume deletion only:
   fields as a normal delete.
 - **Agent/Core boundary:** carry the create-reclaim identity explicitly (an
   additive optional proto field on `DeleteVolumeRequest` and matching field in
-  Core `MutationCommand::DeleteVolume`/legacy adapter, regenerated via
-  `cargo build`, never hand-edited). Core operation validation and the Core
+  Core `MutationCommand::DeleteVolume`, with any mechanical shared-adapter
+  mapping carrying the field only for Core-managed validation; regenerate via
+  `cargo build`, never hand-edit). Core operation validation and the Core
   runtime accept a boot/NULL `volume_kind` **only** when that identity is a
-  safe non-empty id and matches the operation purpose; all existing
-  expected-generation, authoritative observation, attachment/handle, path
-  safety, locator, and lease-witness gates remain. Unmarked boot deletes are
-  refused as today. Legacy non-core agents validate/forward the same identity
-  and use the existing direct-stord path.
+  safe non-empty id and matches the Core-managed operation purpose; all
+  existing expected-generation, authoritative observation, attachment/handle,
+  path safety, locator, and lease-witness gates remain. Unmarked boot deletes
+  are refused as today. Legacy/absent-authority boot deletes remain unchanged
+  or typed refusal until separately qualified; do not authorize a legacy
+  direct-stord boot-reclaim path in this slice.
 - **Generation/backfill:** use the existing `ObserveVolumeGeneration` backfill
-  before dispatch (both legacy and Core-managed paths) so pre-upgrade volume
-  observations cannot deterministically fail after tombstoning. An unobserved
-  or mismatched generation still fails closed at the agent/runtime.
+  before dispatch on the Core-managed path so pre-upgrade volume observations
+  cannot deterministically fail after tombstoning. An unobserved or mismatched
+  generation still fails closed at the agent/runtime. Legacy/absent-authority
+  behavior remains unchanged or typed refusal.
 - **Destroy semantics:** `stord` refuses open sessions and NFS held witnesses
   and delegates to backend destroy; local/LVM/NFS destroy treats an already
   absent carrier as success and removes an existing carrier (including partial
@@ -322,17 +346,17 @@ durable-qualified path for create-reclaim boot volume deletion only:
   with safe create-reclaim identity; rejects missing/mismatched marker,
   missing/zero/mismatched generation, unsafe owner/path, attachment/handle,
   live lease, and normal boot delete; locator parity for local/LVM/NFS.
-- Legacy `agent_server` direct delete path: same marker/identity gate, expected
-  generation equality, cached-handle close, stord destroy, and lease/witness
-  refusal behavior.
+- Legacy/absent-authority `agent_server` delete path: unchanged or typed
+  refusal until separately qualified; no boot-kind reclamation authority is
+  granted by this slice.
 - `stord`/backend tests: absent artifact destroy success (idempotent replay),
   existing/partial artifact removal, open-session refusal, NFS witness refusal
   (existing tests extended as needed).
 - BFF `create_vm` transaction: marker written atomically with VM/volume/create
   operation; rollback writes no marker; idempotent/replay behavior unchanged.
-- Migration (if `0110` approved): forward open/rollback compatibility, immutable
-  hash pin, CP migration pin checks; no hand-edited generated code after proto
-  addition.
+- Migration (then-next free CP slot at implementation time, coordinated with
+  `#1256` slice 3): forward open/rollback compatibility, immutable hash pin,
+  CP migration pin checks; no hand-edited generated code after proto addition.
 
 ### 6.3 Validation ladder and PR evidence
 
@@ -353,8 +377,9 @@ unless an actual lane is run; these tests are unit/integration evidence only.
   and idempotent destroy; a failed/refused cleanup leaves the Failed create and
   volume operation visible rather than deleting rows. Product Option A keeps a
   tombstone; no hard-delete cascade.
-- **Schema/parallel risk:** additive nullable marker only; CP `0110` reserved
-  after P7-5 `0108` and P7-6 `0109`; never edit reserved migrations. Rollback
+- **Schema/parallel risk:** additive nullable marker only; one CP migration is
+  approved at implementation time on the then-next free slot coordinated with
+  `#1256` slice 3; never edit reserved/historical migrations. Rollback
   before deployment is clean (old binaries ignore the column; old #1015 detach
   behavior returns only if new code is reverted). If rolling back after a
   create-reclaim `DeleteVolume` is accepted, drain/terminalise those operations
@@ -375,9 +400,10 @@ unless an actual lane is run; these tests are unit/integration evidence only.
 
 - P7-5 owns Core `0018` and CP `0108_core_managed_migration_orchestration.sql`
   plus CP migration-orchestration/lifecycle files. P7-6 owns CP `0109_node_rehome_plans.sql`
-  and drain/re-home lifecycle files. #974 must not add/modify `0108`/`0109`
-  and must not edit `0107`; if a migration is needed it is `0110` after `0109`,
-  with the slot table updated first.
+  and drain/re-home lifecycle files. #974 must not edit historical migrations,
+  including `0107`–`0109`; the approved additive CP migration must take the
+  then-next free CP slot at implementation time, coordinate with `#1256` slice
+  3, and update the migration slot table first.
 - Prefer branch/worktree isolation and land #974 after P7-5/P7-6 (or rebase on
   their merged migrations). Expected shared conflict surface to minimize and
   disclose: `crates/chv-controlplane-store/src/operations.rs` (create failure
@@ -391,14 +417,19 @@ unless an actual lane is run; these tests are unit/integration evidence only.
 
 ## 9. Bounded execution checklist
 
-1. Maintainer records product decision (Option A vs B) and approves narrow
-   boot-kind reclaim qualification; record high-risk disclosure.
-2. Add CP `0110` additive nullable creator marker only after `0108`/`0109`
-   predecessors; update immutable migration pin and BFF create transaction.
+1. Recorded decision (2026-12-29): Option A, narrow Core-managed-only
+   boot-kind reclaim qualification, legacy/absent-authority unchanged/typed
+   refusal until separately qualified, #792 retention unchanged; record
+   high-risk disclosure in the implementation PR.
+2. At implementation time, reserve the then-next free CP slot coordinated with
+   `#1256` slice 3, add the additive nullable creator marker, update the
+   migration slot table/immutable migration pin, and update the BFF create
+   transaction.
 3. Implement store guards/deterministic journaling in both create-failure
    completions; add DeleteVm-order protection; add all store tests.
-4. Extend CP dispatch/Core/legacy/runtime narrow qualification and absent-artifact
-   idempotent destroy tests; preserve #792/#1036/lease veto and normal
-   data-only delete.
+4. Extend CP dispatch/Core/runtime narrow Core-managed qualification and
+   absent-artifact idempotent destroy tests; preserve #792/#1036/lease veto,
+   normal data-only delete, and legacy/absent-authority unchanged/typed-refusal
+   behavior.
 5. Run targeted then full required validation, update #974 with exact tests and
    remaining gate status; do not close #1015/#792/#1036 or claim lab evidence.

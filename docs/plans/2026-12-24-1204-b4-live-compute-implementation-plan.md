@@ -8,9 +8,10 @@ not itself implement, enable, advertise, or qualify live CPU/memory updates.
 **B4.1 planning note (Wave 7 Lane L5, 2026-12-27):**
 [`2026-12-27-1204-b4-1-create-time-reservations-planning-note.md`](2026-12-27-1204-b4-1-create-time-reservations-planning-note.md)
 narrows this plan to the create-time reservation first slice and records the
-current baseline, compatibility/fail-closed rules, evidence gates, and the §9
-maintainer rulings that remain unresolved. It is planning only and does not
-record any maintainer decision or implementation.
+current baseline, compatibility/fail-closed rules, and evidence gates. The §9
+maintainer rulings are recorded in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.1; the B4.1 note remains planning only and implements nothing.
 
 **Baseline:** `origin/main` at `f1cd078a`; ADR-052 design merged via PR #1221.
 Core schema is `crates/cellhv-core-store` and CP schema is
@@ -118,7 +119,9 @@ compute.max_memory_bytes          optional u64
 compute.memory_hotplug_method     optional enum ("acpi", "virtio-mem")
 ```
 
-Proposed canonical rules (to be confirmed with maintainers before B4.1 merges):
+Recorded canonical rules (2026-12-29; see §9 and
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.1):
 
 - Missing reservation fields mean **unreserved** and preserve pre-B4 bytes and
   behavior. Do not materialize reservations for existing definitions.
@@ -248,8 +251,11 @@ remain false in production code and tests assert that.
 **Core/proto/admission files:**
 
 - `proto/controlplane/control-plane-node.proto`: additive
-  `optional uint64 expected_resource_version = 6;` on `ResizeVmRequest` for
-  live CAS (field numbers 4/5 are not repurposed). No change to
+  `optional uint64 expected_generation = 7;` on `ResizeVmRequest` for live CAS
+  per recorded ruling 3 (field numbers 4/5 are not repurposed and field 6 is
+  already `desired_balloon_bytes`; this supersedes the earlier illustrative
+  `expected_resource_version = 6`). No proto change is made in B4.1 itself.
+  No change to
   `CoreOperationObservation` is required if durable progress is carried in
   operation events; any additive observation field must be requested/last and
   regenerated, never hand-edited in `gen/rust`.
@@ -427,10 +433,12 @@ do not claim B4.3/B4.4 from unit/fake-adapter tests alone.
 **Risks and rollback:**
 
 - Reservation is a capacity ceiling, not host RAM guarantee; memory pressure
-  may fail typed. Quota/overcommit treatment of reserved-but-unused capacity
-  is unresolved and must be ruled before enablement.
+  may fail typed. Recorded ruling 5 charges reserved maxima by default;
+  overcommit treatment remains a separate explicit decision after B4.2/B4.3
+  evidence.
 - Mixed-version agents can silently ignore unknown reservation fields unless
-  the B4.1 fence in §3 is implemented; this is a release-blocking risk.
+  the recorded B4.1 internal default-off support-report fence in §3 is
+  implemented; this is a release-blocking risk.
 - ACPI memory cannot shrink after extension; the initial path is growth-only.
   No automatic rollback across a VMM side effect.
 - Config rewrite after VMM success is ambiguous on write/readback failure;
@@ -444,23 +452,31 @@ do not claim B4.3/B4.4 from unit/fake-adapter tests alone.
   silently stripping reservations. Feature gates and tokens default off allow
   disabling execution without changing desired definitions.
 
-**Decisions needing maintainer ruling before their slice merges:**
+**Recorded maintainer decisions (2026-12-29):** the §9 rulings are recorded in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.1 and are summarized here as the governing disposition for later slices:
 
-1. Canonical treatment of explicit zero-headroom reservations and exact
-   Core/native JSON casing; whether `virtio-mem` is parse-only/rejected until
-   a separate qualification lane.
-2. How B4.1 fences non-default reservations against older agents without
-   adding a public token (recommended internal default-off support report or
-   hold public create acceptance until B4.4).
-3. Exact additive `ResizeVmRequest` CAS field name/number and whether stopped
-   compatibility enforces it when present.
-4. Partial deterministic failure operation state: retryable existing
-   operation vs failed operation plus refusal of same-desired no-op
-   `UpdateVm`; whichever is chosen must preserve idempotence and inspection.
-5. Whether host quota/admission charges reserved maxima or current compute
-   only; no answer is assumed by this plan.
-6. Migration/snapshot support scope for reservation-bearing or pending-resize
-   VMs; default is preservation or explicit fail-closed refusal, not an
-   advertised capability.
-7. Migration slot allocation only if JSON/events are proven insufficient and
-   after P7-5/P7-6 outcomes are recorded.
+1. Strict reject explicit zero-headroom reservations and an explicit method
+   with no reservation/headroom; canonical JSON uses lowercase method values
+   (`acpi`, `virtio-mem`) and the CH payload uses PascalCase (`Acpi`,
+   `VirtioMem`); omitted method with nonzero headroom canonicalizes to
+   `acpi`; recognize but reject `virtio-mem` at create with typed unsupported
+   error until separately qualified.
+2. Internal default-off support-report fence with no public capability token,
+   proving target support before journaling.
+3. Additive `optional uint64 expected_generation = 7` on `ResizeVmRequest`
+   (field 6 is already `desired_balloon_bytes`), mandatory for live
+   B4.2/B4.4 and enforced when present for stopped compatibility; no proto
+   change in B4.1.
+4. Retryable existing operation with durable per-dimension progress; a
+   same-desired no-op `UpdateVm` must not report converged while observed
+   state differs; inspection/retry and idempotence preserved.
+5. Admission/placement charges reserved maxima by default; overcommit is a
+   separate explicit decision after B4.2/B4.3 evidence.
+6. Snapshot/restore preserve reservations with strict normalization/equality
+   refusal on mismatch; cross-host migration of reservation-bearing or
+   pending-resize VMs fails closed before journaling until B4.3/B4.4
+   qualification.
+7. JSON/events-first with no migration slot now; only if implementation
+   evidence proves a durable column necessary, stop, write a reviewed plan,
+   reserve the then-next free slot, and pin the immutable migration.

@@ -1,13 +1,22 @@
 # E14 active-passive control-plane replication bounded implementation plan (`#1112`)
 
-**Status:** bounded implementation plan (2026-12-29), Wave 9 Lane L9. Planning
-and documentation only. This document implements, qualifies, enables, or claims
-nothing: no production code, proto/generated Rust, migration, capability token,
-issue state, or release status is changed. Implementation work beginning with
-work item 1 requires this plan to be reviewed and separately scheduled, and the
-E14 dependency gates recorded in the
-[E14 epic](epics/cluster-1.0/E14-control-plane-replication.md) must be cleared
-before code starts.
+**Status:** bounded implementation plan (2026-12-29), Wave 9 Lane L9, **accepted
+by maintainer decision 2026-12-29**. Planning and documentation only. This
+document implements, qualifies, enables, or claims nothing: no production code,
+proto/generated Rust, migration, capability token, issue state, or release
+status is changed.
+
+**Recorded maintainer decisions (2026-12-29):** accept this bounded plan; hold
+implementation behind the E14 dependency gates recorded in the
+[E14 epic](epics/cluster-1.0/E14-control-plane-replication.md) — specifically
+the E09 shared-storage live migration gate (M4) and the E11
+key-separation/contract-boundary gate. Do not schedule work item 1 now. The
+only permitted earlier exception is an explicit maintainer waiver for work
+item 1's bounded config/identity/epoch/agent-trust/adopt prerequisite, with the
+gate still default-off and no migration slot, replication transport, snapshot
+bundle, S3 upload, promotion, WebUI sync, or HA/DR claim. See
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§4.1.
 
 **Baseline:** `origin/main@a34553a4` (`Merge pull request #1332 from
 o3kio/evidence/1213-iso-media-boot-order-requal-wave8d`). Migration heads at
@@ -36,7 +45,8 @@ window opened 2026-12-18 (earliest close 2027-01-08), `qualified: false`. See
 
 ## 1. Scope, outcome, and ordering
 
-**Work item 1 outcome (only after review and separate scheduling):** the
+**Work item 1 outcome (only after the E14 dependency gates clear and separate
+scheduling, or an explicit item-1-only waiver):** the
 control plane has a durable singleton cluster identity and a stable/unambiguous
 authority identity on the wire; agents can durably pin the operator trust key
 and trusted control-plane instance, verify signed trust updates, return
@@ -658,7 +668,10 @@ break those invocations:
 
 ## 6. Rollout and rollback sequencing
 
-1. Implement/review item 1 with gate default off and no capability claim.
+1. Only after E09 M4 and E11 key-separation gates clear and item 1 is
+   separately scheduled (or an explicit item-1-only waiver is recorded),
+   implement/review item 1 with gate default off and no capability claim. Work
+   item 1 is not scheduled by the 2026-12-29 decision.
 2. In a later deployment sequence, provision the operator trust public key on
    agents and upgrade CP before agents; old agents ignore additive fields.
 3. New enrollments over TLS-verified enrollment with the pinned key and with

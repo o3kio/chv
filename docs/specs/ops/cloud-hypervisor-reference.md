@@ -410,6 +410,38 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    fallback; live nested-KVM/packet-capture qualification is still pending, and
    `unix:` is unchanged.
 
+## Post-v53 upstream feature tracking (`#1262`)
+
+The upstream `main` OpenAPI contains capabilities absent from the pinned
+v53.0. The 2026-12-29 maintainer decision
+([`2026-12-29-wave9-maintainer-decisions.md`](../../plans/2026-12-29-wave9-maintainer-decisions.md)
+§3.7) folds per-row evaluation into the next deliberate `#1246` candidate/re-pin
+decision, records each row's current disposition here as adopt/defer/won't-do,
+and authorizes no independent `#1262` code lane or feature implementation now.
+No row is adopted now; every row below is **defer** pending that next
+deliberate re-pin evaluation and must receive a final adopt/defer/won't-do
+disposition with rationale at that decision.
+
+| Upstream feature (post-v53.0) | Value for CHV | Recorded disposition (2026-12-29) |
+|---|---|---|
+| `GET /vm.balloon-stats` | Guest memory pressure metrics; complements the balloon (#1254) | **Defer** to next re-pin evaluation; no balloon-stats claim now. |
+| `PUT /vm.cancel-migration` | Clean operator cancel for E09 (#871), instead of relying on timeout | **Defer** to next re-pin evaluation; E09 remains gated on its prerequisites. |
+| `SendMigrationData.memory_mode = MemFDs` + `preserve_source` | Fast same-node VMM upgrade/handoff; relevant to rolling upgrade (#872) | **Defer**; E10 waits for qualified E09. |
+| `VmSnapshotConfig.mode = Delta` | Incremental VM snapshots; relevant to backup (#873) | **Defer**; E11 route fence retained and not implemented. |
+| `MemoryRestoreMode = CopyOnWrite`, `OnDemandNoBackgroundFetchPages` | Faster clones from snapshot | **Defer** to next re-pin evaluation; no clone/restore performance claim now. |
+| Console modes `Tcp`, `Tee` | Tee keeps the durable console log while serving interactive I/O | **Defer** to next re-pin evaluation; no console-mode change now. |
+| `CpusConfig.profile`, `x-cpuid-overrides` | Stable CPU model across heterogeneous hosts, for a migration-compatibility baseline | **Defer** to next re-pin evaluation; no CPU-model compatibility claim now. |
+| `cpus.kvm_hint_realtime` | Latency-sensitive guests | **Defer** to next re-pin evaluation; no realtime claim now. |
+| `platform.vm_type = SevSnp`, extended SMBIOS fields | Replaces deprecated `sev_snp`; richer identity | **Defer**; `#1261` AMD SEV-SNP remains deferred pending hardware/firmware lab and product decision. |
+| `MemoryZoneConfig.snapshot_policy = Skip` | Exclude zones from snapshots | **Defer** to next re-pin evaluation; no snapshot-policy claim now. |
+| `ImageType.FlatVmdk`, `LockGranularity` | VMware import (#186), safer shared-disk locking | **Defer**; `#186` VMware adoption is deferred and shared-disk locking is not adopted now. |
+| `DiskConfig.guest_block_size`, `pci_device_id` | 4K-native disks, stable PCI addressing | **Defer** to next re-pin evaluation; no 4K/PCI-identity claim now. |
+
+These rows are tracking notes only: no feature is advertised, implemented, or
+qualified by this section, and any future adopted row requires its own
+implementation issue, ADR/qualification plan, and evidence before a capability
+claim.
+
 ## CHV dual VM boot model (ADR-022 / boot contract v1)
 
 CHV maps two Cloud Hypervisor boot paths through the durable

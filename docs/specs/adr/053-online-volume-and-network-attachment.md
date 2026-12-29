@@ -648,12 +648,19 @@ gates without token advertisement or qualification.
     documented limits for snapshot/migration/stopped paths. No qualification
     claim transfers across releases, guests, classes, or storage/network
     variants.
-- **Phase O4 — tokens, default-off enablement, UI, CLI, and docs.** Only after
-  evidence: advertise each token on qualified Core agent builds, wire operator
-  enablement/CP allowance/UI gates, ship truthful wording, and update the
-  compatibility matrix, mode matrix, cluster API/native/volume/network
-  contracts, runtime sequences, OPERATIONS, Cloud Hypervisor reference, and
-  legacy retirement rows 8/9/16 only with linked evidence. Rows 8 and 16 stay
+- **Phase O4 — tokens, default-off enablement, UI, CLI, and docs.** The
+  2026-12-29 maintainer decision
+  ([decision record](../../plans/2026-12-29-wave9-maintainer-decisions.md) §3.3)
+  stages enablement per capability after the remaining O3 live evidence;
+  `online-volume-resize` is considered first, while `online-volume-attach` and
+  `online-nic-attach` remain default-off/unadvertised until their own evidence.
+  Only after capability-specific evidence: advertise each token on qualified
+  Core agent builds, wire operator enablement/CP allowance/UI/CLI controls per
+  qualified capability, ship truthful wording, and update the compatibility
+  matrix, mode matrix, cluster API/native/volume/network contracts, runtime
+  sequences, OPERATIONS, Cloud Hypervisor reference, and legacy retirement rows
+  8/9/16 only with linked evidence (and row 16 only for eventually qualified
+  scope). Rows 8 and 16 stay
   Open until their remaining non-local classes, stopped-only/live detach/
   replace gaps, and removal criteria are implemented/qualified or explicitly
   dispositioned. Row 9 stays Open while its remaining legacy effectors
