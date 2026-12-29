@@ -7,6 +7,12 @@ to the B4.1 create-time reservation slice defined by
 [ADR-052](../specs/adr/052-live-vm-cpu-memory-hotplug-reservations.md). It does
 not implement, qualify, enable, advertise, or claim live CPU/memory updates.
 
+**Recorded maintainer decisions (2026-12-29):** the §6 B4.1 rulings are
+recorded in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+(§2.1). This note remains planning only; implementation is still gated on a
+separately reviewed bounded B4.1 implementation plan/branch.
+
 **Baseline:** `origin/main@ed1205327ad6683d157ae39f886f2ec476786b3c`. Current
 migration heads are Core `0019_inject_nmi_operation.sql` and CP
 `0114_vm_hugepages.sql`; next free slots are Core `0020` and CP `0115`. No
@@ -110,7 +116,7 @@ fail closed for reservation-bearing VMs until ruled and qualified.
 ## 3. Canonical data model and compatibility rules
 
 Planning baseline from ADR-052 §1-§2 and B4 plan §3; the specific points still
-requiring maintainer confirmation before B4.1 merges are called out in §6.
+recorded by maintainer decision on 2026-12-29 are summarized in §6.
 
 Field model (additive to the Core compute definition / `ComputeSpec`, mirrored
 through agent spec and adapter boundaries):
@@ -137,8 +143,8 @@ Canonical rules and compatibility invariants:
   `memory_hotplug_method`, `"acpi"`, `"virtio-mem"`) with strict
   unknown-field rejection at strict boundaries. Cloud Hypervisor payload
   mapping uses pinned Cloud Hypervisor spellings (`Acpi` / `VirtioMem`). No
-  existing field number or wire spelling is reused. Exact casing treatment
-  remains a §6.1 confirmation item.
+  existing field number or wire spelling is reused. The 2026-12-29 ruling
+  §6.1 confirms this exact casing model.
 - **vCPU bounds.** `vcpus >= 1`, `max_vcpus >= vcpus`, and `max_vcpus` within
   the pinned architecture cap (8192 on x86_64 Linux KVM, 255 on other supported
   targets, matching existing persisted-payload/restore-marker bounds).
@@ -153,13 +159,15 @@ Canonical rules and compatibility invariants:
   nonzero memory reservation omits the method, the durable canonical form is
   explicit `acpi`. When no reservation exists, no method is configured. The
   canonical persisted form distinguishes "no reservation" from an explicit
-  method rather than leaving an ambiguous absent-versus-ACPI state. Exact
-  zero-headroom treatment remains a §6.1 confirmation item.
+  method rather than leaving an ambiguous absent-versus-ACPI state. The
+  2026-12-29 ruling §6.1 strictly rejects explicit zero-headroom reservations
+  and explicit methods with no reservation/headroom.
 - **Method execution boundary.** Only `acpi` may be executable in B4.1-B4.3.
   `virtio-mem` is recognized as a distinct value but is not an implicit fallback
   and must be rejected with a typed unsupported/invalid refusal at every entry
-  and execution boundary until separately qualified. Whether B4.1 stores it
-  parse-only or rejects it at create is part of §6.1.
+  and execution boundary until separately qualified. The 2026-12-29 ruling
+  §6.1 rejects `virtio-mem` at create with a typed unsupported error; do not
+  store it parse-only or treat it as `acpi`.
 - **Alignment/granularity.** Hotplug increments and reservation differences
   must satisfy the pinned Cloud Hypervisor plus guest-method granularity once
   laboratory/version evidence fixes the exact block size. The implementation
@@ -198,8 +206,8 @@ without rejecting unknown fields and would ignore non-default reservation
 fields, creating an unreserved VM while Core believes a reservation exists.
 B4.1 must not permit that silent drop.
 
-The B4 plan §3 accepts two possible resolutions; no public capability token may
-be added in B4.1:
+The B4 plan §3 accepted two possible resolutions; no public capability token
+may be added in B4.1:
 
 1. keep non-default reservation creation behind an internal default-off
    capability/support-report fence that is never advertised and adds no public
@@ -208,9 +216,9 @@ be added in B4.1:
 2. keep the fields internal-only/unreachable outside qualified same-version
    lab tests until B4.4.
 
-The B4 plan's recommendation is (1), an internal safety fence rather than a
-capability advertisement. The exact mechanism is maintainer ruling §6.2 and is
-not decided by this note. Whichever option is ruled, B4.1 must:
+The recorded maintainer decision (ruling §6.2, 2026-12-29) selects (1): an
+internal default-off support-report fence rather than a capability
+advertisement. B4.1 must:
 
 - refuse non-default reservation create/update before journaling and before any
   agent/VMM side effect when target support is not proven;
@@ -247,33 +255,44 @@ Also keep these B4.1 boundaries explicit:
   capability flag flip, and no change to running-VM typed refusal.
 - **No advertised migration/snapshot capability:** carrying or refusing
   reservation-bearing snapshot/migration payloads in B4.1 is preservation
-  plumbing, not a support claim; advertised scope remains a §6.6 ruling and
-  B4.3/B4.4 gate.
+  plumbing, not a support claim. The recorded ruling 6 requires snapshot/restore
+  to preserve reservations with strict normalization/equality refusal and
+  cross-host migration of reservation-bearing or pending-resize VMs to fail
+  closed before journaling until B4.3/B4.4 qualification; advertised support
+  remains gated by B4.3/B4.4.
 
-## 6. Maintainer rulings still unresolved (B4 plan §9)
+## 6. Recorded maintainer rulings (B4 plan §9)
 
-None of these rulings is made or invented by this note. They remain open; the
-mapped slice must not merge ahead of the required ruling.
+The B4 plan §9 / B4.1 rulings were recorded by maintainers on 2026-12-29 in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§2.1. They govern the later bounded implementation; this note still implements
+nothing.
 
-| # | Open ruling | B4.1 impact / required before |
+| # | Recorded ruling | B4.1 impact / required before |
 |---|---|---|
-| 1 | Canonical treatment of explicit zero-headroom reservations, exact Core/native JSON casing, and whether `virtio-mem` is parse-only or rejected until a separate qualification lane | **Before B4.1 merge**: pins model/validation/parser tests |
-| 2 | How B4.1 fences non-default reservations against older agents without a public token (internal default-off support report recommended, or hold public create acceptance until B4.4) | **Before B4.1 merge**: release-blocking mixed-version safety fence |
-| 3 | Exact additive `ResizeVmRequest` CAS field name/number and whether stopped compatibility enforces it when present | Before B4.2/B4.4 live CAS work; no proto change in B4.1 |
-| 4 | Partial deterministic failure operation state: retryable existing operation versus failed operation plus refusal of same-desired no-op `UpdateVm` | Before B4.2 execution/state-machine work |
-| 5 | Whether host quota/admission charges reserved maxima or current compute only | Before enablement/admission policy (B4.4), not resolved by B4.1; no host-RAM guarantee |
-| 6 | Migration/snapshot support scope for reservation-bearing or pending-resize VMs; default is preservation or explicit fail-closed refusal, never advertised capability | **Before B4.1 merge** for the preserve-versus-refuse contract; advertised support remains gated by B4.3/B4.4 |
-| 7 | Migration slot allocation only if JSON/events are proven insufficient, after P7-5/P7-6 outcomes are recorded | No slot taken now; current heads Core `0019` / CP `0114`, next CP `0115` / Core `0020`, subject to Lane L2's CP slot outcome |
+| 1 | Strict reject: reject an explicit zero-headroom reservation and an explicit method with no reservation/headroom. Canonical JSON uses lowercase method values (`acpi`, `virtio-mem`); the Cloud Hypervisor payload uses PascalCase (`Acpi`, `VirtioMem`). Omitted method with nonzero headroom canonicalizes to explicit `acpi`; omitted method on an unreserved VM is invalid. Recognize `virtio-mem` but reject it at create with a typed unsupported error until a separate qualification lane; do not silently store it or treat it as `acpi` | **Before B4.1 merge**: pins model/validation/parser tests |
+| 2 | Internal default-off support-report fence: the agent reports internal reservation support and Core/CP prove target support before journaling. Do not add a public capability token or advertise reservation/live support in B4.1; refuse non-default reservation create/update before journaling when support is absent/unproven | **Before B4.1 merge**: release-blocking mixed-version safety fence |
+| 3 | Additive `optional uint64 expected_generation = 7` on `ResizeVmRequest`; field 6 is already `desired_balloon_bytes`. Mandatory for live resize in B4.2/B4.4 and enforced when present for stopped compatibility; no proto change in B4.1 itself. Supersedes the B4 plan's earlier illustrative `expected_resource_version = 6` | Before B4.2/B4.4 live CAS work; no proto change in B4.1 |
+| 4 | Retryable existing operation with durable per-dimension progress: the same operation tracks CPU and memory and retry converges only the remaining dimension. A same-desired no-op `UpdateVm` must not report converged while observed state differs; require inspection/retry and preserve idempotence | Before B4.2 execution/state-machine work |
+| 5 | Charge reserved maxima by default: admission/placement accounts `max_vcpus` and `max_memory_bytes`; the reservation remains a ceiling, not a host-allocation guarantee. Any overcommit policy is a separate explicit decision after B4.2/B4.3 evidence | Before enablement/admission policy (B4.4), not resolved by B4.1 |
+| 6 | Snapshot/restore preserve reservation fields with strict normalization/equality refusal on mismatch; cross-host migration of reservation-bearing or pending-resize VMs is refused before journaling until B4.3/B4.4 qualification proves destination capacity/method handling. Never silently strip or downgrade reservations | **Before B4.1 merge** for the preserve-versus-refuse contract; advertised support remains gated by B4.3/B4.4 |
+| 7 | JSON/events-first with no slot now: use existing `definition_json`, `vm_spec_json`, runtime `vm-config.json`, and operation events; no Core or CP migration slot is reserved for B4.1. If implementation later proves a durable column necessary, stop, write a reviewed plan, reserve the then-next free slot, and pin the immutable migration | No slot taken now; current heads at this note's baseline remain subject to later lane reservations |
+
+**Implementation triggers:** rulings 1, 2, and 6 unblock the merge-blocking B4.1
+questions; rulings 3/4 are required before B4.2/B4.4 live execution; ruling 5 is
+required before enablement/admission policy; ruling 7 applies only if
+implementation evidence proves JSON/events insufficient. B4.1–B4.4 remain
+separate gated slices.
 
 ## 7. Test matrix and evidence required before B4.2
 
 B4.2 may start only after a reviewed B4.1 implementation lands with the
 following automated evidence (tests/fakes are not live qualification) and the
-B4.1-affecting rulings are recorded.
+recorded B4.1-affecting rulings are implemented and tested.
 
 | Area | Required B4.1 focused tests |
 |---|---|
-| Model / validation | Absent fields serialize/deserialize byte-compatibly as unreserved; strict unknown-field rejection; `vcpus`/`memory_bytes` zero rejection; `max_*` lower-bound, arch-cap (8192 x86_64 KVM / 255 others), 1 TiB ceiling, checked overflow; zero-headroom explicit method rejection; omitted method with nonzero headroom canonicalizes to explicit `acpi`; method absent for unreserved; `virtio-mem` treatment per ruling; invalid topology/ceiling coherence |
+| Model / validation | Absent fields serialize/deserialize byte-compatibly as unreserved; strict unknown-field rejection; `vcpus`/`memory_bytes` zero rejection; `max_*` lower-bound, arch-cap (8192 x86_64 KVM / 255 others), 1 TiB ceiling, checked overflow; zero-headroom explicit method rejection; omitted method with nonzero headroom canonicalizes to explicit `acpi`; method absent for unreserved; `virtio-mem` recognized but rejected at create with typed unsupported error until separately qualified; invalid topology/ceiling coherence |
 | Core operations / store / API | `UpdateVm` reservation-field changes rejected before journaling/persistence; stopped current edit within ceiling accepted and over-ceiling rejected; `definition_json` round-trip/reopen with reservation; pre-B4 definition reads unreserved without migration; `If-Match` behavior preserved; old-agent fence refuses non-default reservation create/update before journal/side effect |
 | Agent spec / adapter / NodeCache | Legacy spec tolerant when absent, strict when malformed/supplied unsupported; legacy create/update/resize adapter parity and reservation preservation (no stripping on update); NodeCache import/export preserves reservations and absent stays unreserved; hypervisor `VmConfig` defaults preserve unreserved behavior |
 | CH create/rewrite/respawn | Exact golden bytes unchanged for unreserved CPU/memory/topology payload; reserved CPU emits `max_vcpus`/ceiling topology; reserved memory emits explicit `Acpi` and exact `hotplug_size`; never emits `hotplugged_size` on ACPI; stopped rewrite preserves reservation and recomputes `hotplug_size`; topology handling; restart/respawn preserves reservation while current is below ceiling; unreserved rewrite retains historical `max==boot` |
@@ -289,8 +308,8 @@ B4.1-affecting rulings are recorded.
 checks (`cargo nextest run --workspace --no-fail-fast`,
 `cargo test --workspace --doc`, workspace clippy/build, `make docs-check`/
 `scripts/check-docs-links.py`), migration immutability checks and an explicit
-statement that no migration slot was consumed (or the pinned migration if a
-later ruling proves one necessary), high-risk disclosure in the implementation
+statement that no migration slot was consumed (or the pinned migration if
+implementation evidence proves one necessary), high-risk disclosure in the implementation
 PR, and independent read-only review to `NO FINDINGS`. No B4.2 live gate or
 token is enabled by B4.1 evidence, and no B4.3 qualification is claimed from
 these tests.
@@ -298,7 +317,8 @@ these tests.
 ## 8. Risks and follow-ups
 
 - Mixed-version agents ignoring unknown fields remain a release-blocking risk
-  until ruling §6.2 and the chosen fence are implemented and tested.
+  until the recorded internal default-off support-report fence is implemented
+  and tested.
 - Topology validation currently follows current `vcpus` and payload rewrite
   currently forces `max_vcpus == boot_vcpus`; B4.1 must change these carefully
   without altering unreserved behavior.

@@ -479,9 +479,16 @@ must proceed in separate reviewed changes/phases, each with its own evidence:
 - The gRPC/BFF CAS field addition and backward-compatible enforcement rollout
   need review against ADR-014 and existing legacy clients.
 - Host capacity admission/overcommit accounting for reserved-but-unused
-  ceilings is unresolved; this ADR only forbids claiming guaranteed backing.
-- Migration/snapshot support for pending-resize or reservation-bearing VMs
-  needs explicit lab coverage before being advertised.
+  ceilings: the 2026-12-29 ruling
+  ([decision record](../../plans/2026-12-29-wave9-maintainer-decisions.md) §2.1)
+  charges reserved maxima by default; any overcommit policy remains a separate
+  explicit decision after B4.2/B4.3 evidence, and this ADR only forbids claiming
+  guaranteed backing.
+- Migration/snapshot support for pending-resize or reservation-bearing VMs:
+  the 2026-12-29 ruling requires snapshot/restore preservation with strict
+  validation and cross-host migration fail-closed before journaling until
+  B4.3/B4.4 qualification; advertised support still needs explicit lab coverage
+  before being claimed.
 
 ## Consequences
 

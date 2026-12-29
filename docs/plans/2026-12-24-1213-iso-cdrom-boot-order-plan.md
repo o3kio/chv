@@ -1,9 +1,12 @@
 # Issue #1213 plan: stopped-VM ISO media and boot-order editing
 
 **Status:** maintainer decisions recorded 2026-12-27; Wave 8 Lane L7
-implemented 2026-12-28 with deep-review hardening; capability tokens remain
-default-off/unadvertised and firmware boot-order behavioral proof remains a
-qualification gap.
+implemented 2026-12-28 with deep-review hardening; split-enablement/closure
+decision recorded 2026-12-29 in
+[`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§3.2. Capability tokens remain default-off/unadvertised; non-root DAC
+unreadable-media refusal, UI/browser qualification, and firmware boot-order
+behavioral proof remain qualification gaps, and `#1213` remains open.
 **Issue:** #1213 (ISO/CD-ROM attach/detach and boot-order editing; cloud-init
 editing is context from the same day-2 gap).
 
@@ -147,8 +150,8 @@ entries parse and serialize byte-identically when absent/empty:
   still deserializes.
 - Boot-order validation:
   - every entry is a safe id, unique, and references an existing attachment
-    in the same definition (storage or media; network/PXE eligibility is a
-    maintainer decision in §11);
+    in the same definition (storage or media only per the recorded decision in
+    §11; network/PXE ids are not eligible);
   - non-empty boot order is refused for direct-kernel boot (`kernel` direct
     boot has no device selection), or explicitly documented as inapplicable;
   - detaching a media/device still referenced by boot order is refused until
@@ -284,9 +287,10 @@ desired state + boot-order carrier); no existing pinned migration is edited.
   audit outbox/adopted audit on the CP operation; correlation/idempotency
   fingerprint over VM id, action, safe attachment id, normalized path/order,
   and expected generation.
-- Reserve source-path privileges as a maintainer decision (§11): at minimum
-  require operator/admin and restrict to node-configured media roots; consider
-  admin-only for host-path media if owner accounts are tenant-scoped.
+- Use the recorded source-path privilege model (§11): admins register/approve
+  media under the node-configured media-root allowlist, owner-level operators
+  may attach approved media, and host paths are never arbitrary relative paths
+  or URLs.
 - No new unauthenticated or legacy route. Replays return the recorded outcome;
   changed payload with the same key is a conflict.
 
@@ -362,23 +366,32 @@ Start targeted and widen before PR:
 
 ## 8. Qualification and evidence needs
 
-Before enabling/advertising either capability token:
+The 2026-12-29 recorded decision splits enablement by capability; both tokens
+stay default-off/unadvertised until their own evidence passes:
 
-- Run on the pinned Cloud Hypervisor v53 + supported edk2/QEMU/firmware stack
-  in an isolated lab VM: attach a known ISO under the allowed media root,
-  start from stopped, prove the guest sees a **read-only raw block device**
-  (not ATAPI/removable), read media content, stop, detach, restart, and prove
-  the device is absent; prove no host-file deletion and no live-change claim.
-- For boot order, prove whether firmware honors payload disk ordering on the
-  pinned stack (and document any device types it does not order). If evidence
-  does not show predictable behavior, keep `boot-order-ordering` unadvertised
-  and treat the edit as unsupported rather than shipping a no-op claim.
+- **`iso-media-attach`:** before advertisement, prove non-root DAC unreadable
+  media refusal (mode `000`/wrong ownership under the real non-root service
+  user, or an explicitly documented environment blocker) and run real
+  UI/browser qualification for the capability-gated controls with truthful
+  naming and absent-token refusal. Also keep the pinned-stack lab evidence:
+  attach a known ISO under the allowed media root, start from stopped, prove
+  the guest sees a **read-only raw block device** (not ATAPI/removable), read
+  media content, stop, detach, restart, and prove the device is absent; prove
+  no host-file deletion and no live-change claim.
+- **`boot-order-ordering`:** before advertisement, prove firmware boot-order
+  behavioral fidelity on the pinned Cloud Hypervisor v53 + supported
+  edk2/QEMU/firmware stack (and document device types it does not order). If
+  the firmware does not predictably honor the changed hint, keep
+  `boot-order-ordering` unadvertised and treat the edit as unsupported/no-op
+  rather than shipping a false claim.
 - Record negative evidence: running VM refusal, path/symlink escape refusal,
   non-raw/non-ISO file refusal, missing capability refusal, direct-kernel boot
   refusal, and detach-referenced-by-order refusal.
+- Close `#1213` only after the evidence is recorded, any unqualified
+  sub-capability is explicitly held unadvertised/unsupported, and the deferred
+  create-time parity/cloud-init items are tracked in separate follow-up issues.
 - No 3/5-node, HA, live migration, or online qualification claim is made by
-  this slice. Keep tokens default false/unadvertised until evidence is linked
-  and maintainers approve enablement.
+  this slice. Do not enable tokens or close `#1213` inside the evidence branch.
 
 ## 9. Risks and rollback
 
@@ -414,28 +427,28 @@ Before enabling/advertising either capability token:
 - If P7-5/P7-6 are delayed, only this docs-only plan can proceed; no product
   PR should claim a reserved slot or ship an unpinned migration.
 
-## 11. Maintainer decisions needed before implementation
+## 11. Recorded decisions and remaining enablement/closure gates
 
-1. **Media source model:** confirm node-local path under configured media-root
-   allowlist (recommended for minimal slice) versus requiring an imported/
-   managed image artifact with digest. Decide whether owner-level operators
-   may reference host paths or only admins.
-2. **Naming/contract:** confirm API/UI uses “ISO media”/read-only disk naming
-   and avoids ATAPI/CD-ROM/eject claims; confirm route names and whether
-   `read_only` is omitted (always true) or rejected unless true.
-3. **Boot-order eligibility:** confirm whether network/PXE attachment ids may
-   be listed or only storage/media attachment ids; confirm direct-kernel
-   behavior (recommended: reject non-empty order).
-4. **Gate policy:** confirm `iso-media-attach` and `boot-order-ordering`
-   default-false capability tokens and when qualification enables them; if
-   maintainers prefer stopped-only ISO ungated, record the evidence and remove
-   the token requirement explicitly before implementation.
-5. **Create-time parity:** confirm create wizard does not need ISO/boot-order
-   inputs in this slice, or scope a follow-up for create-time fields.
-6. **Cloud-init edit:** confirm it remains a separate stopped-only follow-up
-   with its own seed rebuild/rollback plan (not part of #1213’s ISO/boot slice).
-7. **Migration slots:** after P7-5/P7-6 merge, approve the exact next Core/CP
-   migration numbers and update the reservation table before opening the PR.
+The 2026-12-27 decisions 1–7 above resolved the implementation questions. The
+2026-12-29 recorded decision
+([`2026-12-29-wave9-maintainer-decisions.md`](2026-12-29-wave9-maintainer-decisions.md)
+§3.2) resolves enablement and closure as split per capability:
+
+1. **`iso-media-attach` gate:** advertise only after non-root DAC unreadable
+   media refusal plus real UI/browser qualification pass.
+2. **`boot-order-ordering` gate:** advertise only after firmware boot-order
+   behavioral proof passes; if pinned firmware does not predictably honor the
+   changed hint, keep the token unadvertised and treat the edit as
+   unsupported/no-op rather than shipping a false claim.
+3. **Tokens:** both remain default-off/unadvertised until their own evidence
+   passes; no combined enablement.
+4. **Naming/scope:** retain truthful “ISO media (read-only disk)” naming with
+   no ATAPI/CD-ROM/eject or cloud-init-edit claim; create-time parity and
+   cloud-init remain separate follow-ups.
+5. **Closure:** `#1213` closes only after the evidence is recorded, any
+   unqualified sub-capability is explicitly held unadvertised/unsupported, and
+   the deferred create-time parity/cloud-init items are tracked in separate
+   follow-up issues. It is not closed by the decision record.
 
 
 ## 12. Implementation and deep-review hardening (2026-12-28)

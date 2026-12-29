@@ -9,16 +9,16 @@ depends_on:
   - E00
   - E01
   - E02
-  - E03
+  - E03  # deferred; explicit exclusion from the current qualification claim
   - E04
   - E05
   - E06
   - E07
   - E08
   - E09
-  - E10
-  - E11
-  - E14
+  - E10  # waits for qualified E09; explicit exclusion until then
+  - E11  # route fence retained; explicit exclusion from the current claim
+  - E14  # held behind E09 M4 + E11 gates; explicit exclusion
 ---
 
 ## 1. Summary
@@ -32,6 +32,37 @@ evidence pack that every capability claim depends on.
 Produce a reviewed evidence pack that either qualifies the cluster features at
 a stated tier or records the exact failures that block the claim; no feature
 is described as production-capable without it.
+
+### Recorded qualification scope and exclusions (2026-12-29)
+
+The [Wave 9 maintainer decision record](../../2026-12-29-wave9-maintainer-decisions.md)
+§4.3 (`#875`) requires an explicit tiered qualification scope now, aligned
+with the existing tier vocabulary in
+[`cluster-qualification-spec.md`](../../../specs/cluster/cluster-qualification-spec.md)
+§5 (`[CI-VERIFIED]`, `[CONTAINER-VERIFIED]`, `[KVM-VERIFIED]`,
+`[MULTI-HOST-VERIFIED]`, `[FIELD-QUALIFIED]`; cluster claim tiers are capped
+by the weakest lane that produced the evidence). This epic records the tier
+actually reached in the evidence pack and support matrix and never claims the
+tier intended.
+
+Current tiered scope and explicit exclusions:
+
+- **In included scope when their prerequisites/evidence exist:** the
+  implemented cluster baseline and the applicable scenarios in §3/§7/§9, with
+  each claim capped at its evidenced tier (nested-KVM evidence on the current
+  host per the 2026-12-22 ruling, recorded truthfully as nested KVM). E09 live
+  migration remains gated on `#869`/`#870`, `#1246`, and P7-5/P7-6 lab
+  evidence.
+- **Explicitly excluded from the current qualification claim until separately
+  qualified:** E03 VLAN-aware networking (deferred pending the 3/5-node uplink
+  lab), E11 tenant backup/restore (route fence retained; bounded plan only
+  after E04/E07/E09 prerequisites), E14 active-passive CP replication (held
+  behind E09 shared-storage live-migration M4 and E11 key-separation gates),
+  and E10 rolling upgrade (waits for qualified E09).
+- These exclusions are not silent blockers and no qualification is claimed
+  for them; the evidence pack/support matrix must list them explicitly
+  alongside the tier actually reached. This recorded scope decision closes no
+  issue and makes no capability claim.
 
 ## 3. Scope
 
@@ -55,7 +86,18 @@ is described as production-capable without it.
 
 ## 5. Dependencies
 
-- All active epics E00–E11 and E14 (E12 superseded). This is the terminal gate.
+- E13 is the terminal qualification gate for the implemented cluster baseline
+  and the applicable active epics (E12 superseded), but the 2026-12-29 recorded
+  tiered scope above treats deferred epics as explicit exclusions rather than
+  silent blockers.
+- **Included when prerequisites/evidence exist:** E00, E01, E02, E04, E05,
+  E06, E07, E08, and E09 only when its own prerequisites and qualification
+  evidence are complete.
+- **Explicit exclusions from the current qualification claim until separately
+  qualified:** E03 (deferred pending 3/5-node uplink lab), E10 (waits for
+  qualified E09), E11 (route fence retained; plan only after E04/E07/E09), and
+  E14 (held behind E09 M4 + E11 key-separation gates). The support matrix and
+  evidence pack must record these exclusions and the tier actually reached.
 
 ## 6. Design
 

@@ -11,6 +11,14 @@ does not claim that legacy mode is safe to remove today. The current readiness
 verdict is **NO-GO**; the blocking parity gaps are tracked in
 [`legacy-authority-retirement.md`](../ops/legacy-authority-retirement.md).
 
+The 2026-12-29 maintainer decision
+([decision record](../../plans/2026-12-29-wave9-maintainer-decisions.md) §4.2)
+keeps `#1050` **OPEN/NO-GO** and records per-row dispositions: retain legacy
+compatibility until the named backend/lab/evidence gates close, ship
+deprecation/migration guidance, and set no removal date now. The 2027-06-30
+target remains a gate and may slip only by amendment. No legacy handler is
+deleted or removal authorized by that decision.
+
 Relationship to existing decisions:
 
 - **Extends** [ADR-016](016-evolve-chv-agent-into-cellhv-core.md): the
