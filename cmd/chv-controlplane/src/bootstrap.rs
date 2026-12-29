@@ -917,6 +917,30 @@ pub async fn build_service(
         );
     }
 
+    // Read and validate the mandatory node CA material before the optional
+    // `[http_tls]` edge listener material. A bare package install has neither
+    // set of files, and its contracted fail-closed error is the missing CA
+    // certificate (`clean-install.sh` Leg B), not an optional edge cert.
+    let cert_issuer = if let (Some(ca_cert_path), Some(ca_key_path)) =
+        (&config.tls.ca_cert_path, &config.tls.ca_key_path)
+    {
+        let ca_cert_pem = tokio::fs::read_to_string(ca_cert_path).await.map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("failed to read CA certificate: {}", e))
+        })?;
+        let ca_key_pem = tokio::fs::read_to_string(ca_key_path).await.map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("failed to read CA key: {}", e))
+        })?;
+
+        Some(
+            Arc::new(chv_controlplane_service::CaBackedCertificateIssuer::new(
+                &ca_cert_pem,
+                &ca_key_pem,
+            )?) as Arc<dyn chv_controlplane_service::CertificateIssuer>,
+        )
+    } else {
+        None
+    };
+
     // HTTPS on the HTTP listener when [http_tls] is configured. The
     // client CA for optional agent-certificate verification is the
     // guest agent CA (only present when guest ingestion is enabled);
@@ -982,26 +1006,6 @@ pub async fn build_service(
         }
     });
 
-    let cert_issuer = if let (Some(ca_cert_path), Some(ca_key_path)) =
-        (&config.tls.ca_cert_path, &config.tls.ca_key_path)
-    {
-        let ca_cert_pem = tokio::fs::read_to_string(ca_cert_path).await.map_err(|e| {
-            ControlPlaneServiceError::Internal(format!("failed to read CA certificate: {}", e))
-        })?;
-        let ca_key_pem = tokio::fs::read_to_string(ca_key_path).await.map_err(|e| {
-            ControlPlaneServiceError::Internal(format!("failed to read CA key: {}", e))
-        })?;
-
-        Some(
-            Arc::new(chv_controlplane_service::CaBackedCertificateIssuer::new(
-                &ca_cert_pem,
-                &ca_key_pem,
-            )?) as Arc<dyn chv_controlplane_service::CertificateIssuer>,
-        )
-    } else {
-        None
-    };
-
     let mut enrollment_service = EnrollmentServiceImplementation::new(
         node_repo.clone(),
         token_repo.clone(),
@@ -1065,8 +1069,9 @@ pub async fn build_service(
             // (`DNS:localhost,IP:127.0.0.1`, signed by the node CA) cannot
             // identify a control plane that agents reach across a network.
             // `validate_tls` required `ca_cert_path` for multi-host, so the
-            // CA-separation check always runs; the node CA is read again
-            // later by the certificate issuer, which is intentional.
+            // CA-separation check always runs; the node CA was already loaded
+            // by the certificate issuer earlier and is re-read here for this
+            // gate's server-certificate check.
             let node_ca_path = config.tls.ca_cert_path.as_ref().ok_or_else(|| {
                 ControlPlaneServiceError::Internal(
                     "multi-host control-plane TLS: ca_cert_path (the node CA) is required to \

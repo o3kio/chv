@@ -496,6 +496,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
 ### Fixed
+- **Bare-install control-plane CA validation ordering (#1246).** The control
+  plane now reads the mandatory node CA material before the optional
+  `[http_tls]` listener certificate, so a packaged bare install without any
+  certificate files fails closed with the contracted
+  `failed to read CA certificate` validation instead of masking it with an
+  optional edge-certificate read error. Added a real-binary startup test for
+  the error ordering.
 - **nginx multi-node console routing and installer rerun preservation (#1347).**
   `scripts/install.sh` now routes `/ws/vms/{node_id}/...` through
   `map $request_uri $ws_backend` + `proxy_pass http://$ws_backend` (path rewrite
