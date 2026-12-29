@@ -99,6 +99,20 @@ to that node's agent listener (nginx routes by `node_id` through the
 `$ws_backend` map); in direct mode it returns
 `ws(s)://{agent_ws_address}/vms/{vm_id}/console`.
 
+Boot logs take a separate BFF path: `POST /v1/vms/console` resolves the VM's
+owning node and calls that node agent's `GET /vms/{vm_id}/console-log` over
+the console listener (default port 8444) with `Authorization: Bearer` minted
+as a 60-second JWT with `aud = "chv:console-log"`. The boot-log audience is
+domain-separated from the interactive `chv:console` ticket (each endpoint
+rejects the other's audience) and is single-use via the same replay cache.
+The agent returns a bounded tail (at most 256 KiB raw / 500 lines); the BFF
+streams the JSON response with a 2 MiB cap (covering worst-case escaping) and
+maps owning-agent route failures to typed `503 CONSOLE_ROUTE_UNAVAILABLE`.
+Removed nodes are refused rather than falling back to a local file; the local
+runtime directory is used only for legacy VMs with no owning node or live
+addressless single-host nodes. The listener is plain HTTP/WS, so multi-host
+deployments must restrict TCP/8444 to the trusted management network.
+
 This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree
 does not provide an emulated graphical VGA/display or VNC/SPICE endpoint, and
 graphical display support requires a separate display/VFIO architecture

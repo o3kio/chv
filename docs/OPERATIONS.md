@@ -476,7 +476,15 @@ policy above applies. Verify the VM's state before issuing another NMI.
   relative proxied URLs require an external proxy to be configured.
 - `chvctl vm boot-log <vm_id> [--follow] [--interval <secs>]` — fetch the
   tailed serial console log via `POST /v1/vms/console` (`{"vm_id": ...}`,
-  response `{vm_id, content, lines}`). Without `--follow`, `table` prints the
+  response `{vm_id, content, lines}`). For a VM owned by a node with a
+  routable agent address the BFF fetches `GET /vms/{vm_id}/console-log` from
+  that owning agent over its console listener using a short-lived single-use
+  read-only `chv:console-log` bearer token; the local runtime directory is
+  only a fallback for legacy VMs with no owning node or live addressless
+  single-host nodes. Remote route failures (unreachable agent, non-2xx,
+  invalid/oversized response) return a typed `503 CONSOLE_ROUTE_UNAVAILABLE`;
+  removed nodes are refused and never fall back to a stale local file. Without
+  `--follow`, `table` prints the
   raw content and `json`/`yaml` emits the response as one machine document.
   `--follow` polls every `--interval` seconds (default `2`; `0` is rejected
   locally), prints appended content or the whole changed tail, prints a
@@ -3144,7 +3152,9 @@ against the session API. The agent reads the ticket from the
 `Sec-WebSocket-Protocol` handshake header, not from `?token=`. The BFF
 returns the URL and ticket separately; the UI calls
 `new WebSocket(url, [ticket])`. nginx forwards the subprotocol header by
-default.
+default. Read-only boot-log tickets use a separate
+`aud: "chv:console-log"` audience and are single-use; the agent rejects each
+audience on the other endpoint.
 
 ---
 

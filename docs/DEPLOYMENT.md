@@ -366,7 +366,7 @@ uninstall/purge, and the 0.4.0 floor.
 | Port | Service | Bound To |
 |------|---------|----------|
 | 8443 | gRPC (control plane ↔ agent) | `127.0.0.1` |
-| 8444 | Agent serial-console WebSocket (nginx `/ws/` proxy target) | `127.0.0.1` |
+| 8444 | Agent serial-console WebSocket + authenticated boot-log HTTP (`/vms/{vm_id}/console-log`; nginx `/ws/` proxy target and BFF boot-log upstream) | `127.0.0.1` (local default; multi-host BFF must reach each node over the management network) |
 | 8080 | HTTP admin API (+ Web UI when `[webui]` is enabled); loopback behind nginx, or explicit plaintext opt-out on quick-install | `127.0.0.1` (install.sh) / `0.0.0.0` (quick-install plaintext opt-out) |
 | 443 | Default HTTPS edge: nginx TLS (install.sh) or binary `[http_tls]` (quick-install/packages) | `0.0.0.0` |
 | 80 | nginx plaintext redirect to `https://` (install.sh TLS default) | `0.0.0.0` |
@@ -374,6 +374,16 @@ uninstall/purge, and the 0.4.0 floor.
 | 9901 | Agent metrics (optional) | `127.0.0.1` |
 | 9101 | Storage daemon metrics (`metrics_bind`) | `127.0.0.1` |
 | 9102 | Network daemon metrics (`metrics_bind`) | `127.0.0.1` |
+
+The agent console listener on `:8444` is plain HTTP/WS; the UI edge's TLS
+protects browser-to-edge traffic only. The BFF itself calls each owning
+node's console listener to fetch boot logs (`GET /vms/{vm_id}/console-log`)
+using a short-lived read-only single-use `chv:console-log` JWT in the
+`Authorization: Bearer` header. In multi-host deployments the BFF/control
+plane must be able to reach every node's `:8444` over the trusted management
+network, and firewall rules must restrict TCP/8444 to that network (never
+expose it to untrusted networks). Multi-host installer and nginx defaults are
+tracked in #1348 and #1347.
 
 The metrics listeners are unauthenticated and loopback by default; Prometheus
 scrapes them without an admin JWT. See
@@ -1038,7 +1048,10 @@ sudo systemctl enable --now chv-agent
 > **Deployment status:** Multi-node operation is code-supported but unqualified.
 > Control-plane dispatch resolves a local Unix-socket path, so
 > control-plane-driven operations cannot reach a remote node. The qualified
-> topology is single-host.
+> topology is single-host. Default multi-host installer/nginx templates are
+> tracked separately in #1348 (installer) and #1347 (nginx); remote console
+> proxy and boot-log retrieval require reachable node console endpoints and a
+> per-node nginx mapping.
 
 When CHV runs on multiple hypervisor nodes, VM serial consoles must be routed to the correct node.  There are two deployment modes.
 
@@ -1070,7 +1083,33 @@ the `Sec-WebSocket-Protocol` request header (#660) and therefore never lands
 in access logs, proxy logs, or browser history. nginx forwards that header
 by default; no special configuration is required.
 
-nginx strips the `/ws/vms/{node_id}` prefix and forwards the request to the correct agent backend using a static `map`.  This works when nodes are on private networks or the UI is behind a firewall.
+nginx strips the `/ws/vms/{node_id}` prefix and forwards the request to the correct agent backend using a static `map`.  This works when nodes are on private networks or the UI is behind a firewall. The default installer/nginx templates only map the local agent; per-node mappings are an operator step until #1347/#1348 land.
+
+### Remote Boot Logs (BFF → Owning Agent)
+
+The BFF fetches boot logs for `POST /v1/vms/console` directly from the owning
+node's agent console listener:
+
+- Request: `GET http://<node-console-address>:8444/vms/{vm_id}/console-log`
+  with `Authorization: Bearer <token>`.
+- Token: HS256 JWT with `sub = vm_id` and
+  `aud = "chv:console-log"`, 60-second TTL, domain-separated from the
+  interactive `chv:console` WebSocket ticket. The agent rejects interactive
+  tickets on the log endpoint (and log tokens on the WebSocket) and enforces
+  single-use replay rejection.
+- Response: bounded tail of `console.log` (at most 256 KiB raw / 500 lines);
+  the BFF streams the JSON body with a 2 MiB cap to cover worst-case escaping.
+- Routing/errors: a removed owning node returns typed
+  `503 CONSOLE_ROUTE_UNAVAILABLE` and never reads a local file; absent or
+  deleted VMs return `404`; all owning-agent transport/HTTP/JSON/size failures
+  map to typed `503 CONSOLE_ROUTE_UNAVAILABLE`. Legacy VMs with no owning node
+  or a live addressless single-host node use the BFF-local runtime directory
+  as before.
+
+Prerequisites: the control-plane/BFF host must be able to reach each node's
+console listener. The listener is plain HTTP/WS (TLS terminates at the UI edge
+for browser traffic only), so restrict TCP/8444 to the trusted management
+network. Default multi-host installer/nginx wiring is tracked in #1348/#1347.
 
 #### Configuring nginx for Multi-Node
 
@@ -1158,7 +1197,7 @@ that by exposing the console port publicly.
 - The example terminates TLS in nginx on `:443` by default, emits HSTS, and sets `X-Forwarded-Proto: https` so the BFF generates `wss://` URLs for direct mode.
 - In proxied mode, the WebSocket inherits nginx's TLS termination automatically because the browser connects to the same `wss://` origin. The short-lived console ticket travels in `Sec-WebSocket-Protocol` (#660), not the URL.
 - Per [ADR-029](specs/adr/029-multi-host-dispatch.md), the nginx edge remains the only browser-facing surface. Agent consoles are token-gated and **must never be public**; on multi-host the console belongs on a management address with access restricted to the trusted network.
-- Restrict the agent console port (`8444` by default) with a host firewall or network policy so only the nginx/control-plane host (or trusted management network) can reach it. Do not bind wildcard or expose `:8444` to untrusted networks, even in direct mode.
+- Restrict the agent console port (`8444` by default) with a host firewall or network policy so only the nginx/control-plane host (or trusted management network) can reach it. Do not bind wildcard or expose `:8444` to untrusted networks, even in direct mode. The agent console listener is plain HTTP/WS for both the console WebSocket and the BFF boot-log HTTP fetch; edge TLS protects only browser-to-edge traffic, so use direct mode only with mTLS or WSS.
 - The nginx map routes traffic; it does not add TLS, authentication, or port isolation to the agent console listener. Cross-host loopback console relay to the controller is a separate security/design question tracked in #1348.
 
 #### Scaling Note
@@ -1276,6 +1315,15 @@ maintainer-ratified 2026-10-07; see the issue). The example configuration
 includes this proxy and map. Do not remove them; the VM serial console stops
 working without them. For multi-node mappings see
 [Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing).
+
+Remote boot logs use a separate BFF → owning-agent HTTP call to
+`/vms/{vm_id}/console-log` on each node's console listener (`:8444`) with a
+short-lived single-use read-only `chv:console-log` bearer token. The BFF/control
+plane must be able to reach each node's `:8444` over the trusted management
+network; the listener is plain HTTP/WS, so restrict TCP/8444 to that network.
+The packaged example and default installer map only the local agent; multi-node
+nginx mappings are operator-configured until #1347/#1348, and those issues also
+track default multi-host installer support.
 
 ### Notes
 

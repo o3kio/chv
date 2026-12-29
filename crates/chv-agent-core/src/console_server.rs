@@ -55,6 +55,10 @@ struct ResizeMsg {
 /// Defined once in `chv-common`; the BFF mint path and this validator must
 /// never drift (#662 review M-2).
 const CONSOLE_AUDIENCE: &str = chv_common::CONSOLE_AUDIENCE;
+/// Audience for read-only boot-log tickets. Domain-separated from
+/// `chv:console` so an interactive ticket cannot fetch boot logs and a
+/// boot-log token cannot open the interactive WebSocket.
+const CONSOLE_LOG_AUDIENCE: &str = chv_common::CONSOLE_LOG_AUDIENCE;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[allow(dead_code)]
@@ -164,10 +168,12 @@ impl ConsoleServer {
     }
 
     /// Authenticated HTTP boot-log endpoint used by the control-plane BFF to
-    /// read the serial log of a VM hosted on this node. Authenticates with the
-    /// same short-lived console JWT as the WebSocket endpoint, carried in the
-    /// `Authorization: Bearer` header (never in the URL). Read-only, so it is
-    /// not subject to the console replay cache or connection rate limit.
+    /// read the serial log of a VM hosted on this node. Authenticates with a
+    /// short-lived read-only `chv:console-log` JWT, carried in the
+    /// `Authorization: Bearer` header (never in the URL). The token is
+    /// single-use: replays are rejected through the same consumed-token cache
+    /// as interactive console tickets. The connection rate limit remains
+    /// WebSocket-only.
     async fn console_log_handler(
         State(state): State<ConsoleServer>,
         Path(vm_id): Path<String>,
@@ -192,7 +198,7 @@ impl ConsoleServer {
             return StatusCode::UNAUTHORIZED.into_response();
         }
 
-        let claims = match validate_console_token(&token, &state.jwt_secret) {
+        let claims = match validate_console_log_token(&token, &state.jwt_secret) {
             Ok(claims) => claims,
             Err(error) => {
                 tracing::warn!(error = %error, "console log token validation failed");
@@ -206,6 +212,11 @@ impl ConsoleServer {
                 "console log token subject mismatch"
             );
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+
+        if let Some(response) = Self::check_replay(&token, &state.consumed_tokens).await {
+            tracing::warn!(vm_id = %vm_id, "console log token replay detected");
+            return response;
         }
 
         let log_path = state
@@ -565,27 +576,42 @@ fn console_bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// Validate a console ticket against the given secret using HS256.
+/// Validate a console ticket against the given secret and expected audience
+/// using HS256.
 ///
-/// The token must carry exactly the `chv:console` audience (#660): a normal
-/// session JWT (no `aud`) or an API token is rejected, so a stolen console
-/// ticket cannot be replayed against the session API and a full session
-/// credential cannot open a console. Returns Ok(Claims) if the token is
-/// valid and not expired, Err otherwise.
+/// `exp`, `aud`, and `sub` are mandatory, and the audience must match
+/// `expected_audience` exactly. Domain separation stops a session JWT or an
+/// interactive console ticket from being accepted by the boot-log endpoint
+/// (and vice versa). Returns Ok(Claims) if the token is valid and not
+/// expired, Err otherwise.
+fn validate_console_token_for_audience(
+    token: &str,
+    secret: &str,
+    expected_audience: &str,
+) -> Result<Claims, jsonwebtoken::errors::Error> {
+    let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?;
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&[expected_audience]);
+    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+    jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation).map(|d| d.claims)
+}
+
+/// Validate an interactive console ticket (`chv:console`) for the WebSocket
+/// endpoint (#660).
 fn validate_console_token(
     token: &str,
     secret: &str,
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
-    let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?;
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-    // Console tokens must carry exactly the console audience, and `exp`,
-    // `aud`, and `sub` are all mandatory. This stops a user session token
-    // (even one signed with the same key) from being replayed against the
-    // console endpoint, and keeps the console key useless for user-session
-    // validation.
-    validation.set_audience(&[CONSOLE_AUDIENCE]);
-    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
-    jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation).map(|d| d.claims)
+    validate_console_token_for_audience(token, secret, CONSOLE_AUDIENCE)
+}
+
+/// Validate a read-only boot-log ticket (`chv:console-log`) for the HTTP log
+/// endpoint.
+fn validate_console_log_token(
+    token: &str,
+    secret: &str,
+) -> Result<Claims, jsonwebtoken::errors::Error> {
+    validate_console_token_for_audience(token, secret, CONSOLE_LOG_AUDIENCE)
 }
 
 #[cfg(test)]
@@ -604,6 +630,10 @@ mod tests {
 
     fn encode_claims(sub: &str, username: &str, exp: u64, secret: &str) -> String {
         encode_claims_with_aud(sub, username, CONSOLE_AUDIENCE, exp, secret)
+    }
+
+    fn encode_log_claims(sub: &str, username: &str, exp: u64, secret: &str) -> String {
+        encode_claims_with_aud(sub, username, CONSOLE_LOG_AUDIENCE, exp, secret)
     }
 
     fn encode_claims_with_aud(
@@ -764,7 +794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn console_log_requires_console_bearer_token() {
+    async fn console_log_requires_console_log_bearer_token() {
         let (status, _) = console_log_request(test_console_server(), "test-vm", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -781,10 +811,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_log_rejects_interactive_console_audience() {
+        let interactive = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, _) =
+            console_log_request(test_console_server(), "test-vm", Some(&interactive)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn console_log_token_is_rejected_by_console_validator_and_websocket_path() {
+        let log_token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        assert!(validate_console_log_token(&log_token, &test_secret()).is_ok());
+        assert!(
+            validate_console_token(&log_token, &test_secret()).is_err(),
+            "log audience must not validate as an interactive console ticket"
+        );
+
+        let interactive = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        assert!(validate_console_token(&interactive, &test_secret()).is_ok());
+        assert!(
+            validate_console_log_token(&interactive, &test_secret()).is_err(),
+            "interactive audience must not validate as a boot-log ticket"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_log_audience_is_rejected_by_websocket_endpoint() {
+        let log_token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let status = status_over_duplex_with_server(
+            test_console_server(),
+            raw_ws_request("/vms/test-vm/console", Some(&log_token)),
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
     async fn console_log_rejects_subject_mismatch() {
-        let token = encode_claims("other-vm", "admin", future_exp(), &test_secret());
+        let token = encode_log_claims("other-vm", "admin", future_exp(), &test_secret());
         let (status, _) = console_log_request(test_console_server(), "test-vm", Some(&token)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn console_log_token_is_single_use() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (first_status, _) = console_log_request(server.clone(), "test-vm", Some(&token)).await;
+        assert_eq!(first_status, StatusCode::OK);
+        let (second_status, _) = console_log_request(server, "test-vm", Some(&token)).await;
+        assert_eq!(second_status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn console_log_rejects_invalid_and_traversal_vm_ids() {
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        for vm_id in ["bad..id", "..%2Fetc%2Fpasswd", "a%3Ab"] {
+            let (status, _) = console_log_request(test_console_server(), vm_id, Some(&token)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "vm_id {vm_id:?} must be rejected"
+            );
+        }
     }
 
     #[tokio::test]
@@ -793,7 +883,7 @@ mod tests {
         let log_dir = runtime_dir.path().join("vms").join("test-vm");
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("console.log"), "line one\nline two\n").unwrap();
-        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
         let (status, body) = console_log_request(
             test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
             "test-vm",
@@ -809,7 +899,7 @@ mod tests {
     #[tokio::test]
     async fn console_log_missing_file_is_empty() {
         let runtime_dir = tempfile::tempdir().unwrap();
-        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
         let (status, body) = console_log_request(
             test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
             "test-vm",
@@ -831,7 +921,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(log_dir.join("console.log"), contents).unwrap();
-        let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
         let (status, body) = console_log_request(
             test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
             "test-vm",
@@ -844,6 +934,38 @@ mod tests {
         assert!(content.starts_with("line 100\n"));
         assert!(content.ends_with("line 599"));
         assert!(!content.contains("line 99\n"));
+    }
+
+    #[tokio::test]
+    async fn console_log_enforces_256_kib_byte_cap() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let log_dir = runtime_dir.path().join("vms").join("test-vm");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let line = "x".repeat(4096);
+        let mut contents = String::from("OLDEST_MARKER\n");
+        for _ in 0..100 {
+            contents.push_str(&line);
+            contents.push('\n');
+        }
+        contents.push_str("NEWEST_MARKER\n");
+        assert!(contents.len() > 256 * 1024);
+        std::fs::write(log_dir.join("console.log"), contents).unwrap();
+        let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (status, body) = console_log_request(
+            test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf()),
+            "test-vm",
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let content = body["content"].as_str().unwrap();
+        assert!(
+            content.len() <= 256 * 1024,
+            "content len {} exceeded 256 KiB",
+            content.len()
+        );
+        assert!(!content.contains("OLDEST_MARKER"));
+        assert!(content.contains("NEWEST_MARKER"));
     }
 
     #[tokio::test]
@@ -924,9 +1046,13 @@ mod tests {
     /// Serve one raw request through a real upgrade-capable hyper connection
     /// and return the HTTP status code.
     async fn status_over_duplex(request: String) -> u16 {
+        status_over_duplex_with_server(test_console_server(), request).await
+    }
+
+    async fn status_over_duplex_with_server(server: ConsoleServer, request: String) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let app = test_console_server().router();
+        let app = server.router();
         let (mut client, server_io) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let _ =

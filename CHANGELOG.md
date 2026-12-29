@@ -517,12 +517,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cross-host relay remains separate).
 - **Remote-node console boot logs and proxied console URLs.** `get_vm_console`
   now retrieves boot logs from the owning node's agent console listener using
-  the existing console JWT and reports a typed `CONSOLE_ROUTE_UNAVAILABLE` 503
-  when that route fails instead of silently falling back to a local file.
-  Missing or blank `agent_ws_address` values now resolve to the normal proxied
-  console URL (`/ws/vms/{node_id}/{vm_id}/console`) rather than failing the
-  request; removed nodes remain refused. The agent adds an authenticated,
-  bounded `GET /vms/{vm_id}/console-log` endpoint on its console listener.
+  a domain-separated, short-lived, read-only, single-use `chv:console-log` JWT
+  (`aud = "chv:console-log"`), streams the JSON response with a bounded 2 MiB
+  cap, and maps all owning-agent transport/HTTP/JSON/size failures to a typed
+  `CONSOLE_ROUTE_UNAVAILABLE` 503 instead of silently falling back to a local
+  file. Removed nodes are refused with the same typed 503 and never read a
+  stale local log; absent/deleted VMs return 404; the local runtime directory
+  is only a fallback for legacy node-less VMs or live addressless single-host
+  nodes. Missing or blank `agent_ws_address` values now resolve to the normal
+  proxied console URL (`/ws/vms/{node_id}/{vm_id}/console`) rather than
+  failing the request, and scheme-prefixed addresses are normalized for
+  direct console URLs and log origin resolution. The agent adds an
+  authenticated, bounded `GET /vms/{vm_id}/console-log` endpoint on its
+  console listener that rejects interactive console tickets and replayed log
+  tokens. Multi-host installer/nginx defaults and per-node mapping remain
+  tracked in #1348/#1347; the console listener is plain HTTP/WS and must be
+  restricted to the trusted management network.
 - **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
   snapshot create dialog now sends descriptions, and the WebUI plus
   `chvctl vm snapshot list` display them. Removed the misleading "Include
