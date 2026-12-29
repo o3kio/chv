@@ -90,6 +90,24 @@ enum TapQueueMode {
     MultiQueue,
 }
 
+/// Result of one `ip` invocation used by the TAP delete path. Keeping this
+/// small value type separate from `tokio::process::Command` lets tests drive
+/// the retry/fail-closed state machine without writing executable scripts
+/// while other test threads fork/exec (which can trigger transient ETXTBSY).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapCommandResult {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Outcome of one queue-mode-specific `ip tuntap del` attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum TapDeleteAttempt {
+    Deleted,
+    ModeMismatch(String),
+}
+
 impl TapQueueMode {
     fn reversed(self) -> Self {
         match self {
@@ -792,14 +810,17 @@ impl LinuxExecutor {
         tun_details[..details_end].contains(&"multi_queue")
     }
 
-    /// Whether stderr from `ip` reports that the link does not exist. This is
-    /// used only to classify an explicit absence; permission and other host
-    /// failures must never be mistaken for an absent/deleted tap.
-    fn is_tap_absent_stderr(stderr: &str) -> bool {
-        let lower = stderr.to_ascii_lowercase();
-        lower.contains("cannot find device")
-            || lower.contains("no such device")
-            || lower.contains("does not exist")
+    /// Whether stderr from `ip` reports that the target link does not exist.
+    /// Match only the known iproute2 absence messages for this exact tap (or
+    /// the exact TUNSETIFF absence error), so unrelated ENODEV/device failures
+    /// such as `open /dev/net/tun: No such device` stay fail-closed.
+    fn is_tap_absent_stderr(stderr: &str, tap_name: &str) -> bool {
+        let lower = stderr.trim().to_ascii_lowercase();
+        let tap = tap_name.to_ascii_lowercase();
+        lower == format!("device \"{tap}\" does not exist.")
+            || lower == format!("device \"{tap}\" does not exist")
+            || lower == format!("cannot find device \"{tap}\"")
+            || lower == "ioctl(tunsetiff): no such device"
     }
 
     /// Whether stderr from `ip tuntap del` is the kernel's EINVAL rejection
@@ -1311,41 +1332,72 @@ impl LinuxExecutor {
         args
     }
 
-    /// Detect the queue mode of an existing TAP from `ip -d -o link show`.
-    /// `Ok(None)` is returned only when ip explicitly reports the device does
-    /// not exist; every other query failure is an error so it is never
-    /// mistaken for a successful detach or an absent tap.
-    async fn query_tap_queue_mode_with_program(
+    async fn run_tap_command(
         program: &str,
-        tap_name: &str,
-    ) -> Result<Option<TapQueueMode>, ChvError> {
+        args: Vec<String>,
+    ) -> Result<TapCommandResult, ChvError> {
         let out = Command::new(program)
-            .args(["-d", "-o", "link", "show", "dev", tap_name])
+            .args(&args)
             .output()
             .await
             .map_err(|e| ChvError::Io {
                 path: program.to_string(),
                 source: e,
             })?;
-        if out.status.success() {
-            let detail = String::from_utf8_lossy(&out.stdout);
-            return Ok(Some(if Self::parse_tap_multi_queue(&detail) {
+        Ok(TapCommandResult {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    /// Detect the queue mode of an existing TAP from `ip -d -o link show`.
+    /// `Ok(None)` is returned only when ip explicitly reports the device does
+    /// not exist; every other query failure is an error so it is never
+    /// mistaken for a successful detach or an absent tap.
+    async fn query_tap_queue_mode_with_runner<F, Fut>(
+        tap_name: &str,
+        run: &mut F,
+    ) -> Result<Option<TapQueueMode>, ChvError>
+    where
+        F: FnMut(Vec<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<TapCommandResult, ChvError>>,
+    {
+        let out = run(vec![
+            "-d".to_string(),
+            "-o".to_string(),
+            "link".to_string(),
+            "show".to_string(),
+            "dev".to_string(),
+            tap_name.to_string(),
+        ])
+        .await?;
+        if out.success {
+            return Ok(Some(if Self::parse_tap_multi_queue(&out.stdout) {
                 TapQueueMode::MultiQueue
             } else {
                 TapQueueMode::Plain
             }));
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if Self::is_tap_absent_stderr(&stderr) {
+        if Self::is_tap_absent_stderr(&out.stderr, tap_name) {
             return Ok(None);
         }
         Err(ChvError::NetworkUnavailable {
             resource: "ip".to_string(),
             reason: format!(
                 "ip -d -o link show dev {tap_name} failed: {}",
-                stderr.trim()
+                out.stderr.trim()
             ),
         })
+    }
+
+    #[cfg(test)]
+    async fn query_tap_queue_mode_with_program(
+        program: &str,
+        tap_name: &str,
+    ) -> Result<Option<TapQueueMode>, ChvError> {
+        let mut run = |args: Vec<String>| async move { Self::run_tap_command(program, args).await };
+        Self::query_tap_queue_mode_with_runner(tap_name, &mut run).await
     }
 
     /// Delete a VM TAP using the kernel-required queue flag, shared by normal
@@ -1361,8 +1413,45 @@ impl LinuxExecutor {
         Self::delete_tap_with_program("ip", tap_name).await
     }
 
-    async fn delete_tap_with_program(program: &str, tap_name: &str) -> Result<(), ChvError> {
-        let first_mode = match Self::query_tap_queue_mode_with_program(program, tap_name).await {
+    async fn delete_tap_once<F, Fut>(
+        tap_name: &str,
+        mode: TapQueueMode,
+        run: &mut F,
+    ) -> Result<TapDeleteAttempt, ChvError>
+    where
+        F: FnMut(Vec<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<TapCommandResult, ChvError>>,
+    {
+        let args = Self::tap_delete_args(tap_name, mode.is_multi_queue());
+        let out = run(args).await?;
+        if out.success || Self::is_tap_absent_stderr(&out.stderr, tap_name) {
+            return Ok(TapDeleteAttempt::Deleted);
+        }
+        let reason = format!(
+            "ip tuntap del dev {} mode tap{} failed: {}",
+            tap_name,
+            if mode.is_multi_queue() {
+                " multi_queue"
+            } else {
+                ""
+            },
+            out.stderr.trim()
+        );
+        if Self::is_tap_invalid_argument_stderr(&out.stderr) {
+            return Ok(TapDeleteAttempt::ModeMismatch(reason));
+        }
+        Err(ChvError::NetworkUnavailable {
+            resource: "ip".to_string(),
+            reason,
+        })
+    }
+
+    async fn delete_tap_with_runner<F, Fut>(tap_name: &str, run: &mut F) -> Result<(), ChvError>
+    where
+        F: FnMut(Vec<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<TapCommandResult, ChvError>>,
+    {
+        let first_mode = match Self::query_tap_queue_mode_with_runner(tap_name, run).await {
             Ok(Some(mode)) => mode,
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -1375,53 +1464,32 @@ impl LinuxExecutor {
             }
         };
 
-        let mut first_error = None;
-        for (attempt, mode) in [first_mode, first_mode.reversed()].into_iter().enumerate() {
-            let args = Self::tap_delete_args(tap_name, mode.is_multi_queue());
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = Command::new(program)
-                .args(&arg_refs)
-                .output()
-                .await
-                .map_err(|e| ChvError::Io {
-                    path: program.to_string(),
-                    source: e,
-                })?;
-            if out.status.success() {
-                return Ok(());
-            }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if Self::is_tap_absent_stderr(&stderr) {
-                return Ok(());
-            }
-            let reason = format!(
-                "ip tuntap del dev {} mode tap{} failed: {}",
-                tap_name,
-                if mode.is_multi_queue() {
-                    " multi_queue"
-                } else {
-                    ""
-                },
-                stderr.trim()
-            );
-            if attempt == 0 && Self::is_tap_invalid_argument_stderr(&stderr) {
+        match Self::delete_tap_once(tap_name, first_mode, run).await? {
+            TapDeleteAttempt::Deleted => Ok(()),
+            TapDeleteAttempt::ModeMismatch(first_reason) => {
                 warn!(
                     tap = %tap_name,
                     first_mode = ?first_mode,
                     "TAP delete rejected queue mode; retrying with alternate mode"
                 );
-                first_error = Some(reason);
-                continue;
+                match Self::delete_tap_once(tap_name, first_mode.reversed(), run).await? {
+                    TapDeleteAttempt::Deleted => Ok(()),
+                    TapDeleteAttempt::ModeMismatch(second_reason) => {
+                        Err(ChvError::NetworkUnavailable {
+                            resource: "ip".to_string(),
+                            reason: format!(
+                                "{first_reason}; alternate-mode retry failed: {second_reason}"
+                            ),
+                        })
+                    }
+                }
             }
-            return Err(ChvError::NetworkUnavailable {
-                resource: "ip".to_string(),
-                reason,
-            });
         }
-        Err(ChvError::NetworkUnavailable {
-            resource: "ip".to_string(),
-            reason: first_error.unwrap_or_else(|| format!("ip tuntap del dev {tap_name} failed")),
-        })
+    }
+
+    async fn delete_tap_with_program(program: &str, tap_name: &str) -> Result<(), ChvError> {
+        let mut run = |args: Vec<String>| async move { Self::run_tap_command(program, args).await };
+        Self::delete_tap_with_runner(tap_name, &mut run).await
     }
 
     async fn run_nft(args: &[&str]) -> Result<(), ChvError> {
@@ -4360,16 +4428,32 @@ mod tests {
     #[test]
     fn tap_delete_stderr_classification_keeps_real_failures_fail_closed() {
         assert!(LinuxExecutor::is_tap_absent_stderr(
-            "Device \"tap-12ab\" does not exist."
+            "Device \"tap-12ab\" does not exist.",
+            "tap-12ab"
         ));
         assert!(LinuxExecutor::is_tap_absent_stderr(
-            "Cannot find device \"tap-12ab\""
+            "Cannot find device \"tap-12ab\"",
+            "tap-12ab"
         ));
         assert!(LinuxExecutor::is_tap_absent_stderr(
-            "ioctl(TUNSETIFF): No such device"
+            "ioctl(TUNSETIFF): No such device",
+            "tap-12ab"
         ));
         let permission = "RTNETLINK answers: Operation not permitted";
-        assert!(!LinuxExecutor::is_tap_absent_stderr(permission));
+        assert!(!LinuxExecutor::is_tap_absent_stderr(permission, "tap-12ab"));
+        // Unrelated ENODEV and wrong-device messages must stay fail-closed.
+        assert!(!LinuxExecutor::is_tap_absent_stderr(
+            "open /dev/net/tun: No such device",
+            "tap-12ab"
+        ));
+        assert!(!LinuxExecutor::is_tap_absent_stderr(
+            "Device \"tap-other\" does not exist.",
+            "tap-12ab"
+        ));
+        assert!(!LinuxExecutor::is_tap_absent_stderr(
+            "Cannot find device \"tap-other\"",
+            "tap-12ab"
+        ));
         assert!(!LinuxExecutor::is_tap_invalid_argument_stderr(permission));
         assert!(LinuxExecutor::is_tap_invalid_argument_stderr(
             "ioctl(TUNSETIFF): Invalid argument"
@@ -4379,53 +4463,51 @@ mod tests {
         ));
     }
 
-    fn write_fake_ip(dir: &tempfile::TempDir, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let program = dir.path().join("fake-ip");
-        let script = format!(
-            "#!/bin/sh\nlog_path=\"${{0}}.calls\"\nprintf '%s\\n' \"$*\" >> \"$log_path\"\n{body}\n"
-        );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        program.to_string_lossy().into_owned()
+    fn tap_ok(stdout: &str) -> TapCommandResult {
+        TapCommandResult {
+            success: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
     }
 
-    fn read_fake_ip_calls(program: &str) -> Vec<String> {
-        std::fs::read_to_string(format!("{program}.calls"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
+    fn tap_fail(stderr: impl Into<String>) -> TapCommandResult {
+        TapCommandResult {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn fake_tap_runner(
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        handler: impl Fn(&str) -> TapCommandResult,
+    ) -> impl FnMut(Vec<String>) -> std::future::Ready<Result<TapCommandResult, ChvError>> {
+        move |args| {
+            let joined = args.join(" ");
+            calls.borrow_mut().push(joined.clone());
+            std::future::ready(Ok(handler(&joined)))
+        }
     }
 
     #[tokio::test]
     async fn delete_tap_retries_alternate_mode_once_after_invalid_argument() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-race")
-    printf '%s\n' '3: tap-race: <BROADCAST,MULTICAST> tun type tap pi off multi_queue numqueues 0'
-    exit 0
-    ;;
-  "tuntap del dev tap-race mode tap multi_queue")
-    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-race mode tap")
-    exit 0
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        LinuxExecutor::delete_tap_with_program(&program, "tap-race")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| match args {
+            "-d -o link show dev tap-race" => tap_ok(
+                "3: tap-race: <BROADCAST,MULTICAST> tun type tap pi off multi_queue numqueues 0",
+            ),
+            "tuntap del dev tap-race mode tap multi_queue" => {
+                tap_fail("ioctl(TUNSETIFF): Invalid argument")
+            }
+            "tuntap del dev tap-race mode tap" => tap_ok(""),
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        });
+        LinuxExecutor::delete_tap_with_runner("tap-race", &mut run)
             .await
             .expect("EINVAL alternate-mode retry must succeed");
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec![
                 "-d -o link show dev tap-race".to_string(),
                 "tuntap del dev tap-race mode tap multi_queue".to_string(),
@@ -4437,32 +4519,20 @@ esac"#,
 
     #[tokio::test]
     async fn delete_tap_query_failure_uses_bounded_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-qfail")
-    printf '%s\n' 'RTNETLINK answers: Operation not permitted' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-qfail mode tap")
-    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-qfail mode tap multi_queue")
-    exit 0
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        LinuxExecutor::delete_tap_with_program(&program, "tap-qfail")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| match args {
+            "-d -o link show dev tap-qfail" => {
+                tap_fail("RTNETLINK answers: Operation not permitted")
+            }
+            "tuntap del dev tap-qfail mode tap" => tap_fail("ioctl(TUNSETIFF): Invalid argument"),
+            "tuntap del dev tap-qfail mode tap multi_queue" => tap_ok(""),
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        });
+        LinuxExecutor::delete_tap_with_runner("tap-qfail", &mut run)
             .await
             .expect("query failure must fall back to bounded delete retry");
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec![
                 "-d -o link show dev tap-qfail".to_string(),
                 "tuntap del dev tap-qfail mode tap".to_string(),
@@ -4474,28 +4544,20 @@ esac"#,
 
     #[tokio::test]
     async fn delete_tap_real_failures_stay_fail_closed_and_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-perm")
-    printf '%s\n' '2: tap-perm: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1'
-    exit 0
-    ;;
-  "tuntap del dev tap-perm mode tap")
-    printf '%s\n' 'RTNETLINK answers: Operation not permitted' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-perm mode tap multi_queue")
-    exit 0
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        let err = LinuxExecutor::delete_tap_with_program(&program, "tap-perm")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| {
+            match args {
+            "-d -o link show dev tap-perm" => tap_ok(
+                "2: tap-perm: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1",
+            ),
+            "tuntap del dev tap-perm mode tap" => {
+                tap_fail("RTNETLINK answers: Operation not permitted")
+            }
+            "tuntap del dev tap-perm mode tap multi_queue" => tap_ok(""),
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        }
+        });
+        let err = LinuxExecutor::delete_tap_with_runner("tap-perm", &mut run)
             .await
             .expect_err("permission failure must not be masked");
         assert!(
@@ -4507,7 +4569,7 @@ esac"#,
             "permission stderr must surface: {err}"
         );
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec![
                 "-d -o link show dev tap-perm".to_string(),
                 "tuntap del dev tap-perm mode tap".to_string(),
@@ -4517,37 +4579,31 @@ esac"#,
 
         // Query failure + both delete attempts EINVAL must stop after exactly
         // one alternate retry and return an error (no infinite loop).
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-einval")
-    printf '%s\n' 'RTNETLINK answers: Operation not supported' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-einval mode tap")
-    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
-    exit 1
-    ;;
-  "tuntap del dev tap-einval mode tap multi_queue")
-    printf '%s\n' 'ioctl(TUNSETIFF): Invalid argument' >&2
-    exit 1
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        let err = LinuxExecutor::delete_tap_with_program(&program, "tap-einval")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| match args {
+            "-d -o link show dev tap-einval" => {
+                tap_fail("RTNETLINK answers: Operation not supported")
+            }
+            "tuntap del dev tap-einval mode tap" => tap_fail("ioctl(TUNSETIFF): Invalid argument"),
+            "tuntap del dev tap-einval mode tap multi_queue" => {
+                tap_fail("ioctl(TUNSETIFF): Invalid argument")
+            }
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        });
+        let err = LinuxExecutor::delete_tap_with_runner("tap-einval", &mut run)
             .await
             .expect_err("exhausted bounded retries must return an error");
         assert!(
             matches!(err, ChvError::NetworkUnavailable { .. }),
             "expected NetworkUnavailable, got {err:?}"
         );
+        assert!(
+            err.to_string().contains("tap-einval mode tap")
+                && err.to_string().contains("alternate-mode retry failed"),
+            "final error must retain first-attempt context: {err}"
+        );
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec![
                 "-d -o link show dev tap-einval".to_string(),
                 "tuntap del dev tap-einval mode tap".to_string(),
@@ -4559,54 +4615,37 @@ esac"#,
 
     #[tokio::test]
     async fn delete_tap_treats_absent_tap_as_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-absent")
-    printf '%s\n' 'Device "tap-absent" does not exist.' >&2
-    exit 1
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        LinuxExecutor::delete_tap_with_program(&program, "tap-absent")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| match args {
+            "-d -o link show dev tap-absent" => tap_fail("Device \"tap-absent\" does not exist."),
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        });
+        LinuxExecutor::delete_tap_with_runner("tap-absent", &mut run)
             .await
             .expect("query-confirmed absence must be Ok");
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec!["-d -o link show dev tap-absent".to_string()],
             "absent query must not issue a delete"
         );
 
         // Race where the tap disappears between query and delete: delete's
         // explicit absence stderr is also Ok, without alternate-mode retry.
-        let dir = tempfile::tempdir().unwrap();
-        let program = write_fake_ip(
-            &dir,
-            r#"case "$*" in
-  "-d -o link show dev tap-gone")
-    printf '%s\n' '2: tap-gone: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1'
-    exit 0
-    ;;
-  "tuntap del dev tap-gone mode tap")
-    printf '%s\n' 'Cannot find device "tap-gone"' >&2
-    exit 1
-    ;;
-  *)
-    printf 'unexpected fake ip args: %s\n' "$*" >&2
-    exit 42
-    ;;
-esac"#,
-        );
-        LinuxExecutor::delete_tap_with_program(&program, "tap-gone")
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut run = fake_tap_runner(std::rc::Rc::clone(&calls), |args| {
+            match args {
+            "-d -o link show dev tap-gone" => tap_ok(
+                "2: tap-gone: <BROADCAST,MULTICAST> tun type tap pi off vnet_hdr off numtxqueues 1 numrxqueues 1",
+            ),
+            "tuntap del dev tap-gone mode tap" => tap_fail("Cannot find device \"tap-gone\""),
+            other => tap_fail(format!("unexpected fake ip args: {other}")),
+        }
+        });
+        LinuxExecutor::delete_tap_with_runner("tap-gone", &mut run)
             .await
             .expect("delete-confirmed absence must be Ok");
         assert_eq!(
-            read_fake_ip_calls(&program),
+            *calls.borrow(),
             vec![
                 "-d -o link show dev tap-gone".to_string(),
                 "tuntap del dev tap-gone mode tap".to_string(),
