@@ -1719,6 +1719,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "moka",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",

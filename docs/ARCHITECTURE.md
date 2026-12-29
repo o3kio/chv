@@ -88,9 +88,9 @@ Browser ──► WebSocket <BFF-issued console URL> ──► chv-agent console
                  └─ proxied mode: edge proxies /ws/ to the agent
 ```
 
-The BFF mints a 60-second JWT with `aud = "chv:console"` and returns it
-separately from the console URL; the UI offers it as the
-`Sec-WebSocket-Protocol` header, never as a URL query parameter. The
+The BFF mints a 60-second JWT with `aud = "chv:console"` and a unique per-mint
+`jti` nonce and returns it separately from the console URL; the UI offers it as
+the `Sec-WebSocket-Protocol` header, never as a URL query parameter. The
 `chv-agent` console server terminates the WebSocket, validates the token
 and audience, and enforces one-time-use replay prevention before bridging
 to the VM PTY. There is no gRPC hop on this path. In proxied mode the BFF
@@ -98,6 +98,34 @@ returns `/ws/vms/{node_id}/{vm_id}/console` and an edge must forward `/ws/`
 to that node's agent listener (nginx routes by `node_id` through the
 `$ws_backend` map); in direct mode it returns
 `ws(s)://{agent_ws_address}/vms/{vm_id}/console`.
+
+Boot logs take a separate BFF path: `POST /v1/vms/console` resolves the VM's
+owning node and calls that node agent's `GET /vms/{vm_id}/console-log` over
+the console listener (default port 8444) with `Authorization: Bearer` minted
+as a 60-second JWT with `aud = "chv:console-log"` and a unique per-mint `jti`
+nonce (5-second clock-skew leeway, `nbf` validated when present). The boot-log
+audience is domain-separated from the interactive `chv:console` ticket (each
+endpoint rejects the other's audience) and is single-use via the same replay
+cache; the unique `jti` keeps same-second tickets distinct so sequential
+requests are not rejected as replays. The agent returns a bounded tail (at most
+256 KiB raw / 500 lines); the BFF reads the JSON body with a 2 MiB cap
+(covering worst-case escaping), parses it once complete, and requires the
+response `vm_id` to match the requested VM (missing or mismatched values are
+typed `503 CONSOLE_ROUTE_UNAVAILABLE`).
+Endpoint resolution tries `agent_ws_address` → `agent_advertise_addr` →
+`agent_grpc_address` (paths stripped; explicit http/ws uses port 80, https/wss
+uses port 443, scheme-less defaults to 8444), using the first parseable usable
+endpoint and skipping blank or unparseable values. Removed nodes, nodes with at
+least one nonblank endpoint column but no parseable usable endpoint, and
+non-`unix` nodes with no parseable endpoint are refused with typed
+`503 CONSOLE_ROUTE_UNAVAILABLE` rather than falling back to a local file; the
+local runtime directory is used only for legacy node-less VMs and live `unix`
+nodes with all endpoint columns blank. The listener is plain
+HTTP/WS (no built-in TLS), so multi-host deployments must set `console_bind`
+to a management-reachable address/port (default remains `127.0.0.1:8444`
+pending #1348) and restrict the console port to the trusted management
+network. Default multi-host installer/nginx wiring remains tracked in
+#1348/#1347.
 
 This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree
 does not provide an emulated graphical VGA/display or VNC/SPICE endpoint, and
