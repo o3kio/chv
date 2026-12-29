@@ -27,6 +27,10 @@ const MAX_VM_ID_LEN: usize = 256;
 /// the BFF's local read so remote and local results have the same shape.
 const MAX_CONSOLE_LOG_BYTES: u64 = 256 * 1024;
 const MAX_CONSOLE_LOG_LINES: usize = 500;
+/// Small clock-skew allowance for console ticket `exp`/`nbf` validation.
+/// Deliberately much smaller than jsonwebtoken's 60-second default so a
+/// 60-second ticket cannot be replayed a full extra minute after expiry.
+const CONSOLE_TOKEN_LEEWAY_SECS: u64 = 5;
 
 #[derive(Clone)]
 pub struct ConsoleServer {
@@ -591,6 +595,8 @@ fn validate_console_token_for_audience(
 ) -> Result<Claims, jsonwebtoken::errors::Error> {
     let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())?;
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.leeway = CONSOLE_TOKEN_LEEWAY_SECS;
+    validation.validate_nbf = true;
     validation.set_audience(&[expected_audience]);
     validation.set_required_spec_claims(&["exp", "aud", "sub"]);
     jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation).map(|d| d.claims)
@@ -659,12 +665,25 @@ mod tests {
         .expect("encoding should succeed in tests")
     }
 
-    fn future_exp() -> u64 {
+    fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs()
-            + 3600
+    }
+
+    fn future_exp() -> u64 {
+        now_secs() + 3600
+    }
+
+    fn encode_claims_value(claims: &serde_json::Value, secret: &str) -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())
+                .expect("test secret is non-empty"),
+        )
+        .expect("encoding should succeed in tests")
     }
 
     #[test]
@@ -684,6 +703,59 @@ mod tests {
         let token = encode_claims("user-1", "admin", 1, &test_secret());
         let result = validate_console_token(&token, &test_secret());
         assert!(result.is_err(), "expired JWT should be rejected");
+    }
+
+    #[test]
+    fn token_expired_beyond_short_leeway_is_rejected() {
+        // 30 seconds past expiry: rejected under the explicit 5-second leeway
+        // (jsonwebtoken's 60-second default would have accepted it).
+        let token = encode_claims("user-1", "admin", now_secs() - 30, &test_secret());
+        let result = validate_console_token(&token, &test_secret());
+        assert!(
+            result.is_err(),
+            "token expired 30s ago must be rejected beyond the 5s leeway"
+        );
+    }
+
+    #[test]
+    fn slightly_expired_token_within_leeway_is_accepted() {
+        let token = encode_claims("user-1", "admin", now_secs() - 1, &test_secret());
+        assert!(
+            validate_console_token(&token, &test_secret()).is_ok(),
+            "token within the 5s clock-skew leeway should be accepted"
+        );
+    }
+
+    #[test]
+    fn future_nbf_token_is_rejected() {
+        let claims = serde_json::json!({
+            "sub": "user-1",
+            "username": "admin",
+            "aud": CONSOLE_AUDIENCE,
+            "exp": future_exp(),
+            "nbf": now_secs() + 60,
+        });
+        let token = encode_claims_value(&claims, &test_secret());
+        assert!(
+            validate_console_token(&token, &test_secret()).is_err(),
+            "token with future nbf must be rejected"
+        );
+    }
+
+    #[test]
+    fn past_nbf_token_is_accepted() {
+        let claims = serde_json::json!({
+            "sub": "user-1",
+            "username": "admin",
+            "aud": CONSOLE_AUDIENCE,
+            "exp": future_exp(),
+            "nbf": now_secs() - 60,
+        });
+        let token = encode_claims_value(&claims, &test_secret());
+        assert!(
+            validate_console_token(&token, &test_secret()).is_ok(),
+            "token with past nbf should be accepted"
+        );
     }
 
     #[test]
@@ -795,7 +867,8 @@ mod tests {
 
     #[tokio::test]
     async fn console_log_requires_console_log_bearer_token() {
-        let (status, _) = console_log_request(test_console_server(), "test-vm", None).await;
+        let (server, _runtime_dir) = test_console_server();
+        let (status, _) = console_log_request(server, "test-vm", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         let wrong_aud = encode_claims_with_aud(
@@ -805,16 +878,16 @@ mod tests {
             future_exp(),
             &test_secret(),
         );
-        let (status, _) =
-            console_log_request(test_console_server(), "test-vm", Some(&wrong_aud)).await;
+        let (server, _runtime_dir) = test_console_server();
+        let (status, _) = console_log_request(server, "test-vm", Some(&wrong_aud)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn console_log_rejects_interactive_console_audience() {
         let interactive = encode_claims("test-vm", "admin", future_exp(), &test_secret());
-        let (status, _) =
-            console_log_request(test_console_server(), "test-vm", Some(&interactive)).await;
+        let (server, _runtime_dir) = test_console_server();
+        let (status, _) = console_log_request(server, "test-vm", Some(&interactive)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -838,8 +911,9 @@ mod tests {
     #[tokio::test]
     async fn console_log_audience_is_rejected_by_websocket_endpoint() {
         let log_token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let (server, _runtime_dir) = test_console_server();
         let status = status_over_duplex_with_server(
-            test_console_server(),
+            server,
             raw_ws_request("/vms/test-vm/console", Some(&log_token)),
         )
         .await;
@@ -849,7 +923,8 @@ mod tests {
     #[tokio::test]
     async fn console_log_rejects_subject_mismatch() {
         let token = encode_log_claims("other-vm", "admin", future_exp(), &test_secret());
-        let (status, _) = console_log_request(test_console_server(), "test-vm", Some(&token)).await;
+        let (server, _runtime_dir) = test_console_server();
+        let (status, _) = console_log_request(server, "test-vm", Some(&token)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -868,11 +943,97 @@ mod tests {
     async fn console_log_rejects_invalid_and_traversal_vm_ids() {
         let token = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
         for vm_id in ["bad..id", "..%2Fetc%2Fpasswd", "a%3Ab"] {
-            let (status, _) = console_log_request(test_console_server(), vm_id, Some(&token)).await;
+            let (server, _runtime_dir) = test_console_server();
+            let (status, _) = console_log_request(server, vm_id, Some(&token)).await;
             assert_eq!(
                 status,
                 StatusCode::BAD_REQUEST,
                 "vm_id {vm_id:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_log_http_endpoint_enforces_auth_and_vm_id_contract() {
+        let expired = encode_log_claims("test-vm", "admin", 1, &test_secret());
+        let wrong_secret = encode_log_claims("test-vm", "admin", future_exp(), "wrong-secret");
+        let valid = encode_log_claims("test-vm", "admin", future_exp(), &test_secret());
+        let oversized_token = "a".repeat(MAX_TOKEN_LEN + 1);
+        let missing_exp = encode_claims_value(
+            &serde_json::json!({
+                "sub": "test-vm",
+                "username": "admin",
+                "aud": CONSOLE_LOG_AUDIENCE,
+            }),
+            &test_secret(),
+        );
+        let missing_aud = encode_claims_value(
+            &serde_json::json!({
+                "sub": "test-vm",
+                "username": "admin",
+                "exp": future_exp(),
+            }),
+            &test_secret(),
+        );
+        let missing_sub = encode_claims_value(
+            &serde_json::json!({
+                "username": "admin",
+                "aud": CONSOLE_LOG_AUDIENCE,
+                "exp": future_exp(),
+            }),
+            &test_secret(),
+        );
+
+        let auth_cases: Vec<(&str, Option<String>)> = vec![
+            ("missing authorization", None),
+            ("blank authorization", Some(String::new())),
+            ("malformed scheme", Some("Bearer".to_string())),
+            ("blank bearer token", Some("Bearer    ".to_string())),
+            (
+                "unsupported basic scheme",
+                Some("Basic dXNlcjpwYXNz".to_string()),
+            ),
+            (
+                "unsupported basic scheme with valid jwt",
+                Some(format!("Basic {valid}")),
+            ),
+            ("malformed jwt", Some("Bearer not-a-jwt".to_string())),
+            ("expired log ticket", Some(format!("Bearer {expired}"))),
+            (
+                "wrong-secret log ticket",
+                Some(format!("Bearer {wrong_secret}")),
+            ),
+            ("oversized token", Some(format!("Bearer {oversized_token}"))),
+            ("missing exp", Some(format!("Bearer {missing_exp}"))),
+            ("missing aud", Some(format!("Bearer {missing_aud}"))),
+            ("missing sub", Some(format!("Bearer {missing_sub}"))),
+        ];
+        for (label, authorization) in auth_cases {
+            let (server, _runtime_dir) = test_console_server();
+            let (status, _) =
+                console_log_request_with_auth(server, "test-vm", authorization.as_deref()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "auth case {label:?} must return 401"
+            );
+        }
+
+        let long_vm_id = "a".repeat(chv_common::SAFE_ID_MAX_LEN + 1);
+        let over_handler_max_vm_id = "a".repeat(MAX_VM_ID_LEN + 1);
+        for vm_id in [
+            "bad..id",
+            "..%2Fetc%2Fpasswd",
+            "a%3Ab",
+            long_vm_id.as_str(),
+            over_handler_max_vm_id.as_str(),
+        ] {
+            let (server, _runtime_dir) = test_console_server();
+            let (status, _) = console_log_request(server, vm_id, Some(&valid)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "vm_id {vm_id:?} must be rejected with 400 before auth"
             );
         }
     }
@@ -989,8 +1150,13 @@ mod tests {
         );
     }
 
-    fn test_console_server() -> ConsoleServer {
-        test_console_server_with_runtime_dir(std::env::temp_dir())
+    fn test_console_server() -> (ConsoleServer, tempfile::TempDir) {
+        let runtime_dir = tempfile::Builder::new()
+            .prefix("chv-console-test-")
+            .tempdir()
+            .expect("create per-test runtime dir");
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        (server, runtime_dir)
     }
 
     fn test_console_server_with_runtime_dir(runtime_dir: std::path::PathBuf) -> ConsoleServer {
@@ -1005,11 +1171,25 @@ mod tests {
         vm_id: &str,
         token: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
+        match token {
+            Some(token) => {
+                let authorization = format!("Bearer {token}");
+                console_log_request_with_auth(server, vm_id, Some(&authorization)).await
+            }
+            None => console_log_request_with_auth(server, vm_id, None).await,
+        }
+    }
+
+    async fn console_log_request_with_auth(
+        server: ConsoleServer,
+        vm_id: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
         use tower::ServiceExt;
         let app = server.router();
         let mut builder = axum::http::Request::builder().uri(format!("/vms/{vm_id}/console-log"));
-        if let Some(token) = token {
-            builder = builder.header("authorization", format!("Bearer {token}"));
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization);
         }
         let response = app
             .oneshot(builder.body(axum::body::Body::empty()).unwrap())
@@ -1046,7 +1226,8 @@ mod tests {
     /// Serve one raw request through a real upgrade-capable hyper connection
     /// and return the HTTP status code.
     async fn status_over_duplex(request: String) -> u16 {
-        status_over_duplex_with_server(test_console_server(), request).await
+        let (server, _runtime_dir) = test_console_server();
+        status_over_duplex_with_server(server, request).await
     }
 
     async fn status_over_duplex_with_server(server: ConsoleServer, request: String) -> u16 {
@@ -1105,7 +1286,8 @@ mod tests {
     #[tokio::test]
     async fn valid_token_without_ws_headers_returns_bad_request() {
         use tower::ServiceExt;
-        let app = test_console_server().router();
+        let (server, _runtime_dir) = test_console_server();
+        let app = server.router();
         let token = encode_claims("test-vm", "admin", future_exp(), &test_secret());
         let request = axum::http::Request::get("/vms/test-vm/console")
             .header("sec-websocket-protocol", token)

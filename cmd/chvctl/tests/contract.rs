@@ -8866,6 +8866,131 @@ async fn vm_boot_log_row() {
     assert_eq!(resp["lines"], 2);
 }
 
+/// `chvctl vm boot-log <vm_id>` — a removed owning node surfaces the BFF's
+/// typed 503 `CONSOLE_ROUTE_UNAVAILABLE` instead of falling back to a stale
+/// local runtime file.
+#[tokio::test]
+async fn vm_boot_log_removed_node_is_typed_unavailable_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let log_dir = h.agent_runtime_dir.join("vms").join("a1");
+    std::fs::create_dir_all(&log_dir).expect("console log dir");
+    std::fs::write(log_dir.join("console.log"), "STALE_LOCAL_BOOT_LOG\n")
+        .expect("stale local console log");
+    sqlx::query(
+        "UPDATE nodes SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+         membership_state = 'removed' WHERE node_id = 'n-1'",
+    )
+    .execute(&h.pool)
+    .await
+    .expect("tombstone node");
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::BootLog {
+            vm_id: "a1".to_string(),
+            follow: false,
+            interval: 2,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("removed node boot-log must fail with typed 503");
+    match err {
+        CliError::Api { status, message } => {
+            assert_eq!(status, 503, "message: {message}");
+            assert!(
+                message.contains("CONSOLE_ROUTE_UNAVAILABLE"),
+                "typed code must surface through chvctl: {message}"
+            );
+            assert!(
+                !message.contains("STALE_LOCAL_BOOT_LOG"),
+                "removed node must never return the stale local log: {message}"
+            );
+        }
+        other => panic!("expected typed API error, got {other:?}"),
+    }
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/console"),
+        vec![serde_json::json!({ "vm_id": "a1" })]
+    );
+}
+
+/// `chvctl vm boot-log <vm_id>` — remote agent path: the BFF fetches the
+/// owning agent's `/vms/{vm_id}/console-log` with a bearer boot-log ticket and
+/// the CLI renders the returned log.
+#[tokio::test]
+async fn vm_boot_log_remote_agent_path_row() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake agent console listener");
+    let addr = listener.local_addr().expect("fake agent addr");
+    let response_body = r#"{"vm_id":"a1","content":"remote boot\n","lines":1}"#;
+    let agent = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept log request");
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.expect("read request head");
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+        head
+    });
+    h.set_node_agent_ws_address("n-1", &addr.to_string()).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::BootLog {
+            vm_id: "a1".to_string(),
+            follow: false,
+            interval: 2,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("remote boot-log through chvctl");
+
+    let head = agent.await.expect("fake agent task");
+    assert!(
+        head.starts_with("GET /vms/a1/console-log HTTP/1.1"),
+        "request head: {head}"
+    );
+    assert!(
+        head.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("authorization: bearer ")
+        }),
+        "request head must carry bearer boot-log ticket: {head}"
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/console"),
+        vec![serde_json::json!({ "vm_id": "a1" })]
+    );
+}
+
 /// `chvctl vm console <vm_id>` — GET console-url then connect to the agent
 /// WebSocket using the ticket only as the `Sec-WebSocket-Protocol` header.
 #[tokio::test]

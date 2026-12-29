@@ -518,21 +518,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Remote-node console boot logs and proxied console URLs.** `get_vm_console`
   now retrieves boot logs from the owning node's agent console listener using
   a domain-separated, short-lived, read-only, single-use `chv:console-log` JWT
-  (`aud = "chv:console-log"`), streams the JSON response with a bounded 2 MiB
-  cap, and maps all owning-agent transport/HTTP/JSON/size failures to a typed
+  (`aud = "chv:console-log"`, 5-second clock-skew leeway with `nbf`
+  validation when present), resolves the endpoint in
+  `agent_ws_address` → `agent_advertise_addr` → `agent_grpc_address` order
+  (paths stripped; explicit http/ws port 80, https/wss port 443, scheme-less
+  8444), reads the JSON body with a bounded 2 MiB cap, and maps all
+  owning-agent transport/HTTP/JSON/size failures to a typed
   `CONSOLE_ROUTE_UNAVAILABLE` 503 instead of silently falling back to a local
-  file. Removed nodes are refused with the same typed 503 and never read a
-  stale local log; absent/deleted VMs return 404; the local runtime directory
-  is only a fallback for legacy node-less VMs or live addressless single-host
-  nodes. Missing or blank `agent_ws_address` values now resolve to the normal
+  file. Removed nodes, nonblank invalid endpoints, and `tcp` (or other
+  non-`unix`) nodes without a routable endpoint are refused with the same
+  typed 503 and never read a stale local log. Absent/deleted VMs return `404`
+  for admins and the VM owner; non-admin non-owners receive `403` because the
+  ownership check runs first. The local runtime directory is only a fallback
+  for legacy node-less VMs or live `agent_transport = 'unix'` nodes with all
+  endpoint columns blank, and local fallback reads are bounded to a 256 KiB
+  tail. Missing or blank `agent_ws_address` values now resolve to the normal
   proxied console URL (`/ws/vms/{node_id}/{vm_id}/console`) rather than
   failing the request, and scheme-prefixed addresses are normalized for
   direct console URLs and log origin resolution. The agent adds an
   authenticated, bounded `GET /vms/{vm_id}/console-log` endpoint on its
   console listener that rejects interactive console tickets and replayed log
-  tokens. Multi-host installer/nginx defaults and per-node mapping remain
-  tracked in #1348/#1347; the console listener is plain HTTP/WS and must be
-  restricted to the trusted management network.
+  tokens. Multi-host boot logs require each remote node to set `agent.toml`
+  `console_bind` to a management-reachable address/port (default remains
+  `127.0.0.1:8444` pending #1348) and a non-default console port encoded in
+  `agent_ws_address` because the advertise/grpc fallbacks assume 8444;
+  multi-host installer/nginx defaults and per-node mapping remain tracked in
+  #1348/#1347. The console listener is plain HTTP/WS only (no built-in TLS;
+  TLS/WSS must be terminated by an external proxy/LB) and must be restricted
+  to the trusted management network.
 - **Snapshot descriptions and truthful memory metadata (Refs #1245).** The
   snapshot create dialog now sends descriptions, and the WebUI plus
   `chvctl vm snapshot list` display them. Removed the misleading "Include

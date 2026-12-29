@@ -234,28 +234,41 @@ async fn seed_jwt(state: &AppState) -> String {
 }
 
 /// Read one HTTP/1.1 request head, looping until the terminating blank line.
+/// Bounded to 64 KiB and 5 seconds so a malformed or stalled fake-agent peer
+/// cannot hang the test or bypass the size bound with a terminator in the
+/// same chunk.
 async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
 
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .expect("read fake agent request");
-        if n == 0 {
-            break;
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let read = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .expect("read fake agent request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            assert!(
+                buf.len() <= MAX_HEAD_BYTES,
+                "fake agent request head exceeded {MAX_HEAD_BYTES} byte bound"
+            );
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-        assert!(
-            buf.len() <= 64 * 1024,
-            "fake agent request head exceeded bound"
-        );
-    }
+        buf
+    };
+
+    let buf = tokio::time::timeout(READ_TIMEOUT, read)
+        .await
+        .expect("timed out reading fake agent request head after 5s");
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -897,9 +910,18 @@ async fn unreachable_node_console_log_is_typed_unavailable() {
     let token = seed_jwt(&state).await;
     seed_node(&state, "remote", Some("healthy")).await;
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
-    let closed_addr = closed.local_addr().expect("closed addr");
-    drop(closed);
+    // Deterministic connection failure: a live one-shot listener accepts and
+    // immediately closes the connection, so there is no bind/drop TOCTOU
+    // window in which the port could be reused by another test.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind one-shot close listener");
+    let closed_addr = listener.local_addr().expect("listener addr");
+    let accept_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
     sqlx::query("UPDATE nodes SET agent_ws_address = ? WHERE node_id = 'remote'")
         .bind(closed_addr.to_string())
         .execute(&state.pool)
@@ -922,6 +944,7 @@ async fn unreachable_node_console_log_is_typed_unavailable() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
     assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+    accept_task.await.expect("one-shot listener task");
 }
 
 #[tokio::test]
@@ -1036,10 +1059,210 @@ async fn addressless_live_node_console_log_uses_local_fallback() {
 }
 
 #[tokio::test]
+async fn addressless_explicit_unix_node_console_log_uses_local_fallback() {
+    let mut state = build_state().await;
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let log_dir = runtime_dir.path().join("vms").join("abcdef");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    std::fs::write(log_dir.join("console.log"), "unix local boot\n").expect("local log");
+    state.agent_runtime_dir = runtime_dir.path().to_path_buf();
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "addressless", Some("healthy")).await;
+    sqlx::query("UPDATE nodes SET agent_transport = 'unix' WHERE node_id = 'addressless'")
+        .execute(&state.pool)
+        .await
+        .expect("pin unix transport");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'addressless', 'Local VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["content"], "unix local boot\n");
+    assert_eq!(body["lines"], 1);
+}
+
+#[tokio::test]
+async fn invalid_endpoint_on_unix_node_fails_closed_without_local_fallback() {
+    let mut state = build_state().await;
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let log_dir = runtime_dir.path().join("vms").join("abcdef");
+    std::fs::create_dir_all(&log_dir).expect("stale log dir");
+    std::fs::write(log_dir.join("console.log"), "STALE_LOCAL_BOOT_LOG\n").expect("stale log");
+    state.agent_runtime_dir = runtime_dir.path().to_path_buf();
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "remote", Some("healthy")).await;
+    sqlx::query(
+        "UPDATE nodes SET agent_transport = 'unix', agent_ws_address = 'ftp://bad' \
+         WHERE node_id = 'remote'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("set invalid endpoint");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'VM on unix node', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+    assert!(
+        !body.to_string().contains("STALE_LOCAL_BOOT_LOG"),
+        "invalid endpoint must not fall back to a stale local log: {body}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_or_unknown_transport_without_endpoint_fails_closed() {
+    for (transport, ws_address) in [("tcp", None), ("tcp", Some("ftp://bad")), ("ram", None)] {
+        let mut state = build_state().await;
+        let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+        let log_dir = runtime_dir.path().join("vms").join("abcdef");
+        std::fs::create_dir_all(&log_dir).expect("stale log dir");
+        std::fs::write(log_dir.join("console.log"), "STALE_LOCAL_BOOT_LOG\n").expect("stale log");
+        state.agent_runtime_dir = runtime_dir.path().to_path_buf();
+        let token = seed_jwt(&state).await;
+        seed_node(&state, "remote", Some("healthy")).await;
+        sqlx::query(
+            "UPDATE nodes SET agent_transport = ?, agent_ws_address = ?, \
+             agent_advertise_addr = NULL, agent_grpc_address = NULL \
+             WHERE node_id = 'remote'",
+        )
+        .bind(transport)
+        .bind(ws_address)
+        .execute(&state.pool)
+        .await
+        .expect("set node transport/endpoint");
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+             VALUES ('abcdef', 'remote', 'VM on non-unix node', 'u-ops')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("seed vm");
+
+        let (status, body) = post_with_token(
+            state,
+            "/v1/vms/console",
+            serde_json::json!({ "vm_id": "abcdef" }),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transport={transport} ws={ws_address:?}: body: {body}"
+        );
+        assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+        assert!(
+            !body.to_string().contains("STALE_LOCAL_BOOT_LOG"),
+            "transport={transport} must not fall back to a stale local log: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_console_log_fallback_caps_tail_at_256_kib() {
+    let mut state = build_state().await;
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let log_dir = runtime_dir.path().join("vms").join("abcdef");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    let line = "x".repeat(4096);
+    let mut contents = String::from("OLDEST_MARKER\n");
+    for _ in 0..100 {
+        contents.push_str(&line);
+        contents.push('\n');
+    }
+    contents.push_str("NEWEST_MARKER\n");
+    assert!(contents.len() > 256 * 1024);
+    std::fs::write(log_dir.join("console.log"), contents).expect("large local log");
+    state.agent_runtime_dir = runtime_dir.path().to_path_buf();
+    let token = seed_jwt(&state).await;
+    seed_node(&state, "addressless", Some("healthy")).await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'addressless', 'Local VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let content = body["content"].as_str().expect("content string");
+    assert!(
+        content.len() <= 256 * 1024,
+        "content len {} exceeded 256 KiB",
+        content.len()
+    );
+    assert!(!content.contains("OLDEST_MARKER"));
+    assert!(content.contains("NEWEST_MARKER"));
+}
+
+#[tokio::test]
+async fn non_owner_console_log_is_forbidden_before_not_found() {
+    let state = build_state().await;
+    seed_node(&state, "remote", Some("healthy")).await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Owned VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed owned vm");
+    let other_token = seed_jwt_with_role(&state, "u-other", "other", "operator").await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&other_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    let (status, body) = post_with_token(
+        state,
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "deadbeef" }),
+        Some(&other_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+}
+
+#[tokio::test]
 async fn remote_console_log_agent_non_success_is_typed_unavailable() {
     for status_line in [
         "404 Not Found",
         "401 Unauthorized",
+        "403 Forbidden",
         "500 Internal Server Error",
     ] {
         let state = build_state().await;

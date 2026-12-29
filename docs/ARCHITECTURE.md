@@ -102,16 +102,24 @@ to that node's agent listener (nginx routes by `node_id` through the
 Boot logs take a separate BFF path: `POST /v1/vms/console` resolves the VM's
 owning node and calls that node agent's `GET /vms/{vm_id}/console-log` over
 the console listener (default port 8444) with `Authorization: Bearer` minted
-as a 60-second JWT with `aud = "chv:console-log"`. The boot-log audience is
-domain-separated from the interactive `chv:console` ticket (each endpoint
-rejects the other's audience) and is single-use via the same replay cache.
-The agent returns a bounded tail (at most 256 KiB raw / 500 lines); the BFF
-streams the JSON response with a 2 MiB cap (covering worst-case escaping) and
-maps owning-agent route failures to typed `503 CONSOLE_ROUTE_UNAVAILABLE`.
-Removed nodes are refused rather than falling back to a local file; the local
-runtime directory is used only for legacy VMs with no owning node or live
-addressless single-host nodes. The listener is plain HTTP/WS, so multi-host
-deployments must restrict TCP/8444 to the trusted management network.
+as a 60-second JWT with `aud = "chv:console-log"` (5-second clock-skew leeway,
+`nbf` validated when present). The boot-log audience is domain-separated from
+the interactive `chv:console` ticket (each endpoint rejects the other's
+audience) and is single-use via the same replay cache. The agent returns a
+bounded tail (at most 256 KiB raw / 500 lines); the BFF reads the JSON body
+with a 2 MiB cap (covering worst-case escaping) and parses it once complete.
+Endpoint resolution tries `agent_ws_address` → `agent_advertise_addr` →
+`agent_grpc_address` (paths stripped; explicit http/ws uses port 80, https/wss
+uses port 443, scheme-less defaults to 8444). Removed nodes, nonblank invalid
+endpoints, and non-`unix` nodes without a routable endpoint are refused with
+typed `503 CONSOLE_ROUTE_UNAVAILABLE` rather than falling back to a local
+file; the local runtime directory is used only for legacy node-less VMs and
+live `unix` nodes with all endpoint columns blank. The listener is plain
+HTTP/WS (no built-in TLS), so multi-host deployments must set `console_bind`
+to a management-reachable address/port (default remains `127.0.0.1:8444`
+pending #1348) and restrict the console port to the trusted management
+network. Default multi-host installer/nginx wiring remains tracked in
+#1348/#1347.
 
 This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree
 does not provide an emulated graphical VGA/display or VNC/SPICE endpoint, and

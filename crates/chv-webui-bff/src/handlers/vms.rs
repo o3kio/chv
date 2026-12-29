@@ -4146,6 +4146,9 @@ const AGENT_CONSOLE_PORT: u16 = 8444;
 /// escaped 256 KiB payload plus the small response envelope while remaining
 /// bounded.
 const MAX_CONSOLE_LOG_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum raw tail of `console.log` read from local disk (matches the agent's
+/// 256 KiB cap) and used both for the seek offset and the bounded read.
+const MAX_CONSOLE_LOG_BYTES: u64 = 256 * 1024;
 
 static REMOTE_CONSOLE_LOG_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -4478,19 +4481,25 @@ async fn fetch_remote_console_log(
     })))
 }
 
-type ConsoleLogNodeRoute = (Option<String>, Option<String>, Option<String>, i64);
+type ConsoleLogNodeRoute = (Option<String>, Option<String>, Option<String>, String, i64);
 
 enum ConsoleLogRoute {
     Remote { node_id: String, url: String },
     LocalFallback,
 }
 
+fn is_nonblank(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
 /// Resolve how to read a VM's boot log without holding a DB connection across
 /// any remote HTTP await. Absent/tombstoned VMs and VMs whose owning node row
 /// is missing are 404; removed nodes are a typed 503 and never fall back to a
-/// local file. Legacy VMs with no owning node, and live nodes with no routable
-/// agent address (single-host/addressless deployments), use the local runtime
-/// directory fallback.
+/// local file. A nonblank endpoint that cannot be parsed, or a TCP node with
+/// no routable endpoint, fails closed with a typed 503 instead of reading a
+/// stale local file. Legacy VMs with no owning node, and live `unix` nodes
+/// with no routable agent address (single-host/addressless deployments), use
+/// the local runtime directory fallback.
 async fn resolve_console_log_route(
     conn: &mut sqlx::SqliteConnection,
     vm_id: &str,
@@ -4509,6 +4518,7 @@ async fn resolve_console_log_route(
 
     let route: Option<ConsoleLogNodeRoute> = sqlx::query_as(
         "SELECT agent_ws_address, agent_advertise_addr, agent_grpc_address, \
+             agent_transport, \
              CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END \
              FROM nodes WHERE node_id = ?",
     )
@@ -4516,7 +4526,7 @@ async fn resolve_console_log_route(
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| BffError::Internal(format!("failed to look up node route: {e}")))?;
-    let (ws, advertise, grpc, is_removed) =
+    let (ws, advertise, grpc, agent_transport, is_removed) =
         route.ok_or_else(|| BffError::NotFound("node not found".into()))?;
     if is_removed != 0 {
         return Err(BffError::ClusterApi {
@@ -4527,7 +4537,37 @@ async fn resolve_console_log_route(
     }
     match resolve_console_log_url(ws.as_deref(), advertise.as_deref(), grpc.as_deref(), vm_id) {
         Some(url) => Ok(ConsoleLogRoute::Remote { node_id, url }),
-        None => Ok(ConsoleLogRoute::LocalFallback),
+        None => {
+            let has_endpoint = is_nonblank(ws.as_deref())
+                || is_nonblank(advertise.as_deref())
+                || is_nonblank(grpc.as_deref());
+            if has_endpoint {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    node_id = %node_id,
+                    agent_transport = %agent_transport,
+                    "node has no valid console endpoint; refusing local fallback"
+                );
+                return Err(console_route_unavailable(
+                    &node_id,
+                    "has no valid console endpoint",
+                ));
+            }
+            if agent_transport.trim().eq_ignore_ascii_case("unix") {
+                Ok(ConsoleLogRoute::LocalFallback)
+            } else {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    node_id = %node_id,
+                    agent_transport = %agent_transport,
+                    "non-unix node has no console endpoint; refusing local fallback"
+                );
+                Err(console_route_unavailable(
+                    &node_id,
+                    "has no console endpoint configured",
+                ))
+            }
+        }
     }
 }
 
@@ -4574,7 +4614,7 @@ pub async fn get_vm_console(
                 BffError::Internal("failed to read console log".into())
             })?;
             let file_size = metadata.len();
-            let offset = file_size.saturating_sub(256 * 1024);
+            let offset = file_size.saturating_sub(MAX_CONSOLE_LOG_BYTES);
             if offset > 0 {
                 file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| {
                     tracing::warn!(path = %log_path.display(), error = %e, "failed to seek console log");
@@ -4582,10 +4622,13 @@ pub async fn get_vm_console(
                 })?;
             }
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf).await.map_err(|e| {
-                tracing::warn!(path = %log_path.display(), error = %e, "failed to read console log");
-                BffError::Internal("failed to read console log".into())
-            })?;
+            file.take(MAX_CONSOLE_LOG_BYTES)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(path = %log_path.display(), error = %e, "failed to read console log");
+                    BffError::Internal("failed to read console log".into())
+                })?;
             String::from_utf8_lossy(&buf).into_owned()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
