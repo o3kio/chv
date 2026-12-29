@@ -82,24 +82,29 @@ and `ubuntu-noble-direct.raw` `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640
 - Host: `dev`, Ubuntu 24.04.5 LTS, kernel `6.8.0-155-generic`, `/dev/kvm`
   present. Pre-existing host lab VMs `/tmp/opencode/lab/node1-3` (PIDs
   `1426518`, `1426521`, `1426525`) and host CHV services were never disturbed.
-- Legs 01–02 and 04–06 ran inside private mount+net+pid namespaces:
+- The anchor, serial-console, M4.3 lifecycle, M4.6 migration, and M4.4
+  network attempts ran inside private mount+net+pid namespaces:
   `unshare --mount --propagation private --net --pid --fork --mount-proc`
   with private `/run`, `/var/lib/chv`, `/var/lib/chv-qual`, read-only images,
   and the candidate bind-mounted namespace-locally over
   `/usr/local/bin/cloud-hypervisor` and `/usr/local/bin/ch-remote`. The host
   pin file was never opened for write; the bind mount vanished on exit.
-- M4.2 clean-install required the host system bus (`/run/dbus/system_bus_socket`
-  and `/run/systemd`) and therefore ran directly on the host with a dedicated
-  private root `/var/lib/chv-qual-l1b-m42` and host guards before/after. The
-  failed container root state is preserved under
+  M4.2 clean-install (in [05-smokes.md](05-smokes.md)) required the host
+  system bus (`/run/dbus/system_bus_socket` and `/run/systemd`) and therefore
+  ran directly on the host with a dedicated private root
+  `/var/lib/chv-qual-l1b-m42` and host guards before/after. The failed
+  container root state is preserved under
   `/tmp/opencode/qual-1246-l1b/archive/03-m42-legb-default-tls-blocker/root-state/`;
-  `/var/lib/chv-qual-l1b-m42` was removed after preservation.
+  `/var/lib/chv-qual-l1b-m42` was removed after preservation. M4.5 and leg 06
+  (runtime security regression) did not run after the STOP.
 - `host-guard.sh` captured host services, lab VMs, listeners, runtime files,
   key file digests, network namespaces, nft tables, and processes before/after
   each leg and at campaign end. Per-leg before/after diffs are zero apart from
-  `captured_utc` (the initial baseline used an earlier guard variant lacking
-  `/usr/bin/cloud-hypervisor` and empty `--- loops ---`/`--- vgs ---` sections;
-  the final guard records those; see concurrent-activity disclosure below).
+  `captured_utc`, the initial baseline guard variant lacking
+  `/usr/bin/cloud-hypervisor` and empty `--- loops ---`/`--- vgs ---` sections
+  (the final guard records those), and the externally caused removal and
+  restoration of host `/var/lib/chv/nwd` during the M4.4 attempts (see
+  [05-smokes.md](05-smokes.md) and the concurrent-activity disclosure below).
 - Host pin verified unchanged before/after every leg and at final capture:
   `/usr/local/bin/cloud-hypervisor --version` → `cloud-hypervisor v53.0`, sha256
   `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`;
