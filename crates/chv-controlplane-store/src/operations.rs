@@ -1136,14 +1136,17 @@ WHERE vm_id = $1
 /// operation. This removes the stale pre-start observed projection without
 /// waiting for the next telemetry tick.
 ///
-/// Convergence is fenced to the currently authoritative desired state: the
-/// VM's `vm_desired_state.desired_generation` must still equal the operation's
-/// desired generation, its `desired_power_state` must still be `Running`, and
-/// it must not be a delete intent (`desired_status = 'Deleting'`) or a
-/// succeeded-delete tombstone. A newer accepted StopVm/PauseVm/DeleteVm
-/// advances the desired generation and wins; the superseded start may still
-/// terminalize truthfully, but its late completion must not stamp `Running`
-/// over the newer intent.
+/// Convergence is fenced to the currently authoritative lifecycle intent: the
+/// VM's `desired_power_state` must still be `Running`, its `desired_status`
+/// must not be `Deleting`, and there must be no newer superseding VM lifecycle
+/// operation (mirroring `orchestrator::superseded_by` / `VM_LIFECYCLE_OPS`),
+/// nor a succeeded-delete tombstone. Non-lifecycle mutations such as metadata,
+/// resize, or balloon target updates may advance the global desired
+/// generation without changing power intent; they do not supersede a
+/// still-winning start, which converges at its own truthful desired
+/// generation. A newer accepted StopVm/PauseVm/DeleteVm supersedes the
+/// in-flight start; the old operation may still terminalize truthfully, but
+/// its late completion must not stamp `Running` over the newer intent.
 ///
 /// The monotonic generation guard and `live_vms` tombstone guard match
 /// telemetry persistence: a late report cannot rewind a converged row and a
@@ -1185,9 +1188,37 @@ AND EXISTS (
     SELECT 1
     FROM vm_desired_state vds
     WHERE vds.vm_id = $1
-      AND vds.desired_generation = $2
       AND vds.desired_power_state = 'Running'
       AND vds.desired_status IS NOT 'Deleting'
+)
+AND NOT EXISTS (
+    SELECT 1
+    FROM operations o
+    WHERE o.resource_kind = 'vm'
+      AND o.resource_id = $1
+      AND o.desired_generation IS NOT NULL
+      AND o.desired_generation > $2
+      AND o.operation_type IN (
+          'StartVm',
+          'StopVm',
+          'ForceStopVm',
+          'RebootVm',
+          'DeleteVm',
+          'PauseVm',
+          'ResumeVm',
+          'PowerButtonVm'
+      )
+      AND (
+          o.status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+          OR (
+              o.status = 'Failed'
+              AND o.desired_generation <= (
+                  SELECT desired_generation
+                  FROM vm_desired_state
+                  WHERE vm_id = $1
+              )
+          )
+      )
 )
 ON CONFLICT (vm_id) DO UPDATE SET
     observed_generation = EXCLUDED.observed_generation,
@@ -1203,9 +1234,37 @@ WHERE EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1)
       SELECT 1
       FROM vm_desired_state vds
       WHERE vds.vm_id = $1
-        AND vds.desired_generation = EXCLUDED.observed_generation
         AND vds.desired_power_state = 'Running'
         AND vds.desired_status IS NOT 'Deleting'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM operations o
+      WHERE o.resource_kind = 'vm'
+        AND o.resource_id = $1
+        AND o.desired_generation IS NOT NULL
+        AND o.desired_generation > $2
+        AND o.operation_type IN (
+            'StartVm',
+            'StopVm',
+            'ForceStopVm',
+            'RebootVm',
+            'DeleteVm',
+            'PauseVm',
+            'ResumeVm',
+            'PowerButtonVm'
+        )
+        AND (
+            o.status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+            OR (
+                o.status = 'Failed'
+                AND o.desired_generation <= (
+                    SELECT desired_generation
+                    FROM vm_desired_state
+                    WHERE vm_id = $1
+                )
+            )
+        )
   )
   AND vm_observed_state.observed_generation <= EXCLUDED.observed_generation
 "#;
@@ -6704,9 +6763,11 @@ impl OperationRepository {
     /// A missing/non-positive desired generation still terminalizes the
     /// operation but stamps no observed generation, rather than inventing
     /// one. The observed upsert remains monotonic, tombstone-fenced, and
-    /// fenced to the VM's current desired generation/power state (`Running`)
-    /// with no delete intent, so a superseded start cannot stamp `Running`
-    /// over a newer StopVm/PauseVm/DeleteVm acceptance.
+    /// fenced to current lifecycle authority (`desired_power_state =
+    /// 'Running'`, no delete intent, no newer superseding VM lifecycle
+    /// operation), so a superseded start cannot stamp `Running` over a newer
+    /// StopVm/PauseVm/DeleteVm acceptance while a non-lifecycle generation
+    /// bump does not suppress a still-winning start.
     pub async fn complete_start_vm_succeeded(
         &self,
         input: &OperationStatusUpdateInput,
@@ -11884,6 +11945,98 @@ mod tests {
                     "{case}: the newer {newer_type} operation must remain authoritative"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn start_completion_converges_despite_newer_non_lifecycle_generation_bump() {
+        for (case, newer_type, newer_status) in [
+            ("metadata", "UpdateVmMetadata", "Accepted"),
+            ("resize", "ResizeVm", "Accepted"),
+            ("balloon-resize", "ResizeVm", "Succeeded"),
+        ] {
+            let pool = create_test_pool().await;
+            let operation_id = format!("op-start-non-lifecycle-{case}");
+            let newer_operation_id = format!("op-newer-non-lifecycle-{case}");
+            seed_start_case(&pool, &operation_id, 42, "Running").await;
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                  last_error, observed_power_state) \
+                 VALUES ($1, 41, 'Stopped', 'Unknown', $2, \
+                         'stale pre-start observation', 'Stopped')",
+            )
+            .bind(START_VM_ID)
+            .bind(START_NODE_ID)
+            .execute(&pool)
+            .await
+            .expect("seed stale pre-start observation");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, \
+                  operation_type, status, desired_generation) \
+                 VALUES (?, ?, 'vm', ?, ?, ?, 43)",
+            )
+            .bind(&newer_operation_id)
+            .bind(format!("idem-{newer_operation_id}"))
+            .bind(START_VM_ID)
+            .bind(newer_type)
+            .bind(newer_status)
+            .execute(&pool)
+            .await
+            .expect("seed newer non-lifecycle operation");
+            sqlx::query("UPDATE vm_desired_state SET desired_generation = 43 WHERE vm_id = ?")
+                .bind(START_VM_ID)
+                .execute(&pool)
+                .await
+                .expect("advance desired generation without changing power intent");
+            let repo = OperationRepository::new(pool.clone());
+
+            assert!(
+                repo.complete_start_vm_succeeded(
+                    &completion_input_with(&operation_id),
+                    START_VM_ID,
+                    Some(Generation::new(42)),
+                )
+                .await
+                .expect("start completion"),
+                "{case}: the still-winning active StartVm must terminalize"
+            );
+            assert_eq!(
+                operation_status_from(&pool, &operation_id).await,
+                "Succeeded",
+                "{case}: the start operation must succeed"
+            );
+            assert_eq!(
+                start_observed_row(&pool, START_VM_ID).await,
+                Some((
+                    42,
+                    "Running".to_string(),
+                    None,
+                    None,
+                    Some("Running".to_string()),
+                    Some(START_NODE_ID.to_string())
+                )),
+                "{case}: a non-lifecycle generation bump must not suppress convergence, and the observed generation remains the start's truthful generation"
+            );
+            assert_eq!(
+                operation_status_from(&pool, &newer_operation_id).await,
+                newer_status,
+                "{case}: completion must not rewrite the unrelated operation"
+            );
+            let desired: (i64, String, Option<String>) = sqlx::query_as(
+                "SELECT desired_generation, desired_power_state, desired_status \
+                 FROM vm_desired_state WHERE vm_id = ?",
+            )
+            .bind(START_VM_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("read desired state");
+            assert_eq!(
+                desired,
+                (43, "Running".to_string(), None),
+                "{case}: completion must not rewind the newer desired generation"
+            );
         }
     }
 
