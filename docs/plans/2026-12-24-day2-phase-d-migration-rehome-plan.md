@@ -73,15 +73,20 @@ Hard invariants for every WP:
 
 ### Migration slot reservation
 
-Current `main` is at Core migration `0017_network_attachment_operations.sql`
-and CP migration `0107_node_feature_capabilities.sql`.
+At plan baseline `main` was at Core migration
+`0017_network_attachment_operations.sql` and CP migration
+`0107_node_feature_capabilities.sql`; the table below records the actual slot
+outcomes as they landed. Current Wave 9 baseline (2026-12-29, `a34553a4`) is
+Core `0020`, CP `0116`, monitoring `0002`, and nwd-core `0003`; see the
+[Wave 9 plan](2026-12-29-wave9-open-issue-analysis-and-next-phase-plan.md) §5.
 
 | Branch | Core migration | CP migration |
 |---|---|---|
 | P7-5 | **Actual outcome (2026-12-25):** `0018_migration_destination_staging.sql` for staging ownership/cleanup state, pinned in `tests/fixtures/immutable-migrations.sha256`; never edited `0017`. No extra Core migrations. | **Actual outcome (2026-12-25):** `0108_core_managed_migration_orchestration.sql` for CP lane/fences/observation/cancel links, pinned in `tests/fixtures/immutable-migrations.sha256`; never edited `0107`. No extra CP migrations. |
 | P7-6 | **Actual outcome (2026-12-25):** none — no Core `0019`; reuses existing Core migration records/operations. | **Actual outcome (2026-12-25):** `0109_node_rehome_plans.sql` for durable re-home plan/entries, pinned in `tests/fixtures/immutable-migrations.sha256`; never edited `0108`. No extra CP migrations. |
-| #1213 L7 (Wave 8) | **Reserved (2026-12-28) against `origin/main@d9e2f1cf`:** `0020_iso_media_boot_order_operations.sql` for the stopped-VM ISO media/boot-order operation-kind CHECK expansion and `attachments.kind='media'` indexes; one migration is sufficient. Do not edit historical migrations; pin new hash. | **Reserved (2026-12-28) against `origin/main@d9e2f1cf`:** `0116_vm_iso_media_boot_order.sql` for additive media desired state and boot-order carrier; one migration is sufficient. Do not edit historical migrations; pin new hash. |
-| #1208 L8 (Wave 8) | none expected. If unavoidable after stopping, next free `0021` only. | none expected. If unavoidable after stopping, next free `0117` only. |
+| #1213 L7 (Wave 8) | **Actual outcome (2026-12-28, merged via PR #1325):** `0020_iso_media_boot_order_operations.sql` for the stopped-VM ISO media/boot-order operation-kind CHECK expansion and `attachments.kind='media'` indexes, pinned in `tests/fixtures/immutable-migrations.sha256`; no historical migration edited. | **Actual outcome (2026-12-28, merged via PR #1325):** `0116_vm_iso_media_boot_order.sql` for additive media desired state and boot-order carrier, pinned in `tests/fixtures/immutable-migrations.sha256`; no historical migration edited. |
+| #1208 L8 (Wave 8) | **Actual outcome (merged via PR #1322):** none — no Core migration. | **Actual outcome (merged via PR #1322):** none — no CP migration. |
+| Wave 9 L4b/L7/L8/L9 | no slots reserved at 2026-12-29 baseline; see [Wave 9 plan](2026-12-29-wave9-open-issue-analysis-and-next-phase-plan.md) §5. Next free Core slot `0021`. | no slots reserved at 2026-12-29 baseline; next free CP slot `0117` (`#974` expects one additive CP migration after ruling; L4b only if design proves necessary). |
 | O3/O4 | none | none |
 
 If implementation evidence requires a migration beyond this table, stop and
