@@ -665,3 +665,559 @@ vm.mutate                 success=40
   mounts. Pre-existing host netns `ns-4f10802abc15edcfcb37d5d076d7afcb`, nft
   table `inet chv-4f10802abc15edcfcb37d5d076d7afcb`, and Dec 27
   `/var/lib/chv-qual/deployments/chv-*` directories were untouched.
+
+# Wave 8d addendum: post-PR #1330 requalification (PASS)
+
+**Date:** 2026-12-28
+**Issue:** #1213 (ISO/CD-ROM media attachment and firmware boot-order ordering)
+**Candidate:** `e8c281ae1fde6d1a1d0a696dbc98c8b095df344c` (tree
+`6993b16134b1d98073f9994760c6fe9346c20c53`, branch
+`evidence/1213-iso-media-boot-order-requal-wave8d`, equal to `origin/main`)
+**Fix provenance:** PR #1330 merge
+`18e0720d57e16e0701fa5d3b658315cc793e61e1` (tree
+`8ea925a8145ff4d7c01a07f46d9ad3ed01b6de4f`, parents
+`b8065271658a98148b06ebbb816dd452e4004fd4` and
+`ae3749ff00b24d10998482adad70527a6561cefc`), containing fix commit
+`ae3749ff00b24d10998482adad70527a6561cefc` ("fix: separate media operation
+generation from expected generation").
+
+## Status and outcome
+
+**PASSED live requalification.** The prior Wave 8c failed section above is
+preserved unchanged as historical evidence of the cross-resource
+`STALE_GENERATION` defect before PR #1330. This Wave 8d addendum requalifies
+the same nested-KVM L7 matrix on candidate `e8c281ae`, which includes PR #1330
+(`ae3749ff` confirmed as an ancestor).
+
+No candidate source was patched or worked around. Source worktree
+`/tmp/opencode/chv-wave8-1213-qual2` remained clean and read-only before and
+after both attempts. Capability tokens `iso-media-attach` and
+`boot-order-ordering` remained default-off and unadvertised before injection;
+they were enabled only through the disclosed isolated DB-only qualification
+injector and reverted to the exact base capability hash before final probes.
+
+Two qualification attempts were executed in Wave 8d:
+
+1. **Attempt 1** (`22:43:06Z`–`22:58:24Z`): production-default gate PASS; the
+   candidate fixed-defect direct-kernel attach/detach/empty boot-order flows
+   succeeded, but four harness assertions failed (non-owner operation-count
+   baseline and three stale-message literal substring checks) plus the known
+   root-DAC warning. Preserved for disclosure; see below.
+2. **Attempt 2** (`23:00:22Z`–`23:15:46Z`): **PASS** — 1280 PASS, 0 FAIL, 0
+   ERROR, 1 WARN (known `unreadable.iso` root-DAC bypass). `prod_gate_rc=0`,
+   `iso_media_rc=0`, `scenario_rc=0`, `qual_errors=0`, `qual_warnings=1`.
+
+## Candidate build, environment, and provenance
+
+- Candidate source worktree `/tmp/opencode/chv-wave8-1213-qual2`, branch
+  `evidence/1213-iso-media-boot-order-requal-wave8d`, HEAD and `origin/main`
+  both `e8c281ae1fde6d1a1d0a696dbc98c8b095df344c`; clean before and after.
+- Production-default binaries were built from an exact detached candidate
+  worktree `/tmp/opencode/qual-1213-wave8d-build` (HEAD `e8c281ae`, tree
+  `6993b16134b1d98073f9994760c6fe9346c20c53`) with target dir
+  `/tmp/opencode/qual-1213-wave8d-target`:
+
+  ```text
+  cd /tmp/opencode/qual-1213-wave8d-build && \
+    CARGO_TARGET_DIR=/tmp/opencode/qual-1213-wave8d-target \
+    cargo build --release --workspace
+  ```
+
+  Build log `/tmp/opencode/qual-1213-wave8d-build.log` sha256
+  `4311166d9bfb410db08288a25421b9f6901b3507b26b9e327219ccfe3aceab07`,
+  `rc=0`; only build-worktree diff `M Cargo.lock` (non-`--locked` release
+  build). Provenance `/tmp/opencode/qual-1213-wave8d-provenance.txt` sha256
+  `6d15449707e5273339f1d3f917664b3aa19593e74e7402f10f224f3a02c32852`.
+- Toolchain: `rustc 1.98.1 (48a229cea 2026-09-01)`, `cargo 1.98.1
+  (797e8a9bc 2026-08-05)`.
+- Host: `Linux dev 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC
+  Wed Dec  2 12:32:28 UTC 2026 x86_64`; direct-kernel guest release
+  `6.8.0-147-generic`.
+- Hypervisor: `/usr/local/bin/cloud-hypervisor`, Cloud Hypervisor `v53.0`,
+  sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`.
+
+Staged production-default binary hashes (under
+`/tmp/opencode/qual-1213-wave8d-root/bin/`):
+
+| Artifact | sha256 |
+|---|---|
+| `chv-agent` | `dfc3c43f2a688387b8f8cede85d5fa62c2b1ede02402df58ef570ec0e044081b` |
+| `chv-controlplane` | `1ae20542c870e82022beb3631c5089a631f844ba370ce45413caa2f7eaccb218` |
+| `chv-nwd` | `ccfb5740f230e0d6e5169a7500978bf4570ddc2c7506bf435f8a2cef765d71fc` |
+| `chv-stord` | `5198fab809891c5d61dc7bf584d17e0f418a8a9222bfa591e6ca02485e17c1ba` |
+| `chvctl` | `76edd45465c9d24603dbe03cb86fbb8d1935de244b756e5078167901b36f29a8` |
+
+Fixture hashes (same manifest file
+`/tmp/opencode/qual-1213-wave8d-fixture-hashes.txt` sha256
+`25f83163ae2ba91bb2befbbea87f0c9c6fda73fb0387501fd7867d2492290701`):
+
+| Fixture | sha256 |
+|---|---|
+| `hypervisor-fw` | `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| `images/noble-server-cloudimg-amd64.img` | `b1c9e511d5f0e68583f7ceffb9bceffe3544727be4ce390c255685cdda179ee9` |
+| `images/ubuntu-noble-direct.raw` | `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584` |
+| `media-1213/install.iso` (and `outside-media-1213.iso`) | `77aedfcb8dc8a0b47b1ac5601bbdcec371fa2db5ba4c284686a37ef1f316c17d` |
+| `media-1213/install-udf.iso` | `1bd56ca962e1038848e4f4b1a9f5aa4700f56efdbb52bf68878b8ce57ed3b2c9` |
+| `media-1213/not-iso.bin` | `1da1303b1074be2e54057ec9a050e4f4f7d902a19bde1519f9eb23e33f16fc2d` |
+| `media-1213/small.iso` | `359daae12bca832c30acd621d5104f7e556b7a41f1e81ad6c75644df2567744e` |
+| `media-1213/empty.iso` | absent |
+
+## Qualification-only harness adaptations (disclosed)
+
+All harness files remain outside the repository under
+`/tmp/opencode/qual-1213-wave8d*`. Candidate source was not modified.
+
+- `deploy.sh` differs from candidate
+  `scripts/integration/qual/deploy.sh` (sha256
+  `a728a9ae7a8207370bac048d1ac5430c6351ab73f8f4373146bcb3417b61390a`) only
+  by adding `media_roots = ["/var/lib/chv-qual/media-1213"]` to the agent
+  config.
+- `launch.sh` makes mount propagation private and bind-mounts isolated
+  `/run`, `/var/lib/chv`, and `/var/lib/chv-qual`, then brings up loopback
+  inside the private netns.
+- `cap_injector.py` is DB-only SQLite against the isolated CP DB, limited to
+  adding/stripping exactly `iso-media-attach` and `boot-order-ordering`; it
+  exits via `os._exit` on signals and never checkpoints or removes WAL
+  sidecars. Control flag `/tmp/opencode/qual-1213-wave8d-cap-enabled` was
+  removed and the injector stopped before final post-revert probes.
+- Fresh real ISO9660 and ISO+UDF hybrid fixtures plus malformed negatives and
+  guest probe were staged by the harness.
+
+Final harness hashes (attempt 2):
+
+| Script | sha256 |
+|---|---|
+| `deploy.sh` | `05c6e8355f542a7c010f94ebe890b72daab73a363a4bc98d0018d6aea615bb9f` |
+| `launch.sh` | `1d84d4165056a91558354fd6305ab9f72bb6ac82a61dc88ccd008bf6726eafa0` |
+| `lib.sh` (identical to candidate) | `941a2729a09a835d031a814b0cb91ce7c138ec949b0ef9f069befec44ecb68d7` |
+| `helpers.py` | `9f0e1be075e017d5068e220103a8b378dfb235ccfa501e86ea32e654d6ff873b` |
+| `cap_injector.py` | `c4050a473410731bece1385d199d919b69cadd6f41353562891bfffb9e0fe091` |
+| `host-guard.sh` | `56d5e06fa280096529c9561a16e4460ae007a2ff79cf6059a29985c1ddb8000b` |
+| `user-data.yaml` | `9d2a0b9cf4541dafcd352d04b5365171e6c2bb7b8bc57be79606075b332c9982` |
+| `prod-gate.sh` | `4529e914db1686d9d092972d4e138ad75e968949998f11c3f20953c7432aee5a` |
+| `iso-media.sh` (attempt 2, fixed after attempt 1) | `cf606dfee6325df815b89c5191b6c03aee4da2c42e133788c69956cdddc7aaa0` |
+| `run-all.sh` | `096fa2196a3f8eea28ad5d284c0c32892537da96c589e0e139bb3d14cb4a5ef9` |
+
+Attempt 1 `iso-media.sh` hash was
+`ae79d9a0d64cc5c3705794b96f703a135ee4dbc62985d146572b202d827a468c`
+(recorded in `/tmp/opencode/qual-1213-wave8d-attempt1-fixture-hashes.txt`
+sha256 `11dffb593a9ff09a528b1172279835e0b245f7becd6bdac6286961d20cfe39a1`).
+Only `iso-media.sh` changed between attempts (harness assertions only).
+
+## Executed commands and archives
+
+Outer invocation form used for attempt 2 (attempt 1 used the identical
+command with fresh isolated runtime dirs archived between attempts):
+
+```text
+GUEST_IMAGE=noble-server-cloudimg-amd64.img \
+QUAL_REPO=/tmp/opencode/chv-wave8-1213-qual2 \
+unshare --mount --propagation private --net --pid --fork --mount-proc \
+  /tmp/opencode/qual-1213-wave8d/launch.sh \
+  bash -c 'cd /tmp/opencode/chv-wave8-1213-qual2 && \
+    REPO_ROOT_OVERRIDE=/tmp/opencode/chv-wave8-1213-qual2 \
+    QUAL_REPO=/tmp/opencode/chv-wave8-1213-qual2 \
+    bash /tmp/opencode/qual-1213-wave8d/deploy.sh \
+      --binary-dir /var/lib/chv-qual/bin \
+      --exec /tmp/opencode/qual-1213-wave8d/run-all.sh'
+```
+
+`run-all.sh` runs `prod-gate.sh` first, then `iso-media.sh`, under one
+isolated deployment.
+
+Attempt 2 combined result
+`/tmp/opencode/qual-1213-wave8d-run-all-result.txt` sha256
+`31fd2b70c696822030399e804819c3f87a52328ea38c40110710d2def8dc520d`:
+
+```text
+start_utc=2026-12-28T23:00:22Z
+end_utc=2026-12-28T23:15:46Z
+prod_gate_rc=0
+iso_media_rc=0
+```
+
+Attempt 2 archives:
+
+- Full live log `/tmp/opencode/qual-1213-wave8d-attempt2-live.log` sha256
+  `6c240a7485d0d1ad0e70c67dfba0706b28d6dc1b0db63c1268f5a0e2e1bb564f`
+  (1280 PASS, 0 FAIL, 1 WARN; `OUTER_RC=0`).
+- Evidence archive `/tmp/opencode/qual-1213-wave8d-evidence/run-20261228T230028Z/`
+  (1270 files, 11 MiB); `result.txt` sha256
+  `80c99edbcc36c20bdc52ad88b7445d64bc731d43d3c0289a4d403b664a25aa05`
+  (`scenario_rc=0`, `qual_errors=0`, `qual_warnings=1`, finished
+  `2026-12-28T23:15:46Z`).
+- Production-default artifacts
+  `/tmp/opencode/qual-1213-wave8d-prod-artifacts/prod-20261228T230022Z/`
+  (102 files, 2.2 MiB; `scenario-rc.txt` `0`; `state/probe-summary.json`
+  sha256 `afafbf041e23fa5414702cfb692cfa0856b7199ddbe8e7e2f8a724ab80a3ae72`).
+
+Attempt 1 archives (disclosed failures, preserved):
+
+- Evidence `/tmp/opencode/qual-1213-wave8d-evidence/run-20261228T224312Z/`
+  (1272 files, 11 MiB), `result.txt` sha256
+  `d73f9b0229df55aafa4f549990a0a136b217e49c44b2731b671bbf061f0b42a4`
+  (`scenario_rc=1`, `qual_errors=4`, `qual_warnings=1`, finished
+  `2026-12-28T22:58:24Z`).
+- Live log `/tmp/opencode/qual-1213-wave8d-attempt1-live.log` sha256
+  `b17e2187018a64a64b5cf84cadc732c5b5e7792a06b36dc3b9534081a8e9a81c`;
+  run-all result `/tmp/opencode/qual-1213-wave8d-attempt1-run-all-result.txt`
+  sha256 `1797d35766b9138a6bcd0fb630dd7db18999d90cdee6efd01367448f39bdd962`
+  (`start_utc=2026-12-28T22:43:06Z`, `end_utc=2026-12-28T22:58:24Z`,
+  `prod_gate_rc=0`, `iso_media_rc=1`).
+- Production-default artifacts
+  `/tmp/opencode/qual-1213-wave8d-prod-artifacts/prod-20261228T224306Z/`
+  (`state/probe-summary.json` sha256
+  `61d89727f69406c9089c8f46413bf6dc9f67a623cfc6f9e8310fedcf9e0910e8`).
+- Isolated runtime dirs `/tmp/opencode/qual-1213-wave8d-attempt1-run` and
+  `/tmp/opencode/qual-1213-wave8d-attempt1-varlibchv`; preserved failed
+  deployment `/tmp/opencode/qual-1213-wave8d-root/deployments/chv-qual-failed-chv-qual-LAYOYD`
+  (5.2 GiB) only under the isolated root.
+- Final isolated runtime dirs `/tmp/opencode/qual-1213-wave8d-run` and
+  `/tmp/opencode/qual-1213-wave8d-varlibchv` contain only baseline runtime
+  files after clean teardown.
+
+### Attempt 1 disclosed harness-only failures
+
+Attempt 1's production-default gate passed and the candidate fixed-defect
+direct-kernel operations completed, but the scenario reported
+`qual_errors=4` (plus two outer deploy wrapper FAIL lines for non-zero
+scenario exit and preserved post-mortem dir) and one root-DAC warning:
+
+1. Non-owner operation-count baseline asserted 4 but observed 5. Under PR
+   #1330, the same-config duplicate `AttachIsoMedia` without an explicit
+   `operation_id` legitimately journaled a second auto-dispatch generation;
+   exact `operation_id` replay remained idempotent with a single media row,
+   disk, and sidecar. Harness baseline was corrected.
+2. Three direct-kernel stale-response checks searched for literal
+   `expected_generation`, but the BFF message wording is `stale generation
+   for vm <id>: expected <n>, current <m>`. The actual responses were valid
+   409 `CONFLICT` stale-generation refusals before journaling/mutation; the
+   harness assertion was corrected.
+3. Known root-DAC warning for `unreadable.iso` (mode 000) remained.
+
+These were harness assertion defects, not candidate defects; no candidate
+source was changed. Attempt 2 with corrected `iso-media.sh` passed all
+assertions.
+
+## Production-default gate result (PASS)
+
+Attempt 2 `prod-20261228T230022Z` ran 13 probes before capability injection:
+
+| Probe | Result |
+|---|---|
+| `online-resize-valid`, `online-resize-nonexistent-volume`, `online-attach-valid`, `online-attach-nonexistent-volume` | HTTP 501 `FEATURE_UNAVAILABLE` before journaling (`online-volume-resize` / `online-volume-attach` disabled and unadvertised) |
+| `malformed-type-online`, `missing-generation-core-resize`, `online-attach-derived-attachment`, `online-attach-missing-vm`, `online-field-on-detach`, `online-resize-attachment-without-online`, `online-resize-missing-attachment`, `online-resize-unsafe-attachment` | HTTP 400 `BAD_REQUEST` with typed validation messages |
+| `stale-generation-offline-resize` | HTTP 409 `CONFLICT`; `expected_generation 999 does not match volume 99572e3647e78e0ba0a0c27eba6dc1d9 current generation 1` |
+
+State diffs: audit log grew `5 -> 18` with exactly 13 new failed
+`volume.mutate` audit rows (8×400, 1×409, 4×501); zero-byte diffs in
+capabilities, operations, volume desired/observed state, backing stat/sha256,
+stord sessions, and audit outbox. `volume.create` returned HTTP 200; volume id
+`99572e3647e78e0ba0a0c27eba6dc1d9`, backing sha256
+`3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351`.
+`before-capabilities.txt` and `after-capabilities.txt` are identical (sha256
+`7410e00e6c0d64a802974b61af73c94815935be4945965f3cde4b9c556d585c0`),
+containing only the base tokens and no media/boot/online-volume tokens.
+
+Attempt 2 production-default artifact hashes:
+
+| Artifact | sha256 |
+|---|---|
+| `db/agent-core.db` | `7732dd610bd3635d825dd5aee0dbeee331307a64b2884527c107e6da2cc1cab3` |
+| `db/controlplane.db` | `d173b3936732b440da6698ea7a2a5583b04a9974ef2079a35bcf7f4d50f5e90e` |
+| `db/stord-stord.db` | `d2b90e2a8c4b6e810f5ad6724809b9e8299703b5c297a83cb6ea44a4cd18c6ae` |
+| `logs/agent.log` | `0d68bd5c517b6f230aa28cafc99584c7c4ebd0e60d4e9ddb994c603925db0109` |
+| `logs/controlplane.log` | `24495bf3b763fe6e64f170c855134ba405daead0d7468361340de481546b0179` |
+| `logs/nwd.log` | `90014cd51ad46063c963cc1e4c03bfa829b9465d06250ee160198173a34a6de0` |
+| `logs/stord.log` | `603ec9b62180c40b7d29c0a7658a7affcaf3d5807fcd1edd38a3af60df02b59a` |
+
+## Capability injection and revert (PASS)
+
+- Base capabilities before enable (`capabilities-base-before-enable.json`)
+  sha256 `da2c66d427ef6b4daf87a3dac2ca893d60aeca9359fbb2f96f2c4ed9587c3a3a`:
+  `["live-migration","live-migration.shared-storage","live-migration.memory-stream-tls","hugepage-accounting"]`.
+- Enabled capabilities (`capabilities-enabled.json`) sha256
+  `28d89c2f856213d415a7d2f7eec631332192a2ffa4a2246de1e4d72cd6728eb0`:
+  adds exactly `iso-media-attach` and `boot-order-ordering`.
+- Post-revert capabilities (`capabilities-post-revert.json`) sha256
+  `da2c66d427ef6b4daf87a3dac2ca893d60aeca9359fbb2f96f2c4ed9587c3a3a`:
+  exact base token list, byte-equal to pre-enable.
+- `cap-injector.log` sha256
+  `f4c6f48cd70ab9ae3cdd8ab92fc16292d76f30b13159fce66273faa5e8a9f7e2`:
+  flag on `2026-12-28T23:01:26Z`, off `2026-12-28T23:15:45Z`.
+- Post-revert probes for attach/detach/boot-order refused HTTP 501
+  `FEATURE_UNAVAILABLE`; only 3 new failed 501 audit rows with empty
+  operation_id; operations table, VM desired state, vm-config, media sidecar,
+  media desired rows (0), and audit outbox (116) unchanged. Injector process
+  stopped and control flag removed; no injector residue.
+
+## Critical fixed-defect evidence: direct-kernel after ordinary storage
+
+Main direct-kernel VM `51f85979be1a4358e1e3a984ab2da8a0` (boot mode
+`direct_kernel`, kernel release `6.8.0-147-generic`, boot-set digest
+`sha256:7021ac1e864d0603e31faa27605fcd03ab8eb185610621bbe48471da4ea14e5a`)
+was exercised in this order:
+
+1. Non-empty boot order refused HTTP 409 `BOOT_ORDER_REQUIRES_FIRMWARE` and
+   journaled no operation (both before and after media attach). A permitted
+   empty boot-order clear succeeded and persisted baseline sidecar with empty
+   `media`/`boot_order` and baseline `base_disk_order`.
+2. Ordinary storage `AttachVolume` and `DetachVolume` on the same VM both
+   succeeded through BFF/CP and agent Core, journaling newer dispatch
+   generations under the same `vm_id`:
+
+   | Operation | Task | CP `expected_generation` | CP auto `desired_generation` | Core `legacy_generation` |
+   |---|---|---|---|---|
+   | ordinary attach | `AttachVolume-de10b12e909ba91a6fed40d1f0791678` | NULL (auto) | `1798499660571` | `1798499660571` |
+   | ordinary detach | `DetachVolume-3610c3ab7edec871105243121bbb1d07` | NULL (auto) | `1798499662949` | `1798499662949` |
+
+   VM desired-generation fence remained baseline `1798499595389` after both
+   ordinary operations; vm-config disk order returned to baseline and sidecar
+   media/boot_order stayed empty.
+3. **Direct-kernel ISO attach after ordinary storage** accepted HTTP 200 and
+   reached `Succeeded`:
+
+   | Field | Value |
+   |---|---|
+   | task | `AttachIsoMedia-49120e73eedf776a8785b465c3d232bb` |
+   | idempotency key | `request:qual-direct-iso-attach-1213` |
+   | CP `expected_generation` fence | `1798499595389` (caller fence) |
+   | CP auto `desired_generation` | `1798499665657` (newer than ordinary detach `1798499662949`) |
+   | Core `legacy_generation` | `1798499665657` (matches CP auto dispatch) |
+
+   No `STALE_GENERATION`; CP/Core operation rows all succeeded. Media desired
+   row `Attached`; sidecar recorded `iso-direct-1213` with baseline
+   `base_disk_order`; vm-config carried readonly `Raw` media disk at canonical
+   path. Exact `operation_id` replay returned the same task, no new operation,
+   and unchanged media row/sidecar/config. Reuse of the same `operation_id`
+   with a different payload returned 409 `CONFLICT`; replay with a stale
+   `expected_generation` returned 409 before journaling/mutation and preserved
+   the single media row/sidecar/config. A stale fresh attach request also
+   returned 409 `CONFLICT` before journaling/mutation.
+4. Direct-kernel ISO start succeeded (`StartVm-f6412efc5924a39369d78c3628f18f43`,
+   CH state `Running`) with the persisted readonly media disk; host ISO sha256
+   remained `77aedfcb...`.
+5. **Direct-kernel ISO detach after ordinary storage** accepted HTTP 200 and
+   reached `Succeeded`: task `DetachIsoMedia-b6cf235c7bd0566a10aa57a9dcb9830f`,
+   expected fence `1798499673243`, CP auto dispatch `1798499738067`, Core
+   `legacy_generation` `1798499738067` (newer than attach). Media desired rows
+   returned to 0, sidecar media empty with baseline disk order, vm-config no
+   longer carried the ISO disk. Exact replay same task/no new operation;
+   stale/mismatched replay 409 before journaling/mutation, VM desired
+   generation still fenced at `1798499673243`.
+6. **Permitted empty `UpdateBootOrder` after ordinary storage/media cycle**
+   accepted HTTP 200 and reached `Succeeded`: task
+   `UpdateBootOrder-2addb914d9924977954927fed9b0be58`, expected fence
+   `1798499673243`, CP auto dispatch `1798499740943`, Core `legacy_generation`
+   `1798499740943` (newer than detach); boot_order remained `[]`. Stale
+   expected_generation refused 409 before journaling/mutation; non-empty boot
+   order still refused 409 `BOOT_ORDER_REQUIRES_FIRMWARE`.
+7. Direct VM delete (`ce7f3c5bdd8221ccb5834fdc25e5d958`) succeeded, removing
+   sidecar and vm-config with no CH residue.
+
+Direct fixed-defect evidence file
+`direct-kernel/iso/generation-evidence.txt` sha256
+`7e49777031028e5da7acfd10332ad9b3c76cc9f8b329a72d9b98ae0cd7a442ed`;
+ordinary-storage evidence `direct-kernel/ordinary-storage/generation-evidence.txt`
+sha256 `1290aaeb72d3df808a3bd230e2242126a82e4b4b8379b3bb99f69cbe10dff292`;
+observation record `direct-kernel/iso/direct-kernel-observed.txt` sha256
+`d4b7c2fcb75e3f2c390b2b65e730cc3b0246d88d81ea0b0e7047e22eae1ad070`.
+No hidden workaround was applied; CP now separates the caller
+`expected_generation` fence from the auto dispatch generation, while Core
+preserves its legacy-generation fence (all newer than prior journaled ops).
+
+Direct-kernel raw artifact hashes (under
+`.../run-20261228T230028Z/direct-kernel/iso/`):
+
+| Artifact | sha256 |
+|---|---|
+| `attach-plain.json` / `attach-replay-exact.json` | `d34d98b91bfb798cee75a1e8935091f2ee916e499b054b7220b9f49821fa9c7d` |
+| `attach-task.json` / `attach-replay-task.json` | `bb4d9680e269ba8ddae1e1865addff39ac9e53f69ae8737bbc971cfbc990c7fd` |
+| `attach-stale-generation.json` | `ee3e1fbb51bdcfdec4a5d11cb929bf0d0fdebdac9515d4eb0571deb12ce0d18e` |
+| `attach-replay-stale-generation.json` | `ccbefd6c9347e8c506af63cd4cf160fd03ca987836783335738fbd18e0285b8f` |
+| `attach-reuse-mismatch.json` | `2604ae5b4b5eccc2253697c5977d0c23f114c16515f11aaa4dae829f85b3851f` |
+| `detach-plain.json` / `detach-replay-exact.json` | `29a7d6a2c6eef78c481e9c9b9c2856e2a410f6564ebbaedbfdae4e06d5d1ab7d` |
+| `detach-task.json` | `d3713c92d2ee6cf469ce9da21c49ce4c2db23d7ffcfe4e08471a5f87fee79f35` |
+| `detach-stale-generation.json` | `3ca61d63e09bcfaa1011de84b849d20734679d909084b50827cb041d21e78a1a` |
+| `empty-boot-order-after-storage.json` | `54d014ae663128649b42c971c98cc28c129aee657fc6ed7b00ef96d9631f45cb` |
+| `empty-boot-order-task-after-storage.json` | `a0eb3ea7f64f30365d9dbac02cea4350f82fb04f94dc2faaa24d47d880482a22` |
+| `empty-boot-order-stale-generation.json` | `3eeb84a00b2a7b5df546758bc591db6b21640af70837e20283e43a56ca273eb6` |
+| `boot-order-nonempty-refused.json` | `56cd8b293f04a7234673f60e653914ba7b5499ab67d5769eb1ad7ebf1371372a` |
+| `start-iso-attached.json` | `e2e0aa4b30930667008f9615159d66224ab1fe657c5c6727531975fa39db2504` |
+| `start-task.json` | `3bc670cbb4c938f99096516b07da07b8e1c128985b679cee1914fa88e5d874e1` |
+| `ch-argv.txt` | `3a5dae23b5e583c2238f9b42842eebc57963c9a40600d8f81b58a401f71289ca` |
+| `vm-info-running.json` | `5b9a875205c6c17d101cad887a77ea04ab8bb19a78d40a184eb26d85a8d8e4ca` |
+| `delete-task.json` | `3b2827fd17fa03f20e00fe53086fe93bfa7cb84832ed9bee0db821ca3140bff6` |
+
+Stale responses recorded `CONFLICT` with message pattern `stale generation for
+vm <id>: expected <n>, current <m>` (attach stale expected `1798499595486`
+current `1798499595389`; detach/empty-boot stale expected `1798499673340`
+current `1798499673243`); replay with changed expected generation returned
+`operation_id ... was journaled with expected_generation Some(...), not
+Some(...); a replay must repeat the original observed generation`; payload
+reuse mismatch returned `operation ... already exists with a different ISO
+media/boot-order request`.
+
+## Evidence IDs, state hashes, and audit counts (attempt 2)
+
+Key IDs (`ids.txt` sha256
+`b34f8360f976d104bdb1ffb28fccc21f971ac4e89d03e3913fb8561bac179422`):
+
+```text
+VM_ID=9b56aaf2ccb918d3ddbd5eb456d7b1cb
+create_task=da65e23f68c34abd4798897f5ca64172
+ISO_IMAGE_ID=cd85c10490b4f82da878442334c9a421
+VOLUME_ID=758696100b3a5959e9d6d8fd653728dd
+BASELINE_DISK_ORDER=758696100b3a5959e9d6d8fd653728dd
+BASELINE_CONFIG_SHA=2284c435515d97253649091dea617c0bcd45630fc6c8b3aa64e3206a7e937b17
+ATTACH_ID=iso-qual-1213
+ATTACH_TASK=AttachIsoMedia-8403279c14a374b3b271adb149452c7d
+BOOT_OP=qual-boot-order-1213
+BOOT_TASK=UpdateBootOrder-36789e50c74f46ceb711abc64af7fc43
+ORDER_MEDIA_FIRST=["iso-qual-1213","758696100b3a5959e9d6d8fd653728dd"]
+DETACH_TASK=DetachIsoMedia-6eebf90a12b29ef3411444a157ad9495
+DATA_VOL_ID=518745e15938d6c478722e61963b6032
+DATA_VOL_TASK=f2e58081b1738ed222d950b8e3f57197
+OTHER_VOL_ID=116c48ea79be7af31d2e6e87e12c9b89
+OTHER_VOL_TASK=2c4fb8f19ed5f332a44cb6b54cfcd553
+DIRECT_IMAGE_ID=7d84e5ff7855c26d13c6a06b53a4dfea
+DIRECT_VM_ID=51f85979be1a4358e1e3a984ab2da8a0
+DIRECT_VM_TASK=8247ec68b3bd9e3e39a98c4d3a950262
+```
+
+Sidecar/config state hashes:
+
+| State | `vm-media-state.json` sha256 | `vm-config.json` sha256 |
+|---|---|---|
+| `baseline` (sidecar absent) | (absent) | `2284c435515d97253649091dea617c0bcd45630fc6c8b3aa64e3206a7e937b17` |
+| `attached-stopped` / `attached-running` | `0b77feb51c6df5cdcd43744b748c3082b54822a8a27940818ab92561c544772f` | `770108020f2fb274afcb9b608e5747094b5e243a88822ddad8892725df2cc6ed` |
+| `boot-order-set-stopped` | `6c513416ae03a633487e5f87b2af0dae7ce52016468e85a9a9c20c87a35a902e` | `a338768e69d9cabc0610b9dfd9fce78c9df83dbcb176634533252284876b3f19` |
+| `detached-stopped` | `3c6ecf3e196c260ed78edcf85698dd8da6439b53200a91250971dafbf93e1156` | `2284c435515d97253649091dea617c0bcd45630fc6c8b3aa64e3206a7e937b17` |
+| `ordinary-storage-attached-stopped` | `b050e39ddb3892e2567d00f228ce3667e092bfa56f633ae85be2465677de551a` | `61e5d9c76dccff117b30273b2bc20e964bd400658049505b13cd143d203b7c99` |
+| `ordinary-storage-detached-stopped` | `3c6ecf3e196c260ed78edcf85698dd8da6439b53200a91250971dafbf93e1156` | `2284c435515d97253649091dea617c0bcd45630fc6c8b3aa64e3206a7e937b17` |
+| `hybrid-attached-running` | `18c69aaf0151207c204c5d68d911c954470f712ffefbea78f4d99029903bd787` | `6041cb81b255547c20dbc46c21d157380e3e503a813a5c86972fb0f9fc753fe9` |
+| `hardening-*` states | `04a9839c049e579dfc50fb791f57efed3969deaa5e97e5df26da5ef59cc31bf2` | `a3883aae15c403f6be9f3ee08158024a400db6bd3fb30c3ad0815ae0b9a12e9f` |
+| `direct-kernel-iso-stopped` / `direct-kernel-iso-running` | `a0bfb398894ebb998eda95298e6f58e0f014e95e1efa62f8fa21ed10bae786bf` | `13babe7dc2d0837c110ba866b15c7228a37f65e80b5342c4ca9dcbd8d1e04ca1` |
+
+Attempt 2 CP audit counts from `db/controlplane-queries.txt`:
+
+```text
+image.iso_media_register success=20 failed=15 denied=1
+vm.iso_media_attach       success=25 failed=24 denied=2
+vm.iso_media_detach       success=7  failed=9  denied=2
+vm.update_boot_order      success=9  failed=20 denied=2
+volume.create             success=3  failed=2
+volume.mutate             success=4  failed=14 denied=2
+vm.mutate                 success=40
+```
+
+Attempt 2 evidence DB/log hashes:
+
+| Artifact | sha256 |
+|---|---|
+| `db/controlplane.db` | `b92a8fdbbaeb718c4584e826020631d2a02c6b37b1daf876d40485644b519d8b` |
+| `db/core.db` | `46745eab53a7e635a0c07a4ad9642f01423867e3809aed28150762d968d1574d` |
+| `db/stord.db` | `f28a6549f985fe15faaa78e67218d21595e44340dca3f0f89cf0244d3573f958` |
+| `db/controlplane-queries.txt` | `b1aaa317717b940cadfc21e5a5a1d6b8408df12cb4b38531bbcd0ded565b914c` |
+| `db/backing-stat-sha256.txt` | `3d8f73132c25e644a0a687ec6776d937c13f6a84d94a7f77f18553f63ab13692` |
+| `logs/agent.log` | `911b2f1fd2527f96c67dffc8ef5d1b75fb0170961a31ebe473688d3d505c004d` |
+| `logs/controlplane.log` | `7e63c30363b3fe7db9e408aef6e9ed73938dc80a3b963cd45051ddbfef658a38` |
+| `logs/nwd.log` | `1d6583c22e97b0a083911ff6ab322da25e4c8dbdc53ec79881c5a4220cdf8d0c` |
+| `logs/stord.log` | `c09428b57c45a46ac214c4b85d4c15f4d5dcc1858b724d78bf3981bb4ba55311` |
+| `guest-evidence.txt` | `0095d7ae1e5001fbc0ca019cdd82cb46987ba17cca0196b499db5e5852a55794` |
+| `duplicate-behavior.txt` | `adabebd0735b3cae348efe8e6e3510035624eb3b8bffdf7d9d003b711365fa06` |
+| `negative-fixture-results.txt` | `5eda21815e00ae45f9e86a06f537b9fd47036c52d8d4eff32b5646955a1e931b` |
+| `firmware-boot-order-observation.txt` | `9ebbe185cdfb418b6f5c47b8a01583e08e51cae0f2ced19366146956f5d809dd` |
+| `gaps.txt` | `086a959e452391b74b37e1e4674622e0f0a5eebb2815294722afa1c161560003` |
+
+## Per-leg results (attempt 2)
+
+| Leg | Result | Evidence summary |
+|---|---|---|
+| Production-default gate (13 probes before injection) | **PASS** | Typed 501/400/409; zero state/sidecar/capability/operation/outbox diffs; audit 5→18 only 13 failed `volume.mutate` rows; media/boot and online-volume tokens unadvertised/default-off. |
+| Capability inject/revert | **PASS** | Exactly two tokens added; post-revert exact base hash; 3 post-revert 501 refusals; no state/media changes; flag removed and injector stopped. |
+| Registration/authz/validation/default-off matrix | **PASS** | Admin-only registration, non-owner 403, malformed/unsafe/duplicate/oversized/missing fields refused before journaling, default-off 501 refusals with only 31 failed/denied audit rows and intact state; VM detail gates verified firmware/direct. |
+| ISO9660 plain media attach/detach + guest scan | **PASS** | `AttachIsoMedia-8403...` / `DetachIsoMedia-6eeb...`; readonly raw virtio block disk `vdc`, `sig=CD001 udf=none`, marker present, root record fields; detached boot absent; config/sidecar baseline restored. |
+| Hybrid ISO+UDF registration/attach/guest scan | **PASS** | `install-udf.iso` registered/attached; guest reports `sig=CD001 udf=NSR02`, marker, RO/non-removable block disk; admin detach and cleanup restored baseline. |
+| Negative fixtures | **PASS** (17 invalid) | 17 malformed/bad/truncated/path-escape fixtures all failed closed `ISO_MEDIA_INVALID` with no persisted media row/disk/sidecar; `unreadable.iso` root-DAC warning only. |
+| Duplicate/collision/idempotency/stale/running/capacity/refusal matrix | **PASS** | Same-config duplicate accepted with separate auto generation (`AttachIsoMedia-706196...`, Succeeded); different-config duplicate 409; exact replay same task/single side effect; stale 409; running/storage-detach-referenced/unknown/unsafe refusals; no unexpected journal rows; boot-order referenced detach refusal. |
+| Boot-order persistence/respawn/clear | **PASS** | `UpdateBootOrder-36789...` persisted media-first in CP/sidecar/vm-config; guest saw ISO first; clear empty restored baseline; repeated start/respawn with media-first verified. Firmware behavior itself not proven (see gaps). |
+| Ordinary storage coordination | **PASS** | Ordinary data volume create/attach/detach on sidecar-bearing VM succeeded; ordinary disk preserved; ISO media rows/sidecar/boot_order coordinated; storage detach refused while referenced by boot order; baseline restored. |
+| Direct-kernel critical regression | **PASS** | Ordinary attach/detach auto generations followed by direct ISO attach/detach and empty boot-order with newer auto dispatch generations, separate expected fence, replay/stale/mismatch fencing, start/CH Running, non-empty boot-order 409, cleanup. |
+| Hardening tamper probes (alive/dead VMM) | **PASS** (targeted) | Alive-VMM and dead-VMM probes for swapped paths, symlinked parent/sidecar, replaced fixture, malformed sidecar, duplicate/unknown/wrong boot-order, wrong disk order all failed closed (`ISO_MEDIA_INVALID` or `INVALID_REQUEST`) with no CH residue; files/fixtures restored byte-for-byte. |
+| Sidecar lifecycle/delete cleanup | **PASS** | Empty boot-order/clear/detach/delete lifecycle; VM delete removes sidecar/config; no scoped CH residue; firmware and direct VMs clean. |
+| Final probes, teardown, host comparison | **PASS** | No lab CHV/cap-injector process, no new nwd journal/link/netns/nft/dnsmasq, test dir removed, no flag/`__pycache__`; host diff only timestamp and pre-existing host CHV DB/monitoring activity. |
+
+## Gaps, explicit non-claims, and follow-up
+
+1. **#1213 evidence now passes Wave 8d requalification**, and the previous
+   cross-resource `STALE_GENERATION` defect is fixed on live direct-kernel
+   attach/detach/empty boot-order after ordinary storage operations. Issue
+   #1213 is still left open for the owner's final review/closure; this evidence
+   branch does not close it.
+2. **Firmware boot-order behavioral proof is not claimed.** The non-bootable
+   marker ISO and serial console prove media presence/read, persisted
+   ordering, disk reordering, and refusal/replay behavior, not that firmware
+   honored the boot-order hint before falling through to the OS disk.
+   `firmware-boot-order-observation.txt` records this gap explicitly.
+3. **Root-DAC unreadability is not enforceable in this root-run environment.**
+   `unreadable.iso` (mode 000) attached successfully via root privilege; this
+   is an environment limitation, not evidence DAC-unreadable media would be
+   accepted by a non-root runtime.
+4. **Explicit online volume attachment-id enablement and durable attach
+   correlation resolution are unit-only.** Production-default binaries refuse
+   `online=true` with typed 501 `FEATURE_UNAVAILABLE` before journaling; no
+   live config/env enablement hook was injected. Ordinary offline storage
+   attach/detach is live-covered.
+5. **Create-time boot-order/media parity and sidecar `Ambiguous`/inspect-required
+   ambiguity are unit-only.** Clearing boot order restored the captured
+   create-time baseline live; create-time sidecar failure injection and
+   request parity are not claimed live.
+6. **Direct-kernel lower-level runtime `UpdateBootOrder` refusal** is not
+   HTTP-reachable because BFF refuses non-empty boot order with 409
+   `BOOT_ORDER_REQUIRES_FIRMWARE`; Core/runtime persisted-process
+   `BOOT_ORDER_DIRECT_KERNEL_UNSUPPORTED` remains unit/runtime-test-only.
+7. **Tamper/fail-closed coverage is targeted, not exhaustive.** Alive/dead
+   VMM probes covered the enumerated tamper cases and restored files
+   byte-for-byte; this is not a claim that every hostile filesystem state is
+   enumerated.
+8. **No production token enablement, advertisement, UI/browser qualification,
+   ATAPI/CD-ROM/eject behavior, cloud-init editing, or O4 claim.** Media is a
+   read-only raw virtio block disk; qualification uses chvctl, BFF HTTP, CP,
+   agent/Core runtime, guest scan, DB/audit rows, and persisted files.
+9. **Qualification-only harness adaptations** (deploy `media_roots`, private
+   mount/net wrapper, DB-only two-token injector, staged fixtures) were used
+   only in the isolated lab and are disclosed above; none is committed to
+   this evidence branch.
+
+## Teardown and host comparison
+
+- Attempt 2 teardown passed no-cloud-hypervisor-process, no-new-nwd-journal,
+  no-new-host-link, no-new-CHV-network-namespace, no-new-nft-table, and
+  no-nwd-dnsmasq checks; test dir removed cleanly.
+- No scoped lab CHV/cap-injector processes, no capability flag
+  (`/tmp/opencode/qual-1213-wave8d-cap-enabled` absent), no harness
+  `__pycache__`, and no scoped `/tmp/opencode/qual-1213-wave8d` mountinfo
+  residue. `/tmp/opencode/qual-1213-wave8d-root/deployments` contains only the
+  preserved attempt 1 failed directory under the isolated root; host
+  `/var/lib/chv-qual/deployments` contains only pre-existing entries.
+- Host guard snapshots: before
+  `/tmp/opencode/qual-1213-wave8d-host-before.txt` sha256
+  `f3c0c305d954623a93e8a2e338d9f5abed9ca4d0288215d820cead0caf20d9a5`
+  (captured `2026-12-28T22:36:37Z`); after
+  `/tmp/opencode/qual-1213-wave8d-host-after.txt` sha256
+  `f2e8525a4f268a23d39874a3811b69dbe4784bba2b8fffb19e56456619759367`
+  (captured `2026-12-28T23:16:07Z`); diff
+  `/tmp/opencode/qual-1213-wave8d-host-after.diff` sha256
+  `053d8fe123cd7bd4fab4954aaacc7ef135ef6c7f8627bfcd4218a3a9fd2319d6`;
+  guard script `/tmp/opencode/qual-1213-wave8d-host-guard.sh` sha256
+  `56d5e06fa280096529c9561a16e4460ae007a2ff79cf6059a29985c1ddb8000b`.
+  Diff shows only the captured timestamp and pre-existing host-service-driven
+  CHV controlplane/monitoring DB/WAL/SHM activity; host CHV systemd PIDs
+  `3566934`/`3566943`/`3566941`/`3567059` and start times unchanged, no new
+  host Cloud Hypervisor processes, and no new lab namespace/link/nft/mount
+  entries.
+- Pre-existing unrelated host residue (host systemd CHV services, prior
+  `/tmp/opencode/lab` Cloud Hypervisor process, and leaked `/tmp/.tmp*` python
+  fake-CH processes from other worktrees) was left untouched and is not
+  attributed to this run. Candidate worktree remains clean after the run.
