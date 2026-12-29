@@ -8,8 +8,10 @@ This page documents both CHV host installers:
   service certificates, and a CHV-CA-signed edge certificate (or validates and
   copies `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`), pins
   `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`, proxies the `/ws/` serial
-  console over `wss://` to the agent, and seeds the admin login, default
-  network, and `dev-vm-1`. It does not install `chvctl`.
+  console over `wss://` through a `$ws_backend` map (seeded once in
+  `/etc/nginx/conf.d/chv-console-backends.conf`, default single-host loopback
+  `127.0.0.1:8444`), and seeds the admin login, default network, and
+  `dev-vm-1`. It does not install `chvctl`.
 - `scripts/quick-install.sh` — the lab path, currently
   `[CONTAINER-VERIFIED]`. It prefers `.deb`/`.rpm` packages (or the tarball),
   has the control-plane binary serve the UI directly over HTTPS on
@@ -57,6 +59,7 @@ step-by-step path, see the [Quickstart](quickstart.md).
 | `INSTALL_CHV_WIPE` | `0` | Set to `1` to wipe the previous deployment first, including VMs and the control-plane database. | Destructive. See the wipe table below. Equivalent to `--wipe` / `--fresh`. |
 | `GITHUB_REPO` | `o3kio/chv` | GitHub repository used for release and API URLs. | A fork or mirror must publish the same release asset names and API shape. |
 | `CHV_HOST_ETC` | `/etc` | Host configuration root for files CHV creates. | Primarily a sandbox/test override; changing it on a real host diverges from the documented paths and systemd units. |
+| `CHV_NGINX_DIR` | `/etc/nginx` | nginx configuration root for the generated site and `conf.d` drop-ins. | Primarily a sandbox/test override; changing it on a real host diverges from the documented paths and systemd units. |
 | `CHV_IPTABLES_RULES_V4` | unset | Persisted iptables rules file used when cleaning CHV NAT state. | Defaults to `${CHV_HOST_ETC}/iptables/rules.v4`; primarily a sandbox/test override. |
 
 ## `install.sh` flags and `--wipe`
@@ -85,7 +88,7 @@ A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/
 | `/var/lib/chv/cache`, `/var/lib/chv/storage`, and `/var/lib/chv/monitoring` | Installed apt packages and nginx itself |
 | Legacy agent certificates and the control-plane database (including WAL/SHM) | `/var/lib/chv/backups` (pre-migration DB snapshots) |
 | `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, `/usr/local/share/chv/migrations`, `/usr/local/share/chv/monitoring-migrations`, CHV binaries | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
-| The nginx CHV site, `/etc/nginx/conf.d/chv-websocket-map.conf`, `/etc/chv/webui.env`, and the CHV tmpfiles entry | — |
+| The nginx CHV site, `/etc/nginx/conf.d/chv-websocket-map.conf`, `/etc/nginx/conf.d/chv-console-backends.conf`, `/etc/chv/webui.env`, and the CHV tmpfiles entry | — |
 
 ### Multi-host role installs
 
@@ -113,6 +116,25 @@ differs from the all-in-one path:
   reuses `${CHV_CONFIG_DIR}/jwt.secret` from the deployment being destroyed and
   prints a warning. Pass the current control plane's secret explicitly when
   rebuilding.
+- `--role=control-plane` installs the nginx edge and seeds the per-node console
+  map `/etc/nginx/conf.d/chv-console-backends.conf` only when absent (default
+  `127.0.0.1:8444`, inert on a control-plane-only host). Installer reruns
+  preserve operator mappings; edit that drop-in rather than the generated
+  `/etc/nginx/sites-available/chv` site file. Add one `node_id` -> console
+  backend entry per node using an `IP:port` literal (no nginx resolver is
+  configured, so hostname values fail with 502 `no resolver defined`); map
+  keys are PCRE regexes over raw `$request_uri`. Installer-accepted and
+  `scripts/gen-node-bootstrap-cert.sh`-minted node ids use `[A-Za-z0-9._-]`,
+  so escape `.` as `\.`; the control-plane `NodeId`/enrollment path does not
+  enforce that character set, so for an existing or hand-minted node id
+  containing other PCRE metacharacters escape every PCRE metacharacter and
+  validate with `nginx -t`. Use canonical unencoded node ids (percent-encoded
+  variants fall through to `default`). Keep agent console ports restricted to
+  the control-plane/management network, and never expose them publicly
+  (ADR-029).
+  The node role leaves `console_bind` on loopback by default; cross-host
+  loopback relay is tracked in #1348. See
+  [DEPLOYMENT.md § Multi-Node WebSocket Console Routing](../DEPLOYMENT.md#multi-node-websocket-console-routing).
 
 ## `quick-install.sh` flags
 
@@ -330,7 +352,7 @@ host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
 | Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
 | UI | Control plane on loopback `:8080` behind nginx TLS `:443` (`:80` 301 redirect). | Control-plane binary serves the UI directly with `[http_tls]` on `0.0.0.0:443`. |
 | TLS / edge | HTTPS edge on `:443` by default (TLSv1.2/1.3, HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key. | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key; no nginx edge proxy. Explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out serves plain HTTP on `0.0.0.0:8080`. |
-| `/ws/` console | Works through the nginx proxy to the agent on `:8444`. | Does not work. |
+| `/ws/` console | Works through the nginx `$ws_backend` map to the local agent on `127.0.0.1:8444` by default; multi-node mappings live in `/etc/nginx/conf.d/chv-console-backends.conf` (created once, preserved on reruns). | Does not work. |
 | Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |
 | `chvctl` | Not installed. | Installed. |
 | Re-run | Refuses with persistent data; `--wipe` for a rebuild. | Upgrades in place; `--force` for a foreign layout. |
@@ -353,7 +375,7 @@ See
 | `443` | Default HTTPS UI/API | `install.sh`: nginx TLS edge. `quick-install.sh`: binary `[http_tls]` listener (no nginx). |
 | `8080` | HTTP / BFF | `install.sh`: loopback behind nginx (plaintext upstream only). `quick-install.sh`: only on explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out or preserved plaintext config. |
 | `8443` | gRPC | Control plane. |
-| `8444` | Agent console | `/ws/` proxy target on the `install.sh` path. |
+| `8444` | Agent console | `/ws/` proxy target on the `install.sh` path (default loopback backend in `/etc/nginx/conf.d/chv-console-backends.conf`). Multi-host: restrict to the control-plane/management network; never expose publicly (ADR-029). |
 | `9103` | Control-plane metrics | Loopback listener. |
 | `9901` | Agent metrics | Loopback listener. |
 | `9101` | `chv-stord` metrics | `metrics_bind` loopback listener. |

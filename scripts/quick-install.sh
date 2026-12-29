@@ -2908,7 +2908,8 @@ uninstall() {
     # backend.
     rm -rf /opt/chv /usr/local/share/chv/migrations
     rm -f /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv \
-          /etc/nginx/conf.d/chv-websocket-map.conf
+          /etc/nginx/conf.d/chv-websocket-map.conf \
+          /etc/nginx/conf.d/chv-console-backends.conf
     if cmd_exists systemctl && systemctl is-active --quiet nginx 2>/dev/null; then
         systemctl reload nginx 2>/dev/null || true
     fi

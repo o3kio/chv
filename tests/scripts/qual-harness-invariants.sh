@@ -966,11 +966,20 @@ for needle in \
     'ssl_protocols TLSv1.2 TLSv1.3;' \
     'add_header Strict-Transport-Security "max-age=31536000" always;' \
     'return 301 https://$host$request_uri;' \
+    'map $request_uri $ws_backend' \
+    'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' \
+    'proxy_pass http://$ws_backend;' \
+    'chv-console-backends.conf' \
     'proxy_set_header X-Forwarded-Proto $scheme;'; do
     grep -Fq -- "$needle" "$installer" \
         && pass "install.sh nginx edge emits ${needle}" \
         || fail "install.sh nginx edge lost: ${needle}"
 done
+if grep -Fq 'proxy_pass http://127.0.0.1:8444' "$installer"; then
+    fail "install.sh nginx edge still hardcodes the loopback console upstream"
+else
+    pass "install.sh nginx edge routes console backends through the managed map"
+fi
 grep -Fq 'http_bind="0.0.0.0:443"' "$quick_installer" \
     && pass "quick-install.sh default config binds [http_tls] on :443" \
     || fail "quick-install.sh default config no longer binds :443"
@@ -994,6 +1003,15 @@ for conf in "${REPO_ROOT}/packaging/nginx/chv-example.conf" \
         && grep -Fq 'return 301 https://$host$request_uri;' "$conf" \
         && pass "${name} defaults to TLS :443 with :80 redirect and HSTS" \
         || fail "${name} still serves plaintext :80 by default"
+    if grep -Eq '^[[:space:]]*map[[:space:]]+\$request_uri[[:space:]]+\$ws_backend[[:space:]]*\{' "$conf" \
+        && grep -Eq '^[[:space:]]*default[[:space:]]+127\.0\.0\.1:8444;' "$conf" \
+        && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' "$conf" \
+        && grep -Fq 'proxy_pass http://$ws_backend;' "$conf" \
+        && ! grep -Fq 'proxy_pass http://127.0.0.1:8444' "$conf"; then
+        pass "${name} routes console traffic through the \$ws_backend map"
+    else
+        fail "${name} lost the routed \$ws_backend console contract"
+    fi
 done
 smoke_webui="${REPO_ROOT}/scripts/package/smoke-webui.sh"
 for needle in \

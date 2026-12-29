@@ -1208,6 +1208,9 @@ check_tls_edge() {
                 bad "nginx site config is missing TLS :443/HSTS/redirect directives"
             fi
             if grep -Fq 'map $http_upgrade $connection_upgrade' "$out" \
+                && grep -Fq 'map $request_uri $ws_backend' "$out" \
+                && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' "$out" \
+                && grep -Fq 'proxy_pass http://$ws_backend;' "$out" \
                 && grep -Fq 'proxy_set_header Upgrade $http_upgrade;' "$out" \
                 && grep -Fq 'proxy_set_header Connection $connection_upgrade;' "$out" \
                 && grep -Fq 'location ~ ^/ws/vms/' "$out" \

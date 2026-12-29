@@ -18,7 +18,9 @@ the no-nginx lab variant, read the
 - **nginx as a proxy-only TLS edge** on `:443` (with `:80` redirecting to
   HTTPS via 301 and HSTS on HTTPS responses). The binary serves the UI; nginx
   terminates TLS, forwards everything to loopback `127.0.0.1:8080`, and
-  proxies `/ws/` to the agent console on `127.0.0.1:8444` over `wss://`.
+  proxies `/ws/` over `wss://` through the create-once `$ws_backend` map
+  (`/etc/nginx/conf.d/chv-console-backends.conf`) to the agent console
+  (single-host default `127.0.0.1:8444`).
 - **An enrolled local node**, reporting `TenantReady`.
 - **A seeded `default` network** on `10.200.0.0/24` with gateway `10.200.0.1`,
   materialized by `chv-nwd` on its own `br-<id>` bridge. It is the only owner
@@ -210,12 +212,14 @@ flight, give the operation a few seconds to settle, and if it has not started,
 press **Start** on the VM card.
 
 Its serial console lives behind the `:443` HTTPS edge over `wss://`: the UI
-opens `/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it to the agent on
-`127.0.0.1:8444`. The console is **not** available on `:8080` directly. To check
-the edge and the agent console listener:
+opens `/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it through the
+`$ws_backend` map to the local agent on `127.0.0.1:8444` (single-host default;
+multi-node mappings live in `/etc/nginx/conf.d/chv-console-backends.conf`).
+The console is **not** available on `:8080` directly. To check the edge and
+the agent console listener:
 
 ```bash
-sudo nginx -T | grep -n 'location ~ ^/ws/'
+sudo nginx -T | grep -nE 'location ~ ^/ws/|ws_backend'
 ss -ltnp | grep 8444
 ```
 
@@ -235,7 +239,8 @@ ss -ltnp | grep 8444
 | `/opt/chv/ui/` | Web UI static assets served by the control plane |
 | `/usr/local/share/chv/migrations/` | Database migrations |
 | `/var/log/chv/` and journald | Service logs (`journalctl -u <unit>`) |
-| `/etc/nginx/sites-available/chv` | The proxy-only TLS edge configuration (`:443` + `:80` redirect) |
+| `/etc/nginx/sites-available/chv` | The proxy-only TLS edge configuration (`:443` + `:80` redirect; installer-managed and rewritten on rerun) |
+| `/etc/nginx/conf.d/chv-console-backends.conf` | Per-node `$ws_backend` console routing map (created once; default `127.0.0.1:8444`; preserved across installer reruns; map values are `IP:port` literals and keys are PCRE regexes over raw `$request_uri`) |
 
 Package installs use `/usr/share/chv/ui` and `/usr/share/chv/migrations`. See
 the [installer reference](installer-reference.md) for the full flag and path map.

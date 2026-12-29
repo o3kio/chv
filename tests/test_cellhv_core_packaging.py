@@ -1,14 +1,86 @@
 import hashlib
+import http.client
+import http.server
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _run_stubbed_install_nginx(installer, nginx_dir, *, plaintext):
+    root = nginx_dir.parent
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    log = root / "calls.log"
+    for name in ("nginx", "systemctl"):
+        tool = bin_dir / name
+        tool.write_text(
+            "#!/bin/bash\n" f"printf '{name} %s\\n' \"$*\" >> '{log}'\n"
+        )
+        tool.chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}:{env.get('PATH', os.defpath)}",
+        CHV_NGINX_DIR=str(nginx_dir),
+        INSTALL_CHV_PLAINTEXT_HTTP="1" if plaintext else "0",
+        CHV_TEST_INSTALLER=str(installer),
+    )
+    script = (
+        'source "$CHV_TEST_INSTALLER"\n'
+        "ensure_edge_cert() { :; }\n"
+        "configure_webui_env() { :; }\n"
+        "install_nginx\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, log
+
+
+def _start_mock_backend(name, records):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            records.append(
+                {
+                    "path": self.path,
+                    "headers": {
+                        key.lower(): value for key, value in self.headers.items()
+                    },
+                }
+            )
+            body = name.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def _free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class CellHvCorePackagingTests(unittest.TestCase):
@@ -184,12 +256,16 @@ class CellHvCorePackagingTests(unittest.TestCase):
             'return 301 https://$host$request_uri;',
             'location ^~ /internal/ {',
             'map $http_upgrade $connection_upgrade',
-            'proxy_pass http://127.0.0.1:8444/vms/$1$is_args$args;',
+            'map $request_uri $ws_backend',
+            'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;',
+            'proxy_pass http://$ws_backend;',
+            'chv-console-backends.conf',
             'proxy_set_header X-Forwarded-Proto $scheme;',
             'CHV_COOKIE_SECURE=1',
             'rm -f "$env_file"',
         ):
             self.assertIn(needle, installer)
+        self.assertNotIn("proxy_pass http://127.0.0.1:8444", installer)
 
         quick = (ROOT / "scripts/quick-install.sh").read_text()
         for needle in (
@@ -232,15 +308,355 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 "proxy_set_header X-Forwarded-Proto $scheme;",
             ):
                 self.assertIn(needle, conf, relative)
+        for relative in (
+            "packaging/nginx/chv-example.conf",
+            "docs/examples/nginx/chv-ui.conf",
+        ):
+            conf = (ROOT / relative).read_text()
+            conf_flat = " ".join(
+                line.lstrip("# ").strip() for line in conf.splitlines()
+            )
+            active_maps = [
+                line
+                for line in conf.splitlines()
+                if re.match(r"\s*map\s+\$request_uri\s+\$ws_backend\s*\{", line)
+            ]
+            self.assertEqual(len(active_maps), 1, relative)
+            self.assertRegex(
+                conf, r"(?m)^\s*default\s+127\.0\.0\.1:8444;\s*$", relative
+            )
+            self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$ {", conf, relative)
+            self.assertIn(
+                "rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;", conf, relative
+            )
+            self.assertIn("proxy_pass http://$ws_backend;", conf, relative)
+            self.assertNotIn("proxy_pass http://127.0.0.1:8444", conf, relative)
+            for needle in (
+                "IP:port literals",
+                "no resolver",
+                '502 "no resolver defined"',
+                "PCRE regexes",
+                "raw $request_uri",
+                "Node ids accepted by the installers",
+                "NodeId/enrollment path does not enforce",
+                "hand-minted node id",
+                "escape every PCRE metacharacter",
+                "percent-encoded variants",
+                "node\\.3",
+            ):
+                self.assertIn(needle, conf_flat, relative)
+
         example = (ROOT / "packaging/nginx/chv-example.conf").read_text()
         self.assertIn("map $http_upgrade $connection_upgrade", example)
-        self.assertIn("location ~ ^/ws/vms/[^/]+/(.*)$", example)
+        self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$", example)
 
         controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
         http_tls = controlplane_example.split("\n[http_tls]\n", 1)[1].split("\n[", 1)[0]
         self.assertIn("server_cert_path", http_tls)
         self.assertIn("server_key_path", http_tls)
         self.assertNotIn("client_ca_path", http_tls)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_install_nginx_routes_console_through_create_once_backend_map(self):
+        installer = ROOT / "scripts/install.sh"
+        for plaintext in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                tmp = pathlib.Path(td)
+                nginx_dir = tmp / "nginx"
+                result, log = _run_stubbed_install_nginx(
+                    installer, nginx_dir, plaintext=plaintext
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+                site_path = nginx_dir / "sites-available" / "chv"
+                site = site_path.read_text()
+                enabled = nginx_dir / "sites-enabled" / "chv"
+                self.assertTrue(enabled.is_symlink())
+                self.assertEqual(enabled.resolve(), site_path.resolve())
+                self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$ {", site)
+                self.assertIn(
+                    "rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;", site
+                )
+                self.assertIn("proxy_pass http://$ws_backend;", site)
+                self.assertNotIn("proxy_pass http://127.0.0.1:8444", site)
+                for header in (
+                    "proxy_set_header Upgrade $http_upgrade;",
+                    "proxy_set_header Connection $connection_upgrade;",
+                    "proxy_set_header Host $host;",
+                    "proxy_set_header X-Forwarded-Proto $scheme;",
+                ):
+                    self.assertIn(header, site)
+
+                backends_path = nginx_dir / "conf.d" / "chv-console-backends.conf"
+                backends = backends_path.read_text()
+                active_maps = [
+                    line
+                    for line in backends.splitlines()
+                    if re.match(
+                        r"\s*map\s+\$request_uri\s+\$ws_backend\s*\{", line
+                    )
+                ]
+                self.assertEqual(len(active_maps), 1)
+                self.assertRegex(
+                    backends, r"(?m)^\s*default\s+127\.0\.0\.1:8444;\s*$"
+                )
+                self.assertEqual(backends_path.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(
+                    (nginx_dir / "conf.d" / "chv-websocket-map.conf").stat().st_mode
+                    & 0o777,
+                    0o644,
+                )
+                for directory in ("conf.d", "sites-available", "sites-enabled"):
+                    self.assertEqual(
+                        (nginx_dir / directory).stat().st_mode & 0o777,
+                        0o755,
+                        directory,
+                    )
+                if os.geteuid() == 0:
+                    self.assertEqual(backends_path.stat().st_uid, 0)
+                    self.assertEqual(backends_path.stat().st_gid, 0)
+                if plaintext:
+                    self.assertNotIn("listen 443 ssl;", site)
+                    self.assertIn("listen 80;", site)
+                else:
+                    self.assertIn("listen 443 ssl;", site)
+                    self.assertIn("ssl_certificate /etc/chv/certs/edge.crt;", site)
+                    self.assertIn(
+                        "ssl_certificate_key /etc/chv/certs/edge.key;", site
+                    )
+                calls = log.read_text()
+                self.assertIn("nginx -t", calls)
+                self.assertIn("systemctl restart nginx", calls)
+
+                # Operator mappings in the drop-in must survive a rerun while
+                # the installer-managed site template is still refreshed.
+                mapping_line = (
+                    "    ~^/ws/vms/node-x/ 127.0.0.1:18444;"
+                )
+                custom_map = backends.replace(
+                    "    # ~^/ws/vms/node-1/ 192.168.1.10:8444;",
+                    mapping_line,
+                )
+                self.assertIn(mapping_line, custom_map)
+                backends_path.write_text(custom_map)
+                result, _ = _run_stubbed_install_nginx(
+                    installer, nginx_dir, plaintext=plaintext
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(backends_path.read_text(), custom_map)
+                self.assertIn(mapping_line, backends_path.read_text())
+                self.assertIn("proxy_pass http://$ws_backend;", site_path.read_text())
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_live_nginx_routes_console_to_mapped_and_default_backends(self):
+        nginx_bin = shutil.which("nginx")
+        if not nginx_bin and os.access("/usr/sbin/nginx", os.X_OK):
+            nginx_bin = "/usr/sbin/nginx"
+        if not nginx_bin:
+            self.skipTest(
+                "nginx binary is unavailable; install nginx to run the live "
+                "console-routing contract test"
+            )
+
+        installer = ROOT / "scripts/install.sh"
+        mapped_records = []
+        default_records = []
+        mapped_server = _start_mock_backend("backend-x", mapped_records)
+        default_server = _start_mock_backend("default-backend", default_records)
+        mapped_port = mapped_server.server_address[1]
+        default_port = default_server.server_address[1]
+        proc = None
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                nginx_dir = root / "nginx"
+                result, _ = _run_stubbed_install_nginx(
+                    installer, nginx_dir, plaintext=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+                backends_path = (
+                    nginx_dir / "conf.d" / "chv-console-backends.conf"
+                )
+                backends = backends_path.read_text()
+                backends, default_substitutions = re.subn(
+                    r"(?m)^(\s*default\s+)127\.0\.0\.1:8444;",
+                    rf"\g<1>127.0.0.1:{default_port};",
+                    backends,
+                )
+                self.assertEqual(default_substitutions, 1, backends)
+                mapping_lines = (
+                    f"    ~^/ws/vms/node-x/ 127.0.0.1:{mapped_port};\n"
+                    f"    ~^/ws/vms/edge\\.2/ 127.0.0.1:{mapped_port};\n"
+                )
+                anchor = "    # ~^/ws/vms/node-1/ 192.168.1.10:8444;\n"
+                self.assertIn(anchor, backends)
+                operator_map = backends.replace(anchor, mapping_lines + anchor)
+                backends_path.write_text(operator_map)
+
+                # Installer reruns must preserve the operator's actual mapping
+                # entries, not just comment edits.
+                result, _ = _run_stubbed_install_nginx(
+                    installer, nginx_dir, plaintext=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(backends_path.read_text(), operator_map)
+
+                edge_port = _free_loopback_port()
+                site_path = nginx_dir / "sites-available" / "chv"
+                site = site_path.read_text()
+                self.assertEqual(site.count("listen 80;"), 1)
+                site_path.write_text(
+                    site.replace(
+                        "listen 80;", f"listen 127.0.0.1:{edge_port};", 1
+                    )
+                )
+
+                prefix = root / "nginx-prefix"
+                for temp_name in (
+                    "client_body",
+                    "proxy",
+                    "fastcgi",
+                    "uwsgi",
+                    "scgi",
+                ):
+                    (prefix / "tmp" / temp_name).mkdir(parents=True)
+                error_log = prefix / "error.log"
+                nginx_conf = prefix / "nginx.conf"
+                nginx_conf.write_text(
+                    f"daemon off;\n"
+                    f"master_process off;\n"
+                    f"pid {prefix}/nginx.pid;\n"
+                    f"error_log {error_log} info;\n"
+                    "events { worker_connections 64; }\n"
+                    "http {\n"
+                    "    access_log off;\n"
+                    f"    client_body_temp_path {prefix}/tmp/client_body;\n"
+                    f"    proxy_temp_path {prefix}/tmp/proxy;\n"
+                    f"    fastcgi_temp_path {prefix}/tmp/fastcgi;\n"
+                    f"    uwsgi_temp_path {prefix}/tmp/uwsgi;\n"
+                    f"    scgi_temp_path {prefix}/tmp/scgi;\n"
+                    f"    include {nginx_dir}/conf.d/*.conf;\n"
+                    f"    include {nginx_dir}/sites-enabled/*;\n"
+                    "}\n"
+                )
+                proc = subprocess.Popen(
+                    [
+                        nginx_bin,
+                        "-p",
+                        f"{prefix}/",
+                        "-c",
+                        str(nginx_conf),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=1)
+                        log = (
+                            error_log.read_text(errors="replace")
+                            if error_log.exists()
+                            else ""
+                        )
+                        self.fail(
+                            "nginx exited before serving: "
+                            f"rc={proc.returncode} stderr={err or out} log={log}"
+                        )
+                    try:
+                        with socket.create_connection(
+                            ("127.0.0.1", edge_port), timeout=0.2
+                        ):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    self.fail(f"nginx did not listen on 127.0.0.1:{edge_port}")
+
+                def get(path, headers=None):
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", edge_port, timeout=5
+                    )
+                    try:
+                        conn.request(
+                            "GET",
+                            path,
+                            headers={"Host": "chv.test", **(headers or {})},
+                        )
+                        response = conn.getresponse()
+                        return response.status, response.read().decode()
+                    finally:
+                        conn.close()
+
+                status, body = get(
+                    "/ws/vms/node-x/vm-1/console?a=b",
+                    {
+                        "Upgrade": "websocket",
+                        "Connection": "Upgrade",
+                        "Sec-WebSocket-Protocol": "ticket-abc",
+                    },
+                )
+                self.assertEqual((status, body), (200, "backend-x"))
+                self.assertEqual(len(mapped_records), 1)
+                self.assertEqual(
+                    mapped_records[0]["path"], "/vms/vm-1/console?a=b"
+                )
+                self.assertEqual(
+                    mapped_records[0]["headers"].get(
+                        "sec-websocket-protocol"
+                    ),
+                    "ticket-abc",
+                )
+                self.assertEqual(
+                    mapped_records[0]["headers"].get("upgrade", "").lower(),
+                    "websocket",
+                )
+
+                status, body = get("/ws/vms/unmapped-node/vm-2/console?x=1")
+                self.assertEqual((status, body), (200, "default-backend"))
+                self.assertEqual(
+                    default_records[0]["path"], "/vms/vm-2/console?x=1"
+                )
+                self.assertEqual(len(mapped_records), 1)
+
+                # Escaping '.' in the regex key makes edge.2 match only its
+                # own node id, not an arbitrary character at that position.
+                status, body = get("/ws/vms/edge.2/vm-3/console")
+                self.assertEqual((status, body), (200, "backend-x"))
+                self.assertEqual(mapped_records[1]["path"], "/vms/vm-3/console")
+                status, body = get("/ws/vms/edgeX2/vm-4/console")
+                self.assertEqual((status, body), (200, "default-backend"))
+                self.assertEqual(
+                    default_records[1]["path"], "/vms/vm-4/console"
+                )
+
+                # The map matches raw $request_uri, so a percent-encoded node
+                # segment falls through to default rather than matching the
+                # canonical node id.
+                status, body = get("/ws/vms/node%2Dx/vm-5/console")
+                self.assertEqual((status, body), (200, "default-backend"))
+                self.assertEqual(
+                    default_records[2]["path"], "/vms/vm-5/console"
+                )
+                self.assertEqual(len(mapped_records), 2)
+                self.assertEqual(len(default_records), 3)
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+            for server in (mapped_server, default_server):
+                server.shutdown()
+                server.server_close()
 
     def test_webui_smoke_exercises_tls_edge_contract(self):
         smoke = (ROOT / "scripts/package/smoke-webui.sh").read_text()
@@ -327,6 +743,84 @@ class CellHvCorePackagingTests(unittest.TestCase):
         installer = (ROOT / "scripts/install.sh").read_text()
         self.assertIn('-CAserial "${ext_dir}/edge.srl" -CAcreateserial', installer)
 
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_completion_banner_heredocs_render_under_set_u(self):
+        installer = (ROOT / "scripts/install.sh").read_text()
+
+        # Every unquoted heredoc in install.sh must escape literal nginx
+        # variables; otherwise set -u aborts after a successful install.
+        lines = installer.splitlines()
+        i = 0
+        while i < len(lines):
+            match = re.search(
+                r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", lines[i]
+            )
+            if not match:
+                i += 1
+                continue
+            quoted = bool(match.group(1))
+            delimiter = match.group(2)
+            i += 1
+            while i < len(lines) and lines[i].strip() != delimiter:
+                if not quoted:
+                    bad = re.search(
+                        r"(?<!\\)\$\{?(?:request_uri|ws_backend)\}?\b",
+                        lines[i],
+                    )
+                    self.assertIsNone(
+                        bad,
+                        f"unescaped nginx variable in unquoted heredoc "
+                        f"line {i + 1}: {lines[i].strip()}",
+                    )
+                i += 1
+            i += 1
+
+        def extract_banner(marker):
+            marker_pos = installer.index(marker)
+            start = installer.rfind("cat <<EOF", 0, marker_pos)
+            self.assertNotEqual(start, -1)
+            end = installer.index("\nEOF\n", marker_pos) + len("\nEOF")
+            return installer[start:end]
+
+        prelude = """set -eu
+edge_tls_enabled() { return 0; }
+INSTALL_CHV_VERSION=0.0.0-test
+INSTALL_CHV_GRPC_BIND=0.0.0.0:9103
+INSTALL_CHV_TLS_CERT=
+cp_address=192.0.2.10
+cp_port=9103
+CHV_CONFIG_DIR=/etc/chv
+CHV_NGINX_DIR=/etc/nginx
+CHV_DB_PATH=/var/lib/chv/controlplane.db
+CHV_NODE_ID=node-1
+LOCAL_IP=192.0.2.10
+SCRIPT_DIR=/opt/chv
+role_scripts_dir=/opt/chv/scripts
+"""
+        for marker, expected_literals in (
+            ("CHV Multi-Host Control Plane Ready", ("$request_uri",)),
+            (
+                "CHV All-in-One Installation Complete!",
+                ("$ws_backend", "$request_uri"),
+            ),
+        ):
+            heredoc = extract_banner(marker)
+            result = subprocess.run(
+                ["bash", "-eu"],
+                input=prelude + heredoc + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"{marker} banner failed under bash -eu: {result.stderr}",
+            )
+            self.assertIn("Console routes:", result.stdout)
+            for literal in expected_literals:
+                self.assertIn(literal, result.stdout)
+
     def test_role_control_plane_trust_ca_banner_and_docs_align(self):
         installer = (ROOT / "scripts/install.sh").read_text()
         banner = installer.split("CHV Multi-Host Control Plane Ready", 1)[1].split(
@@ -335,6 +829,32 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("${CHV_CONFIG_DIR}/pki/cp-server-ca.crt", banner)
         self.assertIn("signs edge.crt", banner)
         self.assertIn("node --control-plane-ca-cert", banner)
+        self.assertIn("chv-console-backends.conf", banner)
+        self.assertIn("nodes.node_id", banner)
+        self.assertIn("~^/ws/vms/<node-id>/ <node-mgmt-ip>:8444;", banner)
+        self.assertIn("IP:port literals", banner)
+        self.assertIn("PCRE", banner)
+        self.assertIn("management network/firewall", banner)
+        self.assertIn("ADR-029", banner)
+        self.assertIn("#1348", banner)
+
+        all_in_one = installer.split(
+            "CHV All-in-One Installation Complete", 1
+        )[1].split("EOF", 1)[0]
+        for needle in (
+            "chv-console-backends.conf",
+            "127.0.0.1:8444",
+            "IP:port literals",
+            "map keys are PCRE regexes",
+            "installer-minted node ids",
+            "all PCRE metacharacters",
+            "management network/firewall",
+            "ADR-029",
+        ):
+            self.assertIn(needle, all_in_one)
+
+        header = installer.split('set -euo pipefail', 1)[0]
+        self.assertIn("CHV_NGINX_DIR", header)
 
         deployment = (ROOT / "docs/DEPLOYMENT.md").read_text()
         role_section = deployment.split("## Multi-Host Role Install", 1)[1].split(
@@ -343,6 +863,80 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("/etc/chv/pki/cp-server-ca.crt", role_section)
         self.assertIn("/etc/chv/certs/edge.crt", role_section)
         self.assertIn("not** by the single-host all-in-one CA", role_section)
+        self.assertIn("/etc/nginx/conf.d/chv-console-backends.conf", role_section)
+        self.assertIn("ADR-029", role_section)
+        self.assertIn("#1348", role_section)
+
+        multi = deployment.split("## Multi-Node WebSocket Console Routing", 1)[1]
+        multi = multi.split("\n## ", 1)[0]
+        multi_flat = " ".join(multi.split())
+        for needle in (
+            "/etc/nginx/conf.d/chv-console-backends.conf",
+            "creates it only when absent",
+            "never overwrites it on rerun",
+            "nginx -t",
+            "systemctl reload nginx",
+            "Control-plane-only multi-host hosts",
+            "firewall",
+            "ADR-029",
+            "#1348",
+            "`IP:port` literals",
+            "no nginx `resolver`",
+            "502 `no resolver defined`",
+            "PCRE regexes matched against the raw `$request_uri`",
+            "installers and minted by `scripts/gen-node-bootstrap-cert.sh`",
+            "among those characters only `.` is a PCRE metacharacter",
+            "control-plane `NodeId`/enrollment path does not enforce",
+            "hand-minted node id containing other PCRE metacharacters",
+            "escape every PCRE metacharacter in the map key",
+            "percent-encoded variants",
+            "canonical unencoded node ids",
+        ):
+            self.assertIn(needle, multi_flat)
+
+        reference = (ROOT / "docs/install/installer-reference.md").read_text()
+        reference_flat = " ".join(reference.split())
+        self.assertIn("/etc/nginx/conf.d/chv-console-backends.conf", reference)
+        self.assertIn("preserve operator mappings", reference_flat)
+        self.assertIn("| `CHV_NGINX_DIR` | `/etc/nginx` |", reference)
+        self.assertIn("IP:port", reference_flat)
+        self.assertIn("no nginx resolver", reference_flat)
+        self.assertIn("PCRE regexes over raw `$request_uri`", reference_flat)
+        self.assertIn(
+            "`scripts/gen-node-bootstrap-cert.sh`-minted node ids", reference_flat
+        )
+        self.assertIn(
+            "control-plane `NodeId`/enrollment path does not enforce",
+            reference_flat,
+        )
+        self.assertIn("escape every PCRE metacharacter", reference_flat)
+        self.assertIn("ADR-029", reference)
+        self.assertIn("#1348", reference)
+
+        uninstall = (ROOT / "docs/install/uninstall.md").read_text()
+        uninstall_flat = " ".join(uninstall.split())
+        self.assertIn("/etc/nginx/conf.d/chv-console-backends.conf", uninstall)
+        self.assertIn("operator per-node console mappings", uninstall_flat)
+        self.assertIn("install.sh --wipe", uninstall_flat)
+        self.assertIn("quick-install.sh --uninstall", uninstall_flat)
+
+        drop_in = installer.split(
+            "cat > \"$console_backends_conf\" <<'EOF'", 1
+        )[1].split("EOF", 1)[0]
+        for needle in (
+            "Map values MUST be IP:port literals",
+            "no nginx resolver",
+            '502 "no resolver defined"',
+            "Map keys are PCRE regexes",
+            "raw $request_uri",
+            "^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$",
+            "Node ids accepted by the installers",
+            "scripts/gen-node-bootstrap-cert.sh",
+            "control-plane NodeId/enrollment path does not enforce",
+            "escape every PCRE metacharacter in the map key",
+            "percent-encoded variants",
+        ):
+            self.assertIn(needle, drop_in)
 
         troubleshooting = (ROOT / "docs/install/troubleshooting.md").read_text()
         self.assertIn("multi-host `--role=control-plane`", troubleshooting)

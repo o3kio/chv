@@ -55,10 +55,27 @@ map $request_uri $ws_backend {
     default              127.0.0.1:8444;
     ~^/ws/vms/node-1/   192.168.1.10:8444;
     ~^/ws/vms/node-2/   192.168.1.11:8444;
+    ~^/ws/vms/node\.3/  192.168.1.12:8444;
 }
 ```
 
-The regex extracts the node from the request URI and selects the IP:port of that node's agent console server.
+Map values **must be `IP:port` literals**: this edge configures no nginx
+`resolver`, so a hostname value fails at request time with 502
+`no resolver defined`.
+
+Map keys are PCRE regexes matched against the raw `$request_uri` (original
+path plus query string), evaluated top-to-bottom. Node ids accepted by the
+installers and minted by `scripts/gen-node-bootstrap-cert.sh` match
+`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`; among those characters only
+`.` is a PCRE metacharacter, so escape it as `\.` (for example `node\.3`).
+The control-plane `NodeId`/enrollment path does not enforce that character
+set: for an existing or hand-minted node id containing other PCRE
+metacharacters, escape every PCRE metacharacter in the map key and validate
+with `nginx -t`. Use canonical unencoded node ids in URLs: percent-encoded
+variants (for example `node%2D3`) do not match the regex entry and fall
+through to `default`.
+
+On a `scripts/install.sh` host, the generated site file is installer-managed and rewritten on reruns; put per-node mappings in the create-once drop-in `/etc/nginx/conf.d/chv-console-backends.conf` instead (it defaults to the single-host `127.0.0.1:8444` backend and is preserved across reruns). Do not define a second `map $request_uri $ws_backend` in another included file.
 
 ## Security Notes
 
@@ -66,7 +83,7 @@ The regex extracts the node from the request URI and selects the IP:port of that
   with a `301`, and emits `Strict-Transport-Security` when configured.
 - Keep `/etc/chv/certs/edge.key` root-only (`0600`) and never serve `/internal/`
   through the edge.
-- In proxied mode, agent console ports do not need to be exposed to the browser — only nginx needs to reach them.
+- In proxied mode, agent console ports do not need to be exposed to the browser — only nginx needs to reach them. Restrict console ports (`8444` default) to the nginx/control-plane host or trusted management network with a firewall; never expose them to untrusted networks (ADR-029). Cross-host loopback console relay to the controller is tracked in #1348.
 - For large clusters, consider OpenResty/Lua or a dedicated API gateway instead of static map entries.
 
 ## Full Documentation

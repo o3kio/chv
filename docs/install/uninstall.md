@@ -35,9 +35,14 @@ final step.
 | `/usr/local/share/chv/migrations` (installer operational migrations) | Removed | Removed | Removed |
 | `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Removed | Not removed by script | Not removed by script |
 | `/usr/share/chv` (package UI/migrations tree) | Not touched | Removed | Removed |
-| nginx CHV site (`sites-available`/`sites-enabled`) and `/etc/nginx/conf.d/chv-websocket-map.conf` | Removed | Removed | Removed |
+| nginx CHV site (`sites-available`/`sites-enabled`), `/etc/nginx/conf.d/chv-websocket-map.conf`, and `/etc/nginx/conf.d/chv-console-backends.conf` (including operator per-node console mappings) | Removed | Removed | Removed |
 | Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
 | `/run/chv` | Removed | Not removed by script | Removed |
+
+Both destructive installer cleanup paths remove
+`/etc/nginx/conf.d/chv-console-backends.conf`. Back up any operator
+`node_id` -> console-backend mappings in that drop-in before running
+`install.sh --wipe` or `quick-install.sh --uninstall`; both paths discard them.
 
 ### Package paths
 
@@ -51,7 +56,7 @@ final step.
 | `/var/log/chv` | Preserved | Preserved | Preserved |
 | `/opt/chv` | Not touched | Not touched | Not touched |
 | `/usr/share/chv` | Removed | Removed | Removed |
-| nginx CHV site | Not touched | Not touched | Not touched |
+| nginx CHV site and CHV nginx drop-ins (`/etc/nginx/conf.d/chv-*.conf`) | Not touched | Not touched | Not touched |
 | Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
 | `/run/chv` | Not removed by scripts | Not removed by scripts | Not removed by scripts |
 
@@ -112,7 +117,7 @@ reinstall resumes from it.
 | `/lib/systemd/system/chv-*.service` | Systemd units | ✅ Yes |
 | `/usr/share/chv` | UI assets, operational migrations, monitoring migrations (ADR-027) | ✅ Yes |
 | `/usr/lib/tmpfiles.d/chv-node.conf` | tmpfiles entry (`chv-node` package) | ✅ Yes |
-| `/opt/chv`, `/usr/local/share/chv/migrations`, nginx site + websocket map | `scripts/install.sh` UI tree, migrations, and edge config (when present) | ✅ Only via `scripts/install.sh --wipe` or `scripts/quick-install.sh --uninstall`; package remove/purge and an `install.sh` re-run leave them |
+| `/opt/chv`, `/usr/local/share/chv/migrations`, nginx site + websocket/console maps (`chv-console-backends.conf` holds operator mappings) | `scripts/install.sh` UI tree, migrations, and edge config (when present) | ✅ Only via `scripts/install.sh --wipe` or `scripts/quick-install.sh --uninstall`; package remove/purge and an `install.sh` re-run leave them |
 | Host network state | Per-network bridges, namespaces, CHV tap slaves, and `inet chv-*` nftables tables (including the seeded default network, whose generated id yields `br-<id>`; plus the legacy baseline `chvbr0` bridge when one exists), the live and persisted CHV `MASQUERADE` rules, `99-chv-forward.conf`, and the networkd/ifupdown bridge config | ✅ Yes (remove/purge, not upgrade) |
 
 ### Package purge (Debian only)
@@ -206,8 +211,10 @@ sudo ./scripts/quick-install.sh --uninstall --purge  # also remove data and conf
 `--uninstall` stops and disables the four services, terminates CHV-owned VMMs,
 deletes `chv-nwd`'s bridges, taps, namespaces, and nftables state, removes the
 packages/binaries/units, `/usr/share/chv`, `/opt/chv`,
-`/usr/local/share/chv/migrations`, and the CHV nginx site/websocket map (if an
-edge was present). It preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
+`/usr/local/share/chv/migrations`, and the CHV nginx site plus
+`chv-websocket-map.conf` / `chv-console-backends.conf` drop-ins (if an edge was
+present; the console-backends drop-in may contain operator per-node mappings).
+It preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
 state, and Core authority state). `--purge` also removes `/etc/chv`,
 `/var/lib/chv`, `/var/log/chv`, and `/run/chv`, which removes the Core
 authority state with the data root. The `chv` and `chv-stord` service users are
@@ -226,7 +233,9 @@ When curl-piping, append the flags after `--`, for example
 `--wipe` is the installer's destructive reset, not a package operation. It
 stops all four services, terminates surviving CHV VMMs, deletes their
 agent-side runtime state (`agent/vms`, `agent/*.img`), host network state, and
-the control-plane database, removes `/etc/chv` (so the node identity
+the control-plane database, removes the CHV nginx site and drop-ins
+(including `/etc/nginx/conf.d/chv-console-backends.conf` and any operator
+per-node console mappings), removes `/etc/chv` (so the node identity
 is regenerated), and — from rc.7 — removes the identity-bound Core authority
 state (`core.db`, its WAL/SHM/journal, `.core.db.cellhv-runtime-authority.lease`,
 `node-cache-v1.archive`, and its authority lock) after every Core writer is
