@@ -1198,9 +1198,10 @@ node's agent console listener:
 - Response: bounded tail of `console.log` (at most 256 KiB raw / 500 lines);
   the BFF reads the JSON body with a 2 MiB cap (covering worst-case JSON
   escaping) and parses it once complete.
-- Endpoint resolution: the BFF selects the first parseable address in order
-  `agent_ws_address` → `agent_advertise_addr` → `agent_grpc_address`, with
-  paths stripped. Explicit `http`/`ws` schemes normalize to HTTP on port 80
+- Endpoint resolution: the BFF tries `agent_ws_address`, then
+  `agent_advertise_addr`, then `agent_grpc_address`, using the first parseable
+  usable endpoint and skipping blank or unparseable values, with paths
+  stripped. Explicit `http`/`ws` schemes normalize to HTTP on port 80
   when no port is given; `https`/`wss` to HTTPS on port 443 when no port is
   given (explicit `https` origins are supported); scheme-less addresses
   default to the agent console port 8444. Direct console URLs normalize
@@ -1210,13 +1211,14 @@ node's agent console listener:
   `503 CONSOLE_ROUTE_UNAVAILABLE` and never reads a local file. Absent or
   deleted VMs return `404` for admins and for the VM owner (tombstone
   behavior); `require_vm_owner` runs first, so a non-admin non-owner receives
-  `403` even when the VM is absent or deleted. Any nonblank endpoint that
-  cannot be parsed, or a `tcp` (or otherwise non-`unix`) node with no routable
-  endpoint, fails closed with typed `503 CONSOLE_ROUTE_UNAVAILABLE` rather
-  than reading a stale local file; all owning-agent transport/HTTP/JSON/size
-  failures map to the same typed 503. Legacy VMs with no owning node and live
-  `agent_transport = 'unix'` nodes with all endpoint columns blank use the
-  BFF-local runtime directory fallback.
+  `403` even when the VM is absent or deleted. If at least one endpoint
+  column is nonblank but none resolve to a usable console URL, or a `tcp` (or
+  otherwise non-`unix`) node has no parseable endpoint, the BFF fails closed
+  with typed `503 CONSOLE_ROUTE_UNAVAILABLE` rather than reading a stale local
+  file; all owning-agent transport/HTTP/JSON/size failures map to the same
+  typed 503. Legacy VMs with no owning node and live `agent_transport = 'unix'`
+  nodes with all endpoint columns blank use the BFF-local runtime directory
+  fallback.
 
 Prerequisites for remote boot logs:
 

@@ -519,10 +519,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now retrieves boot logs from the owning node's agent console listener using
   a domain-separated, short-lived, read-only, single-use `chv:console-log` JWT
   (`aud = "chv:console-log"`, 5-second clock-skew leeway with `nbf`
-  validation when present), resolves the endpoint in
-  `agent_ws_address` → `agent_advertise_addr` → `agent_grpc_address` order
-  (paths stripped; explicit http/ws port 80, https/wss port 443, scheme-less
-  8444), reads the JSON body with a bounded 2 MiB cap, and maps all
+  validation when present), tries `agent_ws_address`, then
+  `agent_advertise_addr`, then `agent_grpc_address` using the first parseable
+  usable endpoint and skipping blank or unparseable values (paths stripped;
+  explicit http/ws port 80, https/wss port 443, scheme-less 8444), reads the
+  JSON body with a bounded 2 MiB cap, and maps all
   owning-agent transport/HTTP/JSON/size failures to a typed
   `CONSOLE_ROUTE_UNAVAILABLE` 503 instead of silently falling back to a local
   file. Owning-agent responses must also carry a `vm_id` string matching the
@@ -530,11 +531,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   console ticket (both `chv:console-log` and interactive `chv:console`) carries
   a unique per-mint `jti` nonce so two tickets issued for the same VM/user/
   audience within the same second are distinct and both remain single-use
-  rather than colliding in the agent replay cache. Removed nodes, nonblank
-  invalid endpoints, and `tcp` (or other
-  non-`unix`) nodes without a routable endpoint are refused with the same
-  typed 503 and never read a stale local log. Absent/deleted VMs return `404`
-  for admins and the VM owner; non-admin non-owners receive `403` because the
+  rather than colliding in the agent replay cache. Removed nodes, nodes with at
+  least one nonblank endpoint column but no parseable usable endpoint, and
+  `tcp` (or other non-`unix`) nodes without a parseable endpoint are refused
+  with the same typed 503 and never read a stale local log. Absent/deleted VMs
+  return `404` for admins and the VM owner; non-admin non-owners receive `403`
+  because the
   ownership check runs first. The local runtime directory is only a fallback
   for legacy node-less VMs or live `agent_transport = 'unix'` nodes with all
   endpoint columns blank, and local fallback reads are bounded to a 256 KiB

@@ -114,11 +114,13 @@ response `vm_id` to match the requested VM (missing or mismatched values are
 typed `503 CONSOLE_ROUTE_UNAVAILABLE`).
 Endpoint resolution tries `agent_ws_address` → `agent_advertise_addr` →
 `agent_grpc_address` (paths stripped; explicit http/ws uses port 80, https/wss
-uses port 443, scheme-less defaults to 8444). Removed nodes, nonblank invalid
-endpoints, and non-`unix` nodes without a routable endpoint are refused with
-typed `503 CONSOLE_ROUTE_UNAVAILABLE` rather than falling back to a local
-file; the local runtime directory is used only for legacy node-less VMs and
-live `unix` nodes with all endpoint columns blank. The listener is plain
+uses port 443, scheme-less defaults to 8444), using the first parseable usable
+endpoint and skipping blank or unparseable values. Removed nodes, nodes with at
+least one nonblank endpoint column but no parseable usable endpoint, and
+non-`unix` nodes with no parseable endpoint are refused with typed
+`503 CONSOLE_ROUTE_UNAVAILABLE` rather than falling back to a local file; the
+local runtime directory is used only for legacy node-less VMs and live `unix`
+nodes with all endpoint columns blank. The listener is plain
 HTTP/WS (no built-in TLS), so multi-host deployments must set `console_bind`
 to a management-reachable address/port (default remains `127.0.0.1:8444`
 pending #1348) and restrict the console port to the trusted management

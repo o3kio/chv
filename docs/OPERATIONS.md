@@ -478,17 +478,19 @@ policy above applies. Verify the VM's state before issuing another NMI.
   tailed serial console log via `POST /v1/vms/console` (`{"vm_id": ...}`,
   response `{vm_id, content, lines}`). For a VM owned by a node with a
   routable agent address the BFF fetches `GET /vms/{vm_id}/console-log` from
-  that owning agent over its console listener (resolution order
-  `agent_ws_address` → `agent_advertise_addr` → `agent_grpc_address`; paths
-  stripped; explicit http/ws port 80, https/wss port 443, scheme-less 8444)
+  that owning agent over its console listener (tries `agent_ws_address`, then
+  `agent_advertise_addr`, then `agent_grpc_address`, using the first parseable
+  usable endpoint and skipping blank or unparseable values; paths stripped;
+  explicit http/ws port 80, https/wss port 443, scheme-less 8444)
   using a short-lived single-use read-only `chv:console-log` bearer token and
   reads the JSON body with a 2 MiB cap. The local runtime directory is only a
   fallback for legacy VMs with no owning node or live `agent_transport =
   'unix'` nodes with all endpoint columns blank. Remote route failures
-  (unreachable agent, non-2xx, invalid/oversized response), nonblank invalid
-  endpoints, and `tcp` (or other non-`unix`) nodes without a routable endpoint
-  return a typed `503 CONSOLE_ROUTE_UNAVAILABLE`; removed nodes are refused
-  and never fall back to a stale local file. Absent/deleted VMs are `404` for
+  (unreachable agent, non-2xx, invalid/oversized response), nodes with at
+  least one nonblank endpoint column but no parseable usable endpoint, and
+  `tcp` (or other non-`unix`) nodes without a parseable endpoint return a typed
+  `503 CONSOLE_ROUTE_UNAVAILABLE`; removed nodes are refused and never fall
+  back to a stale local file. Absent/deleted VMs are `404` for
   admins and the VM owner; non-admin non-owners receive `403` because the
   ownership check runs first. For multi-host boot logs each remote node must
   set `agent.toml` `console_bind` to a management-reachable address/port

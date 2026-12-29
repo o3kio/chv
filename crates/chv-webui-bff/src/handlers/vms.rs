@@ -4319,6 +4319,9 @@ fn console_ws_base_url(agent_address: &str, request_is_tls: bool) -> Option<Stri
     Some(format!("{scheme}://{authority}"))
 }
 
+/// Return the first usable console-log URL from the endpoint columns in order
+/// (`agent_ws_address`, `agent_advertise_addr`, `agent_grpc_address`),
+/// skipping blank or unparseable values. Returns `None` when none parse.
 fn resolve_console_log_url(
     agent_ws_address: Option<&str>,
     agent_advertise_addr: Option<&str>,
@@ -4518,11 +4521,14 @@ fn is_nonblank(value: Option<&str>) -> bool {
 /// Resolve how to read a VM's boot log without holding a DB connection across
 /// any remote HTTP await. Absent/tombstoned VMs and VMs whose owning node row
 /// is missing are 404; removed nodes are a typed 503 and never fall back to a
-/// local file. A nonblank endpoint that cannot be parsed, or a TCP node with
-/// no routable endpoint, fails closed with a typed 503 instead of reading a
-/// stale local file. Legacy VMs with no owning node, and live `unix` nodes
-/// with no routable agent address (single-host/addressless deployments), use
-/// the local runtime directory fallback.
+/// local file. Address resolution tries `agent_ws_address`, then
+/// `agent_advertise_addr`, then `agent_grpc_address`, using the first
+/// parseable usable endpoint. If at least one endpoint column is nonblank but
+/// none resolve to a usable console URL, or the node transport is `tcp`/unknown
+/// with no parseable endpoint, it fails closed with a typed 503 instead of
+/// reading a stale local file. Legacy VMs with no owning node, and live `unix`
+/// nodes with all endpoint columns blank (single-host/addressless
+/// deployments), use the local runtime directory fallback.
 async fn resolve_console_log_route(
     conn: &mut sqlx::SqliteConnection,
     vm_id: &str,
