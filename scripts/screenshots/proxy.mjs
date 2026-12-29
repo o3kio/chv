@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Loopback reverse proxy for the screenshot harness.
 //
-// The control plane serves the built SvelteKit UI on its HTTP listener. That
-// listener also emits a Content-Security-Policy header that blocks the inline
-// bootstrap script in the static build when the UI is served directly. A
-// production install fronts the UI with nginx, which supplies the same
-// WebSocket route the console needs. This proxy mirrors that edge:
+// The control plane serves the built SvelteKit UI on its HTTP listener,
+// including a Content-Security-Policy that allows the build's inline
+// bootstrap script via its startup-computed SHA-256 hash (#1345), covering
+// shell routes such as `/`, `/index.html`, percent-encoded equivalents,
+// nested directory indexes, the SPA fallback, and conditional 304 shell
+// responses. A production install fronts the UI with nginx, which supplies
+// the same WebSocket route the console needs. This proxy mirrors that edge:
 //
-//   * HTTP requests go to the control plane, with the CSP header removed.
+//   * HTTP requests go to the control plane with response headers unchanged.
 //   * /ws/vms/{node_id}/{vm_id}/console goes to the agent, matching the nginx
 //     location in the install template.
 //
@@ -27,13 +29,6 @@ function hostHeader(target) {
   return `${host}:${target.port}`;
 }
 
-function stripCsp(headers) {
-  const out = { ...headers };
-  delete out['content-security-policy'];
-  delete out['content-security-policy-report-only'];
-  return out;
-}
-
 const server = http.createServer((req, res) => {
   const headers = { ...req.headers, host: hostHeader(api) };
   const upstream = http.request({ ...api, path: req.url, method: req.method, headers });
@@ -46,7 +41,7 @@ const server = http.createServer((req, res) => {
     }
   });
   upstream.on('response', (up) => {
-    res.writeHead(up.statusCode || 502, stripCsp(up.headers));
+    res.writeHead(up.statusCode || 502, up.headers);
     up.on('error', () => res.destroy());
     up.pipe(res);
   });
@@ -77,7 +72,7 @@ server.on('upgrade', (req, socket, head) => {
     // A non-101 response to an upgrade request is a normal HTTP response.
     // Relay it instead of leaving the client socket hanging.
     const lines = [`HTTP/1.1 ${up.statusCode || 502} ${up.statusMessage || ''}`];
-    for (const [key, value] of Object.entries(stripCsp(up.headers))) {
+    for (const [key, value] of Object.entries(up.headers)) {
       if (Array.isArray(value)) {
         for (const item of value) lines.push(`${key}: ${item}`);
       } else if (value !== undefined) {

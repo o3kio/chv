@@ -11,8 +11,331 @@ use axum::{
     Extension, Router,
 };
 use chv_webui_bff::AppState;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
+
+/// Shared CSP directives. The `script-src` directive deliberately carries no
+/// `'unsafe-inline'`; the Web UI shell gets per-build SHA-256 hashes appended
+/// by [`content_security_policy`] (issue #1345).
+const CSP_DEFAULT_SRC: &str = "default-src 'self'";
+const CSP_SCRIPT_SRC_SELF: &str = "script-src 'self'";
+const CSP_STYLE_SRC: &str = "style-src 'self' 'unsafe-inline'";
+const CSP_IMG_SRC: &str = "img-src 'self' data:";
+const CSP_CONNECT_SRC: &str = "connect-src 'self'";
+const CSP_FRAME_ANCESTORS: &str = "frame-ancestors 'none'";
+
+fn base_csp() -> String {
+    [
+        CSP_DEFAULT_SRC,
+        CSP_SCRIPT_SRC_SELF,
+        CSP_STYLE_SRC,
+        CSP_IMG_SRC,
+        CSP_CONNECT_SRC,
+        CSP_FRAME_ANCESTORS,
+    ]
+    .join("; ")
+}
+
+/// Response extension carrying the CSP hashes for the served Web UI shell.
+/// Only responses that serve the HTML shell get it, so API and health
+/// responses keep the base CSP unchanged.
+#[derive(Clone)]
+struct WebUiScriptHashes(Vec<String>);
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn sha256_csp_hash(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    format!("sha256-{}", base64_encode(digest.as_slice()))
+}
+
+fn find_ascii_case_insensitive(haystack: &str, from: usize, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || from >= haystack.len() || haystack.len() - from < needle.len() {
+        return None;
+    }
+    (from..=haystack.len() - needle.len())
+        .find(|&index| haystack[index..index + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+fn find_comment_end(html: &str, from: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if bytes.get(i + 2) == Some(&b'>') {
+                return Some(i + 3);
+            }
+            if bytes.get(i + 2) == Some(&b'!') && bytes.get(i + 3) == Some(&b'>') {
+                return Some(i + 4);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a start tag from just after its tag name. Returns the index after the
+/// closing `>` plus whether a `src` attribute was present. Handles quoted and
+/// unquoted attribute values (including `>` inside quotes and quotes inside
+/// unquoted values).
+fn parse_start_tag(html: &str, name_end: usize) -> Option<(usize, bool)> {
+    let bytes = html.as_bytes();
+    let mut i = name_end;
+    let mut has_src = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'>' => return Some((i + 1, has_src)),
+            b'/' => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i == attr_start {
+            // Defensive progress for malformed stray characters.
+            i += 1;
+            continue;
+        }
+        if bytes[attr_start..i].eq_ignore_ascii_case(b"src") {
+            has_src = true;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let &first = bytes.get(i)?;
+            if first == b'"' || first == b'\'' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != first {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Find an element's closing tag case-insensitively. Returns the start of the
+/// closing tag and the index just after its `>`.
+fn find_end_tag(html: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let needle = format!("</{tag_name}");
+    let bytes = html.as_bytes();
+    let mut search = from;
+    while let Some(close) = find_ascii_case_insensitive(html, search, &needle) {
+        let after_name = close + needle.len();
+        match bytes.get(after_name) {
+            Some(byte) if byte.is_ascii_whitespace() || *byte == b'>' || *byte == b'/' => {
+                let end = bytes[close..]
+                    .iter()
+                    .position(|&byte| byte == b'>')
+                    .map(|offset| close + offset + 1)?;
+                return Some((close, end));
+            }
+            Some(_) => search = after_name,
+            None => return None,
+        }
+    }
+    None
+}
+
+fn is_raw_text_or_rcdata_element(tag_name: &str) -> bool {
+    const ELEMENTS: &[&str] = &[
+        "style", "xmp", "iframe", "noembed", "noframes", "textarea", "title",
+    ];
+    ELEMENTS
+        .iter()
+        .any(|element| tag_name.eq_ignore_ascii_case(element))
+}
+
+/// Extract CSP hashes for every inline `<script>` in an HTML document.
+///
+/// External scripts (`src` attribute) are skipped; tag attributes (such as
+/// `type="module"`) are ignored and only the exact text content is hashed.
+/// Comments, declarations, closing tags, raw-text/RCDATA elements (`style`,
+/// `textarea`, `title`, …), and quoted start-tag attributes are skipped so
+/// markup inside them is not mistaken for a script. Malformed markup fails
+/// closed: an unterminated script/comment/attribute stops hash extraction
+/// because HTML tokenizers treat the remainder as that construct's content,
+/// not as later markup.
+fn inline_script_hashes(html: &str) -> Vec<String> {
+    let bytes = html.as_bytes();
+    let mut hashes = Vec::new();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        let Some(lt) = bytes[pos..]
+            .iter()
+            .position(|&byte| byte == b'<')
+            .map(|offset| pos + offset)
+        else {
+            break;
+        };
+
+        if bytes[lt..].starts_with(b"<!--") {
+            let comment_start = lt + 4;
+            // HTML5 abrupt comment closings (`<!-->` and `<!--->`).
+            if bytes.get(comment_start) == Some(&b'>') {
+                pos = comment_start + 1;
+                continue;
+            }
+            if bytes.get(comment_start) == Some(&b'-')
+                && bytes.get(comment_start + 1) == Some(&b'>')
+            {
+                pos = comment_start + 2;
+                continue;
+            }
+            match find_comment_end(html, comment_start) {
+                Some(end) => {
+                    pos = end;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        // Declarations (<!DOCTYPE …>) and processing instructions.
+        if lt + 1 < bytes.len() && matches!(bytes[lt + 1], b'!' | b'?') {
+            match bytes[lt + 2..].iter().position(|&byte| byte == b'>') {
+                Some(offset) => {
+                    pos = lt + 2 + offset + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        // Closing tags are not script elements.
+        if bytes.get(lt + 1) == Some(&b'/') {
+            match bytes[lt + 2..].iter().position(|&byte| byte == b'>') {
+                Some(offset) => {
+                    pos = lt + 2 + offset + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if !bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic) {
+            pos = lt + 1;
+            continue;
+        }
+        let name_start = lt + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && bytes[name_end] != b'/'
+            && bytes[name_end] != b'>'
+        {
+            name_end += 1;
+        }
+        let tag_name = &html[name_start..name_end];
+        let Some((tag_end, has_src)) = parse_start_tag(html, name_end) else {
+            break;
+        };
+
+        if tag_name.eq_ignore_ascii_case("script") {
+            let Some((content_end, close_tag_end)) = find_end_tag(html, tag_end, "script") else {
+                break;
+            };
+            if !has_src && content_end > tag_end {
+                // HTML parsing normalizes CRLF/CR line endings to LF before
+                // the script text reaches CSP hash checking.
+                let content = html[tag_end..content_end]
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let hash = sha256_csp_hash(&content);
+                if !hashes.contains(&hash) {
+                    hashes.push(hash);
+                }
+            }
+            pos = close_tag_end;
+        } else if tag_name.eq_ignore_ascii_case("plaintext") {
+            break;
+        } else if is_raw_text_or_rcdata_element(tag_name) {
+            let Some((_, close_tag_end)) = find_end_tag(html, tag_end, tag_name) else {
+                break;
+            };
+            pos = close_tag_end;
+        } else {
+            pos = tag_end;
+        }
+    }
+
+    hashes
+}
+
+fn content_security_policy(script_hashes: &[String]) -> String {
+    if script_hashes.is_empty() {
+        return base_csp();
+    }
+    let mut script_src = String::from(CSP_SCRIPT_SRC_SELF);
+    for hash in script_hashes {
+        script_src.push_str(" '");
+        script_src.push_str(hash);
+        script_src.push('\'');
+    }
+    [
+        CSP_DEFAULT_SRC,
+        script_src.as_str(),
+        CSP_STYLE_SRC,
+        CSP_IMG_SRC,
+        CSP_CONNECT_SRC,
+        CSP_FRAME_ANCESTORS,
+    ]
+    .join("; ")
+}
 
 async fn not_found_handler() -> (StatusCode, Json<serde_json::Value>) {
     (
@@ -40,12 +363,20 @@ async fn security_headers(req: Request, next: Next) -> impl IntoResponse {
         .map(|tls| tls.0)
         .unwrap_or(false);
     let mut response = next.run(req).await;
+    let script_hashes = response
+        .extensions()
+        .get::<WebUiScriptHashes>()
+        .map(|hashes| hashes.0.clone())
+        .unwrap_or_default();
+    let csp = content_security_policy(&script_hashes);
     let headers = response.headers_mut();
+    let csp_value = header::HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+        header::HeaderValue::from_str(&base_csp())
+            .unwrap_or_else(|_| header::HeaderValue::from_static(CSP_DEFAULT_SRC))
+    });
     headers.insert(
         header::HeaderName::from_static("content-security-policy"),
-        header::HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
-        ),
+        csp_value,
     );
     headers.insert(
         header::HeaderName::from_static("x-content-type-options"),
@@ -115,14 +446,70 @@ fn apply_cache_control(response: &mut Response, value: &'static str) {
     }
 }
 
+fn percent_decode_path(path: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((high << 4) | low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn response_is_html(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        })
+}
+
+/// A `304 Not Modified` response intentionally carries no `Content-Type`, so
+/// infer whether the conditional request resolved to an HTML document from
+/// the decoded request path: a directory index (`/` or a trailing slash) or
+/// a `.html`/`.htm` file. Non-HTML asset 304s (scripts, stylesheets, images,
+/// etc.) never match and keep the base CSP.
+fn not_modified_path_may_be_html(decoded_path: &str) -> bool {
+    let path = decoded_path.to_ascii_lowercase();
+    path == "/" || path.ends_with('/') || path.ends_with(".html") || path.ends_with(".htm")
+}
+
 /// The static-asset fallback state (issue #447). `ServeDir` from disk,
 /// deliberately NOT rust-embed: `ui/build/` is gitignored, so embedding
 /// would require a build-time artifact the source tree does not carry
 /// (the D3 ruling in docs/DEPLOYMENT-ARCHITECTURE.md §8).
+///
+/// CSP script hashes are snapshotted once from `index.html` when the router
+/// is built (no per-request file read or second read racing ServeDir). The
+/// installed UI tree is therefore treated as immutable until the control
+/// plane restarts; replacing it on disk requires a restart to pick up new
+/// asset filenames and inline-script hashes.
 #[derive(Clone)]
 struct WebUiFallback {
     serve_dir: ServeDir,
     index_file: ServeFile,
+    script_hashes: Vec<String>,
 }
 
 /// Prefix-guarded static fallback for non-reserved paths (issue #447).
@@ -150,6 +537,9 @@ async fn webui_fallback(Extension(webui): Extension<WebUiFallback>, req: Request
     if is_reserved_path(&path) {
         return not_found_handler().await.into_response();
     }
+    let decoded_path = percent_decode_path(&path);
+    let if_none_match = req.headers().get(header::IF_NONE_MATCH).cloned();
+    let if_modified_since = req.headers().get(header::IF_MODIFIED_SINCE).cloned();
 
     // ServeDir handles `try_files $uri $uri/` (file, then directory
     // index); its error type is Infallible. Non-GET/HEAD methods get a
@@ -159,13 +549,20 @@ async fn webui_fallback(Extension(webui): Extension<WebUiFallback>, req: Request
         Err(never) => match never {},
     };
 
-    if response.status() == StatusCode::NOT_FOUND {
-        // SPA fallback — the `/index.html` leg of try_files.
-        let index_request = match Request::builder()
-            .method(Method::GET)
-            .uri("/index.html")
-            .body(axum::body::Body::empty())
-        {
+    let from_spa_fallback = response.status() == StatusCode::NOT_FOUND;
+    if from_spa_fallback {
+        // SPA fallback — the `/index.html` leg of try_files. Forward both
+        // conditional request headers so a cached shell can still answer 304
+        // and `ServeFile` keeps RFC precedence (`If-None-Match` before
+        // `If-Modified-Since`).
+        let mut index_builder = Request::builder().method(Method::GET).uri("/index.html");
+        if let Some(value) = if_none_match {
+            index_builder = index_builder.header(header::IF_NONE_MATCH, value);
+        }
+        if let Some(value) = if_modified_since {
+            index_builder = index_builder.header(header::IF_MODIFIED_SINCE, value);
+        }
+        let index_request = match index_builder.body(axum::body::Body::empty()) {
             Ok(request) => request,
             Err(_) => return not_found_handler().await.into_response(),
         };
@@ -173,17 +570,36 @@ async fn webui_fallback(Extension(webui): Extension<WebUiFallback>, req: Request
             Ok(response) => response.into_response(),
             Err(never) => match never {},
         };
-        apply_cache_control(&mut response, WEBUI_INDEX_CACHE_CONTROL);
-        return response;
     }
 
-    // nginx parity: only the shell (`/` directory index and a direct
-    // `/index.html`) and the immutable asset tree carry Cache-Control;
-    // every other asset gets none (the edge may add its own).
-    if path == "/" || path == "/index.html" {
+    let is_successful_html = response.status().is_success() && response_is_html(&response);
+    let is_not_modified_html = response.status() == StatusCode::NOT_MODIFIED
+        && (from_spa_fallback || not_modified_path_may_be_html(&decoded_path));
+    let serves_html_shell = is_successful_html || is_not_modified_html;
+    // nginx parity: only the shell (`/` directory index, a direct
+    // `/index.html`, percent-encoded equivalents, nested directory indexes,
+    // and any HTML shell served through the fallback) and the immutable asset
+    // tree carry Cache-Control; every other asset gets none (the edge may add
+    // its own). Conditional 304 shell responses keep the same posture.
+    let serves_shell = from_spa_fallback
+        || decoded_path == "/"
+        || decoded_path == "/index.html"
+        || serves_html_shell;
+    if serves_shell {
         apply_cache_control(&mut response, WEBUI_INDEX_CACHE_CONTROL);
     } else if path.starts_with(WEBUI_IMMUTABLE_PREFIX) {
         apply_cache_control(&mut response, WEBUI_IMMUTABLE_CACHE_CONTROL);
+    }
+
+    // Key the CSP hashes off the actual served response, not raw URI
+    // matching: this covers `/`, `/index.html`, percent-encoded index paths
+    // (for example `/index%2Ehtml`), nested directory-index resolution, the
+    // SPA fallback, and conditional 304 responses for HTML routes. The
+    // SvelteKit build has a single HTML entry shell.
+    if serves_html_shell {
+        response
+            .extensions_mut()
+            .insert(WebUiScriptHashes(webui.script_hashes.clone()));
     }
     response
 }
@@ -456,11 +872,39 @@ pub fn admin_router_with_guest_agents_and_tls(
                  (check the [webui] dir setting and the UI build/install)"
             );
         }
+        let index_path = webui.dir.join("index.html");
+        // Snapshot the shell's inline-script hashes once at router
+        // construction (matching docs/DEPLOYMENT.md). Requests never re-read
+        // `index.html`; a replaced UI tree requires a control-plane restart.
+        let script_hashes = match std::fs::read_to_string(&index_path) {
+            Ok(html) => {
+                let hashes = inline_script_hashes(&html);
+                if hashes.is_empty() {
+                    tracing::warn!(
+                        path = %index_path.display(),
+                        "[webui] index.html contains no inline scripts; serving the base CSP"
+                    );
+                }
+                hashes
+            }
+            Err(error) => {
+                if webui.dir.is_dir() {
+                    tracing::warn!(
+                        path = %index_path.display(),
+                        error = %error,
+                        "[webui] failed to read index.html for CSP script hashes; \
+                         serving the base CSP"
+                    );
+                }
+                Vec::new()
+            }
+        };
         router
             .fallback(webui_fallback)
             .layer(Extension(WebUiFallback {
                 serve_dir: ServeDir::new(&webui.dir),
-                index_file: ServeFile::new(webui.dir.join("index.html")),
+                index_file: ServeFile::new(&index_path),
+                script_hashes,
             }))
     } else {
         router.fallback(not_found_handler)
@@ -497,4 +941,127 @@ pub fn admin_router_with_guest_agents_and_tls(
             chv_webui_bff::correlation_middleware::extract_correlation_id,
         ))
         .with_state(bff_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hashes(html: &str) -> Vec<String> {
+        inline_script_hashes(html)
+    }
+
+    #[test]
+    fn content_security_policy_uses_shared_directives() {
+        assert_eq!(
+            content_security_policy(&[]),
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+        );
+        assert_eq!(
+            content_security_policy(&["sha256-one".into(), "sha256-two".into()]),
+            "default-src 'self'; script-src 'self' 'sha256-one' 'sha256-two'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+        );
+    }
+
+    #[test]
+    fn inline_script_hashes_handles_multiple_scripts_and_duplicates() {
+        let html =
+            "<script>first</script><SCRIPT>second</SCRIPT><script>first</script><script></script>";
+        assert_eq!(
+            hashes(html),
+            vec![sha256_csp_hash("first"), sha256_csp_hash("second")]
+        );
+    }
+
+    #[test]
+    fn inline_script_hashes_matches_realistic_sveltekit_bootstrap() {
+        let script = "\n  {\n    __sveltekit_fixture = {\n      base: new URL(\".\", location).pathname.slice(0, -1),\n      env: {}\n    };\n    const element = document.currentScript.parentElement;\n    Promise.all([\n      import(\"/_app/immutable/entry/start.HASH1234.js\"),\n      import(\"/_app/immutable/entry/app.HASH1234.js\")\n    ]).then(([start, app]) => {\n      start.start({ app });\n    });\n  }\n";
+        let html = format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<script>{script}</script>\n\
+             <script type=\"module\" src=\"/_app/immutable/entry/start.HASH1234.js\"></script>\n\
+             </head>\n<body>shell</body>\n</html>\n"
+        );
+        assert_eq!(hashes(&html), vec![sha256_csp_hash(script)]);
+    }
+
+    #[test]
+    fn inline_script_hashes_normalizes_crlf_and_cr_line_endings() {
+        let expected = vec![sha256_csp_hash("one\ntwo\nthree")];
+        assert_eq!(hashes("<script>one\ntwo\nthree</script>"), expected);
+        assert_eq!(hashes("<script>one\r\ntwo\r\nthree</script>"), expected);
+        assert_eq!(hashes("<script>one\rtwo\rthree</script>"), expected);
+        assert_eq!(
+            hashes("<script>one\r\ntwo</script><script>one\ntwo</script>"),
+            vec![sha256_csp_hash("one\ntwo")]
+        );
+    }
+
+    #[test]
+    fn inline_script_hashes_skips_comments_including_html5_closings() {
+        for comment in [
+            "<!-- <script>ignored</script> -->",
+            "<!-- <script>ignored</script> --!>",
+            "<!-->",
+            "<!--->",
+        ] {
+            let html = format!("<script>first</script>{comment}<script>second</script>");
+            assert_eq!(
+                hashes(&html),
+                vec![sha256_csp_hash("first"), sha256_csp_hash("second")],
+                "comment form {comment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_script_hashes_ignores_markup_in_raw_text_and_attributes() {
+        let html = "<script data-note=\"<!-- <script>attr-comment</script> -->\">first</script>\
+                    <style>/* <script>style</script> */</style>\
+                    <textarea><script>textarea</script></textarea>\
+                    <title><script>title</script></title>\
+                    <iframe><script>iframe</script></iframe>\
+                    <script>second</script>";
+        assert_eq!(
+            hashes(html),
+            vec![sha256_csp_hash("first"), sha256_csp_hash("second")]
+        );
+    }
+
+    #[test]
+    fn inline_script_hashes_handles_attributes_and_skips_external_src() {
+        let html = "<SCRIPT TYPE='MODULE' DATA-NOTE=\"a>b\">upper</SCRIPT>\
+                    <script src='/single.js'>not inline</script>\
+                    <script type=\"module\" src=/unquoted.js>not inline either</script>\
+                    <script type=module data-x=foo'bar>unquoted quote</script>";
+        assert_eq!(
+            hashes(html),
+            vec![sha256_csp_hash("upper"), sha256_csp_hash("unquoted quote")]
+        );
+        assert!(hashes(
+            "<script src=\"/a.js\">external</script><script src=/b.js>external2</script>"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn inline_script_hashes_fails_closed_on_unterminated_constructs() {
+        // HTML tokenizers treat the remainder as script content / comment /
+        // unterminated start-tag content, not as later markup.
+        assert_eq!(
+            hashes("<script>ok</script><script>unterminated"),
+            vec![sha256_csp_hash("ok")]
+        );
+        assert_eq!(
+            hashes("<script>ok</script><!-- unterminated <script>ignored</script>"),
+            vec![sha256_csp_hash("ok")]
+        );
+        assert_eq!(
+            hashes("<script>ok</script><script data-x=\"unterminated><script>ignored</script>"),
+            vec![sha256_csp_hash("ok")]
+        );
+        assert_eq!(
+            hashes("<script>ok</script><style><script>ignored</script>"),
+            vec![sha256_csp_hash("ok")]
+        );
+    }
 }
