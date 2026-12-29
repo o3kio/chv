@@ -81,6 +81,10 @@ pub struct ReconcileServiceImplementation {
     /// last CP gate before desired state is committed, so it must enforce the
     /// same feature gate and resolved-shape invariants as the BFF.
     network_features: chv_config::NetworkFeatures,
+    /// #1204 B4.1 internal support-fence cache shared with inventory. `None`
+    /// keeps every reservation-bearing CP boundary fail-closed.
+    compute_reservation_support_cache:
+        Option<std::sync::Arc<crate::compute_reservation::NodeComputeReservationSupportCache>>,
 }
 
 struct EventContext {
@@ -130,7 +134,17 @@ impl ReconcileServiceImplementation {
             observed_state_repo,
             operation_repo,
             network_features: chv_config::NetworkFeatures::default(),
+            compute_reservation_support_cache: None,
         }
+    }
+
+    /// Wire the shared process-local compute-reservation support cache.
+    pub fn with_compute_reservation_support_cache(
+        mut self,
+        cache: std::sync::Arc<crate::compute_reservation::NodeComputeReservationSupportCache>,
+    ) -> Self {
+        self.compute_reservation_support_cache = Some(cache);
+        self
     }
 
     /// Wire the control plane's `[network]` declaration into the fragment
@@ -584,6 +598,20 @@ impl ReconcileService for ReconcileServiceImplementation {
         let fragment = request
             .fragment
             .ok_or_else(|| ControlPlaneServiceError::InvalidArgument("missing fragment".into()))?;
+
+        // #1204 B4.1: reject raw reservation keys before tolerant `VmSpec`
+        // deserialization and before any desired-state or audit write. The CP
+        // has no durable reservation carrier.
+        if cellhv_core_types::json_bytes_have_compute_reservation_fields(&fragment.spec_json) {
+            return Err(
+                crate::compute_reservation::refuse_reservation_bearing_cp_spec(
+                    Some(node_id.as_str()),
+                    self.compute_reservation_support_cache.as_ref(),
+                    Self::now_ms(),
+                    "vm desired-state apply",
+                ),
+            );
+        }
 
         Self::validate_fragment(&meta, &fragment, &node_id, &vm_id, ResourceKind::Vm)?;
 

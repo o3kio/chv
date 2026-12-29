@@ -2064,6 +2064,9 @@ mod tests {
 
     async fn create_vm_record(rt: &VmRuntime) {
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,

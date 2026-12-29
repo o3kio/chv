@@ -1353,13 +1353,21 @@ fn build_placement_request(
         .first()
         .and_then(|volume| volume.storage_class.clone());
     let first_binding = network_bindings.first();
+    // #1204 B4.1: charge the shared effective-demand projection. The CP
+    // durable carrier has no reservation ceiling in B4.1 (reservation-bearing
+    // specs are refused before migration), so the current durable values are
+    // projected; any out-of-range fallback stays fail-closed in placement's
+    // signed capacity validation below.
+    let (cpu_count, memory_bytes) =
+        cellhv_core_types::project_placement_compute_demand(vm_cpu, vm_memory, None, None)
+            .unwrap_or((vm_cpu, vm_memory));
     PlacementRequest {
         vm_id: input.vm_id.clone(),
         policy: PlacementPolicy::Explicit,
         node_id: Some(destination_node_id.to_string()),
         anti_affinity_group: anti_affinity_group.map(str::to_string),
-        cpu_count: vm_cpu,
-        memory_bytes: vm_memory,
+        cpu_count,
+        memory_bytes,
         storage_class,
         required_architecture: required_architecture.map(str::to_string),
         network_class: first_binding

@@ -4435,6 +4435,40 @@ impl CoreStore {
         Ok(exists)
     }
 
+    /// Whether `vm_id` has durable pending-resize / live-compute progress
+    /// markers. Cross-host migration refuses fail-closed on this predicate in
+    /// B4.1 even when the VM is currently unreserved (#1204). A non-terminal
+    /// `update_vm`/legacy `resize_vm` operation or any durable
+    /// `operation.live_compute.*` event that is not clearly terminal counts as
+    /// pending; no migration is added for this check.
+    pub fn has_pending_resize_or_live_compute_progress(&self, vm_id: &str) -> Result<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE vm_id=?1 AND status IN ('accepted','running') AND kind IN ('update_vm','resize_vm'))",
+            [vm_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(true);
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT payload_json FROM events WHERE vm_id=?1 AND kind LIKE 'operation.live_compute.%'",
+        )?;
+        let rows = statement.query_map([vm_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let payload_json = row?;
+            let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+            let phase = payload.get("phase").and_then(serde_json::Value::as_str);
+            let clearly_terminal = matches!(
+                phase,
+                Some("converged" | "succeeded" | "complete" | "completed" | "applied")
+            );
+            if !clearly_terminal {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Append one operation-scoped durable event using the existing `events`
     /// table. `event_id` is a deterministic idempotency key: replaying the
     /// same `(operation, event_id, kind, payload)` returns the existing

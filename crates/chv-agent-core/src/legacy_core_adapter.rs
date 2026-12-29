@@ -1234,7 +1234,36 @@ pub fn adapt_legacy_vm_update(
     let profile_present = spec.profile.is_some();
     let topology_present = spec.topology.is_some();
     let core_scheduling_present = spec.core_scheduling.is_some();
+    let supplied_max_vcpus = spec.max_vcpus;
+    let supplied_max_memory_bytes = spec.max_memory_bytes;
+    let supplied_memory_hotplug_method = spec.memory_hotplug_method;
     let converted = convert_create_spec(vm_id.as_str(), spec)?;
+    let next_max_vcpus = supplied_max_vcpus.or(current.compute.max_vcpus);
+    let next_max_memory_bytes = supplied_max_memory_bytes.or(current.compute.max_memory_bytes);
+    let next_memory_hotplug_method =
+        if supplied_max_memory_bytes.is_some() || supplied_memory_hotplug_method.is_some() {
+            converted.compute.memory_hotplug_method
+        } else {
+            current.compute.memory_hotplug_method
+        };
+    if next_max_vcpus != current.compute.max_vcpus {
+        return invalid(
+            "compute.max_vcpus",
+            "UpdateVm cannot change the immutable vCPU reservation ceiling; recreate the VM to change it",
+        );
+    }
+    if next_max_memory_bytes != current.compute.max_memory_bytes {
+        return invalid(
+            "compute.max_memory_bytes",
+            "UpdateVm cannot change the immutable memory reservation ceiling; recreate the VM to change it",
+        );
+    }
+    if next_memory_hotplug_method != current.compute.memory_hotplug_method {
+        return invalid(
+            "compute.memory_hotplug_method",
+            "UpdateVm cannot change the immutable memory hotplug method; recreate the VM to change it",
+        );
+    }
     reject_immutable_update_changes(current, &converted, display_name_present)?;
     let mut definition = current.clone();
     let (topology, core_scheduling) = if profile_present {
@@ -1258,11 +1287,14 @@ pub fn adapt_legacy_vm_update(
             },
         )
     };
-    definition.compute = ComputeSpec::new_with_placement(
+    definition.compute = ComputeSpec::new_with_reservation(
         converted.compute.vcpus,
         converted.compute.memory_bytes,
         topology,
         core_scheduling,
+        next_max_vcpus,
+        next_max_memory_bytes,
+        next_memory_hotplug_method,
     )?;
     // #1250: permit the one-time identity assignment (`None -> Some`);
     // reject_immutable_update_changes has already refused removal/drift.
@@ -1348,11 +1380,14 @@ pub fn adapt_legacy_vm_resize(
             "balloon target resize cannot be combined with vCPU/memory resize",
         );
     }
-    let compute = ComputeSpec::new_with_placement(
+    let compute = ComputeSpec::new_with_reservation(
         desired_vcpus.unwrap_or(current.compute.vcpus),
         desired_memory_bytes.unwrap_or(current.compute.memory_bytes),
         current.compute.topology,
         current.compute.core_scheduling,
+        current.compute.max_vcpus,
+        current.compute.max_memory_bytes,
+        current.compute.memory_hotplug_method,
     )?;
     let mut definition = current.clone();
     definition.compute = compute;
@@ -2679,12 +2714,14 @@ fn parse_delete_volume_spec(
 
 fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvError> {
     spec.validate()?;
-    let placement = cellhv_core_types::resolve_cpu_placement(
-        spec.cpus,
-        spec.profile,
-        spec.topology.flatten(),
-        spec.core_scheduling.flatten(),
-    )?;
+    let placement = if spec.profile.is_some() {
+        cellhv_core_types::resolve_cpu_placement(spec.cpus, spec.profile, None, None)?
+    } else {
+        cellhv_core_types::ResolvedCpuPlacement {
+            topology: spec.topology.flatten(),
+            core_scheduling: spec.core_scheduling.flatten(),
+        }
+    };
     // Legacy fields Core does not model are still rejected explicitly —
     // never silently dropped. Cloud-init userdata, the hypervisor override
     // surface, disk sizing/seed, the `nfs` export identity, O_DIRECT intent,
@@ -2799,11 +2836,14 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
         labels: spec.labels.unwrap_or_default(),
         name: spec.name,
         boot,
-        compute: ComputeSpec::new_with_placement(
+        compute: ComputeSpec::new_with_reservation(
             spec.cpus,
             spec.memory_bytes,
             placement.topology,
             placement.core_scheduling,
+            spec.max_vcpus,
+            spec.max_memory_bytes,
+            spec.memory_hotplug_method,
         )?,
         storage: spec
             .disks
@@ -3230,6 +3270,9 @@ mod tests {
             memory_bytes: 1024,
             topology: None,
             core_scheduling: None,
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             profile: None,
             kernel_path: "/kernel".to_owned(),
             firmware_path: Some("/firmware".to_owned()),
@@ -7736,5 +7779,156 @@ mod tests {
             adapt_legacy_vm_update(&meta(), "node-a", "vm-huge", retune, &base, version(1)),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "hypervisor_tuning"
         ));
+    }
+    #[test]
+    fn compute_reservation_adapter_parity_preserves_create_update_resize_and_rejects_mutation() {
+        let mut spec = minimal_spec();
+        spec.memory_bytes = 1024;
+        spec.max_vcpus = Some(8);
+        spec.max_memory_bytes = Some(4096);
+        // Omitted method with positive headroom canonicalizes to Acpi at the
+        // boundary and never strips the reservation.
+        spec.validate().unwrap();
+
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let created = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-reserved".into(),
+                spec: Box::new(spec.clone()),
+            },
+            version(1),
+        )
+        .expect("reserved create adapts");
+        let MutationCommand::CreateVm { definition } = created.submission.command else {
+            panic!("expected CreateVm");
+        };
+        assert_eq!(definition.compute.max_vcpus, Some(8));
+        assert_eq!(definition.compute.max_memory_bytes, Some(4096));
+        assert_eq!(
+            definition.compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
+        );
+        let current = definition;
+
+        // Update omitting reservation fields preserves the stored reservation
+        // while changing compute within the immutable ceiling.
+        let mut within = spec.clone();
+        within.memory_bytes = 2048;
+        let updated = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-reserved",
+            within,
+            &current,
+            version(1),
+        )
+        .expect("in-ceiling update preserves reservation");
+        let MutationCommand::UpdateVm {
+            definition: updated_def,
+        } = updated.submission.command
+        else {
+            panic!("expected UpdateVm");
+        };
+        assert_eq!(updated_def.compute.memory_bytes, 2048);
+        assert_eq!(updated_def.compute.max_vcpus, Some(8));
+        assert_eq!(updated_def.compute.max_memory_bytes, Some(4096));
+        assert_eq!(
+            updated_def.compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
+        );
+
+        // Immutable reservation changes are refused before producing an
+        // UpdateVm intent.
+        for (expected_field, mutate) in [
+            ("compute.max_vcpus", {
+                let mut next = spec.clone();
+                next.max_vcpus = Some(16);
+                next
+            }),
+            ("compute.max_memory_bytes", {
+                let mut next = spec.clone();
+                next.max_memory_bytes = Some(8192);
+                next
+            }),
+        ] {
+            let error = adapt_legacy_vm_update(
+                &meta(),
+                "node-a",
+                "vm-reserved",
+                mutate,
+                &current,
+                version(1),
+            )
+            .expect_err("reservation change must fail closed");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == expected_field),
+                "{expected_field}: {error:?}"
+            );
+        }
+
+        // Legacy resize never strips reservation fields.
+        let resized = adapt_legacy_vm_resize(
+            &meta(),
+            "node-a",
+            "vm-reserved",
+            Some(4),
+            Some(3072),
+            None,
+            &current,
+            version(1),
+        )
+        .expect("resize preserves reservation");
+        let MutationCommand::UpdateVm {
+            definition: resized_def,
+        } = resized.submission.command
+        else {
+            panic!("expected UpdateVm");
+        };
+        assert_eq!(resized_def.compute.vcpus, 4);
+        assert_eq!(resized_def.compute.memory_bytes, 3072);
+        assert_eq!(resized_def.compute.max_vcpus, Some(8));
+        assert_eq!(resized_def.compute.max_memory_bytes, Some(4096));
+        assert_eq!(
+            resized_def.compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
+        );
+
+        // virtio-mem is refused typed unsupported; malformed ceilings are
+        // refused before Core acceptance.
+        let mut virtio = spec.clone();
+        virtio.memory_hotplug_method = Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem);
+        let error = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-virtio".into(),
+                spec: Box::new(virtio),
+            },
+            version(1),
+        )
+        .expect_err("virtio-mem must be refused");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+            ),
+            "{error:?}"
+        );
+        let mut malformed = spec;
+        malformed.max_vcpus = Some(2);
+        assert!(adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-malformed".into(),
+                spec: Box::new(malformed),
+            },
+            version(1),
+        )
+        .is_err());
     }
 }

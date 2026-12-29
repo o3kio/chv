@@ -11,8 +11,10 @@ use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::{NodeEndpoint, NodeTransport};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::compute_reservation::NodeComputeReservationSupportCache;
 use crate::enrollment::derive_underlay_endpoint;
 
 #[async_trait]
@@ -42,6 +44,9 @@ pub struct InventoryServiceImplementation {
     migration_tls_metadata_repo: MigrationTlsMetadataRepository,
     hugepage_inventory_repo: HugepageInventoryRepository,
     deployment_topology: DeploymentTopology,
+    /// #1204 B4.1 internal support fence, process-local only. Absent keeps
+    /// reservation admission fail-closed (tests/embedders default unproven).
+    compute_reservation_support_cache: Option<Arc<NodeComputeReservationSupportCache>>,
 }
 
 impl InventoryServiceImplementation {
@@ -62,6 +67,7 @@ impl InventoryServiceImplementation {
             migration_tls_metadata_repo,
             hugepage_inventory_repo,
             deployment_topology: DeploymentTopology::SingleHost,
+            compute_reservation_support_cache: None,
         }
     }
 
@@ -71,6 +77,17 @@ impl InventoryServiceImplementation {
     /// service's builder keeps both ingest paths on one rule.
     pub fn with_deployment_topology(mut self, topology: DeploymentTopology) -> Self {
         self.deployment_topology = topology;
+        self
+    }
+
+    /// Wire the shared process-local compute-reservation support cache. Every
+    /// accepted inventory report replaces the node's entry using CP receipt
+    /// time; without this builder all reservation admission stays unproven.
+    pub fn with_compute_reservation_support_cache(
+        mut self,
+        cache: Arc<NodeComputeReservationSupportCache>,
+    ) -> Self {
+        self.compute_reservation_support_cache = Some(cache);
         self
     }
 
@@ -506,6 +523,15 @@ impl InventoryService for InventoryServiceImplementation {
                     None,
                 )
                 .await?;
+        }
+
+        // #1204 B4.1: record the internal support-report fence only after the
+        // whole inventory report is accepted. Every fresh report replaces the
+        // prior entry (a fresh false withdraws support); CP
+        // restart/absence/staleness stays fail-closed. This is in-memory only —
+        // no CP durable column.
+        if let Some(cache) = &self.compute_reservation_support_cache {
+            cache.record_report(node_id.as_str(), inventory.compute_reservation_support, now);
         }
 
         Ok(proto::AckResponse {

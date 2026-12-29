@@ -578,6 +578,18 @@ pub fn validate_migration_definition(
             ),
         ));
     }
+    // #1204 B4.1: reservation-bearing VMs are refused for cross-host migration
+    // at every admission/runtime preflight boundary. Never strip or downgrade
+    // the reservation during destination staging.
+    if definition.compute.has_reservation() {
+        return Err(precondition(
+            COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED,
+            format!(
+                "vm {} carries create-time compute reservation fields; cross-host migration is refused in B4.1",
+                definition.id.as_str()
+            ),
+        ));
+    }
     for storage in &definition.storage {
         if !chv_common::is_safe_id(storage.storage_ref.as_str()) {
             return Err(ChvError::InvalidArgument {
@@ -1112,6 +1124,153 @@ pub struct HostCapabilities {
     pub event_watch: bool,
 }
 
+/// Reviewed CHV memory ceiling (1 TiB) shared with the create reservation
+/// boundary. Reservations above this ceiling are rejected rather than rounded.
+pub const MAX_SUPPORTED_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// Stable refusal code for `virtio-mem`, which is recognized at parse time but
+/// not executable in B4.1.
+pub const COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED: &str =
+    "COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED";
+/// Stable refusal code when local/target runtime reservation support has not
+/// been proven by the internal support-report fence.
+pub const COMPUTE_RESERVATION_SUPPORT_UNPROVEN: &str = "COMPUTE_RESERVATION_SUPPORT_UNPROVEN";
+/// Stable refusal code for cross-host migration of a reservation-bearing or
+/// pending-resize VM in B4.1.
+pub const COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED: &str =
+    "COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED";
+/// Stable refusal code when a persisted/runtime/snapshot reservation disagrees
+/// with the durable definition or persisted config.
+pub const COMPUTE_RESERVATION_CONFIG_MISMATCH: &str = "COMPUTE_RESERVATION_CONFIG_MISMATCH";
+/// Stable refusal code when a reservation-bearing demand reaches a boundary
+/// whose durable carrier cannot faithfully preserve and charge the reservation.
+pub const COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE: &str =
+    "COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE";
+
+/// Additive reservation field names on domain `ComputeSpec` and agent/CP
+/// `VmSpec` JSON. Raw JSON boundaries use this list to fail closed before a
+/// tolerant deserializer can silently discard supplied reservation fields.
+pub const COMPUTE_RESERVATION_JSON_FIELDS: [&str; 3] =
+    ["max_vcpus", "max_memory_bytes", "memory_hotplug_method"];
+
+/// Returns true when a raw JSON object supplies any reservation field, even if
+/// the value is null or malformed. Callers must refuse fail-closed before
+/// tolerant deserialization or placement when the boundary has no durable
+/// reservation carrier.
+pub fn json_has_compute_reservation_fields(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    COMPUTE_RESERVATION_JSON_FIELDS
+        .iter()
+        .any(|field| object.contains_key(*field))
+}
+
+/// Byte-oriented counterpart for raw `vm_spec_json` / `spec_json` carriers.
+/// Invalid JSON returns false here so the caller's existing parse error path
+/// remains responsible for syntax diagnostics.
+pub fn json_bytes_have_compute_reservation_fields(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .map(|value| json_has_compute_reservation_fields(&value))
+        .unwrap_or(false)
+}
+
+/// Effective ceiling demand used by admission/placement accounting. The
+/// reservation is an accounting ceiling, not an overcommit policy or
+/// host-allocation guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeReservationDemand {
+    pub effective_max_vcpus: u32,
+    pub effective_max_memory_bytes: u64,
+}
+
+/// Shared effective-demand projection. Absent reservation fields project the
+/// current allocation; supplied ceilings are charged verbatim.
+pub fn project_compute_reservation_demand(
+    vcpus: u32,
+    memory_bytes: u64,
+    max_vcpus: Option<u32>,
+    max_memory_bytes: Option<u64>,
+) -> ComputeReservationDemand {
+    ComputeReservationDemand {
+        effective_max_vcpus: max_vcpus.unwrap_or(vcpus),
+        effective_max_memory_bytes: max_memory_bytes.unwrap_or(memory_bytes),
+    }
+}
+
+/// Project signed placement accounting inputs through the shared effective
+/// demand helper. Non-positive inputs are returned unchanged so the placement
+/// request validator retains its existing refusal path.
+pub fn project_placement_compute_demand(
+    vcpus: i64,
+    memory_bytes: i64,
+    max_vcpus: Option<u32>,
+    max_memory_bytes: Option<u64>,
+) -> Result<(i64, i64), ChvError> {
+    if vcpus <= 0 || memory_bytes <= 0 {
+        return Ok((vcpus, memory_bytes));
+    }
+    let vcpus = u32::try_from(vcpus).map_err(|_| ChvError::InvalidArgument {
+        field: "compute.vcpus".to_string(),
+        reason: "current vCPU count overflows placement accounting".to_string(),
+    })?;
+    let memory_bytes = u64::try_from(memory_bytes).map_err(|_| ChvError::InvalidArgument {
+        field: "compute.memory_bytes".to_string(),
+        reason: "current memory bytes overflow placement accounting".to_string(),
+    })?;
+    project_compute_reservation_demand(vcpus, memory_bytes, max_vcpus, max_memory_bytes)
+        .to_placement_i64()
+}
+
+impl ComputeReservationDemand {
+    /// Checked conversion into the control-plane placement request's signed
+    /// 64-bit accounting columns.
+    pub fn to_placement_i64(self) -> Result<(i64, i64), ChvError> {
+        let cpu = i64::from(self.effective_max_vcpus);
+        let memory = i64::try_from(self.effective_max_memory_bytes).map_err(|_| {
+            ChvError::InvalidArgument {
+                field: "compute.max_memory_bytes".to_string(),
+                reason: "effective memory ceiling overflows placement accounting".to_string(),
+            }
+        })?;
+        Ok((cpu, memory))
+    }
+}
+
+/// Canonical domain memory hotplug method. Domain JSON uses lowercase values;
+/// the Cloud Hypervisor PascalCase spelling is emitted only at the runtime
+/// payload boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MemoryHotplugMethod {
+    #[serde(rename = "acpi")]
+    Acpi,
+    #[serde(rename = "virtio-mem")]
+    VirtioMem,
+}
+
+impl MemoryHotplugMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acpi => "acpi",
+            Self::VirtioMem => "virtio-mem",
+        }
+    }
+
+    /// Cloud Hypervisor v53 payload spelling. B4.1 must reject `VirtioMem`
+    /// before payload construction; the mapping exists so strict snapshot
+    /// normalization and runtime validation can identify it fail-closed.
+    pub const fn cloud_hypervisor_spelling(self) -> &'static str {
+        match self {
+            Self::Acpi => "Acpi",
+            Self::VirtioMem => "VirtioMem",
+        }
+    }
+
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Acpi)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawComputeSpec")]
 pub struct ComputeSpec {
@@ -1126,6 +1285,18 @@ pub struct ComputeSpec {
     /// preserves the historical payload bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_scheduling: Option<CoreScheduling>,
+    /// B4.1 create-time vCPU ceiling. Absent means unreserved
+    /// (`effective_max_vcpus == vcpus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vcpus: Option<u32>,
+    /// B4.1 create-time memory ceiling. Absent means unreserved
+    /// (`effective_max_memory_bytes == memory_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    /// B4.1 create-time memory hotplug method. Canonicalized to `Some(Acpi)`
+    /// when memory headroom is requested without an explicit method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_hotplug_method: Option<MemoryHotplugMethod>,
 }
 
 impl ComputeSpec {
@@ -1139,17 +1310,118 @@ impl ComputeSpec {
         topology: Option<CpuTopology>,
         core_scheduling: Option<CoreScheduling>,
     ) -> Result<Self, ChvError> {
+        Self::new_with_reservation(
+            vcpus,
+            memory_bytes,
+            topology,
+            core_scheduling,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Reservation-aware constructor used by adapters. An omitted method with
+    /// positive memory headroom canonicalizes to explicit `acpi`; zero
+    /// headroom or unsupported methods are rejected by [`Self::validate`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_reservation(
+        vcpus: u32,
+        memory_bytes: u64,
+        topology: Option<CpuTopology>,
+        core_scheduling: Option<CoreScheduling>,
+        max_vcpus: Option<u32>,
+        max_memory_bytes: Option<u64>,
+        memory_hotplug_method: Option<MemoryHotplugMethod>,
+    ) -> Result<Self, ChvError> {
+        let memory_hotplug_method = canonicalize_memory_hotplug_method(
+            memory_bytes,
+            max_memory_bytes,
+            memory_hotplug_method,
+        );
         let value = Self {
             vcpus,
             memory_bytes,
             topology,
             core_scheduling,
+            max_vcpus,
+            max_memory_bytes,
+            memory_hotplug_method,
         };
         value.validate()?;
         Ok(value)
     }
 
+    pub const fn effective_max_vcpus(&self) -> u32 {
+        match self.max_vcpus {
+            Some(max) => max,
+            None => self.vcpus,
+        }
+    }
+
+    pub const fn effective_max_memory_bytes(&self) -> u64 {
+        match self.max_memory_bytes {
+            Some(max) => max,
+            None => self.memory_bytes,
+        }
+    }
+
+    /// Project this definition's effective demand for admission/placement.
+    pub const fn reservation_demand(&self) -> ComputeReservationDemand {
+        ComputeReservationDemand {
+            effective_max_vcpus: self.effective_max_vcpus(),
+            effective_max_memory_bytes: self.effective_max_memory_bytes(),
+        }
+    }
+
+    pub const fn has_reservation(&self) -> bool {
+        self.max_vcpus.is_some()
+            || self.max_memory_bytes.is_some()
+            || self.memory_hotplug_method.is_some()
+    }
+
+    /// Immutable reservation fields equality used by `UpdateVm` admission.
+    pub fn same_reservation(&self, other: &Self) -> bool {
+        self.max_vcpus == other.max_vcpus
+            && self.max_memory_bytes == other.max_memory_bytes
+            && self.memory_hotplug_method == other.memory_hotplug_method
+    }
+
+    /// Checked memory hotplug headroom (`max_memory_bytes - memory_bytes`).
+    /// Returns `Ok(None)` when memory is unreserved.
+    pub fn checked_memory_hotplug_headroom_bytes(&self) -> Result<Option<u64>, ChvError> {
+        let Some(max_memory_bytes) = self.max_memory_bytes else {
+            return Ok(None);
+        };
+        let headroom = max_memory_bytes
+            .checked_sub(self.memory_bytes)
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "compute.max_memory_bytes".to_string(),
+                reason: "must be greater than compute.memory_bytes".to_string(),
+            })?;
+        if headroom == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "compute.max_memory_bytes".to_string(),
+                reason: "must reserve positive headroom above compute.memory_bytes".to_string(),
+            });
+        }
+        Ok(Some(headroom))
+    }
+
     pub fn validate(&self) -> Result<(), ChvError> {
+        // Recognize `virtio-mem` as a typed unsupported refusal before any
+        // other reservation-coherence/bounds error so callers always receive
+        // the stable unsupported code for this method.
+        if matches!(
+            self.memory_hotplug_method,
+            Some(MemoryHotplugMethod::VirtioMem)
+        ) {
+            return Err(ChvError::Precondition {
+                code: COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+                reason: "memory_hotplug_method 'virtio-mem' is recognized but unsupported in B4.1; only explicit acpi reservations are accepted"
+                    .to_string(),
+            });
+        }
         if self.vcpus == 0 {
             return Err(ChvError::InvalidArgument {
                 field: "compute.vcpus".to_string(),
@@ -1163,15 +1435,89 @@ impl ComputeSpec {
                 reason: "must be greater than zero".to_string(),
             });
         }
+        if let Some(max_vcpus) = self.max_vcpus {
+            if max_vcpus <= self.vcpus {
+                return Err(ChvError::InvalidArgument {
+                    field: "compute.max_vcpus".to_string(),
+                    reason:
+                        "must be greater than compute.vcpus (explicit zero headroom is invalid)"
+                            .to_string(),
+                });
+            }
+            if max_vcpus > MAX_SUPPORTED_VCPUS {
+                return Err(ChvError::InvalidArgument {
+                    field: "compute.max_vcpus".to_string(),
+                    reason: format!("must not exceed {MAX_SUPPORTED_VCPUS} on this target"),
+                });
+            }
+        }
+        if let Some(max_memory_bytes) = self.max_memory_bytes {
+            if max_memory_bytes <= self.memory_bytes {
+                return Err(ChvError::InvalidArgument {
+                    field: "compute.max_memory_bytes".to_string(),
+                    reason:
+                        "must be greater than compute.memory_bytes (explicit zero headroom is invalid)"
+                            .to_string(),
+                });
+            }
+            if max_memory_bytes > MAX_SUPPORTED_MEMORY_BYTES {
+                return Err(ChvError::InvalidArgument {
+                    field: "compute.max_memory_bytes".to_string(),
+                    reason: format!("must not exceed {MAX_SUPPORTED_MEMORY_BYTES} bytes (1 TiB)"),
+                });
+            }
+            self.checked_memory_hotplug_headroom_bytes()?;
+        }
+        match self.memory_hotplug_method {
+            Some(MemoryHotplugMethod::VirtioMem) => {
+                return Err(ChvError::Precondition {
+                    code: COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED.to_string(),
+                    reason: "memory_hotplug_method 'virtio-mem' is recognized but unsupported in B4.1; only explicit acpi reservations are accepted"
+                        .to_string(),
+                });
+            }
+            Some(MemoryHotplugMethod::Acpi) => {
+                if self.max_memory_bytes.is_none() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "compute.memory_hotplug_method".to_string(),
+                        reason: "explicit memory_hotplug_method requires positive max_memory_bytes headroom"
+                            .to_string(),
+                    });
+                }
+            }
+            None => {
+                if self.max_memory_bytes.is_some() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "compute.memory_hotplug_method".to_string(),
+                        reason:
+                            "a memory reservation must carry the canonical explicit 'acpi' method"
+                                .to_string(),
+                    });
+                }
+            }
+        }
         if let Some(topology) = &self.topology {
-            chv_common::hypervisor::validate_cpu_topology(topology, self.vcpus).map_err(
-                |reason| ChvError::InvalidArgument {
+            chv_common::hypervisor::validate_cpu_topology(topology, self.effective_max_vcpus())
+                .map_err(|reason| ChvError::InvalidArgument {
                     field: "compute.topology".to_string(),
                     reason,
-                },
-            )?;
+                })?;
         }
         Ok(())
+    }
+}
+
+fn canonicalize_memory_hotplug_method(
+    memory_bytes: u64,
+    max_memory_bytes: Option<u64>,
+    method: Option<MemoryHotplugMethod>,
+) -> Option<MemoryHotplugMethod> {
+    match method {
+        Some(method) => Some(method),
+        None if max_memory_bytes.is_some_and(|max| max > memory_bytes) => {
+            Some(MemoryHotplugMethod::Acpi)
+        }
+        None => None,
     }
 }
 
@@ -1184,6 +1530,12 @@ struct RawComputeSpec {
     topology: Option<CpuTopology>,
     #[serde(default)]
     core_scheduling: Option<CoreScheduling>,
+    #[serde(default)]
+    max_vcpus: Option<u32>,
+    #[serde(default)]
+    max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    memory_hotplug_method: Option<MemoryHotplugMethod>,
     /// Named-profile input resolved at the boundary. Never serialized into the
     /// durable definition; only the resolved explicit fields are stored.
     #[serde(default)]
@@ -1201,13 +1553,22 @@ impl TryFrom<RawComputeSpec> for ComputeSpec {
                     .to_string(),
             });
         }
-        let placement =
-            resolve_cpu_placement(raw.vcpus, raw.profile, raw.topology, raw.core_scheduling)?;
-        Self::new_with_placement(
+        let placement = if raw.profile.is_some() {
+            resolve_cpu_placement(raw.vcpus, raw.profile, raw.topology, raw.core_scheduling)?
+        } else {
+            ResolvedCpuPlacement {
+                topology: raw.topology,
+                core_scheduling: raw.core_scheduling,
+            }
+        };
+        Self::new_with_reservation(
             raw.vcpus,
             raw.memory_bytes,
             placement.topology,
             placement.core_scheduling,
+            raw.max_vcpus,
+            raw.max_memory_bytes,
+            raw.memory_hotplug_method,
         )
     }
 }
@@ -5202,5 +5563,360 @@ mod tests {
         assert!(direct.validate().is_err());
         direct.boot_order.clear();
         direct.validate().unwrap();
+    }
+
+    #[test]
+    fn compute_reservation_absent_fields_preserve_historical_bytes_and_unreserved_defaults() {
+        let spec = ComputeSpec::new(2, 1024).unwrap();
+        assert!(!spec.has_reservation());
+        assert_eq!(spec.effective_max_vcpus(), 2);
+        assert_eq!(spec.effective_max_memory_bytes(), 1024);
+        assert_eq!(spec.reservation_demand().effective_max_vcpus, 2);
+        assert_eq!(spec.reservation_demand().effective_max_memory_bytes, 1024);
+        assert_eq!(spec.checked_memory_hotplug_headroom_bytes().unwrap(), None);
+        assert_eq!(
+            serde_json::to_string(&spec).unwrap(),
+            r#"{"vcpus":2,"memory_bytes":1024}"#
+        );
+        let decoded: ComputeSpec =
+            serde_json::from_str(r#"{"vcpus":2,"memory_bytes":1024}"#).unwrap();
+        assert_eq!(decoded, spec);
+        assert!(decoded.same_reservation(&spec));
+    }
+
+    #[test]
+    fn compute_reservation_rejects_unknown_invalid_bounds_zero_headroom_and_bad_method() {
+        for bad in [
+            r#"{"vcpus":2,"memory_bytes":1024,"bogus":1}"#,
+            r#"{"vcpus":0,"memory_bytes":1024}"#,
+            r#"{"vcpus":2,"memory_bytes":0}"#,
+            r#"{"vcpus":-1,"memory_bytes":1024}"#,
+            r#"{"vcpus":2,"memory_bytes":-1}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"max_vcpus":2}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"max_vcpus":0}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":1024}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":1024,"memory_hotplug_method":"acpi"}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"memory_hotplug_method":"acpi"}"#,
+            r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":1024,"memory_hotplug_method":"bogus"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ComputeSpec>(bad).is_err(),
+                "invalid reservation must be rejected: {bad}"
+            );
+        }
+
+        let over_vcpu_cap = serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "max_vcpus": MAX_SUPPORTED_VCPUS + 1
+        });
+        assert!(serde_json::from_value::<ComputeSpec>(over_vcpu_cap).is_err());
+        let at_vcpu_cap = serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "max_vcpus": MAX_SUPPORTED_VCPUS
+        });
+        assert_eq!(
+            serde_json::from_value::<ComputeSpec>(at_vcpu_cap)
+                .unwrap()
+                .effective_max_vcpus(),
+            MAX_SUPPORTED_VCPUS
+        );
+        let over_memory_cap = serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "max_memory_bytes": MAX_SUPPORTED_MEMORY_BYTES + 1
+        });
+        assert!(serde_json::from_value::<ComputeSpec>(over_memory_cap).is_err());
+        let at_memory_cap = serde_json::json!({
+            "vcpus": 2,
+            "memory_bytes": 1024,
+            "max_memory_bytes": MAX_SUPPORTED_MEMORY_BYTES,
+            "memory_hotplug_method": "acpi"
+        });
+        let capped: ComputeSpec = serde_json::from_value(at_memory_cap).unwrap();
+        assert_eq!(
+            capped.checked_memory_hotplug_headroom_bytes().unwrap(),
+            Some(MAX_SUPPORTED_MEMORY_BYTES - 1024)
+        );
+
+        let error = ComputeSpec::new_with_reservation(2, 1024, None, None, Some(2), None, None)
+            .unwrap_err();
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.max_vcpus")
+        );
+        let error = ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            None,
+            Some(1024),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.max_memory_bytes")
+        );
+
+        // Checked headroom rejects underflow and zero headroom even if a
+        // caller bypasses the constructor's validation.
+        let underflowed = ComputeSpec {
+            vcpus: 2,
+            memory_bytes: 1024,
+            topology: None,
+            core_scheduling: None,
+            max_vcpus: None,
+            max_memory_bytes: Some(512),
+            memory_hotplug_method: Some(MemoryHotplugMethod::Acpi),
+        };
+        assert!(underflowed.checked_memory_hotplug_headroom_bytes().is_err());
+        let zero_headroom = ComputeSpec {
+            max_memory_bytes: Some(1024),
+            ..underflowed
+        };
+        assert!(zero_headroom
+            .checked_memory_hotplug_headroom_bytes()
+            .is_err());
+    }
+
+    #[test]
+    fn compute_reservation_canonicalizes_omitted_method_and_rejects_virtio_mem() {
+        let omitted: ComputeSpec =
+            serde_json::from_str(r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":2048}"#)
+                .unwrap();
+        assert_eq!(
+            omitted.memory_hotplug_method,
+            Some(MemoryHotplugMethod::Acpi)
+        );
+        assert_eq!(
+            omitted.checked_memory_hotplug_headroom_bytes().unwrap(),
+            Some(1024)
+        );
+        let encoded = serde_json::to_value(&omitted).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "vcpus": 2,
+                "memory_bytes": 1024,
+                "max_memory_bytes": 2048,
+                "memory_hotplug_method": "acpi"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ComputeSpec>(encoded).unwrap(),
+            omitted
+        );
+        let explicit = ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            Some(4),
+            Some(2048),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        assert!(explicit.has_reservation());
+        assert_eq!(explicit.effective_max_vcpus(), 4);
+        assert_eq!(explicit.effective_max_memory_bytes(), 2048);
+        assert!(!explicit.same_reservation(&omitted));
+        assert_eq!(MemoryHotplugMethod::Acpi.as_str(), "acpi");
+        assert_eq!(
+            MemoryHotplugMethod::Acpi.cloud_hypervisor_spelling(),
+            "Acpi"
+        );
+        assert_eq!(MemoryHotplugMethod::VirtioMem.as_str(), "virtio-mem");
+        assert_eq!(
+            MemoryHotplugMethod::VirtioMem.cloud_hypervisor_spelling(),
+            "VirtioMem"
+        );
+        assert!(MemoryHotplugMethod::Acpi.is_supported());
+        assert!(!MemoryHotplugMethod::VirtioMem.is_supported());
+
+        let error = serde_json::from_str::<ComputeSpec>(
+            r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":2048,"memory_hotplug_method":"virtio-mem"}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED),
+            "virtio-mem must carry the stable unsupported code: {error}"
+        );
+        let direct = ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            None,
+            Some(2048),
+            Some(MemoryHotplugMethod::VirtioMem),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            direct,
+            ChvError::Precondition { ref code, .. }
+                if code == COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+        ));
+        // `virtio-mem` is recognized before zero-headroom coherence errors.
+        let virtio_zero_headroom = serde_json::from_str::<ComputeSpec>(
+            r#"{"vcpus":2,"memory_bytes":1024,"max_memory_bytes":1024,"memory_hotplug_method":"virtio-mem"}"#,
+        )
+        .unwrap_err();
+        assert!(virtio_zero_headroom
+            .to_string()
+            .contains(COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED));
+    }
+
+    #[test]
+    fn compute_reservation_topology_coherence_uses_effective_ceiling() {
+        let topology = CpuTopology {
+            threads_per_core: 1,
+            cores_per_die: 4,
+            dies_per_package: 1,
+            packages: 1,
+        };
+        let reserved =
+            ComputeSpec::new_with_reservation(2, 1024, Some(topology), None, Some(4), None, None)
+                .unwrap();
+        assert_eq!(reserved.effective_max_vcpus(), 4);
+
+        // The same topology cannot fit an unreserved current boot count.
+        let unreserved =
+            ComputeSpec::new_with_placement(2, 1024, Some(topology), None).unwrap_err();
+        assert!(matches!(
+            unreserved,
+            ChvError::InvalidArgument { ref field, .. } if field == "compute.topology"
+        ));
+        // Nor a ceiling that disagrees with the topology product.
+        let wrong_ceiling =
+            ComputeSpec::new_with_reservation(2, 1024, None, None, Some(3), None, None);
+        assert!(wrong_ceiling.is_ok());
+        let mismatch_topology =
+            ComputeSpec::new_with_reservation(2, 1024, Some(topology), None, Some(3), None, None);
+        assert!(mismatch_topology.is_err());
+    }
+
+    #[test]
+    fn compute_reservation_demand_projection_charges_maxima_and_checks_overflow() {
+        let reserved = ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        let demand = reserved.reservation_demand();
+        assert_eq!(
+            demand,
+            ComputeReservationDemand {
+                effective_max_vcpus: 8,
+                effective_max_memory_bytes: 8192,
+            }
+        );
+        assert_eq!(demand.to_placement_i64().unwrap(), (8, 8192));
+        assert_eq!(
+            project_compute_reservation_demand(2, 1024, Some(8), Some(8192)),
+            demand
+        );
+        assert_eq!(demand.to_placement_i64().unwrap(), (8, 8192));
+        assert_eq!(
+            project_placement_compute_demand(2, 1024, Some(8), Some(8192)).unwrap(),
+            (8, 8192)
+        );
+        assert_eq!(
+            project_compute_reservation_demand(2, 1024, None, None),
+            ComputeReservationDemand {
+                effective_max_vcpus: 2,
+                effective_max_memory_bytes: 1024,
+            }
+        );
+        assert_eq!(
+            project_placement_compute_demand(2, 1024, None, None).unwrap(),
+            (2, 1024)
+        );
+        // Non-positive inputs preserve the placement validator's refusal path.
+        assert_eq!(
+            project_placement_compute_demand(-1, 1024, None, None).unwrap(),
+            (-1, 1024)
+        );
+        let overflow = ComputeReservationDemand {
+            effective_max_vcpus: 8,
+            effective_max_memory_bytes: u64::MAX,
+        };
+        let error = overflow.to_placement_i64().unwrap_err();
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "compute.max_memory_bytes")
+        );
+        let conversion_overflow =
+            project_placement_compute_demand(i64::from(u32::MAX) + 1, 1024, None, None)
+                .unwrap_err();
+        assert!(
+            matches!(conversion_overflow, ChvError::InvalidArgument { ref field, .. } if field == "compute.vcpus")
+        );
+        assert_eq!(
+            COMPUTE_RESERVATION_JSON_FIELDS,
+            ["max_vcpus", "max_memory_bytes", "memory_hotplug_method"]
+        );
+        assert!(json_has_compute_reservation_fields(
+            &serde_json::json!({"max_vcpus": null})
+        ));
+        assert!(json_has_compute_reservation_fields(
+            &serde_json::json!({"memory_hotplug_method": "bogus"})
+        ));
+        assert!(!json_has_compute_reservation_fields(
+            &serde_json::json!({"cpu_count": 4})
+        ));
+        assert!(json_bytes_have_compute_reservation_fields(
+            br#"{"max_memory_bytes":2048}"#
+        ));
+        assert!(!json_bytes_have_compute_reservation_fields(b"{not-json"));
+    }
+
+    #[test]
+    fn reserved_definition_is_refused_for_cross_host_migration() {
+        let definition = VmDefinition {
+            id: VmId::new("vm-reserved-migration").unwrap(),
+            display_name: None,
+            description: None,
+            labels: std::collections::BTreeMap::new(),
+            name: "reserved-migration".to_string(),
+            boot: BootSpec::new("kernel-ref").unwrap(),
+            compute: ComputeSpec::new_with_reservation(
+                2,
+                1024,
+                None,
+                None,
+                Some(4),
+                Some(2048),
+                Some(MemoryHotplugMethod::Acpi),
+            )
+            .unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            balloon: None,
+            platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
+        };
+        let error = validate_migration_definition(&definition, "local").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            ),
+            "reservation-bearing migration must refuse typed: {error:?}"
+        );
     }
 }

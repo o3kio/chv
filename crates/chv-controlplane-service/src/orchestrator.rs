@@ -25,7 +25,7 @@ use chv_controlplane_types::domain::{
 use chv_errors::ChvError;
 use chv_observability::{CHV_NODES_READY, CHV_OPERATION_DURATION_SECONDS, CHV_VMS_TOTAL};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -1813,6 +1813,10 @@ pub struct Orchestrator {
     /// claims. `None` keeps the pre-re-home tick behavior for tests and callers
     /// that do not wire the service.
     node_rehome_service: Option<NodeRehomeService>,
+    /// #1204 B4.1 process-local internal support-report fence shared with the
+    /// CP inventory/lifecycle/reconcile services. Default absent is fail-closed.
+    compute_reservation_support_cache:
+        Option<Arc<crate::compute_reservation::NodeComputeReservationSupportCache>>,
 }
 
 /// #1081/#1249: claim SQL for `Accepted` operations. Kept as a named
@@ -1962,12 +1966,23 @@ impl Orchestrator {
             #[cfg(test)]
             core_copy_deadlines: Mutex::new(Vec::new()),
             node_rehome_service: None,
+            compute_reservation_support_cache: None,
         }
     }
 
     /// Install the P7-6 re-home service driven from each orchestrator tick.
     pub fn with_node_rehome_service(mut self, node_rehome_service: NodeRehomeService) -> Self {
         self.node_rehome_service = Some(node_rehome_service);
+        self
+    }
+
+    /// Wire the shared process-local #1204 B4.1 compute-reservation support
+    /// cache for outbound fail-closed defense-in-depth.
+    pub fn with_compute_reservation_support_cache(
+        mut self,
+        cache: Arc<crate::compute_reservation::NodeComputeReservationSupportCache>,
+    ) -> Self {
+        self.compute_reservation_support_cache = Some(cache);
         self
     }
 
@@ -12719,6 +12734,10 @@ impl Orchestrator {
             id: vm_id.to_string(),
         })?;
 
+        let reservation_target_node_id = nfs_node_override
+            .map(str::to_string)
+            .or_else(|| vm_row.target_node_id.clone());
+
         let global = HypervisorSettingsRepository::new(self.pool.clone())
             .get_settings()
             .await
@@ -13454,9 +13473,38 @@ impl Orchestrator {
             balloon,
         };
 
-        serde_json::to_string(&spec).map_err(|e| ChvError::Internal {
+        let serialized = serde_json::to_string(&spec).map_err(|e| ChvError::Internal {
             reason: format!("failed to serialize agent vm spec: {e}"),
-        })
+        })?;
+        // #1204 B4.1 defense-in-depth: the CP has no durable reservation
+        // carrier, so no outbound agent spec may carry reservation keys. A
+        // generated spec that somehow does is refused fail-closed before
+        // dispatch, consulting the internal support-report cache so an
+        // unproven target reports the stable fence refusal code.
+        if cellhv_core_types::json_bytes_have_compute_reservation_fields(serialized.as_bytes()) {
+            let supported = match (
+                reservation_target_node_id.as_deref(),
+                self.compute_reservation_support_cache.as_ref(),
+            ) {
+                (Some(node_id), Some(cache)) => cache.is_supported(
+                    node_id,
+                    crate::lifecycle::LifecycleServiceImplementation::now_ms(),
+                ),
+                _ => false,
+            };
+            let code = if supported {
+                cellhv_core_types::COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE
+            } else {
+                cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN
+            };
+            return Err(ChvError::Precondition {
+                code: code.to_string(),
+                reason: format!(
+                    "vm {vm_id} outbound agent spec carries create-time compute reservation fields; the control plane has no durable reservation carrier and refuses before dispatch"
+                ),
+            });
+        }
+        Ok(serialized)
     }
 
     fn resolve_kernel_path(&self, image_ref: &str) -> Result<String, ChvError> {

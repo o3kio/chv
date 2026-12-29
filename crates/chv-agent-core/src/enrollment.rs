@@ -467,6 +467,7 @@ mod tests {
             legacy_copy_replay_v1: false,
             migration_tls: None,
             hugepage_inventory: None,
+            compute_reservation_support: false,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

@@ -1878,6 +1878,9 @@ impl MockCloudHypervisorAdapter {
             .unwrap()
             .entry(vm_id.to_string())
             .or_insert_with(|| VmConfig {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
                 balloon: None,
                 vm_id: vm_id.to_string(),
                 cpus: 1,
@@ -2386,11 +2389,6 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                     reason,
                 })?;
         }
-        self.update_calls.lock().unwrap().push((
-            vm_id.to_string(),
-            compute.vcpus,
-            compute.memory_bytes,
-        ));
         if let Some(error) = self.next_update_compute_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -2399,6 +2397,35 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
+        // Reservation fields are immutable after create; absent fields on both
+        // sides stay unreserved and preserve historical updates that grow the
+        // current allocation.
+        if compute.max_vcpus != config.max_vcpus
+            || compute.max_memory_bytes != config.max_memory_bytes
+            || compute.memory_hotplug_method != config.memory_hotplug_method
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "compute.max_vcpus".to_string(),
+                reason: "compute reservation fields are immutable after create".to_string(),
+            });
+        }
+        if config
+            .max_vcpus
+            .is_some_and(|ceiling| compute.vcpus > ceiling)
+            || config
+                .max_memory_bytes
+                .is_some_and(|ceiling| compute.memory_bytes > ceiling)
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "compute.max_memory_bytes".to_string(),
+                reason: "compute update exceeds the immutable reservation ceiling".to_string(),
+            });
+        }
+        self.update_calls.lock().unwrap().push((
+            vm_id.to_string(),
+            compute.vcpus,
+            compute.memory_bytes,
+        ));
         let state = self
             .vm_states
             .lock()
@@ -2844,6 +2871,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .unwrap()
             .entry(vm_id.to_string())
             .or_insert_with(|| VmConfig {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
                 balloon: None,
                 vm_id: vm_id.to_string(),
                 cpus: 1,

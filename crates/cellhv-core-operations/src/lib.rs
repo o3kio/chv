@@ -909,6 +909,15 @@ fn map_migration_definition_error(error: cellhv_core_types::ChvError) -> Operati
     }
 }
 
+fn map_definition_error(error: cellhv_core_types::ChvError) -> OperationServiceError {
+    match error {
+        cellhv_core_types::ChvError::Precondition { code, reason } => {
+            OperationServiceError::Refused { code, reason }
+        }
+        other => OperationServiceError::Invalid(other.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyMigrationState {
     pub source: String,
@@ -922,6 +931,11 @@ pub struct OperationService {
     store: CoreStore,
     hugepage_probe: Option<HugePageProbeProvider>,
     hugepage_admission_lock: Arc<Mutex<()>>,
+    /// #1204 B4.1 internal process-local support report. Default false so
+    /// tests/fakes fail closed; production composition that carries
+    /// reservation-aware spec/adapter/runtime/CH payload opts in explicitly.
+    /// Never serialized into `HostCapabilities` or native API responses.
+    compute_reservation_support: bool,
 }
 
 impl OperationService {
@@ -976,6 +990,7 @@ impl OperationService {
             store,
             hugepage_probe: None,
             hugepage_admission_lock: Arc::new(Mutex::new(())),
+            compute_reservation_support: false,
         }
     }
 
@@ -987,6 +1002,28 @@ impl OperationService {
 
     pub fn has_hugepage_probe_provider(&self) -> bool {
         self.hugepage_probe.is_some()
+    }
+
+    /// Install the #1204 B4.1 internal process-local compute-reservation
+    /// support report. Must be called before the authority starts accepting
+    /// mutations; default false fails closed.
+    pub fn set_compute_reservation_support(&mut self, supported: bool) {
+        self.compute_reservation_support = supported;
+    }
+
+    pub fn compute_reservation_support(&self) -> bool {
+        self.compute_reservation_support
+    }
+
+    fn ensure_reservation_support(&self, definition: &VmDefinition) -> Result<()> {
+        if definition.compute.has_reservation() && !self.compute_reservation_support {
+            return Err(OperationServiceError::Refused {
+                code: cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN.to_owned(),
+                reason: "create-time compute reservation requires a proven reservation-capable agent/runtime composition"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn command_requires_hugepage_probe(
@@ -1951,9 +1988,8 @@ impl OperationService {
         })?;
         match &submission.command {
             MutationCommand::CreateVm { definition } => {
-                definition
-                    .validate()
-                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                definition.validate().map_err(map_definition_error)?;
+                self.ensure_reservation_support(definition)?;
                 if expected.get() != 1 || definition.resource_version != expected {
                     return Err(OperationServiceError::Invalid(
                         "create definition and expected resource version must both be one"
@@ -1968,9 +2004,7 @@ impl OperationService {
                 Ok(Some(definition.clone()))
             }
             MutationCommand::UpdateVm { definition } => {
-                definition
-                    .validate()
-                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                definition.validate().map_err(map_definition_error)?;
                 let current = self.store.get_vm(&definition.id)?;
                 if definition.resource_version != expected_next(expected)? {
                     return Err(OperationServiceError::Invalid(
@@ -2002,6 +2036,27 @@ impl OperationService {
                         },
                     ));
                 }
+                if !definition.compute.same_reservation(&current.compute) {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change immutable compute reservation fields (max_vcpus, max_memory_bytes, memory_hotplug_method); recreate the VM to change a reservation"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(max_vcpus) = current.compute.max_vcpus {
+                    if definition.compute.vcpus > max_vcpus {
+                        return Err(OperationServiceError::Invalid(format!(
+                            "compute.vcpus must not exceed the immutable reservation max_vcpus ({max_vcpus})"
+                        )));
+                    }
+                }
+                if let Some(max_memory_bytes) = current.compute.max_memory_bytes {
+                    if definition.compute.memory_bytes > max_memory_bytes {
+                        return Err(OperationServiceError::Invalid(format!(
+                            "compute.memory_bytes must not exceed the immutable reservation max_memory_bytes ({max_memory_bytes})"
+                        )));
+                    }
+                }
+                self.ensure_reservation_support(definition)?;
                 // `UpdateVm` may change compute and/or operator metadata.
                 // Every other definition field is immutable here and must
                 // be rejected before journaling or persistence rather than
@@ -2652,6 +2707,30 @@ impl OperationService {
                     *connections,
                     receiver_url,
                 )?;
+                if self
+                    .store
+                    .has_pending_resize_or_live_compute_progress(vm_id.as_str())?
+                {
+                    return Err(OperationServiceError::Refused {
+                        code: cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+                            .to_owned(),
+                        reason: format!(
+                            "vm {vm_id} has durable pending-resize or incomplete live-compute progress; cross-host migration is refused in B4.1"
+                        ),
+                    });
+                }
+                if destination_vm_definition
+                    .as_ref()
+                    .is_some_and(|definition| definition.compute.has_reservation())
+                {
+                    return Err(OperationServiceError::Refused {
+                        code: cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+                            .to_owned(),
+                        reason: format!(
+                            "destination definition for vm {vm_id} carries create-time compute reservation fields; cross-host migration is refused in B4.1"
+                        ),
+                    });
+                }
                 if let Some(definition) = destination_vm_definition {
                     if *role != MigrationRole::Destination {
                         return Err(OperationServiceError::Invalid(
@@ -2712,6 +2791,15 @@ impl OperationService {
                     return Ok(None);
                 }
                 let current = self.store.get_vm(vm_id)?;
+                if current.compute.has_reservation() {
+                    return Err(OperationServiceError::Refused {
+                        code: cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+                            .to_owned(),
+                        reason: format!(
+                            "vm {vm_id} carries create-time compute reservation fields; cross-host migration is refused in B4.1"
+                        ),
+                    });
+                }
                 if current.resource_version != expected {
                     return Err(cellhv_core_store::StoreError::StaleVersion {
                         kind: "vm",
@@ -12962,6 +13050,481 @@ mod tests {
                 1,
             ))
             .unwrap();
+    }
+
+    fn reserved_compute(
+        vcpus: u32,
+        memory_bytes: u64,
+        max_vcpus: Option<u32>,
+        max_memory_bytes: Option<u64>,
+    ) -> ComputeSpec {
+        ComputeSpec::new_with_reservation(
+            vcpus,
+            memory_bytes,
+            None,
+            None,
+            max_vcpus,
+            max_memory_bytes,
+            max_memory_bytes.map(|_| cellhv_core_types::MemoryHotplugMethod::Acpi),
+        )
+        .unwrap()
+    }
+
+    fn raw_reserved_compute(
+        vcpus: u32,
+        memory_bytes: u64,
+        max_vcpus: Option<u32>,
+        max_memory_bytes: Option<u64>,
+    ) -> ComputeSpec {
+        ComputeSpec {
+            vcpus,
+            memory_bytes,
+            topology: None,
+            core_scheduling: None,
+            max_vcpus,
+            max_memory_bytes,
+            memory_hotplug_method: max_memory_bytes
+                .map(|_| cellhv_core_types::MemoryHotplugMethod::Acpi),
+        }
+    }
+
+    #[test]
+    fn create_with_compute_reservation_round_trips_reopens_and_fails_closed_without_support() {
+        let (_dir, path, mut service) = service();
+        let mut definition = vm("reserved");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+
+        // Default support is false: refusal happens before journaling and
+        // leaves no VM, operation, migration, or event side effect.
+        let refused = service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "create-reserved-refused",
+                "create-reserved-refused",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_RESERVATION_SUPPORT_UNPROVEN
+            ),
+            "{refused:?}"
+        );
+        assert!(service.vms().unwrap().is_empty());
+        assert!(service.operations().unwrap().is_empty());
+        assert!(service.events_after(0, 1000).unwrap().is_empty());
+        assert!(service
+            .operation(&OperationId::new("create-reserved-refused").unwrap())
+            .is_err());
+
+        service.set_compute_reservation_support(true);
+        assert!(service.compute_reservation_support());
+        let mut definition = vm("reserved");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "create-reserved",
+                "create-reserved",
+                1,
+            ))
+            .unwrap();
+        let stored = service.vm(&definition.id).unwrap();
+        assert_eq!(stored.compute, definition.compute);
+        assert_eq!(stored.compute.max_vcpus, Some(8));
+        assert_eq!(stored.compute.max_memory_bytes, Some(4096));
+        assert_eq!(
+            stored.compute.memory_hotplug_method,
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi)
+        );
+
+        // Reopen the durable store: the definition round-trips verbatim.
+        drop(service);
+        let mut reopened = OperationService::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened.vm(&definition.id).unwrap().compute,
+            definition.compute
+        );
+
+        // Pre-B4.1 unreserved definitions retain historical absent fields and
+        // read back unreserved.
+        let mut legacy = vm("legacy");
+        legacy.compute = ComputeSpec::new(2, 1024).unwrap();
+        let encoded = serde_json::to_value(&legacy.compute).unwrap();
+        assert!(encoded.get("max_vcpus").is_none());
+        assert!(encoded.get("max_memory_bytes").is_none());
+        assert!(encoded.get("memory_hotplug_method").is_none());
+        reopened
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: legacy.clone(),
+                },
+                "create-legacy",
+                "create-legacy",
+                1,
+            ))
+            .unwrap();
+        let stored_legacy = reopened.vm(&legacy.id).unwrap();
+        assert!(!stored_legacy.compute.has_reservation());
+        assert_eq!(stored_legacy.compute.max_vcpus, None);
+        assert_eq!(stored_legacy.compute.max_memory_bytes, None);
+        assert_eq!(stored_legacy.compute.memory_hotplug_method, None);
+    }
+
+    #[test]
+    fn update_vm_rejects_reservation_changes_and_enforces_immutable_ceilings() {
+        let (_dir, _path, mut service) = service();
+        service.set_compute_reservation_support(true);
+        let mut definition = vm("reserved-update");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+                "create-reserved-update",
+                "create-reserved-update",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&definition.id).unwrap();
+        let ops_before = service.operations().unwrap().len();
+        let events_before = service.events_after(0, 1000).unwrap().len();
+
+        // Reservation fields are immutable on UpdateVm and refused before
+        // journaling.
+        for (label, compute) in [
+            (
+                "change-max-vcpus",
+                reserved_compute(2, 1024, Some(16), Some(4096)),
+            ),
+            (
+                "change-max-memory",
+                reserved_compute(2, 1024, Some(8), Some(8192)),
+            ),
+            ("drop-reservation", ComputeSpec::new(2, 1024).unwrap()),
+        ] {
+            let mut changed = current.clone();
+            changed.resource_version = version(2);
+            changed.compute = compute;
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateVm {
+                        definition: changed,
+                    },
+                    &format!("update-{label}"),
+                    &format!("update-{label}"),
+                    1,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(ref message) if message.contains("immutable compute reservation")),
+                "{label}: {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(format!("update-{label}")).unwrap())
+                .is_err());
+        }
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert_eq!(service.events_after(0, 1000).unwrap().len(), events_before);
+        assert_eq!(service.vm(&definition.id).unwrap(), current);
+
+        // A stopped update inside the immutable ceilings is accepted and
+        // keeps the reservation fields intact.
+        let mut within = current.clone();
+        within.resource_version = version(2);
+        within.compute = reserved_compute(4, 2048, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: within.clone(),
+                },
+                "update-within-ceiling",
+                "update-within-ceiling",
+                1,
+            ))
+            .unwrap();
+        let updated = service.vm(&definition.id).unwrap();
+        assert_eq!(updated.compute.vcpus, 4);
+        assert_eq!(updated.compute.memory_bytes, 2048);
+        assert_eq!(updated.compute.max_vcpus, Some(8));
+        assert_eq!(updated.compute.max_memory_bytes, Some(4096));
+
+        // Over/at-ceiling current values are rejected before journaling. The
+        // canonical model currently requires positive headroom, so these
+        // malformed states are constructed raw and must still fail closed.
+        for (label, compute) in [
+            (
+                "over-vcpu-ceiling",
+                raw_reserved_compute(9, 2048, Some(8), Some(4096)),
+            ),
+            (
+                "over-memory-ceiling",
+                raw_reserved_compute(4, 8192, Some(8), Some(4096)),
+            ),
+            (
+                "at-vcpu-ceiling",
+                raw_reserved_compute(8, 2048, Some(8), Some(4096)),
+            ),
+            (
+                "at-memory-ceiling",
+                raw_reserved_compute(4, 4096, Some(8), Some(4096)),
+            ),
+        ] {
+            let mut over = updated.clone();
+            over.resource_version = version(3);
+            over.compute = compute;
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateVm { definition: over },
+                    &format!("update-{label}"),
+                    &format!("update-{label}"),
+                    2,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label}: {error:?}"
+            );
+            assert!(service
+                .operation(&OperationId::new(format!("update-{label}")).unwrap())
+                .is_err());
+        }
+        assert_eq!(service.vm(&definition.id).unwrap(), updated);
+
+        // A stale expected version remains a typed stale-version failure and
+        // journals nothing.
+        let mut stale = updated.clone();
+        stale.resource_version = version(2);
+        stale.display_name = Some("stale".to_owned());
+        let error = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: stale },
+                "update-stale-reserved",
+                "update-stale-reserved",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OperationServiceError::Store(StoreError::StaleVersion { .. })
+        ));
+        assert!(service
+            .operation(&OperationId::new("update-stale-reserved").unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn migration_refuses_reservation_pending_resize_and_reserved_destination_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        service.set_compute_reservation_support(true);
+
+        let reserved_id = VmId::new("reserved-migrate").unwrap();
+        let mut definition = vm("reserved-migrate");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "create-reserved-migrate",
+                "create-reserved-migrate",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&reserved_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: reserved_id.clone(),
+                },
+                "start-reserved-migrate",
+                "start-reserved-migrate",
+                1,
+            ))
+            .unwrap();
+        let reserved_version = service.vm(&reserved_id).unwrap().resource_version.get();
+        let ops_before = service.operations().unwrap().len();
+        let refused = service
+            .submit(submission(
+                migrate_command("m-reserved", &reserved_id, MigrationRole::Source, 3, 4),
+                "migration:m-reserved:source",
+                "migrate-reserved",
+                reserved_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert!(service
+            .operation(&OperationId::new("migration:m-reserved:source").unwrap())
+            .is_err());
+        assert!(service.migration_records().unwrap().is_empty());
+
+        // A VM with a durable accepted UpdateVm (pending-resize marker) is
+        // refused even though the VM itself is unreserved.
+        let (pending_id, pending_version, _) = running_vm(&mut service, "pending-resize");
+        let current = service.vm(&pending_id).unwrap();
+        let mut update = current.clone();
+        update.resource_version = version(pending_version + 1);
+        update.compute = ComputeSpec::new(4, 2048).unwrap();
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: update },
+                "update-pending-resize",
+                "update-pending-resize",
+                pending_version,
+            ))
+            .unwrap();
+        let ops_before = service.operations().unwrap().len();
+        let refused = service
+            .submit(submission(
+                migrate_command("m-pending-resize", &pending_id, MigrationRole::Source, 3, 4),
+                "migration:m-pending-resize:source",
+                "migrate-pending-resize",
+                pending_version + 1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert!(service
+            .operation(&OperationId::new("migration:m-pending-resize:source").unwrap())
+            .is_err());
+
+        // An incomplete durable live-compute event also refuses migration;
+        // a clearly terminal phase does not trip the predicate.
+        let (live_progress_id, live_progress_version, _) =
+            running_vm(&mut service, "live-progress");
+        service
+            .append_operation_event(
+                &OperationId::new("start-live-progress").unwrap(),
+                "live-progress-running",
+                "operation.live_compute.progress",
+                serde_json::json!({"phase": "running"}),
+            )
+            .unwrap();
+        let refused = service
+            .submit(submission(
+                migrate_command(
+                    "m-live-progress",
+                    &live_progress_id,
+                    MigrationRole::Source,
+                    3,
+                    4,
+                ),
+                "migration:m-live-progress:source",
+                "migrate-live-progress",
+                live_progress_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            ),
+            "{refused:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("migration:m-live-progress:source").unwrap())
+            .is_err());
+
+        let (live_terminal_id, live_terminal_version, _) =
+            running_vm(&mut service, "live-terminal");
+        service
+            .append_operation_event(
+                &OperationId::new("start-live-terminal").unwrap(),
+                "live-terminal-converged",
+                "operation.live_compute.progress",
+                serde_json::json!({"phase": "converged"}),
+            )
+            .unwrap();
+        service
+            .submit(submission(
+                migrate_command(
+                    "m-live-terminal",
+                    &live_terminal_id,
+                    MigrationRole::Source,
+                    3,
+                    4,
+                ),
+                "migration:m-live-terminal:source",
+                "migrate-live-terminal",
+                live_terminal_version,
+            ))
+            .unwrap();
+
+        // A destination definition carrying reservation fields is refused
+        // before journaling/staging.
+        let dest_id = VmId::new("dest-reserved").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("dest-reserved"),
+                },
+                "create-dest-reserved",
+                "create-dest-reserved",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&dest_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let mut destination_definition = vm("dest-reserved");
+        destination_definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        destination_definition.resource_version = version(1);
+        let mut command = migrate_command(
+            "m-dest-reserved",
+            &dest_id,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut command
+        {
+            *destination_vm_definition = Some(destination_definition);
+        }
+        let ops_before = service.operations().unwrap().len();
+        let refused = service
+            .submit(submission(
+                command,
+                "migration:m-dest-reserved:destination",
+                "migrate-dest-reserved",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert!(service
+            .operation(&OperationId::new("migration:m-dest-reserved:destination").unwrap())
+            .is_err());
     }
 
     #[test]

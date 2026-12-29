@@ -753,6 +753,9 @@ mod tests {
     async fn vm_runtime_create_and_get() {
         let (rt, mock) = test_runtime();
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
@@ -788,6 +791,9 @@ mod tests {
     async fn vm_runtime_start_and_stop() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
@@ -825,6 +831,9 @@ mod tests {
     async fn vm_runtime_boot_liveness_timeout_reports_running_unhealthy_and_code() {
         let (rt, mock) = test_runtime();
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
@@ -875,6 +884,9 @@ mod tests {
 
     fn test_config(vm_id: &str) -> VmConfig {
         VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: vm_id.to_string(),
             cpus: 2,
@@ -1028,6 +1040,9 @@ mod tests {
     async fn vm_runtime_delete() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,
@@ -1060,6 +1075,9 @@ mod tests {
     async fn vm_runtime_record_failure_upserts_failed_state() {
         let (rt, _mock) = test_runtime();
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 2,

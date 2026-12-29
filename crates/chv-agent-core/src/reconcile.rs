@@ -2208,14 +2208,26 @@ async fn prepare_vm_resources(
         None => None,
     };
 
+    let compute = cellhv_core_types::ComputeSpec::new_with_reservation(
+        vm_spec.cpus,
+        vm_spec.memory_bytes,
+        cpu_placement.topology,
+        cpu_placement.core_scheduling,
+        vm_spec.max_vcpus,
+        vm_spec.max_memory_bytes,
+        vm_spec.memory_hotplug_method,
+    )?;
     Ok((
         VmConfig {
+            max_vcpus: compute.max_vcpus,
+            max_memory_bytes: compute.max_memory_bytes,
+            memory_hotplug_method: compute.memory_hotplug_method,
             balloon,
             vm_id: vm_id.to_string(),
-            cpus: vm_spec.cpus,
-            memory_bytes: vm_spec.memory_bytes,
-            topology: cpu_placement.topology,
-            core_scheduling: cpu_placement.core_scheduling,
+            cpus: compute.vcpus,
+            memory_bytes: compute.memory_bytes,
+            topology: compute.topology,
+            core_scheduling: compute.core_scheduling,
             kernel_path: resolved_boot.kernel_path,
             firmware_path: resolved_boot.firmware_path,
             disks,
@@ -8458,6 +8470,9 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-orphan".to_string(),
             cpus: 1,
@@ -8507,6 +8522,9 @@ mod tests {
 
         // Create two VMs in "Running" and "Created" states
         let config1 = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-drain-1".to_string(),
             cpus: 1,
@@ -8535,6 +8553,9 @@ mod tests {
         runtime.start_vm("vm-drain-1", None).await.unwrap();
 
         let config2 = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-drain-2".to_string(),
             cpus: 1,
@@ -8640,6 +8661,9 @@ mod tests {
 
         // Create a running VM
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-already".to_string(),
             cpus: 1,
@@ -8715,6 +8739,9 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -8773,6 +8800,9 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock.clone());
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -8845,6 +8875,9 @@ mod tests {
             );
             let runtime = VmRuntime::new(mock);
             let config = VmConfig {
+                max_vcpus: None,
+                max_memory_bytes: None,
+                memory_hotplug_method: None,
                 balloon: None,
                 vm_id: "vm-1".to_string(),
                 cpus: 1,
@@ -9065,6 +9098,9 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock);
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -9601,6 +9637,9 @@ mod tests {
             std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
         let runtime = VmRuntime::new(mock);
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-flip".to_string(),
             cpus: 1,
@@ -9660,6 +9699,9 @@ mod tests {
         let runtime = VmRuntime::new(mock.clone());
         // Pre-create and start a VM whose cpus/memory match the test_cache spec.
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-1".to_string(),
             cpus: 1,
@@ -9771,6 +9813,9 @@ mod tests {
         // Pre-create a VM in the runtime so the existing-VM reconcile path is
         // hit (rather than the create path, which uses a different decoder).
         let config = VmConfig {
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             balloon: None,
             vm_id: "vm-bad".to_string(),
             cpus: 1,

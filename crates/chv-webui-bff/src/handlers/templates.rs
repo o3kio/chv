@@ -92,6 +92,7 @@ pub async fn create_vm_template(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    super::vms::reject_compute_reservation_payload(&payload, "create vm template")?;
     let name = payload
         .get("name")
         .and_then(|v| v.as_str())
@@ -326,6 +327,7 @@ pub async fn clone_vm_template(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    super::vms::reject_compute_reservation_payload(&payload, "clone vm template")?;
 
     let display_name = payload
         .get("name")
@@ -473,13 +475,23 @@ pub async fn clone_vm_template(
     // Resolve one placement before any row is written. A refusal rolls back
     // to zero rows, exactly like `POST /v1/vms`.
     let network_binding = super::vms::request_network_binding(&mut tx, &network_id).await?;
+    // #1204 B4.1: shared effective-demand projection. Template rows carry no
+    // reservation ceiling in B4.1, so current values are charged unchanged.
+    let (placement_cpu_count, placement_memory_bytes) =
+        cellhv_core_types::project_placement_compute_demand(
+            template.cpu_count,
+            template.memory_bytes,
+            None,
+            None,
+        )
+        .map_err(|error| BffError::BadRequest(error.to_string()))?;
     let placement_request = PlacementRequest {
         vm_id: vm_id.clone(),
         policy,
         node_id: requested_node_id.clone(),
         anti_affinity_group: anti_affinity_group.clone(),
-        cpu_count: template.cpu_count,
-        memory_bytes: template.memory_bytes,
+        cpu_count: placement_cpu_count,
+        memory_bytes: placement_memory_bytes,
         storage_class: None,
         // Legacy templates do not select an ADR-022 v1 boot identity, so they
         // impose no boot-architecture placement constraint.

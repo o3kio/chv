@@ -1480,6 +1480,26 @@ static TERMINAL_OPERATION_STATUSES_SQL: LazyLock<String> = LazyLock::new(|| {
 static TERMINAL_MIGRATION_PHASES_SQL: LazyLock<String> =
     LazyLock::new(chv_controlplane_store::terminal_migration_phases_sql);
 
+/// #1204 B4.1: BFF create payloads are parsed as untyped JSON and unknown
+/// keys are ignored. Reservation fields must fail closed before any
+/// transaction/placement/journal write because the CP has no durable
+/// reservation carrier in B4.1.
+pub(crate) fn reject_compute_reservation_payload(
+    payload: &Value,
+    boundary: &str,
+) -> Result<(), BffError> {
+    if cellhv_core_types::json_has_compute_reservation_fields(payload) {
+        return Err(BffError::ClusterApi {
+            status: 409,
+            code: cellhv_core_types::COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE.to_string(),
+            message: format!(
+                "{boundary}: reservation-bearing compute fields are refused fail-closed because the control plane has no durable reservation carrier in B4.1"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub async fn create_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -1488,6 +1508,7 @@ pub async fn create_vm(
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    reject_compute_reservation_payload(&payload, "create vm")?;
     tracing::info!("create_vm handler started");
     let boot_selection = parse_boot_selection(&payload)?;
 
@@ -2036,13 +2057,19 @@ pub async fn create_vm(
         .as_ref()
         .map(|boot| boot.architecture.clone())
         .or_else(|| firmware_boot.as_ref().map(|fw| fw.architecture.clone()));
+    // #1204 B4.1: charge the shared effective-demand projection. Reservation
+    // fields are refused fail-closed above, so absent ceilings project the
+    // current values; a future carrier must pass reserved maxima here.
+    let (placement_cpu_count, placement_memory_bytes) =
+        cellhv_core_types::project_placement_compute_demand(cpu_count, memory_bytes, None, None)
+            .map_err(|error| BffError::BadRequest(error.to_string()))?;
     let placement_request = PlacementRequest {
         vm_id: vm_id.clone(),
         policy,
         node_id: requested_node_id.clone(),
         anti_affinity_group: anti_affinity_group.clone(),
-        cpu_count,
-        memory_bytes,
+        cpu_count: placement_cpu_count,
+        memory_bytes: placement_memory_bytes,
         storage_class: storage_class.clone(),
         required_architecture,
         network_class: network_binding.class,

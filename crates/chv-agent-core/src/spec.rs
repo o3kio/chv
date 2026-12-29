@@ -68,6 +68,17 @@ pub struct VmSpec {
         deserialize_with = "deserialize_present_nullable"
     )]
     pub core_scheduling: Option<Option<cellhv_core_types::CoreScheduling>>,
+    /// #1204 B4.1 create-time vCPU reservation ceiling. Absent preserves
+    /// historical unreserved behavior and is omitted from serialized bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vcpus: Option<u32>,
+    /// #1204 B4.1 create-time memory reservation ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    /// #1204 B4.1 memory hotplug method. Supplied values are strictly
+    /// validated; `virtio-mem` is recognized but refused as unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_hotplug_method: Option<cellhv_core_types::MemoryHotplugMethod>,
     /// Named performance profile input (ADR-055). Resolved at the boundary
     /// into the explicit slice-1 knobs; explicitly cannot combine with
     /// `topology`/`core_scheduling`. Not stored in the Core definition.
@@ -731,12 +742,29 @@ impl VmSpec {
                     .to_string(),
             });
         }
-        cellhv_core_types::resolve_cpu_placement(
-            self.cpus,
-            self.profile,
-            self.topology.flatten(),
-            self.core_scheduling.flatten(),
-        )?;
+        if self.profile.is_some() {
+            let placement =
+                cellhv_core_types::resolve_cpu_placement(self.cpus, self.profile, None, None)?;
+            cellhv_core_types::ComputeSpec::new_with_reservation(
+                self.cpus,
+                self.memory_bytes,
+                placement.topology,
+                placement.core_scheduling,
+                self.max_vcpus,
+                self.max_memory_bytes,
+                self.memory_hotplug_method,
+            )?;
+        } else {
+            cellhv_core_types::ComputeSpec::new_with_reservation(
+                self.cpus,
+                self.memory_bytes,
+                self.topology.flatten(),
+                self.core_scheduling.flatten(),
+                self.max_vcpus,
+                self.max_memory_bytes,
+                self.memory_hotplug_method,
+            )?;
+        }
         match self.boot_mode {
             Some(cellhv_core_types::BootMode::DirectKernel) => {
                 if self.firmware_path.is_some() {
@@ -1669,6 +1697,9 @@ mod tests {
             memory_bytes: 512,
             topology: None,
             core_scheduling: None,
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             profile: None,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
@@ -1706,6 +1737,9 @@ mod tests {
             memory_bytes: 512,
             topology: None,
             core_scheduling: None,
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             profile: None,
             kernel_path: "".to_string(),
             firmware_path: None,
@@ -1743,6 +1777,9 @@ mod tests {
             memory_bytes: 512,
             topology: None,
             core_scheduling: None,
+            max_vcpus: None,
+            max_memory_bytes: None,
+            memory_hotplug_method: None,
             profile: None,
             kernel_path: "/kernel".to_string(),
             firmware_path: None,
@@ -2029,5 +2066,83 @@ mod tests {
             disabled.validate(),
             Err(ChvError::InvalidArgument { ref field, .. }) if field == "balloon"
         ));
+    }
+    #[test]
+    fn compute_reservation_spec_absent_legacy_is_tolerant_and_supplied_values_are_strict() {
+        let legacy = r#"{
+            "name": "legacy",
+            "cpus": 2,
+            "memory_bytes": 1024,
+            "kernel_path": "/kernel",
+            "disks": [],
+            "nics": []
+        }"#;
+        let bare = VmSpec::from_json(legacy).unwrap();
+        assert_eq!(bare.max_vcpus, None);
+        assert_eq!(bare.max_memory_bytes, None);
+        assert_eq!(bare.memory_hotplug_method, None);
+        bare.validate().unwrap();
+
+        let reserved = r#"{
+            "name": "reserved",
+            "cpus": 2,
+            "memory_bytes": 1024,
+            "kernel_path": "/kernel",
+            "disks": [],
+            "nics": [],
+            "max_vcpus": 8,
+            "max_memory_bytes": 4096
+        }"#;
+        let parsed = VmSpec::from_json(reserved).unwrap();
+        assert_eq!(parsed.max_vcpus, Some(8));
+        assert_eq!(parsed.max_memory_bytes, Some(4096));
+        assert_eq!(parsed.memory_hotplug_method, None);
+        parsed
+            .validate()
+            .expect("omitted method canonicalizes for validation");
+
+        // Malformed/boundary/reservation-coherence failures are refused at
+        // the spec boundary.
+        for (label, patch) in [
+            ("zero headroom vcpu", serde_json::json!({"max_vcpus": 2})),
+            (
+                "zero headroom memory",
+                serde_json::json!({"max_memory_bytes": 1024}),
+            ),
+            (
+                "method without headroom",
+                serde_json::json!({"memory_hotplug_method": "acpi"}),
+            ),
+            (
+                "unknown method",
+                serde_json::json!({"memory_hotplug_method": "bogus"}),
+            ),
+            ("negative max vcpus", serde_json::json!({"max_vcpus": -1})),
+            (
+                "overflow max memory",
+                serde_json::json!({"max_memory_bytes": u64::MAX}),
+            ),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(legacy).unwrap();
+            for (key, item) in patch.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            let result = serde_json::from_value::<VmSpec>(value)
+                .map_err(|error| error.to_string())
+                .and_then(|spec| spec.validate().map_err(|error| error.to_string()));
+            assert!(result.is_err(), "{label} must be rejected: {result:?}");
+        }
+
+        let mut virtio = VmSpec::from_json(reserved).unwrap();
+        virtio.memory_hotplug_method = Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem);
+        let error = virtio.validate().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+            ),
+            "{error:?}"
+        );
     }
 }
