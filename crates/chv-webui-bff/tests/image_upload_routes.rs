@@ -53,6 +53,8 @@ use tower::ServiceExt;
 enum UploadMode {
     Success,
     InsufficientStorage,
+    FeatureUnavailable,
+    LocalBackendRequired,
     InvalidResultFormat,
     InvalidResultSize,
     InvalidResultSha,
@@ -67,6 +69,7 @@ enum UploadMode {
 enum DeleteMode {
     Success,
     FeatureUnavailable,
+    LocalBackendRequired,
     NodeUnavailable,
     OutcomeUnknown,
     CleanupNotConfirmed,
@@ -290,6 +293,33 @@ impl MutationService for RecordingMutations {
                 "image upload stream ended before finish".to_string(),
             ));
         }
+        let refusal_gate = self.state.upload_gate.lock().unwrap().clone();
+        if matches!(
+            mode,
+            UploadMode::FeatureUnavailable | UploadMode::LocalBackendRequired
+        ) {
+            if let Some(gate) = refusal_gate {
+                self.state.upload_gate_reached.store(true, Ordering::SeqCst);
+                gate.notified().await;
+            }
+        }
+        if mode == UploadMode::FeatureUnavailable {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message:
+                    "agent image RPC failed: code: 'Operation is not implemented or not supported'"
+                        .to_string(),
+            });
+        }
+        if mode == UploadMode::LocalBackendRequired {
+            return Err(BffError::ClusterApi {
+                status: 422,
+                code: "IMAGE_LOCAL_BACKEND_REQUIRED".to_string(),
+                message: "IMAGE_LOCAL_BACKEND_REQUIRED: streamed image upload requires the local stord backend; node backend is 'lvm'"
+                    .to_string(),
+            });
+        }
         if self.state.remove_node_on_upload.load(Ordering::SeqCst) {
             let pool = self.state.pool.lock().unwrap().clone();
             if let Some(pool) = pool {
@@ -337,7 +367,9 @@ impl MutationService for RecordingMutations {
             }
             UploadMode::InvalidResultIdentity => result.image_id = "img-other".to_string(),
             UploadMode::SuccessWithoutFinish => {}
-            UploadMode::InsufficientStorage => unreachable!(),
+            UploadMode::InsufficientStorage
+            | UploadMode::FeatureUnavailable
+            | UploadMode::LocalBackendRequired => unreachable!(),
         }
         let gate = self.state.upload_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
@@ -461,6 +493,12 @@ impl MutationService for RecordingMutations {
                 message:
                     "uploaded image artifact delete is not available through this mutation adapter"
                         .to_string(),
+            }),
+            DeleteMode::LocalBackendRequired => Err(BffError::ClusterApi {
+                status: 422,
+                code: "IMAGE_LOCAL_BACKEND_REQUIRED".to_string(),
+                message: "IMAGE_LOCAL_BACKEND_REQUIRED: image artifact delete requires the local stord backend; node backend is 'lvm'"
+                    .to_string(),
             }),
         }
     }
@@ -1456,6 +1494,512 @@ async fn upload_maps_default_old_node_adapter_to_501_and_commits_nothing() {
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{response}");
     assert_eq!(response["code"], "FEATURE_UNAVAILABLE");
     assert_eq!(count(&state, "images").await, 0);
+    let phase: Option<String> =
+        sqlx::query_scalar("SELECT phase FROM image_upload_recovery LIMIT 1")
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        phase.as_deref(),
+        Some("released"),
+        "default old-node refusal must converge without cleanup_pending"
+    );
+}
+
+async fn assert_pre_publication_refusal_converges(
+    mode: UploadMode,
+    expected_status: StatusCode,
+    expected_code: &str,
+) {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    *recording.upload_mode.lock().unwrap() = mode;
+    let file = qcow2_bytes();
+    let boundary = format!("pre-publication-refusal-{expected_code}");
+    let body = standard_upload_body(&boundary, "n-1", &file);
+
+    let (status, response) = send_multipart(
+        state.clone(),
+        "/v1/images/upload",
+        Some(&token),
+        Some("upload-csrf"),
+        &boundary,
+        body,
+    )
+    .await;
+    assert_eq!(status, expected_status, "{response}");
+    assert_eq!(response["code"], expected_code);
+    assert_eq!(count(&state, "images").await, 0);
+    let uploads = recording.uploads();
+    assert_eq!(uploads.len(), 1);
+    let operation_id = uploads[0].spec.operation_id.clone();
+    assert!(
+        recording.deletes().is_empty(),
+        "{expected_code}: definitive pre-publication refusal must not issue an artifact delete"
+    );
+    assert_eq!(recording.releases(), vec![operation_id.clone()]);
+    let (phase, last_error, lease_owner, lease_unix_ms): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT phase, last_error, lease_owner, lease_unix_ms \
+         FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "released", "{expected_code}");
+    assert_eq!(last_error, None, "{expected_code}");
+    assert_eq!(lease_owner, None, "{expected_code}");
+    assert_eq!(lease_unix_ms, 0, "{expected_code}");
+
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+        0,
+        "{expected_code}: terminal release must not replay"
+    );
+    assert!(recording.deletes().is_empty(), "{expected_code}");
+    assert_eq!(recording.releases(), vec![operation_id]);
+}
+
+#[tokio::test]
+async fn upload_old_node_501_refusal_converges_without_artifact_delete() {
+    assert_pre_publication_refusal_converges(
+        UploadMode::FeatureUnavailable,
+        StatusCode::NOT_IMPLEMENTED,
+        "FEATURE_UNAVAILABLE",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn upload_nonlocal_422_refusal_converges_without_artifact_delete() {
+    assert_pre_publication_refusal_converges(
+        UploadMode::LocalBackendRequired,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "IMAGE_LOCAL_BACKEND_REQUIRED",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn persisted_pre_publication_refusal_recovery_releases_without_delete() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    *recording.upload_mode.lock().unwrap() = UploadMode::LocalBackendRequired;
+    *recording.release_failures.lock().unwrap() = 1;
+    let file = qcow2_bytes();
+    let boundary = "persisted-refusal-release-failure";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let (status, response) = send_multipart(
+        state.clone(),
+        "/v1/images/upload",
+        Some(&token),
+        Some("upload-csrf"),
+        boundary,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    assert_eq!(response["code"], "IMAGE_LOCAL_BACKEND_REQUIRED");
+    let uploads = recording.uploads();
+    let operation_id = uploads[0].spec.operation_id.clone();
+    assert!(recording.deletes().is_empty());
+    assert_eq!(recording.releases(), vec![operation_id.clone()]);
+    let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, last_error FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "cleanup_confirmed");
+    assert!(last_error.is_some());
+
+    let processed = chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await;
+    assert_eq!(processed, 1);
+    assert!(
+        recording.deletes().is_empty(),
+        "persisted pre-publication absence proof must never call delete"
+    );
+    assert_eq!(
+        recording.releases(),
+        vec![operation_id.clone(), operation_id.clone()]
+    );
+    let (phase, last_error, lease_owner): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT phase, last_error, lease_owner FROM image_upload_recovery \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (phase.as_str(), last_error, lease_owner),
+        ("released", None, None)
+    );
+}
+
+#[tokio::test]
+async fn upload_refusal_transition_failure_retries_proof_via_drop_monitor_without_delete() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    *recording.upload_mode.lock().unwrap() = UploadMode::FeatureUnavailable;
+    chv_webui_bff::handlers::images::ensure_image_recovery_schema(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE upload_refusal_transition_failures (remaining INTEGER NOT NULL)")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO upload_refusal_transition_failures (remaining) VALUES (1)")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER upload_refusal_transition_failure \
+         BEFORE UPDATE ON image_upload_recovery \
+         WHEN NEW.phase = 'cleanup_confirmed' \
+         BEGIN \
+             UPDATE upload_refusal_transition_failures SET remaining = remaining - 1; \
+             SELECT CASE WHEN (SELECT remaining FROM upload_refusal_transition_failures) >= 0 \
+                         THEN RAISE(FAIL, 'simulated proof transition failure') END; \
+         END",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let file = qcow2_bytes();
+    let boundary = "transition-failure-drop-retry";
+    let body = standard_upload_body(boundary, "n-1", &file);
+    let (status, response) = send_multipart(
+        state.clone(),
+        "/v1/images/upload",
+        Some(&token),
+        Some("upload-csrf"),
+        boundary,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{response}");
+    assert_eq!(response["code"], "FEATURE_UNAVAILABLE");
+    let uploads = recording.uploads();
+    let operation_id = uploads[0].spec.operation_id.clone();
+
+    let mut phase = String::new();
+    for _ in 0..200 {
+        phase =
+            sqlx::query_scalar("SELECT phase FROM image_upload_recovery WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        if phase == "released" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        phase, "released",
+        "drop monitor must retry proof persistence after finish transition failed"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT remaining FROM upload_refusal_transition_failures")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining, -1,
+        "the finish-path cleanup_confirmed transition must have failed once and the drop-monitor retry succeeded"
+    );
+    assert!(
+        recording.deletes().is_empty(),
+        "definitive pre-publication refusal must never issue artifact delete"
+    );
+    assert_eq!(recording.releases(), vec![operation_id.clone()]);
+    let (phase, last_error, owner): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT phase, last_error, lease_owner FROM image_upload_recovery \
+         WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (phase.as_str(), last_error, owner),
+        ("released", None, None)
+    );
+    assert_eq!(
+        count(
+            &state,
+            "image_upload_recovery WHERE phase = 'cleanup_pending'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+        0
+    );
+    assert!(recording.deletes().is_empty());
+    assert_eq!(recording.releases(), vec![operation_id]);
+}
+
+#[tokio::test]
+async fn cancelled_upload_definitive_refusal_drop_monitor_releases_without_delete() {
+    for (mode, expected_code) in [
+        (UploadMode::FeatureUnavailable, "FEATURE_UNAVAILABLE"),
+        (
+            UploadMode::LocalBackendRequired,
+            "IMAGE_LOCAL_BACKEND_REQUIRED",
+        ),
+    ] {
+        let (state, recording) = build_env().await;
+        let token = seed_operator(&state).await;
+        seed_node(&state, "n-1").await;
+        *recording.upload_mode.lock().unwrap() = mode;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *recording.upload_gate.lock().unwrap() = Some(gate.clone());
+        let file = qcow2_bytes();
+        let boundary = format!("cancel-definitive-refusal-{expected_code}");
+        let body = standard_upload_body(&boundary, "n-1", &file);
+        let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/images/upload")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("x-csrf-token", "upload-csrf")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body))
+            .unwrap();
+        let request_task = tokio::spawn(async move { app.oneshot(req).await });
+        for _ in 0..200 {
+            if recording.upload_gate_reached.load(Ordering::SeqCst)
+                && recording
+                    .uploads()
+                    .first()
+                    .is_some_and(|upload| upload.completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            recording.upload_gate_reached.load(Ordering::SeqCst),
+            "{expected_code}: mock must be blocked before returning refusal"
+        );
+        let uploads = recording.uploads();
+        assert_eq!(uploads.len(), 1);
+        let operation_id = uploads[0].spec.operation_id.clone();
+
+        // Cancel the HTTP handler while the spawned upload task is still
+        // blocked before returning the definitive refusal.
+        request_task.abort();
+        let _ = request_task.await;
+        gate.notify_one();
+
+        let mut releases = Vec::new();
+        let mut phase = String::new();
+        for _ in 0..200 {
+            releases = recording.releases();
+            phase = sqlx::query_scalar(
+                "SELECT phase FROM image_upload_recovery WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            if !releases.is_empty() && phase == "released" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            recording.deletes().is_empty(),
+            "{expected_code}: drop monitor must not delete an unpublished artifact"
+        );
+        assert_eq!(
+            releases,
+            vec![operation_id.clone()],
+            "{expected_code}: reservation must release exactly once"
+        );
+        assert_eq!(phase, "released", "{expected_code}");
+        let (last_error, owner): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT last_error, lease_owner FROM image_upload_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!((last_error, owner), (None, None), "{expected_code}");
+        assert_eq!(
+            count(
+                &state,
+                "image_upload_recovery WHERE phase = 'cleanup_pending'"
+            )
+            .await,
+            0,
+            "{expected_code}"
+        );
+        assert_eq!(count(&state, "images").await, 0, "{expected_code}");
+        assert_eq!(
+            chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await,
+            0,
+            "{expected_code}"
+        );
+        assert!(recording.deletes().is_empty(), "{expected_code}");
+        assert_eq!(recording.releases(), vec![operation_id], "{expected_code}");
+    }
+}
+
+#[tokio::test]
+async fn upload_non_definitive_failure_retains_cleanup_pending_when_delete_refused() {
+    for (label, delete_mode, expected_delete_code) in [
+        (
+            "delete-422",
+            DeleteMode::LocalBackendRequired,
+            "IMAGE_LOCAL_BACKEND_REQUIRED",
+        ),
+        (
+            "delete-501",
+            DeleteMode::FeatureUnavailable,
+            "FEATURE_UNAVAILABLE",
+        ),
+    ] {
+        let (state, recording) = build_env().await;
+        let token = seed_operator(&state).await;
+        seed_node(&state, "n-1").await;
+        *recording.upload_mode.lock().unwrap() = UploadMode::InsufficientStorage;
+        let file = qcow2_bytes();
+        let boundary = format!("non-definitive-{label}");
+        let body = standard_upload_body(&boundary, "n-1", &file);
+        let (status, response) = send_multipart(
+            state.clone(),
+            "/v1/images/upload",
+            Some(&token),
+            Some("upload-csrf"),
+            &boundary,
+            body,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{label}: {response}"
+        );
+        let uploads = recording.uploads();
+        let operation_id = uploads[0].spec.operation_id.clone();
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM image_upload_recovery WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "cleanup_pending", "{label}");
+        assert!(recording.releases().is_empty(), "{label}");
+
+        *recording.delete_mode.lock().unwrap() = delete_mode;
+        let processed = chv_webui_bff::handlers::images::recover_stale_image_uploads(&state).await;
+        assert_eq!(processed, 0, "{label}");
+        assert_eq!(
+            recording.deletes().len(),
+            1,
+            "{label}: delete must be attempted"
+        );
+        assert_eq!(recording.deletes()[0].operation_id, operation_id, "{label}");
+        assert!(
+            recording.releases().is_empty(),
+            "{label}: delete refusal must not be treated as absence proof in generic cleanup"
+        );
+        let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT phase, last_error FROM image_upload_recovery WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "cleanup_pending", "{label}");
+        assert!(
+            last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(expected_delete_code)),
+            "{label}: last_error must retain the delete refusal: {last_error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upload_post_publish_failure_calls_delete_and_retains_cleanup_pending() {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    *recording.upload_mode.lock().unwrap() = UploadMode::SuccessWithoutFinish;
+    *recording.delete_mode.lock().unwrap() = DeleteMode::OutcomeUnknown;
+    let file = qcow2_bytes();
+    let boundary = "post-publish-delete-unknown";
+    let size = file.len().to_string();
+    let body = build_multipart(
+        boundary,
+        &[
+            ("name", "uploaded-one"),
+            ("node_id", "n-1"),
+            ("expected_size_bytes", &size),
+            ("format", "qcow2"),
+        ],
+        Some(("disk.qcow2", &file)),
+        &[("late", "refused")],
+    );
+    let (status, response) = send_multipart(
+        state.clone(),
+        "/v1/images/upload",
+        Some(&token),
+        Some("upload-csrf"),
+        boundary,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(count(&state, "images").await, 0);
+    let uploads = recording.uploads();
+    let operation_id = uploads[0].spec.operation_id.clone();
+    let mut deletes = Vec::new();
+    for _ in 0..100 {
+        deletes = recording.deletes();
+        if !deletes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(deletes.len(), 1, "post-publish cleanup must call delete");
+    assert_eq!(deletes[0].operation_id, operation_id);
+    assert!(
+        recording.releases().is_empty(),
+        "ambiguous delete must not release the upload reservation"
+    );
+    let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, last_error FROM image_upload_recovery WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "cleanup_pending");
+    assert!(
+        last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("OUTCOME_UNKNOWN")),
+        "unexpected last_error: {last_error:?}"
+    );
 }
 
 #[tokio::test]
@@ -3361,6 +3905,163 @@ async fn delete_failure_rolls_back_claim_and_allows_same_key_retry() {
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["replayed"], false);
+}
+
+#[tokio::test]
+async fn delete_local_backend_422_rolls_back_fresh_claim_and_marks_recovered_dispatched_needs_attention(
+) {
+    let (state, recording) = build_env().await;
+    let token = seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-local-422",
+        "local-422-image",
+        Some("/var/lib/chv/stord/images/img-local-422.qcow2"),
+        Some("n-1"),
+        "available",
+        0,
+    )
+    .await;
+    *recording.delete_mode.lock().unwrap() = DeleteMode::LocalBackendRequired;
+    let (status, response) = send_json_with_headers(
+        state.clone(),
+        "/v1/images/delete",
+        &token,
+        r#"{"image_id":"img-local-422"}"#,
+        &[("idempotency-key", "delete-local-422")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    assert_eq!(response["code"], "IMAGE_LOCAL_BACKEND_REQUIRED");
+    assert_eq!(recording.deletes().len(), 1);
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-local-422'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_status, "available");
+    assert_eq!(
+        count(
+            &state,
+            "operations WHERE idempotency_key = 'image-delete:delete-local-422'"
+        )
+        .await,
+        0,
+        "422 pre-side-effect refusal must release the keyed delete claim"
+    );
+    assert_eq!(
+        count(
+            &state,
+            "image_delete_recovery WHERE image_id = 'img-local-422'"
+        )
+        .await,
+        0
+    );
+
+    *recording.delete_mode.lock().unwrap() = DeleteMode::Success;
+    let (status, response) = send_json_with_headers(
+        state.clone(),
+        "/v1/images/delete",
+        &token,
+        r#"{"image_id":"img-local-422"}"#,
+        &[("idempotency-key", "delete-local-422")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["replayed"], false);
+
+    // Crash-recovered `dispatched` claim: a 422 on redrive only proves the
+    // redrive hit preflight, not that the original dispatched attempt did not
+    // already delete the artifact. Preserve durable truth with needs_attention
+    // instead of resurrecting the image to available or retrying forever.
+    let (state, recording) = build_env().await;
+    seed_operator(&state).await;
+    seed_node(&state, "n-1").await;
+    seed_image(
+        &state,
+        "img-dispatched-422",
+        "dispatched-422",
+        Some("/var/lib/chv/stord/images/img-dispatched-422.qcow2"),
+        Some("n-1"),
+        "deleting",
+        0,
+    )
+    .await;
+    seed_delete_recovery_state(
+        &state,
+        "op-dispatched-422",
+        Some("dispatched-local-422"),
+        "img-dispatched-422",
+        "n-1",
+        "/var/lib/chv/stord/images/img-dispatched-422.qcow2",
+        "dispatched-422",
+        "available",
+        "dispatched",
+        0,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    *recording.delete_mode.lock().unwrap() = DeleteMode::LocalBackendRequired;
+    let processed = chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await;
+    assert_eq!(processed, 1);
+    assert_eq!(recording.deletes().len(), 1);
+    assert_eq!(recording.deletes()[0].operation_id, "op-dispatched-422");
+    let stored_status: String =
+        sqlx::query_scalar("SELECT status FROM images WHERE image_id = 'img-dispatched-422'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored_status, "deleting",
+        "recovered dispatched 422 must not resurrect a possibly-deleted image"
+    );
+    let (phase, last_error): (String, Option<String>) = sqlx::query_as(
+        "SELECT phase, last_error FROM image_delete_recovery WHERE operation_id = 'op-dispatched-422'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "needs_attention");
+    assert!(
+        last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("IMAGE_LOCAL_BACKEND_REQUIRED")),
+        "needs_attention must retain the 422 refusal: {last_error:?}"
+    );
+    let (op_status, op_error_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-dispatched-422'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(op_status, "Failed");
+    assert_eq!(
+        op_error_code.as_deref(),
+        Some("IMAGE_DELETE_NEEDS_ATTENTION")
+    );
+    assert_eq!(
+        count(
+            &state,
+            "operations WHERE idempotency_key = 'image-delete:dispatched-local-422'"
+        )
+        .await,
+        1,
+        "durable delete claim must remain for operator reconciliation"
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_stale_image_deletes(&state).await,
+        0,
+        "needs_attention 422 claim must not be retried forever"
+    );
+    assert_eq!(
+        chv_webui_bff::handlers::images::recover_image_deletes_on_startup(&state).await,
+        0
+    );
+    assert_eq!(recording.deletes().len(), 1);
 }
 
 #[tokio::test]

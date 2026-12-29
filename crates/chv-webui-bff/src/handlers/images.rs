@@ -889,6 +889,17 @@ fn bounded_recovery_error(error: &BffError) -> String {
     text.chars().take(512).collect()
 }
 
+fn is_local_backend_delete_refusal(error: &BffError) -> bool {
+    matches!(
+        error,
+        BffError::ClusterApi {
+            status: 422,
+            code,
+            message: _,
+        } if code == "IMAGE_LOCAL_BACKEND_REQUIRED"
+    )
+}
+
 fn definitive_pre_side_effect_delete_failure(error: &BffError) -> bool {
     match error {
         BffError::BadRequest(_) => true,
@@ -896,7 +907,38 @@ fn definitive_pre_side_effect_delete_failure(error: &BffError) -> bool {
             status,
             code,
             message: _,
-        } => *status == 400 || (*status == 501 && code == "FEATURE_UNAVAILABLE"),
+        } => {
+            *status == 400
+                || (*status == 501 && code == "FEATURE_UNAVAILABLE")
+                // #1208: agent/stord refuse non-local backends before any
+                // delete claim or filesystem side effect.
+                || (*status == 422 && code == "IMAGE_LOCAL_BACKEND_REQUIRED")
+        }
+        _ => false,
+    }
+}
+
+/// #1208: typed upload refusals that prove no artifact or temp could have been
+/// published by this upload attempt. Both are refused before the upload stream
+/// reaches stord:
+/// - `501 FEATURE_UNAVAILABLE`: old agent without `ImageService` (gRPC
+///   UNIMPLEMENTED) or an unsupported control-plane/BFF mutation adapter;
+/// - `422 IMAGE_LOCAL_BACKEND_REQUIRED`: agent preflight before connecting to
+///   stord (and stord's own first-line local-backend check).
+///
+/// Every other upload failure remains fail-closed: it may have crossed the
+/// publish boundary, so cleanup must still attempt the idempotent delete and
+/// retain `cleanup_pending`/the reservation when absence is unconfirmed.
+fn definitive_pre_publication_upload_refusal(error: &BffError) -> bool {
+    match error {
+        BffError::ClusterApi {
+            status,
+            code,
+            message: _,
+        } => {
+            (*status == 501 && code == "FEATURE_UNAVAILABLE")
+                || (*status == 422 && code == "IMAGE_LOCAL_BACKEND_REQUIRED")
+        }
         _ => false,
     }
 }
@@ -1339,6 +1381,21 @@ async fn recover_image_delete_row(
                 .await
             {
                 Ok(result) => result,
+                // #1208: a recovered `dispatched` row may already have
+                // deleted the artifact before the crash/restart/backend
+                // change. A 422 on this redrive proves only that the redrive
+                // hit preflight, not that the original attempt was
+                // side-effect-free; never restore the image to `available`.
+                Err(error) if is_local_backend_delete_refusal(&error) => {
+                    mark_image_delete_needs_attention(
+                        &state.pool,
+                        &row.operation_id,
+                        lease,
+                        &error,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 Err(error) if definitive_pre_side_effect_delete_failure(&error) => {
                     let _ = rollback_image_delete_claim(
                         &state.pool,
@@ -2163,6 +2220,7 @@ struct UploadTaskGuard {
     active_registration: Option<ActiveUploadRegistration>,
     published_artifact: bool,
     failure_reconciled: bool,
+    definitive_refusal: bool,
 }
 
 impl UploadTaskGuard {
@@ -2179,6 +2237,7 @@ impl UploadTaskGuard {
             active_registration: Some(active_registration),
             published_artifact: false,
             failure_reconciled: false,
+            definitive_refusal: false,
         }
     }
 
@@ -2213,28 +2272,64 @@ impl UploadTaskGuard {
                 self.published_artifact = true;
             }
             Err(error) => {
-                // The spawned upload task is definitively terminal here, so it
-                // is safe to stop refreshing the lease and hand cleanup to the
-                // durable recovery row.
-                self.abort_heartbeat();
-                if let Some(ctx) = self.reclaim.as_ref() {
-                    if let Err(db_error) = mark_upload_cleanup_pending(
-                        &ctx.pool,
-                        &ctx.operation_id,
-                        &ctx.lease,
-                        &bounded_recovery_error(error),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            operation_id = %ctx.operation_id,
-                            ?db_error,
-                            "failed to record image upload cleanup opportunity after task error"
-                        );
+                if definitive_pre_publication_upload_refusal(error) && self.reclaim.is_some() {
+                    // Keep the recovery heartbeat and active marker alive
+                    // until the absence proof is durably persisted; a
+                    // transition failure must not let recovery adopt a row
+                    // whose phase still says `uploading`/`cleanup_pending`.
+                    self.definitive_refusal = true;
+                    let outcome = if let Some(ctx) = self.reclaim.clone() {
+                        confirm_upload_absence_and_release_durable(
+                            &ctx.pool,
+                            &ctx.mutations,
+                            &ctx.image_id,
+                            &ctx.operation_id,
+                            &ctx.lease,
+                        )
+                        .await
+                    } else {
+                        UploadAbsenceReleaseOutcome::TransitionFailed
+                    };
+                    match outcome {
+                        UploadAbsenceReleaseOutcome::Released
+                        | UploadAbsenceReleaseOutcome::ReleasePending => {
+                            // `cleanup_confirmed` already proves absence
+                            // durably; if release failed, recovery retries
+                            // release only and never issues a delete.
+                            self.note_failure_reconciled(true);
+                        }
+                        UploadAbsenceReleaseOutcome::TransitionFailed => {
+                            // Hand the still-proven definitive refusal to the
+                            // drop monitor, which retries proof persistence
+                            // with the lease heartbeat still running and
+                            // never falls back to artifact delete.
+                            self.failure_reconciled = false;
+                        }
                     }
+                } else {
+                    // The spawned upload task is definitively terminal here,
+                    // so it is safe to stop refreshing the lease and hand
+                    // cleanup to durable recovery.
+                    self.abort_heartbeat();
+                    if let Some(ctx) = self.reclaim.as_ref() {
+                        if let Err(db_error) = mark_upload_cleanup_pending(
+                            &ctx.pool,
+                            &ctx.operation_id,
+                            &ctx.lease,
+                            &bounded_recovery_error(error),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                operation_id = %ctx.operation_id,
+                                ?db_error,
+                                "failed to record image upload cleanup opportunity after task error"
+                            );
+                        }
+                    }
+                    // Durable recovery owns any later cleanup/release retry.
+                    self.failure_reconciled = true;
                 }
-                // Durable recovery owns any later cleanup/release retry.
-                self.failure_reconciled = true;
             }
         }
         result
@@ -2251,6 +2346,7 @@ impl UploadTaskGuard {
     fn note_failure_reconciled(&mut self, confirmed_cleanup: bool) {
         self.abort_heartbeat();
         if confirmed_cleanup {
+            self.definitive_refusal = false;
             self.reclaim = None;
             self.active_registration = None;
             self.failure_reconciled = false;
@@ -2304,6 +2400,7 @@ impl Drop for UploadTaskGuard {
             return;
         };
         let published_artifact = self.published_artifact;
+        let guard_definitive_refusal = self.definitive_refusal;
         runtime.spawn(async move {
             // Keep the recovery lease heartbeat alive until the spawned upload
             // task is definitively terminal: cancellation or a drop monitor
@@ -2325,20 +2422,61 @@ impl Drop for UploadTaskGuard {
                 }
                 None => None,
             };
-            if let Some(heartbeat) = heartbeat {
-                heartbeat.abort();
-            }
+            let definitive_refusal = guard_definitive_refusal
+                || matches!(
+                    &outcome,
+                    Some(Ok(Err(error))) if definitive_pre_publication_upload_refusal(error)
+                );
             if let Some(Ok(Err(error))) = &outcome {
                 tracing::warn!(
                     operation_id = %ctx.operation_id,
                     error = %bounded_recovery_error(error),
-                    "image upload task failed after handler cancellation; reclaiming artifact"
+                    definitive_refusal,
+                    "image upload task failed after handler cancellation; reconciling artifact absence or reclaim"
                 );
-            } else if outcome.is_none() && !published_artifact {
+            } else if outcome.is_none() && !published_artifact && !definitive_refusal {
                 tracing::warn!(
                     operation_id = %ctx.operation_id,
                     "image upload task was cancelled before completion; reclaiming any partial artifact"
                 );
+            }
+            if definitive_refusal {
+                // Definitive pre-publication refusals must never fall back to
+                // artifact delete. Retry persisting the absence proof while
+                // the lease heartbeat and active marker remain alive.
+                let mut final_outcome = UploadAbsenceReleaseOutcome::TransitionFailed;
+                for attempt in 0..DEFINITIVE_REFUSAL_PROOF_ATTEMPTS {
+                    final_outcome = confirm_upload_absence_and_release_durable(
+                        &ctx.pool,
+                        &ctx.mutations,
+                        &ctx.image_id,
+                        &ctx.operation_id,
+                        &ctx.lease,
+                    )
+                    .await;
+                    match final_outcome {
+                        UploadAbsenceReleaseOutcome::Released
+                        | UploadAbsenceReleaseOutcome::ReleasePending => break,
+                        UploadAbsenceReleaseOutcome::TransitionFailed => {
+                            if attempt + 1 < DEFINITIVE_REFUSAL_PROOF_ATTEMPTS {
+                                tokio::time::sleep(DEFINITIVE_REFUSAL_PROOF_RETRY_DELAY).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(heartbeat) = heartbeat {
+                    heartbeat.abort();
+                }
+                if final_outcome == UploadAbsenceReleaseOutcome::TransitionFailed {
+                    tracing::warn!(
+                        operation_id = %ctx.operation_id,
+                        "failed to persist pre-publication refusal absence proof after bounded retries; refusing artifact delete"
+                    );
+                }
+                return;
+            }
+            if let Some(heartbeat) = heartbeat {
+                heartbeat.abort();
             }
             // The task is terminal now, but cancellation may have happened
             // after the handler's metadata transaction committed. The durable
@@ -2895,6 +3033,97 @@ async fn record_upload_release_error(
             error = %db_error,
             "failed to record upload release retry state"
         );
+    }
+}
+
+const DEFINITIVE_REFUSAL_PROOF_ATTEMPTS: usize = 3;
+const DEFINITIVE_REFUSAL_PROOF_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Outcome of persisting a definitive pre-publication absence proof and
+/// releasing its upload reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadAbsenceReleaseOutcome {
+    /// `cleanup_confirmed` was persisted, the reservation released, and the
+    /// recovery row marked `released`.
+    Released,
+    /// `cleanup_confirmed` was durably persisted and release was attempted but
+    /// not confirmed. Durable release-only recovery owns retry; delete must
+    /// never be invoked.
+    ReleasePending,
+    /// The `cleanup_confirmed` proof could not be persisted under the current
+    /// owner/generation fence. The caller must keep the heartbeat/active
+    /// marker alive and retry instead of suppressing cleanup or falling back
+    /// to delete.
+    TransitionFailed,
+}
+
+/// #1208: persist that a definitive pre-publication upload refusal proved no
+/// artifact/temp was created, then release the CP reservation. Reusing the
+/// existing `cleanup_confirmed` phase makes the proof durable before release:
+/// crash/periodic recovery only retries `release_image_upload` under the same
+/// owner/generation fence and never issues an impossible delete. If release
+/// fails, `cleanup_confirmed` plus `last_error` retains the retry state.
+async fn confirm_upload_absence_and_release_durable(
+    pool: &sqlx::SqlitePool,
+    mutations: &std::sync::Arc<dyn crate::mutations::MutationService>,
+    image_id: &str,
+    operation_id: &str,
+    lease: &ImageRecoveryLease,
+) -> UploadAbsenceReleaseOutcome {
+    let now = chv_common::now_unix_ms();
+    let transitioned = match sqlx::query(
+        "UPDATE image_upload_recovery \
+         SET phase = 'cleanup_confirmed', last_error = NULL, lease_unix_ms = 0, \
+             updated_unix_ms = ? \
+         WHERE operation_id = ? AND phase IN ('uploading', 'cleanup_pending', 'cleanup_confirmed') \
+           AND lease_owner = ? AND lease_generation = ?",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .bind(&lease.owner)
+    .bind(lease.generation)
+    .execute(pool)
+    .await
+    {
+        Ok(result) => result.rows_affected() == 1,
+        Err(db_error) => {
+            tracing::warn!(
+                %image_id,
+                %operation_id,
+                error = %db_error,
+                "failed to record confirmed image upload absence after pre-publication refusal"
+            );
+            false
+        }
+    };
+    if !transitioned {
+        return UploadAbsenceReleaseOutcome::TransitionFailed;
+    }
+    match mutations.release_image_upload(operation_id).await {
+        Ok(()) => {
+            if let Err(db_error) = mark_upload_released(pool, operation_id, lease).await {
+                tracing::warn!(
+                    %image_id,
+                    %operation_id,
+                    error = ?db_error,
+                    "released upload reservation but failed to mark pre-publication refusal released"
+                );
+                UploadAbsenceReleaseOutcome::ReleasePending
+            } else {
+                UploadAbsenceReleaseOutcome::Released
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %image_id,
+                %operation_id,
+                ?error,
+                "confirmed image upload absence but failed to release upload reservation; durable retry retained"
+            );
+            record_upload_release_error(pool, operation_id, "cleanup_confirmed", lease, &error)
+                .await;
+            UploadAbsenceReleaseOutcome::ReleasePending
+        }
     }
 }
 
