@@ -70,8 +70,10 @@ ordered as follows and each sub-item is independently reviewable/testable:
 **Explicitly deferred until separately reviewed/scheduled (not in item 1):**
 
 - replication transport, artifact capture, passive receiver RPCs, peer
-  selection, durable peer acknowledgements, retention, and continuous stream
-  (`E14` work items 2–4);
+  selection, durable peer acknowledgements, retention, continuous stream, and
+  receiver-side `peer_storage_path` service-user ownership/permission checks
+  plus no-follow confinement/ownership re-checks at every artifact operation
+  with their tests (`E14` work items 2–4);
 - SQLite snapshot scheduler, bundle assembly/encryption, recovery-key
   handling, key hierarchy, and optional S3/RustFS upload (`E14` work items 2
   and 5);
@@ -112,9 +114,13 @@ ordered as follows and each sub-item is independently reviewable/testable:
   CP→agent dispatch metadata is injected through the shared helper in
   `crates/chv-controlplane-service/src/node_client.rs`; existing metadata header
   keys live in `crates/chv-common/src/lib.rs`.
-- CP CLI is positional config-path only (`cmd/chv-controlplane/src/main.rs`);
-  there is no `clap` subcommand surface or `adopt` command today. `chvctl`
-  already uses `clap`; `chv-agent` has no trust subcommand today.
+- CP and agent CLIs are positional config-path only
+  (`cmd/chv-controlplane/src/main.rs`, `cmd/chv-agent/src/main.rs`): shipped
+  systemd units invoke `/usr/bin/chv-controlplane /etc/chv/controlplane.toml`
+  and `/usr/bin/chv-agent /etc/chv/agent.toml`, and existing entry points honor
+  `--version`/`-V`. There is no `clap` subcommand surface or `adopt`/`trust`
+  command today (`chvctl` already uses `clap`). Any new subcommand surface must
+  preserve those positional invocations and the version flags.
 - Existing durable JSON patterns are available: CP `system_settings`
   namespaced JSON documents (`crates/chv-controlplane-store/src/migration_tls_metadata.rs`,
   table created in `cmd/chv-controlplane/migrations/0052_seed_starter_topologies.sql`),
@@ -154,6 +160,17 @@ journal), that must stop and return for explicit reservation using the
 then-current next free CP slot after review; this plan does not name or claim
 a slot. Do not copy the contract's stale `0103` into any future migration.
 
+**Later JSON-to-relational reconciliation requirement:** item-1 namespaced JSON
+under `system_settings` is the sole durable promotion-journal/ack source until a
+later reviewed CP migration creates `cp_promotion_journal` (and related tables).
+That migration must include an explicit one-time transactional reconciliation
+importing every item-1 JSON journal/ack record (preserving `promotion_id`,
+payload digest, base/target epochs, old/new instance ids, fence confirmation,
+per-node acks, state, audit id, and timestamps) or fail closed on malformed/
+conflicting records before any reader or writer switches to relational rows.
+There is no dual-write window and no silent drop; migration tests cover
+round-trip preservation and refusal of incomplete/corrupt JSON.
+
 ## 3. Canonical data model and compatibility rules
 
 ### 3.1 CP cluster identity
@@ -163,8 +180,9 @@ strictly parsed, canonical field names):
 
 ```text
 schema_version: 1
-cluster_id: opaque stable id, "cl-" + lowercase UUIDv7 (time-ordered; never
-            derived from hostname, CA, node id, or the synthetic c-fleet-1)
+cluster_id: opaque stable id, ULID (26-char Crockford Base32, generated at
+            install per ADR-030 §2; never derived from hostname, CA, node id,
+            or the synthetic c-fleet-1)
 cluster_epoch: u64 >= 1, monotonic; starts at 1 and increments only on adopt
 created_at: RFC 3339 UTC install timestamp
 cp_instance_id: lowercase hyphenated UUID, minted once at first initialization
@@ -203,17 +221,20 @@ unchanged.
 
 ### 3.3 Agent durable trust state and pinned key
 
-Agent trust state is one durable local JSON document at a persistent agent
-data path (default
-`/var/lib/chv/agent/trust/trusted-cp-instances.json`, under the persistent
-agent state root, never `/run`, `/tmp`, or another transient runtime path;
-the path is injected for tests and configuration validation refuses transient
-paths when trust enforcement is configured), mode `0600`, regular file owned
-by the service user, written with owner-only temp file + `fsync` + atomic
-rename + directory `fsync` (same durability discipline as identity files). A
-separate durable initialized marker in the same persistent directory (for
-example `trust-configured`, written only after the state file is durably
-renamed, and never removed by normal operation, gate disablement, or rollback)
+Agent trust state is one durable local JSON document derived from the agent's
+configured `runtime_dir` exactly like identity storage
+(`{runtime_dir}/identity`): `{runtime_dir}/trust/trusted-cp-instances.json`
+(default runtime_dir gives `/var/lib/chv/agent/trust/trusted-cp-instances.json`;
+an optional validated config key may override the filename only under the same
+persistent confinement; the path is injected for tests and configuration
+validation refuses `/run`, `/tmp`, or another transient path when trust
+enforcement is configured), mode `0600`, regular file owned by the service
+user, written with owner-only temp file + `fsync` + atomic rename + directory
+`fsync` (same durability discipline as identity files). A
+separate durable initialized marker in the same `{runtime_dir}/trust`
+directory (for example `trust-configured`, written only after the state file is
+durably renamed, and never removed by normal operation, gate disablement, or
+rollback)
 distinguishes "never configured" from "configured state lost": marker and
 state absent means never configured (legacy path); marker present with missing,
 unreadable, or malformed state fails closed at startup and on dispatch; state
@@ -267,27 +288,75 @@ and match the stored fingerprint or trust verification fails closed (no key
 rotation in item 1; a future rotation needs a separately reviewed signed
 transition). Enrollment does not verify a signed artifact because
 `EnrollmentResponse` carries only CP identity fields and no signature
-(D-CL5/ADR-030); enrollment writes initial trust state from those authenticated
-enrollment identity fields after validating/pinning the local key file. Only
-`chv-agent trust apply` (initial and update) verifies an operator-signed
-artifact against the validated/pinned key. The CP never supplies or replaces
-the trust key.
+(D-CL5/ADR-030). Enrollment trust bootstrap is permitted only over a
+TLS-verified enrollment channel (configured trust anchor verifies the CP server
+certificate); `EnrollmentClient::connect_with_tls` currently falls back to
+plaintext when no TLS paths resolve, and that fallback is not authenticated and
+must not bootstrap trust. On a TLS-verified channel the agent validates/pins
+the local operator key file and writes initial trust state from the
+TLS-verified enrollment identity fields. Only `chv-agent trust apply` (initial
+and update) verifies an operator-signed artifact against the validated/pinned
+key. The CP never supplies or replaces the trust key.
 
 Enrollment behavior and compatibility:
 
-- A new agent enrolling with a new CP that returns identity fields writes the
+- **Write-once and TLS-verified:** enrollment trust bootstrap runs only when
+  BOTH the trust marker and trust state are absent, the enrollment channel was
+  TLS-verified (no plaintext fallback; if `connect_with_tls` falls back to
+  plaintext because no TLS paths resolve, trust bootstrap is refused, nothing
+  is written, and a warning is logged), the CP response carries identity
+  fields, and the pinned operator key file is present and valid. It writes the
   initial state-only trust document (single `cp_instance_id`,
-  current `cluster_epoch`, cluster id; applied tuple absent) atomically and
-  then writes the marker only when the pinned trust key file is present and
-  valid; the key fingerprint is persisted in the same durable state. No
+  current `cluster_epoch`, cluster id; applied tuple absent) atomically, then
+  the marker, persisting the key fingerprint in the same durable state. No
   signature is required or present in enrollment.
-- When the key file is absent at enrollment, enrollment remains in legacy
-  mode (no trust state is written) and the agent logs a clear warning that
-  authority trust enforcement is unavailable; default-off/single-host
-  installations keep working unchanged. A later explicit operator
-  `chv-agent trust apply` may establish trust state (no trust-on-first-use from
-  the CP), including when the cluster is already at epoch greater than 1. This
-  applies for both Unix and TCP agent transports.
+- **Re-enrollment never overwrites trust:** if either marker or trust state
+  exists (cache/certificate reset, restored old CP, different CP, or ordinary
+  re-enrollment), enrollment never writes or overwrites `cluster_id`,
+  `cluster_epoch`, `trusted_cp_instances`, the applied tuple, or the key pin;
+  existing state continues enforcing and a differing CP identity is refused
+  until an explicit signed trust update (or a separately reviewed cluster
+  re-adoption flow). Marker-without-state remains fail closed and is not
+  repaired or overwritten by enrollment. This preserves ADR-030 §2/D-CL5 item
+  4 and prevents re-enrollment from bypassing epoch monotonicity.
+- **Ordering and pending-trust retry:** the existing enrollment flow publishes
+  the identity generation, saves `cache.enrollment_complete = true`, then
+  clears `.enrollment-in-progress`. When write-once conditions hold, the agent
+  atomically writes an owner-only
+  `{runtime_dir}/trust/trust-bootstrap.pending` record immediately after the
+  TLS-verified enrollment response and before generation publication/cache
+  completion; it carries the TLS-verified cluster identity fields and
+  enrollment/generation association (no secrets) and is provisional—it never
+  writes trust state until a committed local identity generation and cache
+  association exist. After generation/cache commit, trust bootstrap writes
+  state (state-first), then the trust marker, then removes pending, and only
+  then clears `.enrollment-in-progress`. A crash before pending leaves the
+  enrollment marker for ordinary enrollment retry (and a provisional pending
+  without a committed generation also retains `.enrollment-in-progress` and
+  retries enrollment rather than writing trust state). Startup/finalization of
+  an in-progress or committed generation with a pending record retries pending
+  trust bootstrap from that record after validating the pinned key and local
+  identity generation/cache match, without re-enrolling or requiring TLS
+  again; if state already exists it reconciles/removes pending and recreates
+  the marker. The enrollment marker is not cleared while trust bootstrap is
+  eligible but its pending/state/marker work is unresolved, so a crash after
+  marker clear cannot lose an unbootstrapped trust write. Pending with marker
+  present/state missing stays fail closed; with the replication gate enabled
+  an unresolved pending record after startup retry fails closed.
+  Plaintext/ineligible enrollment never creates a pending record; successful
+  initial `trust apply` also clears any pending record. Tests cover every
+  crash point (before pending, pending->generation/cache commit,
+  pending->state, state->marker, marker->pending removal, pending
+  removal->enrollment-marker clear) and restart retry.
+- When the key file is absent at enrollment, or TLS-verified trust bootstrap
+  is refused (including plaintext fallback), enrollment remains in legacy mode
+  (no trust state, marker, or pending record is written) and the agent logs a
+  clear warning that authority trust enforcement is unavailable; default-off/
+  single-host installations keep working unchanged. With the replication gate
+  enabled, an enrolled agent lacking trust state fails closed at startup. A
+  later explicit operator `chv-agent trust apply` may establish trust state
+  (no trust-on-first-use from the CP), including when the cluster is already at
+  epoch greater than 1. This applies for both Unix and TCP agent transports.
 - Existing enrolled agents have no trust state after binary upgrade. They
   continue legacy transport authentication (mTLS CN on TCP; peer-UID +
   `AgentAuth` on Unix) until the operator provisions the pinned key and applies
@@ -351,9 +420,10 @@ Shared canonical types/serialization (one implementation shared by CP/agent/
   `cluster_id`, `previous_epoch`, `new_epoch`, `new_cp_instance_id`,
   `promotion_id`, `created_at`, and `digest` (SHA-256 of the canonical payload
   body excluding `digest`). Canonical serialization is deterministic and golden-
-  tested. `new_epoch` must equal `previous_epoch + 1` for every payload; an
-  initial bootstrap payload has `previous_epoch = 0`, `new_epoch = 1`, while an
-  adopt mint advances from the current epoch by exactly one.
+  tested. `new_epoch` must equal `previous_epoch + 1` for every payload; a
+  fresh-cluster bootstrap payload is `0 -> 1`, a state-less-agent
+  current-identity payload at epoch N is `N-1 -> N`, and an adopt mint
+  advances from the current epoch by exactly one.
 - **Signed trust artifact:** payload plus Ed25519 signature over the canonical
   payload bytes and key fingerprint/algorithm metadata. Signature verification
   uses only the agent's pinned key fingerprint. The Ed25519 primitive may be
@@ -445,13 +515,13 @@ Trust apply rules:
 
 | Area | Files/crates expected to change | Item-1 deliverable |
 |---|---|---|
-| Config/gate | `crates/chv-config/src/lib.rs` | Add shared typed `ControlPlaneReplicationConfig` + S3 config matching contract §3 defaults (`enabled=false`, `peer_node_id=""`, snapshot interval 900, retention 96, `in_sync_max_age_seconds=30`, `peer_storage_path="/var/lib/chv/control-plane-replication"`, `recovery_key_file="/etc/chv/backup-recovery.key"`, S3 disabled/required false/endpoint/bucket/prefix/region/path_style/credential_ref) to CP and agent configs as consumed. Validation fail-closed: top-level off means no claim/schedule; S3 enabled requires top-level enabled and TLS (HTTPS required, plain HTTP refused); S3 required requires S3 enabled; `peer_storage_path` must be absolute, outside runtime/tmp paths, no traversal, no symlinks on the path, and owned by the receiver service user (uid/gid checked against the process/service user, not group/world-writable); the same safe resolver must re-check confinement/ownership (openat-style no-follow, no stale path reuse) at every later artifact operation, never just at config parse. No reuse of `[ha]`/`[backup]`. Only `AgentConfig` has `authority_mode`/`validate_authority_mode_features`; its existing legacy-authority refusal applies when the replication gate is enabled. `ControlPlaneConfig` has no legacy authority mode today and this plan does not introduce one, so no CP legacy-authority check is added. Defaults and dependency validation tests updated (`cluster_feature_gates_default_off`). No workers/status emitters added. |
-| CP identity store | `crates/chv-controlplane-store/src/**` (new validated namespaced JSON module, exported through store lib) | Persist/validate singleton `cluster_identity` in existing `system_settings` (no migration); transactional initialization/read-modify-write helpers; strict schema/ULID/UUID/epoch/created_at validation; typed store errors; no secret material. Promote journal/ack JSON documents use the same validated `system_settings` mechanism. |
-| CP bootstrap/authority | `cmd/chv-controlplane/src/bootstrap.rs`, `main.rs`, service runtime/container/types | Initialize/load identity once at startup before listeners/workers; generate in-memory `cp_boot_id`; refuse malformed/conflicting identity and incomplete promotion journal (`CP_PROMOTION_TRUST_INCOMPLETE`) before serving; construct `ControlPlaneAuthority`; pass into enrollment and dispatch metadata injection. No replication role/workers added. |
+| Config/gate | `crates/chv-config/src/lib.rs` | Add shared typed `ControlPlaneReplicationConfig` + S3 config matching contract §3 defaults (`enabled=false`, `peer_node_id=""`, snapshot interval 900, retention 96, `in_sync_max_age_seconds=30`, `peer_storage_path="/var/lib/chv/control-plane-replication"`, `recovery_key_file="/etc/chv/backup-recovery.key"`, S3 disabled/required false/endpoint/bucket/prefix/region/path_style/credential_ref) to CP and agent configs as consumed. Validation fail-closed: top-level off means no claim/schedule; S3 enabled requires top-level enabled and TLS (HTTPS required, plain HTTP refused); S3 required requires S3 enabled; `peer_storage_path` basic syntax is absolute/outside runtime/tmp/no traversal/no symlink. The receiver-service-user ownership/permission check and openat-style no-follow ownership/confinement re-check at every artifact operation belong to the deferred receiver slice (see §1). No reuse of `[ha]`/`[backup]`. Only `AgentConfig` has `authority_mode`/`validate_authority_mode_features`; its existing legacy-authority refusal applies when the replication gate is enabled. `ControlPlaneConfig` has no legacy authority mode today and this plan does not introduce one, so no CP legacy-authority check is added. Defaults and dependency validation tests updated (`cluster_feature_gates_default_off`). No workers/status emitters added. |
+| CP identity store | `crates/chv-controlplane-store/src/**` (new validated namespaced JSON module, exported through store lib) | Persist/validate singleton `cluster_identity` in existing `system_settings` (no migration); transactional initialization/read-modify-write helpers; strict schema validation (cluster_id ULID, cp_instance_id/promotion_id UUID, epoch/created_at); typed store errors; no secret material. Promote journal/ack JSON documents use the same validated `system_settings` mechanism; the later relational-table migration must reconcile/import them explicitly (§2), not drop or dual-write. |
+| CP bootstrap/authority | `cmd/chv-controlplane/src/bootstrap.rs`, `main.rs`, service runtime/container/types | Initialize/load identity once at startup before listeners/workers; generate in-memory `cp_boot_id`; refuse malformed/conflicting identity and incomplete promotion journal (`CP_PROMOTION_TRUST_INCOMPLETE`) before serving; construct `ControlPlaneAuthority`; pass into enrollment and dispatch metadata injection. Startup authority checks are local-state-only and do not implement the deferred reachable-live-epoch probe (ADR-030 §6.6). No replication role/workers added. |
 | CP→agent wire | `proto/controlplane/control-plane-node.proto` (regenerate via `cargo build --workspace`; do not hand-edit `gen/rust/`), `crates/chv-common/src/lib.rs`, `crates/chv-controlplane-service/src/enrollment.rs`, `node_client.rs` | Add `EnrollmentResponse` fields 13–15 and shared authority metadata constants; inject headers centrally on every `NodeClient` dispatch including streaming; preserve old-agent wire compatibility. No `RequestMeta` field change required in item 1. |
-| Agent trust store/enforcement | `crates/chv-agent-core/src/**` (new trust-state module, `controlplane_identity.rs`, `agent_server.rs`), `cmd/chv-agent/src/main.rs`, `identity.rs` | Durable trust-state read/validate/atomic write, pinned-key validation/fingerprint, reload-on-change; enrollment initial state after identity commit; dispatch interceptor enforcement rules; fail-closed status/messages without leaking trust set; no new agent listener. |
-| Trust/sign/apply/ack CLI | `cmd/chvctl/src/**` (`trust sign` offline), `cmd/chv-agent/src/main.rs` (`trust apply`), shared trust artifact crate/module; `cmd/chv-controlplane/src/main.rs` (`trust bootstrap-payload`, `adopt`) | `chvctl trust sign --key-file <path> --in <payload> --out <signed>` offline (no network/BFF); `chv-agent trust apply --file <signed> --ack-out <path>` local verify/persist/ack including initial apply and idempotent retry rules; `chv-controlplane trust bootstrap-payload --config <path> --out <path>` read-only offline canonical current-identity payload emission (deterministic epoch-1 bootstrap or completed current-epoch journal payload for epoch>1); shared canonical digest/signature/verifier tests. Key files validated as regular/no-symlink/owner-only where applicable; secrets never logged or put in argv. Existing `chvctl` contract surface untouched unless adding a documented offline command group. |
-| Adopt prerequisite | `cmd/chv-controlplane/src/main.rs`, `bootstrap/instance_lock.rs` (shared lock helper), `crates/chv-controlplane-service/src/**`, store promotion journal helper | Add `chv-controlplane adopt` subcommand surface with strict argument validation. Item 1 offline `--new-instance --config <path> --fence-confirmed --trust-update-out <path>` requires gate enabled (otherwise `FEATURE_DISABLED`), explicit `--fence-confirmed` (otherwise `CP_PROMOTION_FENCE_REQUIRED`), acquires the existing local instance lock and refuses if a local CP owns it, reads existing identity, atomically increments epoch/mints new UUID/records journal/audit row, and emits the canonical unsigned trust payload. Idempotent retry of an incomplete same-promotion transition re-emits its payload; conflicting epoch/promotion fails `CP_PROMOTION_EPOCH_CONFLICT`. `--record-trust-acks --config <path> --ack-dir <dir>` verifies node-signed acks against enrolled non-removed nodes, records them in the journal, refuses missing/live-node exclusions with `CP_PROMOTION_TRUST_INCOMPLETE`, and is idempotent. `--from-bundle`/`--recovery-key-file` restore/promotion paths are explicitly refused as not implemented in item 1 (typed unimplemented refusal) and no `snapshot verify` command is added. |
+| Agent trust store/enforcement | `crates/chv-agent-core/src/**` (new trust-state module, `controlplane_identity.rs`, `agent_server.rs`), `cmd/chv-agent/src/main.rs`, `identity.rs` | Durable marker/state/pending trust files under `{runtime_dir}/trust` derived from configured persistent `runtime_dir`; read/validate/atomic state-first write, pinned-key validation/fingerprint, reload-on-change; write-once TLS-verified enrollment bootstrap only when marker+state absent, with pending-trust crash retry before enrollment marker clear; dispatch interceptor enforcement on Unix+TCP; fail-closed status/messages without leaking trust set; no new agent listener. |
+| Trust/sign/apply/ack CLI | `cmd/chvctl/src/**` (`trust sign` offline), `cmd/chv-agent/src/main.rs` (`trust apply`), shared trust artifact crate/module; `cmd/chv-controlplane/src/main.rs` (`trust bootstrap-payload`, `adopt`) | `chvctl trust sign --key-file <path> --in <payload> --out <signed>` offline (no network/BFF); `chv-agent trust apply --file <signed> --ack-out <path>` local verify/persist/ack including initial/update/idempotent rules and pending-record cleanup; `chv-controlplane trust bootstrap-payload --config <path> --out <path>` read-only offline canonical current-identity payload emission (deterministic epoch-1 bootstrap or completed current-epoch journal payload for epoch>1). Preserve legacy positional config-path invocation and `--version`/`-V`; dispatch the new `trust`/`adopt` keywords without changing shipped systemd `ExecStart` lines (§4.2). Shared canonical digest/signature/verifier tests. Key files validated as regular/no-symlink/owner-only where applicable; secrets never logged or put in argv. Existing `chvctl` contract surface untouched unless adding a documented offline command group. |
+| Adopt prerequisite | `cmd/chv-controlplane/src/main.rs`, `bootstrap/instance_lock.rs` (shared lock helper), `crates/chv-controlplane-service/src/**`, store promotion journal helper | Add `chv-controlplane adopt` subcommand surface preserving positional config-path/`--version` behavior (§4.2), with strict argument validation. Item 1 offline `--new-instance --config <path> --promotion-id <uuid> --expected-epoch <u64> --fence-confirmed --trust-update-out <path>` requires gate enabled (`FEATURE_DISABLED` otherwise), explicit `--fence-confirmed` (`CP_PROMOTION_FENCE_REQUIRED`), exact current stored epoch matching `--expected-epoch`, a fresh `--promotion-id`, acquires the existing local instance lock and refuses if a local CP owns it, reads existing identity, atomically increments epoch/mints new cp UUID/records journal/audit row, and emits the canonical unsigned trust payload. Retry detection: same `--promotion-id` with matching recorded base/target epoch, new instance id, digest, and fence confirmation re-emits the recorded payload without advancing; any other `--expected-epoch`/reused-id/conflicting-field case fails `CP_PROMOTION_EPOCH_CONFLICT`. A second legitimate promotion requires the new current epoch and a new `--promotion-id` (§4.1). `--record-trust-acks --config <path> --ack-dir <dir>` verifies node-signed acks against enrolled non-removed nodes, records them in the journal, refuses missing/live-node exclusions with `CP_PROMOTION_TRUST_INCOMPLETE`, and is idempotent. `--from-bundle`/`--recovery-key-file` restore/promotion paths are explicitly refused as not implemented in item 1 (typed unimplemented refusal) and no `snapshot verify` command is added. |
 | Errors/audit | `crates/chv-errors/src/lib.rs`, CP audit usage | Add/map contract promotion codes `CP_PROMOTION_FENCE_REQUIRED`, `CP_PROMOTION_EPOCH_CONFLICT`, `CP_PROMOTION_TRUST_INCOMPLETE` with HTTP/gRPC classes per contract §11; audit identity initialization where appropriate, fence-confirmed promotion transition, ack recording, and refusal reasons without secrets. Existing `FEATURE_DISABLED`/`FAILED_PRECONDITION` mappings preserved. |
 
 ### 4.1 Bounded adopt/startup semantics (not a promotion claim)
@@ -469,9 +539,30 @@ the durable authority handoff substrate that later work item 6 will call:
   epoch, target epoch, new instance id, fence confirmation, trust-update digest,
   per-node ack state, state, audit id, and timestamps. Identity update + journal
   write are one SQLite transaction so a crash cannot leave epoch/instance
-  advanced without the journal (or vice versa). Retrying the same incomplete
-  transition re-emits the canonical payload; a different promotion/epoch
-  request conflicts.
+  advanced without the journal (or vice versa). The item-1 CLI requires
+  operator-supplied `--promotion-id <uuid>` and `--expected-epoch <u64>`:
+  - **New promotion:** stored epoch equals `--expected-epoch` and the supplied
+    `--promotion-id` has never been recorded; the command changes epoch to
+    `expected + 1`, mints a new `cp_instance_id`, records the journal entry
+    (base/target, new instance, fence confirmation, canonical payload digest,
+    audit id), and writes the unsigned trust payload to
+    `--trust-update-out`.
+  - **Idempotent retry:** stored epoch equals `expected + 1` and the journal
+    entry keyed by the same `--promotion-id` matches base `expected`, target
+    `expected + 1`, the stored `cp_instance_id` as its `new_cp_instance_id`,
+    its recorded payload digest, and fence confirmation (retry still requires
+    `--fence-confirmed`); it re-emits byte-identical recorded payload without
+    changing identity/epoch/journal. Same `promotion_id` after a completed
+    promotion follows the same idempotent re-emission rule and never advances
+    again.
+  - **Conflict:** any other stored-epoch/`--expected-epoch` relationship,
+    reuse of a `promotion_id` with different base/target epoch, instance,
+    digest, or fence value, or a request to advance from an already-advanced
+    epoch fails closed with `CP_PROMOTION_EPOCH_CONFLICT`.
+  - **Second promotion:** a genuine subsequent promotion requires
+    `--expected-epoch` equal to the new stored epoch and a new
+    `--promotion-id`; stale expected epochs or reused ids are rejected, so
+    tests can inject conflicts deterministically.
 - CP startup checks the durable journal/ack state before serving and refuses
   with `CP_PROMOTION_TRUST_INCOMPLETE` while a promotion lacks every required
   enrolled non-removed agent acknowledgement. An offline agent must apply the
@@ -500,11 +591,47 @@ the durable authority handoff substrate that later work item 6 will call:
   new epoch, a lower-epoch CP is rejected and the only safe paths are
   completing that promotion or a separately reviewed later higher-epoch
   transition from the promoted state. Never hand-edit live DB/trust files.
+- **Local-state-only boundary (not ADR-030 §6.6 complete):** item-1 CP startup
+  checks only local durable identity/journal state (plus local instance lock).
+  It does not probe reachable agents or detect/refuse a conflicting reachable
+  live remote epoch as required by ADR-030 §6.6 and replication contract §4.1;
+  that check remains deferred with fenced restore/promotion. Item-1 so-called
+  startup enforcement relies on the recorded operator fence assertion and
+  must not be described as live-epoch conflict detection, cross-host fencing,
+  or qualification-complete.
 
 No new CP/agent API, BFF route, metric, alert, WebUI string, capability token,
 or docs claim is added by work item 1. The feature gate stays default `false`;
 no screen or document may advertise replication, failover, HA, DR, or
 promotion as available.
+
+### 4.2 Legacy positional CLI compatibility and subcommand dispatch
+
+Shipped systemd units use positional config paths
+(`ExecStart=/usr/bin/chv-controlplane /etc/chv/controlplane.toml`,
+`ExecStart=/usr/bin/chv-agent /etc/chv/agent.toml`), and both binaries honor
+`--version`/`-V` before positional parsing. Adding `trust`/`adopt` must not
+break those invocations:
+
+- No-argument behavior, `--version`/`-V` handling, and a single positional
+  config path remain unchanged. Existing systemd ExecStart lines require no
+  packaging edit.
+- Subcommand mode is selected only when `argv[1]` is exactly a declared
+  keyword (`adopt` or `trust` for `chv-controlplane`; `trust` for
+  `chv-agent`) and contains no path separator. Any first argument containing a
+  path separator, or any token not matching a declared keyword, is treated as
+  the legacy config path exactly as `args().nth(1)` does today. A relative file
+  literally named `adopt`/`trust` is disambiguated as `./adopt`/`./trust` or an
+  absolute path.
+- Subcommands use strict argument parsing (missing/unknown subcommand flags
+  error as subcommands, e.g. `trust apply` without `--file`); legacy mode
+  retains existing config-path error behavior and does not interpret later
+  args as subcommands. `chvctl`'s existing clap surface is unchanged apart from
+  the offline `trust sign` command.
+- Tests spawn or parse the exact shipped unit ExecStart command lines for both
+  binaries, verify `--version`/`-V`, verify positional config invocation and
+  `./`-prefixed keyword disambiguation, and verify subcommand dispatch and
+  strict error cases.
 
 ## 5. Failure modes, fencing, and compatibility
 
@@ -513,6 +640,8 @@ promotion as available.
 | Gate disabled/default | No replication/snapshot/S3 claim or worker; identity metadata remains inert; `adopt` refuses `FEATURE_DISABLED`; existing single-host behavior unchanged. |
 | Old CP/old agent rolling upgrade | Upgrade CP first: it adds identity metadata fields/headers that old agents ignore. New agents without trust state stay on legacy transport auth (mTLS CN on TCP; peer-UID + `AgentAuth` on Unix) until pinned key + explicit signed trust apply; once trust state/marker exists, enforcement is strict on both transports. Old agents remain unenforced and are disclosed as a qualification gap, not claimed protected. |
 | No-key/legacy agent after epoch>1 | Not dead-ended: `chv-controlplane trust bootstrap-payload` emits the completed current-epoch payload from the durable journal, operator signs it offline, and initial `trust apply` establishes state at the current identity with no downgrade; until then legacy auth continues unless the agent gate is enabled (then fail closed). |
+| Re-enrollment / plaintext enrollment | Trust bootstrap is write-once only when marker and state are absent and enrollment was TLS-verified. Re-enrollment (cache/cert reset, restored old CP, different CP) never overwrites existing cluster id/epoch/trusted instances/applied tuple/key pin; differing CP identity is refused until signed update/re-adoption. Plaintext fallback writes no state/marker/pending; gate enabled fails closed. |
+| Crash during enrollment trust bootstrap | Pending-trust record is durable before trust state/marker and enrollment marker is not cleared while pending work is unresolved; startup/finalization retries pending bootstrap from the record without re-enrolling, reconciles state-present cases, and fails closed on marker-without-state or unresolved pending with gate enabled. |
 | Missing/invalid CP authority on enforcing agent | Reject on both Unix and TCP before handler side effects with fixed non-secret status; do not fall back to legacy transport-only auth. CP surfaces backend refusal truthfully. |
 | Untrusted instance or lower epoch | Agent rejects; no VM/lifecycle mutation. Same cluster lower epoch is never accepted. |
 | Equal epoch, different instance | Fail closed/ambiguous authority rejected; never choose one or "latest wins". |
@@ -520,7 +649,9 @@ promotion as available.
 | Duplicate/corrupt/missing trust state or key file | Present malformed/corrupt state, marker without state, state/marker disappearing after load, or symlink/wrong-fingerprint key fails closed on both transports; never silently trust-on-first-use, reset trust, or downgrade to legacy mode. |
 | Duplicate/copied CP DB with same identity | Agents cannot distinguish identical `(cluster_id, epoch, cp_instance_id)` copies; item 1 relies on explicit operator fencing and the adopt/trust flow, never starts two active CPs, and does not claim split-brain detection. Certificate revocation is not a data-plane fence. |
 | Adoption without fence / live local CP | Refused (`CP_PROMOTION_FENCE_REQUIRED` or local lock refusal) before identity change; fence confirmation recorded in journal/audit. Remote old active host fencing is an operator assertion, not remotely verified. |
+| Stale expected epoch or reused/conflicting promotion id | Refused `CP_PROMOTION_EPOCH_CONFLICT` unless the same promotion id matches recorded base/target/instance/digest/fence and stored epoch is `expected + 1` (idempotent re-emission with no advance); a second real promotion needs current expected epoch and new promotion id. |
 | Incomplete trust acks/offline live node | CP start refuses `CP_PROMOTION_TRUST_INCOMPLETE` independent of `[control_plane_replication]` gate and across item-1-or-newer binary rollback; `--record-trust-acks` refuses live-node exclusion; `restore_required`-style retry does not bypass missing acks. |
+| Reachable live remote epoch (ADR-030 §6.6) | Not implemented in item 1: startup enforcement is local-state-only (local identity/journal/lock), does not probe reachable agents, and is not §6.6/contract §4.1-complete. Only operator fence confirmation is recorded; no live-epoch detection or qualification claim. |
 | Crash during identity/journal transition | SQLite transaction preserves all-or-nothing; retry same promotion idempotently re-emits payload; conflicting retry fails closed. |
 | Old/unsupported proto peer | Additive fields/metadata ignored by older agents; new enforcing agent checks required headers after rollout. No fallback to plaintext/second auth channel. |
 | Rollback | Disable `[control_plane_replication]`/stop new behavior and revert to an item-1-or-newer binary: durable `cluster_identity`, journal, trust marker/state, and artifacts remain intact and authority/incomplete-promotion checks still apply. Roll back only by completing the promotion (all required acks) or restoring the pre-adopt DB when no agent applied the higher epoch (or restoring matching pre-adopt agent trust state from backup); trust epochs cannot be downgraded by signed update. A pre-item-1 binary ignores the checks and is not a safe rollback against post-adopt state; never hand-edit live DB/trust files. No migration rollback is needed because no migration is added. |
@@ -530,13 +661,16 @@ promotion as available.
 1. Implement/review item 1 with gate default off and no capability claim.
 2. In a later deployment sequence, provision the operator trust public key on
    agents and upgrade CP before agents; old agents ignore additive fields.
-3. New enrollments with the pinned key write initial trust state at enrollment.
-   Existing/no-key agents require explicit operator `chv-agent trust apply`
-   with an offline-signed current-identity payload (epoch-1 bootstrap or the
-   completed current-epoch payload when the cluster is already at epoch>1, as
-   emitted by `trust bootstrap-payload`); no trust-on-first-use. Only after
-   every agent is trusted/verified may a later replication/promotion slice rely
-   on enforcement.
+3. New enrollments over TLS-verified enrollment with the pinned key and with
+   trust marker/state absent write initial trust state once (write-once, with
+   pending-trust crash retry). Re-enrollment never overwrites existing trust.
+   Existing/no-key agents, and agents enrolled via plaintext fallback, require
+   explicit operator `chv-agent trust apply` with an offline-signed
+   current-identity payload (epoch-1 bootstrap or the completed current-epoch
+   payload when the cluster is already at epoch>1, as emitted by
+   `trust bootstrap-payload`); no trust-on-first-use. Only after every agent is
+   trusted/verified may a later replication/promotion slice rely on
+   enforcement.
 4. Enable `[control_plane_replication]` only after later reviewed slices and
    E14 qualification. To roll back an item-1-or-newer binary, disable the gate
    to stop new behavior and retain durable identity/journal/trust/artifacts for
@@ -551,20 +685,29 @@ promotion as available.
 ## 7. Interfaces and proto impact summary
 
 - `crates/chv-config`: `ControlPlaneReplicationConfig`,
-  `ControlPlaneReplicationS3Config`, validation (including receiver-service-user
-  `peer_storage_path` ownership/confinement) and default-off tests; legacy
-  authority refusal applies only to `AgentConfig` unless CP authority mode is
-  explicitly introduced (not in item 1).
+  `ControlPlaneReplicationS3Config`, basic path-syntax validation and
+  default-off tests; receiver-service-user `peer_storage_path` ownership and
+  per-artifact-operation confinement re-checks are deferred to the receiver
+  slice. Legacy authority refusal applies only to `AgentConfig` unless CP
+  authority mode is explicitly introduced (not in item 1). Trust file paths are
+  derived from the configured persistent `runtime_dir`.
 - `crates/chv-errors`: promotion error codes/mappings (§11 contract).
 - `crates/chv-common`: authority metadata key constants; shared canonical
   identity/trust types or module boundary.
 - `proto/controlplane/control-plane-node.proto`: additive
   `EnrollmentResponse` fields 13–15; regenerate via workspace build only.
-- CP store/service/bootstrap/CLI: identity singleton, authority injection,
-  promotion journal JSON/acks, `trust bootstrap-payload` and `adopt`
-  prerequisite CLI, gate-independent startup refusal.
-- Agent core/CLI: durable marker/trust store, pinned key, transport-independent
-  authority interceptor on both Unix and TCP, `trust apply`.
+- CP store/service/bootstrap/CLI: identity singleton (ULID cluster id, UUID
+  instance/promotion ids), authority injection, promotion journal JSON/acks
+  with later relational reconciliation obligation, `trust bootstrap-payload`
+  and `adopt` (`--promotion-id`/`--expected-epoch`) prerequisite CLI, and
+  local-state-only gate-independent startup refusal.
+- Agent core/CLI: durable marker/state/pending trust store under
+  `{runtime_dir}/trust`, TLS-verified write-once enrollment bootstrap,
+  pinned key, transport-independent authority interceptor on both Unix and TCP,
+  `trust apply`.
+- CLI compatibility: positional config-path/`--version` behavior preserved for
+  both daemons; keyword-only subcommand dispatch with shipped systemd command
+  line tests (§4.2).
 - `chvctl`: offline `trust sign`; `chvctl sync status` remains deferred.
 - No Core schema/proto migration; no CP migration; no WebUI/BFF/metrics/alerts
   until deferred slices.
@@ -573,12 +716,12 @@ promotion as available.
 
 **Targeted tests during implementation (unit/integration, first pass):**
 
-- Config default-off for CP/agent, S3 dependency/TLS validation, peer path
-  absolute/outside runtime-tmp/no traversal/symlink refusal, receiver
-  service-user ownership mismatch and group/world-writable refusal, safe
-  re-check helper refusing a path that changes ownership or gains a symlink
-  before a later artifact operation, agent-only legacy authority refusal (CP
-  adds no authority-mode check), no reuse of `[ha]`/`[backup]`.
+- Config default-off for CP/agent, S3 dependency/TLS validation, basic peer
+  path absolute/outside runtime-tmp/no traversal/symlink syntax refusal,
+  agent-only legacy authority refusal (CP adds no authority-mode check), no
+  reuse of `[ha]`/`[backup]`. Receiver-service-user ownership and
+  per-artifact-operation confinement/ownership re-check tests are explicitly
+  deferred to the receiver slice and are not item-1 acceptance evidence.
 - Identity singleton initialization/idempotent restart/malformed-conflict
   refusal, `cp_boot_id` per-process diagnostic only, epoch overflow refusal,
   atomic identity+journal transaction and retry idempotency.
@@ -586,16 +729,25 @@ promotion as available.
   dispatch helper including streaming; mTLS CN still checked on TCP; enforcing
   agent refuses missing/duplicate/malformed metadata on both Unix and TCP.
 - Trust state enrollment bootstrap (no signed artifact required; validates/pins
-  local key file and writes CP identity fields with applied tuple absent), no
-  key -> legacy warning/no trust state, durable non-transient path validation,
-  state-first/marker-second crash ordering (crash before state rename retries
-  enrollment/initial apply; crash after state rename before marker is treated
-  configured and recreates marker without downgrade), marker present with
-  missing/malformed state fail-closed at startup and dispatch, state or marker
-  disappearing after load fails closed, partial applied-tuple schema
-  rejection, atomic fsync+rename crash/partial-file tests, live reload on
-  apply, pinned key fingerprint/symlink/ownership failures, malformed state
-  fail-closed.
+  local key file and writes CP identity fields with applied tuple absent),
+  write-once guard: only marker+state absent; re-enrollment/cache or cert reset/
+  restored old CP/different CP does not overwrite cluster id, epoch, trusted
+  instances, applied tuple, or key pin and cannot bypass signed updates or
+  epoch monotonicity; marker-without-state not repaired. TLS-verified
+  enrollment required; plaintext fallback writes no state/marker/pending and
+  gate-on fails closed. Enrollment ordering/pending-trust tests at every crash
+  point (before pending, pending->state, state->marker, marker->pending
+  removal, pending removal->enrollment-marker clear) plus restart/finalization
+  retry without re-enrollment and pending cleanup on apply. No key -> legacy
+  warning/no trust state; trust files derived from persistent configured
+  `runtime_dir` (transient refused), state-first/marker-second crash ordering
+  (crash before state rename retries initial apply; crash after state rename
+  before marker is treated configured and recreates marker without downgrade),
+  marker present with missing/malformed state fail-closed at startup and
+  dispatch, state or marker disappearing after load fails closed, partial
+  applied-tuple schema rejection, atomic fsync+rename crash/partial-file
+  tests, live reload on apply, pinned key fingerprint/symlink/ownership
+  failures, malformed state fail-closed.
 - Enforcement matrix on both Unix (default) and TCP listeners: trusted accept;
   untrusted/lower epoch/equal-epoch different instance/different cluster
   reject; closure of VMs untouched; old agent ignore compatibility.
@@ -603,8 +755,9 @@ promotion as available.
   completed-current-epoch-journal payload emission at epoch>1,
   Ed25519 sign/verify/tamper/wrong-key; initial apply only with marker+state
   absent and valid pinned key for current identity (epoch 1 and epoch>1),
-  pins fingerprint, fills applied tuple, emits ack, rejects marker without
-  state/transient path/missing or swapped key/wrong previous-new epoch; update
+  pins fingerprint, fills applied tuple, clears any pending record, emits
+  ack, rejects marker without state/transient path/missing or swapped
+  key/wrong previous-new epoch; update
   strict monotonic +1 (including from enrollment-only state), identical
   applied `(promotion_id, digest)` idempotent retry reproduces same
   ack/applied_at and recreates missing marker, same promotion/different digest
@@ -617,16 +770,26 @@ promotion as available.
   signature verified with embedded cert public key, atomic transaction
   re-checking node state/rotation/revocation, duplicate acks idempotent,
   conflicting acks reject, live-node exclusion refused.
-- Adopt prerequisite: gate-off/fence/local-lock/restore-flag refusals, epoch+1/
-  new UUID/journal/audit/payload digest, read-only current-identity
-  `trust bootstrap-payload` (deterministic epoch 1, refuses incomplete
-  journal), incomplete-promotion startup refusal independent of gate
-  disablement and across item-1-binary rollback, `--record-trust-acks`
-  idempotence, no active path/bundle mutation.
+- CLI compatibility: tests parse/spawn exact shipped systemd ExecStart lines
+  (`/usr/bin/chv-controlplane /etc/chv/controlplane.toml`,
+  `/usr/bin/chv-agent /etc/chv/agent.toml`), `--version`/`-V`, positional
+  config path, `./`-prefixed keyword filename disambiguation, strict
+  subcommand args, and missing/unknown subcommand errors; packaging units
+  require no change.
+- Adopt prerequisite: gate-off/fence/local-lock/restore-flag refusals,
+  required `--promotion-id`/`--expected-epoch`, epoch+1/new cp UUID/journal/
+  audit/payload digest, idempotent retry re-emits identical payload without
+  advance, stale expected epoch/reused or conflicting promotion id yields
+  `CP_PROMOTION_EPOCH_CONFLICT`, second promotion needs new expected epoch+id,
+  read-only current-identity `trust bootstrap-payload` (deterministic epoch 1,
+  refuses incomplete journal), incomplete-promotion startup refusal independent
+  of gate disablement and across item-1-binary rollback,
+  `--record-trust-acks` idempotence, no active path/bundle mutation.
 - Rollback/regression: default gate off leaves existing tests/fixtures
   unchanged; completed-promotion rollback vs pre-adopt-DB restore only before
-  any agent applied the higher epoch; no signed epoch downgrade; no Core/CP
-  migration files or pinned hashes edited.
+  any agent applied the higher epoch; no signed epoch downgrade; startup
+  enforcement is local-state-only with no reachable-live-epoch probe (§4.1
+  non-claim asserted); no Core/CP migration files or pinned hashes edited.
 
 **Repository validation ladder:** targeted `cargo check -p <package>`,
 `cargo test -p <package>`, `cargo clippy -p <package> --all-targets -- -D
@@ -659,6 +822,13 @@ from this plan.
 - It does not claim cross-host split-brain detection or remote fencing; same-
   identity copied databases require explicit operator fencing, and certificate
   revocation is not a data-plane fence.
+- It does not claim ADR-030 §6.6/replication-contract §4.1 reachable-live-epoch
+  detection; item-1 startup authority checks are local-state-only and rely on
+  recorded operator fence confirmation. Receiver `peer_storage_path`
+  service-user ownership and per-artifact-operation confinement checks are
+  deferred, not claimed, in item 1.
+- Cluster identity uses ADR-030's proposed ULID `cluster_id`; CP instance and
+  promotion ids are UUIDs. No undocumented UUIDv7/ULID split is claimed.
 - It reserves no migration slot and copies no stale illustrative migration
   number; any future proven schema need requires explicit review and the
   then-current next free slot.
