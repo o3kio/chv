@@ -10709,6 +10709,46 @@ impl Orchestrator {
                     "DeleteVm completion detached no volume attachments by this completion"
                 );
             }
+        } else if accepted && is_core_managed_start_vm_row(row) {
+            // #1256 Wave 9 L4a: a terminal Succeeded Core-managed StartVm
+            // proves the VMM started. Converge the VM's observed power state
+            // to Running at the operation's desired generation in the same
+            // guarded transaction so BFF/CP projection stops showing the
+            // stale pre-start observation without waiting for telemetry.
+            // The store additionally fences convergence to the currently
+            // authoritative desired state, so a start superseded by a newer
+            // StopVm/PauseVm/DeleteVm cannot stamp Running over that intent.
+            // Failed/refused/legacy starts never take this branch.
+            let observed_generation = row
+                .desired_generation
+                .and_then(|generation| u64::try_from(generation).ok())
+                .filter(|generation| *generation > 0)
+                .map(Generation::new);
+            let converged = self
+                .operation_repo
+                .complete_start_vm_succeeded(status_update, &row.resource_id, observed_generation)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to complete StartVm {} and converge its observed state: {e}",
+                        row.operation_id
+                    ),
+                })?;
+            applied = converged;
+            if converged {
+                info!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    observed_generation = ?observed_generation.map(Generation::get),
+                    "Core-managed start succeeded; completion committed with desired-state-fenced observed convergence"
+                );
+            } else {
+                debug!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    "Core-managed start completion did not win the terminal transition"
+                );
+            }
         } else if !accepted
             && matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume")
         {
@@ -36702,6 +36742,315 @@ mod tests {
             2,
             "terminal StartVm rows must never be re-dispatched"
         );
+    }
+
+    /// #1256 Wave 9 L4a: the immediate winner projection regression. Two
+    /// stopped VMs with stale Stopped observations race parallel Core-managed
+    /// StartVm operations. The winner's terminal Succeeded ack must converge
+    /// its observed row to Running at the accepted desired generation in the
+    /// same guarded transition (no telemetry tick); the refused VM's typed
+    /// failure must leave its stale non-Running observation untouched; and a
+    /// later lower-generation report must not rewind the winner.
+    #[tokio::test]
+    async fn core_managed_parallel_start_winner_converges_immediate_running_and_refused_stays_stopped(
+    ) {
+        use chv_controlplane_store::{ObservedStateRepository, VmObservedStateInput};
+
+        let pool = create_test_pool().await;
+        let node = "node-start-immediate";
+        let winner_vm = "vm-start-immediate-winner";
+        let refused_vm = "vm-start-immediate-refused";
+        let winner = "op-start-immediate-winner";
+        let refused = "op-start-immediate-refused";
+        let desired_generation = 42_i64;
+        seed_node(&pool, node).await;
+        set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+        for (vm, op) in [(winner_vm, winner), (refused_vm, refused)] {
+            seed_vm(&pool, vm, node).await;
+            sqlx::query(
+                "UPDATE vm_desired_state \
+                 SET desired_generation = ?, desired_power_state = 'Running' \
+                 WHERE vm_id = ?",
+            )
+            .bind(desired_generation)
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .expect("set accepted start generation");
+            seed_lifecycle_op(&pool, op, "StartVm", vm, desired_generation, "Accepted").await;
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                  last_error, observed_power_state) \
+                 VALUES (?, ?, 'Stopped', 'Unknown', ?, \
+                         'stale pre-start observation', 'Stopped')",
+            )
+            .bind(vm)
+            .bind(desired_generation - 1)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("seed stale stopped observation");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_start_vm_ack_for_operation(
+            winner,
+            chv_common::ACK_STATUS_OK,
+            "",
+            "core operation start succeeded",
+        );
+        agent.set_start_vm_ack_for_operation(
+            refused,
+            chv_common::ACK_STATUS_FAILED,
+            "HUGE_PAGE_CAPACITY_EXHAUSTED",
+            "core operation start is terminally Failed: host hugepage pool has no free 2 MiB pages",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("parallel start tick");
+
+        async fn observed_row(
+            pool: &StorePool,
+            vm_id: &str,
+        ) -> (i64, String, Option<String>, Option<String>, Option<String>) {
+            sqlx::query_as(
+                "SELECT observed_generation, runtime_status, health_status, last_error, \
+                        observed_power_state \
+                 FROM vm_observed_state WHERE vm_id = ?",
+            )
+            .bind(vm_id)
+            .fetch_one(pool)
+            .await
+            .expect("read observed row")
+        }
+
+        let (winner_status, _, _, _, _, _) = op_row(&pool, winner).await;
+        assert_eq!(winner_status, "Succeeded");
+        assert_eq!(
+            observed_row(&pool, winner_vm).await,
+            (
+                desired_generation,
+                "Running".to_string(),
+                None,
+                None,
+                Some("Running".to_string())
+            ),
+            "the start winner must project Running immediately at the accepted generation"
+        );
+
+        let (refused_status, refused_code, refused_message, _, _, _) = op_row(&pool, refused).await;
+        assert_eq!(refused_status, "Failed");
+        assert_eq!(
+            refused_code.as_deref(),
+            Some("HUGE_PAGE_CAPACITY_EXHAUSTED")
+        );
+        assert!(refused_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("host hugepage pool has no free 2 MiB pages"));
+        assert_eq!(
+            observed_row(&pool, refused_vm).await,
+            (
+                desired_generation - 1,
+                "Stopped".to_string(),
+                Some("Unknown".to_string()),
+                Some("stale pre-start observation".to_string()),
+                Some("Stopped".to_string())
+            ),
+            "a refused start must remain fail-closed non-Running, never fabricating Running"
+        );
+
+        // A late lower-generation telemetry report arriving after the
+        // immediate convergence must not rewind the winner to Stopped.
+        let observed_repo = ObservedStateRepository::new(pool.clone());
+        observed_repo
+            .upsert_vm(&VmObservedStateInput {
+                vm_id: ResourceId::new(winner_vm).expect("winner vm id"),
+                observed_generation: Generation::new((desired_generation - 1) as u64),
+                runtime_status: "Stopped".to_string(),
+                health_status: Some("Unknown".to_string()),
+                observed_power_state: Some("Stopped".to_string()),
+                memory_actual_bytes: None,
+                node_id: Some(NodeId::new(node).expect("node id")),
+                cloud_hypervisor_pid: None,
+                api_socket_path: None,
+                last_error: Some("late stale report".to_string()),
+                last_transition_unix_ms: None,
+                observed_unix_ms: now_unix_ms(),
+            })
+            .await
+            .expect("stale telemetry report");
+        assert_eq!(
+            observed_row(&pool, winner_vm).await,
+            (
+                desired_generation,
+                "Running".to_string(),
+                None,
+                None,
+                Some("Running".to_string())
+            ),
+            "the monotonic guard must block a late lower-generation report from rewinding the winner"
+        );
+    }
+
+    /// #1256 Wave 9 L4a review regression: a Core-managed StartVm at generation
+    /// G whose dispatch was already in flight when a newer StopVm/PauseVm/DeleteVm
+    /// was accepted at G+1 must not stamp observed Running over that newer
+    /// intent. Both terminalisation entry points (dispatch ack and Core journal
+    /// observation) share the fenced completion and must leave the stale
+    /// non-Running observation untouched while the newer operation stays
+    /// authoritative.
+    #[tokio::test]
+    async fn superseded_core_managed_start_completion_does_not_stamp_running() {
+        let node = "node-start-superseded";
+        let start_generation = 42_i64;
+        let newer_generation = 43_i64;
+        for (case, newer_type, newer_power_state, newer_desired_status) in [
+            ("stop", "StopVm", "Stopped", None::<&str>),
+            ("pause", "PauseVm", "Paused", None),
+            ("delete", "DeleteVm", "Deleted", None),
+            ("bff-delete", "DeleteVm", "Running", Some("Deleting")),
+        ] {
+            for lane in ["ack", "journal"] {
+                let pool = create_test_pool().await;
+                let vm_id = format!("vm-start-superseded-{case}-{lane}");
+                let operation_id = format!("op-start-superseded-{case}-{lane}");
+                let newer_operation_id = format!("op-newer-{case}-{lane}");
+                seed_node(&pool, node).await;
+                set_node_authority(&pool, node, AUTHORITY_MODE_CORE_MANAGED).await;
+                seed_vm(&pool, &vm_id, node).await;
+                sqlx::query(
+                    "UPDATE vm_desired_state \
+                     SET desired_generation = ?, desired_power_state = 'Running' \
+                     WHERE vm_id = ?",
+                )
+                .bind(start_generation)
+                .bind(&vm_id)
+                .execute(&pool)
+                .await
+                .expect("set accepted start generation");
+                seed_lifecycle_op(
+                    &pool,
+                    &operation_id,
+                    "StartVm",
+                    &vm_id,
+                    start_generation,
+                    "Accepted",
+                )
+                .await;
+                sqlx::query(
+                    "INSERT INTO vm_observed_state \
+                     (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                      last_error, observed_power_state) \
+                     VALUES (?, ?, 'Stopped', 'Unknown', ?, \
+                             'stale pre-start observation', 'Stopped')",
+                )
+                .bind(&vm_id)
+                .bind(start_generation - 1)
+                .bind(node)
+                .execute(&pool)
+                .await
+                .expect("seed stale pre-start observation");
+
+                // The newer lifecycle mutation was accepted while the start
+                // was in flight: its intent write advanced desired state.
+                seed_lifecycle_op(
+                    &pool,
+                    &newer_operation_id,
+                    newer_type,
+                    &vm_id,
+                    newer_generation,
+                    "Accepted",
+                )
+                .await;
+                sqlx::query(
+                    "UPDATE vm_desired_state \
+                     SET desired_generation = ?, desired_power_state = ?, desired_status = ? \
+                     WHERE vm_id = ?",
+                )
+                .bind(newer_generation)
+                .bind(newer_power_state)
+                .bind(newer_desired_status)
+                .bind(&vm_id)
+                .execute(&pool)
+                .await
+                .expect("accept newer lifecycle intent");
+
+                let mut row =
+                    claimed_lifecycle_row(&operation_id, "StartVm", &vm_id, start_generation);
+                row.node_id = Some(node.to_string());
+                row.node_authority_mode = Some(AUTHORITY_MODE_CORE_MANAGED.to_string());
+                let orchestrator = test_orchestrator(&pool, "unused-{node_id}.sock");
+                let applied = if lane == "ack" {
+                    let status_update = OperationStatusUpdateInput {
+                        operation_id: OperationId::new(operation_id.clone())
+                            .expect("start operation id"),
+                        status: OperationStatus::Succeeded,
+                        error_code: None,
+                        error_message: None,
+                        observed_generation: None,
+                        updated_by: Some("orchestrator".into()),
+                        updated_unix_ms: now_unix_ms(),
+                    };
+                    orchestrator
+                        .apply_terminal_ack_outcome(&row, &status_update)
+                        .await
+                        .expect("superseded start ack completion")
+                } else {
+                    orchestrator
+                        .terminalise_observed_core_operation(
+                            &row,
+                            true,
+                            String::new(),
+                            String::new(),
+                        )
+                        .await
+                        .expect("superseded start journal completion")
+                };
+                assert!(
+                    applied,
+                    "{case}/{lane}: the old active StartVm still terminalizes truthfully"
+                );
+
+                let (start_status, _, _, _, _, _) = op_row(&pool, &operation_id).await;
+                assert_eq!(start_status, "Succeeded", "{case}/{lane}");
+                let (newer_status, _, _, _, _, _) = op_row(&pool, &newer_operation_id).await;
+                assert_eq!(
+                    newer_status, "Accepted",
+                    "{case}/{lane}: the newer {newer_type} intent remains authoritative"
+                );
+                let observed: (i64, String, Option<String>, Option<String>, Option<String>) =
+                    sqlx::query_as(
+                        "SELECT observed_generation, runtime_status, health_status, \
+                                last_error, observed_power_state \
+                         FROM vm_observed_state WHERE vm_id = ?",
+                    )
+                    .bind(&vm_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read observed row");
+                assert_eq!(
+                    observed,
+                    (
+                        start_generation - 1,
+                        "Stopped".to_string(),
+                        Some("Unknown".to_string()),
+                        Some("stale pre-start observation".to_string()),
+                        Some("Stopped".to_string())
+                    ),
+                    "{case}/{lane}: a superseded start completion must not stamp Running over newer intent"
+                );
+            }
+        }
     }
 
     /// #947: the guarded terminal transition is exactly-once. If a racing
