@@ -12473,6 +12473,12 @@ fn online_harness(
     harness_with(|rt| rt.with_volume_in_use(Arc::new(StaticResizeEvidence(evidence))))
 }
 
+/// Snapshot of the mock stord session bindings `(volume, vm, handle, status)`.
+///
+/// Equality is a regression **guard** that these resize/stop paths do not
+/// close, reopen, detach, or rebind sessions. The mock controller's resize path
+/// never rewrites sessions, so this is not positive proof of underlying stord
+/// identity preservation; it only catches unexpected session mutation.
 fn session_identities(
     controller: &MockHostResourceController,
 ) -> Vec<(String, String, String, String)> {
@@ -12786,7 +12792,9 @@ async fn online_resize_partial_retry_revalidates_stord_and_retries_only_device()
         OperationStatus::Failed
     );
 
-    // Same operation id/key re-arms the partial row preserving events.
+    // Re-submitting the same idempotency key (even with a fresh submitted
+    // operation id) maps back to the existing partial row and re-arms it
+    // while preserving events.
     let rearmed = fixture
         .authority
         .submit(online_seed_submission(
@@ -13185,45 +13193,8 @@ async fn online_resize_lost_reply_through_executor_is_inspect_required_without_r
     let scan = executor.scan_ready().await.expect("initial scan");
     assert_eq!(scan.scheduled, vec![operation_id.clone()]);
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let scan = executor.scan_ready().await.expect("observation scan");
-        if scan.inspect_required.contains(&operation_id) {
-            assert!(
-                !scan.scheduled.contains(&operation_id),
-                "ambiguous operation must not be rescheduled"
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "ambiguous online resize was not classified InspectRequired: {scan:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-
-    // Exact idempotent replay must not rearm or reschedule the in-doubt
-    // operation, and repeated scans must remain observation-only.
-    let replay = fixture
-        .authority
-        .submit(online_seed_submission(
-            command,
-            "op-online-lost-reply",
-            "online-lost-reply-key",
-            None,
-        ))
-        .await
-        .expect("idempotent replay");
-    assert_eq!(replay.disposition, Acceptance::Replay);
-    assert_eq!(replay.operation.id, operation_id);
-    assert_eq!(replay.operation.status, OperationStatus::Running);
-    let scan = executor
-        .scan_ready()
-        .await
-        .expect("replay observation scan");
-    assert!(scan.inspect_required.contains(&operation_id));
-    assert!(!scan.scheduled.contains(&operation_id));
-
+    // Shutdown deterministically awaits the in-flight task and records the
+    // abandonment marker; no wall-clock polling is needed to observe it.
     let report = executor.shutdown().await.expect("shutdown");
     assert_eq!(report.completed, 0, "ambiguous outcome is never success");
     assert_eq!(report.failures.len(), 1);
@@ -13261,6 +13232,71 @@ async fn online_resize_lost_reply_through_executor_is_inspect_required_without_r
         serde_json::json!({"source": "executor-abandonment", "code": "RUNTIME_AMBIGUOUS"})
     );
 
+    // A fresh executor models process restart: the ambiguous operation must
+    // still classify as InspectRequired and never be rescheduled or replayed.
+    let restarted = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("fresh executor");
+    let restart_scan = restarted.scan_ready().await.expect("restart scan");
+    assert!(
+        restart_scan.inspect_required.contains(&operation_id),
+        "restart classification must keep the ambiguity InspectRequired: {restart_scan:?}"
+    );
+    assert!(
+        restart_scan.scheduled.is_empty(),
+        "restart must never reschedule the ambiguous operation: {restart_scan:?}"
+    );
+    assert!(restart_scan.quarantined.is_empty());
+
+    // Exact idempotent replay must not rearm or reschedule the in-doubt
+    // operation, and repeated scans must remain observation-only.
+    let replay = fixture
+        .authority
+        .submit(online_seed_submission(
+            command,
+            "op-online-lost-reply",
+            "online-lost-reply-key",
+            None,
+        ))
+        .await
+        .expect("idempotent replay");
+    assert_eq!(replay.disposition, Acceptance::Replay);
+    assert_eq!(replay.operation.id, operation_id);
+    assert_eq!(replay.operation.status, OperationStatus::Running);
+    let replay_scan = restarted
+        .scan_ready()
+        .await
+        .expect("replay observation scan");
+    assert!(replay_scan.inspect_required.contains(&operation_id));
+    assert!(
+        replay_scan.scheduled.is_empty(),
+        "replay must remain observation-only: {replay_scan:?}"
+    );
+    let restart_report = restarted.shutdown().await.expect("restart shutdown");
+    assert_eq!(restart_report.acquired, 0);
+    assert_eq!(restart_report.completed, 0);
+    assert!(
+        restart_report.failures.is_empty(),
+        "restart re-observation must not retry or fail again: {restart_report:?}"
+    );
+    let entry_after_restart = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("ambiguous entry after restart");
+    assert_eq!(
+        entry_after_restart.operation.status,
+        OperationStatus::Running
+    );
+    assert_eq!(
+        entry_after_restart.operation.attempt_count, 1,
+        "restart/replay must not claim the ambiguous operation again"
+    );
+
     assert_eq!(
         h.controller.resize_calls.lock().unwrap().len(),
         1,
@@ -13294,7 +13330,7 @@ async fn online_resize_lost_reply_through_executor_is_inspect_required_without_r
     assert_eq!(
         session_identities(&h.controller),
         sessions_before,
-        "the VM/attachment/session identity binding is preserved for inspection"
+        "session snapshot guard: ambiguity must not close/reopen/detach the mock session"
     );
     let events = resize_events(&fixture.authority, &operation_id).await;
     assert_eq!(
@@ -13454,7 +13490,11 @@ async fn online_resize_stale_generation_through_executor_is_terminal_typed_refus
             .map(String::as_str),
         Some("Running")
     );
-    assert_eq!(session_identities(&h.controller), sessions_before);
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: refusal must not close/reopen/detach the mock session"
+    );
     assert_eq!(
         fixture
             .authority
@@ -13551,7 +13591,8 @@ async fn online_resize_partial_retry_through_executor_rearms_same_operation_idem
         vec!["resize.storage_grown", "resize.device_pending"]
     );
 
-    // Same operation id/key re-arms the exact existing operation.
+    // Re-submitting the same idempotency key with a fresh submitted operation
+    // id maps back to the existing partial row and re-arms that same operation.
     let rearmed = fixture
         .authority
         .submit(online_seed_submission(
@@ -13561,7 +13602,7 @@ async fn online_resize_partial_retry_through_executor_rearms_same_operation_idem
             None,
         ))
         .await
-        .expect("same-operation partial retry re-arms");
+        .expect("same-idempotency-key partial retry re-arms the existing operation");
     assert_eq!(rearmed.disposition, Acceptance::Replay);
     assert_eq!(rearmed.operation.id, operation_id);
     assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
@@ -13634,7 +13675,11 @@ async fn online_resize_partial_retry_through_executor_rearms_same_operation_idem
             .map(String::as_str),
         Some("Running")
     );
-    assert_eq!(session_identities(&h.controller), sessions_before);
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: partial retry must not close/reopen/detach the mock session"
+    );
     let events = resize_events(&fixture.authority, &operation_id).await;
     assert_eq!(
         events
@@ -13668,8 +13713,55 @@ async fn online_resize_partial_retry_through_executor_rearms_same_operation_idem
     fixture.finish().await;
 }
 
+/// Wraps the real runtime so the executor-facing seam records whether two
+/// scheduled operations ever enter `CoreVmRuntime::execute` concurrently. The
+/// short sleep widens the overlap window if the per-VM lock were missing.
+struct RaceObservedRuntime {
+    inner: Arc<CloudHypervisorCoreRuntime>,
+    active: std::sync::Mutex<Vec<String>>,
+    overlaps: std::sync::Mutex<Vec<String>>,
+    max_active: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CoreVmRuntime for RaceObservedRuntime {
+    async fn execute(
+        &self,
+        operation: OperationJournalEntry,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let operation_id = operation.operation.id.to_string();
+        {
+            let mut active = self.active.lock().unwrap();
+            if !active.is_empty() {
+                self.overlaps
+                    .lock()
+                    .unwrap()
+                    .push(format!("{operation_id} entered while {active:?} active"));
+            }
+            active.push(operation_id.clone());
+            self.max_active
+                .fetch_max(active.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let result = self.inner.execute(operation).await;
+        self.active
+            .lock()
+            .unwrap()
+            .retain(|active_id| active_id != &operation_id);
+        result
+    }
+
+    async fn bind_migration_authority(&self, authority: AuthorityHandle) {
+        self.inner.bind_migration_authority(authority).await;
+    }
+}
+
+/// Submitting StopVm synchronously persists desired power state `Stopped`
+/// before the executor starts, so an already-accepted online resize must fail
+/// closed regardless of ordering. The executor-facing runtime wrapper also
+/// proves the same-VM operations never overlap in `execute` (single-writer).
 #[tokio::test]
-async fn online_resize_serializes_with_concurrent_stop_and_fails_closed_without_mutation() {
+async fn online_resize_accepted_before_stop_intent_fails_closed_under_serialized_execution() {
     let fixture = OnlineAuthority::running().await;
     settle_ready_operations(&fixture.authority).await;
     let h = online_harness(online_attached_evidence(
@@ -13724,9 +13816,15 @@ async fn online_resize_serializes_with_concurrent_stop_and_fails_closed_without_
         .expect("concurrent stop accepted");
     assert_eq!(accepted_stop.disposition, Acceptance::Accepted);
 
+    let observed_runtime = Arc::new(RaceObservedRuntime {
+        inner: h.runtime.clone(),
+        active: std::sync::Mutex::new(Vec::new()),
+        overlaps: std::sync::Mutex::new(Vec::new()),
+        max_active: std::sync::atomic::AtomicUsize::new(0),
+    });
     let executor = JournalExecutor::start(
         fixture.authority.execution_handle(),
-        h.runtime.clone(),
+        observed_runtime.clone(),
         2,
         4,
     )
@@ -13737,11 +13835,25 @@ async fn online_resize_serializes_with_concurrent_stop_and_fails_closed_without_
         2,
         "both racing ops are scheduled: {scan:?}"
     );
+    assert!(scan.scheduled.contains(&accepted_resize.operation.id));
+    assert!(scan.scheduled.contains(&stop_id));
     let report = executor.shutdown().await.expect("race shutdown");
     assert_eq!(report.completed, 2);
     assert!(
         report.failures.is_empty(),
         "deterministic refusal is terminal, never ambiguous/quarantined: {report:?}"
+    );
+    assert!(
+        observed_runtime.overlaps.lock().unwrap().is_empty(),
+        "same-VM resize and stop must never overlap in runtime execute: {:?}",
+        observed_runtime.overlaps.lock().unwrap()
+    );
+    assert_eq!(
+        observed_runtime
+            .max_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "same-VM resize and stop must execute single-writer"
     );
 
     let resize = fixture
@@ -13792,7 +13904,7 @@ async fn online_resize_serializes_with_concurrent_stop_and_fails_closed_without_
     assert_eq!(
         session_identities(&h.controller),
         sessions_before,
-        "stop race must not corrupt the volume/VM/attachment session identity"
+        "session snapshot guard: stop race must not close/reopen/detach the mock session"
     );
     assert!(resize_events(&fixture.authority, &resize.operation.id)
         .await

@@ -2155,6 +2155,12 @@ added on branch `test/1203-o3-fault-race-seams` based on
   mock adapter/controller and executor seams; no production bypass flag,
   identity/session validation weakening, generation/observed-power gate
   weakening, migration change, proto change, or generated-code edit was made.
+- **Session-identity assertions are regression guards, not positive proof.**
+  The tests compare snapshots of `MockHostResourceController::volume_sessions`
+  before and after execution. The mock resize path never rewrites sessions, so
+  the equality check catches unexpected session close/reopen/detach/rebind
+  mutations introduced by the tested runtime/executor paths; it does not prove
+  underlying stord session-identity preservation.
 
 ### Automated gaps now covered by deterministic tests
 
@@ -2162,16 +2168,20 @@ added on branch `test/1203-o3-fault-race-seams` based on
    `crates/chv-agent-runtime-ch/tests/core_runtime_test.rs`:
    `online_resize_lost_reply_through_executor_is_inspect_required_without_replay`.
    Drives a real `CloudHypervisorCoreRuntime` through `JournalExecutor` with a
-   one-shot ambiguous device-side `OutcomeUnknown` reply. Asserts the operation
-   remains `Running` (not `Succeeded`/terminal), carries a durable recovery
-   assessment (`ExitedOwned` / `ExitedPendingPolicy`) whose evidence names
-   `RUNTIME_AMBIGUOUS`, appears in `InspectRequired` and never in scheduled
-   work on subsequent scans/idempotent replay, is claimed exactly once, and
-   reports `ExecutionFailureCode::RuntimeAmbiguous` at shutdown. Asserts exactly
-   one backing-store attempt and one device-send attempt (no blind replay),
-   no destroy/truncate, no lifecycle/start/pause/resume/recreate mutation, VM
-   remains `Running`, durable attachment/session identity is unchanged, and only
-   the pre-reply `resize.storage_grown` evidence exists (no fabricated
+   one-shot ambiguous device-side `OutcomeUnknown` reply. Shutdown
+   deterministically drains the in-flight task (no wall-clock polling), then a
+   fresh executor models process restart. Asserts the operation remains
+   `Running` (not `Succeeded`/terminal), carries a durable recovery assessment
+   (`ExitedOwned` / `ExitedPendingPolicy`) whose evidence names
+   `RUNTIME_AMBIGUOUS`, classifies as `InspectRequired` and never scheduled on
+   both the fresh restart scan and after exact idempotent replay, is claimed
+   exactly once across restart/replay, and reports
+   `ExecutionFailureCode::RuntimeAmbiguous` at shutdown with zero acquired work
+   on restart. Asserts exactly one backing-store attempt and one device-send
+   attempt (no blind replay or duplicate mutation), no destroy/truncate, no
+   lifecycle/start/pause/resume/recreate mutation, VM remains `Running`, the
+   session snapshot guard records no unexpected close/reopen/detach mutation,
+   and only the pre-reply `resize.storage_grown` evidence exists (no fabricated
    `device_resized` or `device_pending`).
 2. **Deterministic pre-execution refusal remains terminal with its typed error.**
    `online_resize_stale_generation_through_executor_is_terminal_typed_refusal`
@@ -2180,9 +2190,10 @@ added on branch `test/1203-o3-fault-race-seams` based on
    operation `Failed` with exact error body
    `{"code":"VOLUME_GENERATION_MISMATCH"}`, no recovery assessment, no
    `InspectRequired`/quarantine/retry; zero resource-controller/backing/device
-   calls and zero lifecycle/start/pause/resume calls; VM/attachment/session
-   state and durable VM row unchanged; no resize events; and exact replay stays
-   terminal `Failed` without re-arming.
+   calls and zero lifecycle/start/pause/resume calls; durable VM row unchanged
+   and the session snapshot guard records no unexpected close/reopen/detach
+   mutation; no resize events; and exact replay stays terminal `Failed` without
+   re-arming.
 3. **Storage-grown/device-pending partial state retries the same operation id
    idempotently without duplicate mutation.**
    `online_resize_partial_retry_through_executor_rearms_same_operation_idempotently`
@@ -2190,18 +2201,20 @@ added on branch `test/1203-o3-fault-race-seams` based on
    terminalizes with typed partial error
    `RESIZE_STORAGE_GROWN_DEVICE_PENDING` (`partial/storage_grown/device_pending`
    all true) and events `resize.storage_grown` + `resize.device_pending`.
-   Re-submitting the same idempotency key re-arms the **same** operation id to
-   `Accepted`; the retry executor runs that same id to `Succeeded` with result
-   identity `(volume_id, attached_vm_id, attachment_id, capacity_bytes,
-   capacity_exposed)` and no duplicate operation row. Asserts stord receives the
-   exact identical request twice (idempotent claim revalidation, no second
-   target growth), the device receives the exact identical pending resize twice
-   (one retry only), final events are exactly one each of
-   `resize.storage_grown`, `resize.device_pending`, `resize.device_resized`,
-   no destroy/lifecycle/start/pause/resume calls, VM stays `Running`, and
-   attachment/session identity is unchanged.
+   Re-submitting the same idempotency key (even with a fresh submitted
+   operation id) maps back to the existing operation row and re-arms that
+   **same** operation id to `Accepted`; the retry executor runs that same id to
+   `Succeeded` with result identity `(volume_id, attached_vm_id, attachment_id,
+   capacity_bytes, capacity_exposed)` and no duplicate operation row. Asserts
+   stord receives the exact identical request twice (idempotent claim
+   revalidation, no second target growth), the device receives the exact
+   identical pending resize twice (one retry only), final events are exactly one
+   each of `resize.storage_grown`, `resize.device_pending`,
+   `resize.device_resized`, no destroy/lifecycle/start/pause/resume calls, VM
+   stays `Running`, and the session snapshot guard records no unexpected
+   close/reopen/detach mutation.
 4. **Concurrent lifecycle race preserves single-writer/fail-closed semantics and
-   attachment/session identity.**
+   guards attachment/session identity.**
    - `crates/cellhv-core-executor/src/tests.rs`:
      `online_resize_serializes_with_same_vm_lifecycle_and_delete` is a
      multi-threaded executor test racing online `ResizeVolume` on two volumes
@@ -2214,16 +2227,21 @@ added on branch `test/1203-o3-fault-race-seams` based on
      lifecycle/delete operations succeed, and a fresh scan has no
      scheduled/inspect-required/quarantined work.
    - `crates/chv-agent-runtime-ch/tests/core_runtime_test.rs`:
-     `online_resize_serializes_with_concurrent_stop_and_fails_closed_without_mutation`
+     `online_resize_accepted_before_stop_intent_fails_closed_under_serialized_execution`
      accepts an online resize while desired+observed `Running`, then accepts a
-     concurrent `StopVm`; the real runtime+executor runs both serialized.
-     Asserts the resize fails closed `Failed` with exact
-     `{"code":"RESIZE_VM_NOT_RUNNING"}`, no recovery assessment/`InspectRequired`/
-     quarantine, zero stord/backing/device/destroy/lifecycle/start/pause/resume
-     mutation, the stop is the only lifecycle transition (`Stopped`), session
-     identity `(volume_id, vm_id, attachment_handle, runtime_status)` is
-     preserved, and a fresh scan has no scheduled/inspect-required/quarantined
-     work.
+     `StopVm`. `OperationService::submit` synchronously persists desired
+     `Stopped` before the executor starts, so the resize fails closed via the
+     durable power-state check regardless of execution ordering. The real
+     runtime is wrapped at the `CoreVmRuntime::execute` seam with overlap
+     instrumentation (a sleep widens the window if locking were absent); with
+     executor concurrency `2`, asserts the resize and stop never overlap in
+     `execute` and maximum active is `1` (single-writer). Also asserts the
+     resize is terminal `Failed` with exact `{"code":"RESIZE_VM_NOT_RUNNING"}`,
+     no recovery assessment/`InspectRequired`/quarantine, zero
+     stord/backing/device/destroy/lifecycle/start/pause/resume mutation, the
+     stop is the only lifecycle transition (`Stopped`), the session snapshot
+     guard records no unexpected close/reopen/detach mutation, and a fresh scan
+     has no scheduled/inspect-required/quarantined work.
 
 ### Validation executed (automated only)
 
@@ -2231,11 +2249,11 @@ All commands ran in worktree `/tmp/opencode/chv-wave9-1203-seams` on branch
 `test/1203-o3-fault-race-seams` (base `origin/main@a34553a4`):
 
 - `cargo test -p chv-agent-runtime-ch --test core_runtime_test through_executor -- --nocapture`
-  — 3 passed, 0 failed (new lost-reply, stale-generation, partial-retry
+  — 3 passed, 0 failed (lost-reply/restart, stale-generation, partial-retry
   executor tests).
-- `cargo test -p cellhv-core-executor online_resize_serializes_with_same_vm_lifecycle_and_delete -- --nocapture`
+- `cargo test -p chv-agent-runtime-ch --test core_runtime_test online_resize_accepted_before_stop_intent -- --nocapture`
   — 1 passed, 0 failed.
-- `cargo test -p chv-agent-runtime-ch --test core_runtime_test online_resize_serializes_with_concurrent_stop -- --nocapture`
+- `cargo test -p cellhv-core-executor online_resize_serializes_with_same_vm_lifecycle_and_delete -- --nocapture`
   — 1 passed, 0 failed.
 - `cargo check -p cellhv-core-executor -p chv-agent-runtime-ch` — passed.
 - `cargo test -p cellhv-core-executor -- --test-threads=4` — 55 passed,
@@ -2244,7 +2262,8 @@ All commands ran in worktree `/tmp/opencode/chv-wave9-1203-seams` on branch
   — 257 passed, 0 failed.
 - `cargo clippy -p cellhv-core-executor -p chv-agent-runtime-ch --all-targets -- -D warnings`
   — passed.
-- `cargo check --workspace --all-targets` — passed.
+- `cargo fmt --all -- --check` — passed.
+- `git diff --check` — passed.
 
 ### Remaining gaps (unchanged by this addendum)
 
