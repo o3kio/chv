@@ -13,11 +13,11 @@
 //! real stord/nwd/KVM is needed. They also smoke the public mock exports for
 //! cross-crate use.
 
-use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
+use cellhv_core_executor::{CoreVmRuntime, ExecutionFailureCode, JournalExecutor, RuntimeFailure};
 use cellhv_core_operations::{
     Acceptance, AttemptToken, AuthorityActor, AuthorityActorJoin, AuthorityHandle, ClaimResult,
     HugePageHostSnapshot, HugePagePoolSnapshot, MutationCommand, OperationJournalEntry,
-    OperationService, SubmitMutation, TerminalOutcome,
+    OperationService, RecoveryClassification, RecoveryDisposition, SubmitMutation, TerminalOutcome,
 };
 use cellhv_core_types::{
     BootSpec, ComputeSpec, HostId, HostIdentity, HypervisorTuning, IdempotencyKey,
@@ -12473,6 +12473,61 @@ fn online_harness(
     harness_with(|rt| rt.with_volume_in_use(Arc::new(StaticResizeEvidence(evidence))))
 }
 
+/// Snapshot of the mock stord session bindings `(volume, vm, handle, status)`.
+///
+/// Equality is a regression **guard** that these resize/stop paths do not
+/// close, reopen, detach, or rebind sessions. The mock controller's resize path
+/// never rewrites sessions, so this is not positive proof of underlying stord
+/// identity preservation; it only catches unexpected session mutation.
+fn session_identities(
+    controller: &MockHostResourceController,
+) -> Vec<(String, String, String, String)> {
+    controller
+        .volume_sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|session| {
+            (
+                session.volume_id.clone(),
+                session.vm_id.clone(),
+                session.attachment_handle.clone(),
+                session.runtime_status.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Complete the fixture's accepted seed operations (create/attach/start) so a
+/// `JournalExecutor` scanning the authority drives only the operation under
+/// test. Seed desired state was already persisted at accept time; finishing
+/// only closes the journal rows.
+async fn settle_ready_operations(authority: &AuthorityHandle) {
+    for entry in authority.operations().await.expect("list seed operations") {
+        if entry.operation.status != OperationStatus::Accepted {
+            continue;
+        }
+        let token = AttemptToken::new(format!("settle-{}", entry.operation.id.as_str()))
+            .expect("seed settle token");
+        match authority
+            .execution_handle()
+            .claim_attempt(entry.operation.id.clone(), token.clone())
+            .await
+            .expect("claim seed operation")
+        {
+            ClaimResult::Acquired(_) => {
+                authority
+                    .execution_handle()
+                    .finish(entry.operation.id, token, TerminalOutcome::Succeeded(None))
+                    .await
+                    .expect("finish seed operation");
+            }
+            ClaimResult::Replay(_) => {}
+            ClaimResult::Refused(_) => panic!("accepted seed operation must not be claim-refused"),
+        }
+    }
+}
+
 async fn submit_and_claim_online(
     authority: &AuthorityHandle,
     command: MutationCommand,
@@ -12737,7 +12792,9 @@ async fn online_resize_partial_retry_revalidates_stord_and_retries_only_device()
         OperationStatus::Failed
     );
 
-    // Same operation id/key re-arms the partial row preserving events.
+    // Re-submitting the same idempotency key (even with a fresh submitted
+    // operation id) maps back to the existing partial row and re-arms it
+    // while preserving events.
     let rearmed = fixture
         .authority
         .submit(online_seed_submission(
@@ -13079,6 +13136,791 @@ async fn online_resize_ambiguous_outcomes_retain_claim_without_rollback_or_blind
             .status,
         OperationStatus::Running
     );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_lost_reply_through_executor_is_inspect_required_without_replay() {
+    let fixture = OnlineAuthority::running().await;
+    settle_ready_operations(&fixture.authority).await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let sessions_before = session_identities(&h.controller);
+    h.adapter
+        .fail_next_resize_disk_with(ChvError::OutcomeUnknown {
+            operation: "vm.resize_disk".to_owned(),
+            reason: "reply lost after device send".to_owned(),
+        });
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let accepted = fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-lost-reply",
+            "online-lost-reply-key",
+            None,
+        ))
+        .await
+        .expect("online resize accepted");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let operation_id = accepted.operation.id.clone();
+
+    let executor = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("executor");
+    let scan = executor.scan_ready().await.expect("initial scan");
+    assert_eq!(scan.scheduled, vec![operation_id.clone()]);
+
+    // Shutdown deterministically awaits the in-flight task and records the
+    // abandonment marker; no wall-clock polling is needed to observe it.
+    let report = executor.shutdown().await.expect("shutdown");
+    assert_eq!(report.completed, 0, "ambiguous outcome is never success");
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(
+        report.failures[0].operation_id.as_ref(),
+        Some(&operation_id)
+    );
+    assert_eq!(
+        report.failures[0].code,
+        ExecutionFailureCode::RuntimeAmbiguous
+    );
+
+    let entry = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("ambiguous operation entry");
+    assert_eq!(entry.operation.status, OperationStatus::Running);
+    assert_eq!(entry.operation.attempt_count, 1, "claimed exactly once");
+    assert!(entry.error.is_none() && entry.result.is_none());
+    let assessment = entry
+        .recovery_assessment
+        .as_ref()
+        .expect("ambiguity must be durably observed as a recovery assessment");
+    assert_eq!(
+        assessment.classification,
+        RecoveryClassification::ExitedOwned
+    );
+    assert_eq!(
+        assessment.disposition,
+        RecoveryDisposition::ExitedPendingPolicy
+    );
+    assert_eq!(
+        assessment.evidence,
+        serde_json::json!({"source": "executor-abandonment", "code": "RUNTIME_AMBIGUOUS"})
+    );
+
+    // A fresh executor models process restart: the ambiguous operation must
+    // still classify as InspectRequired and never be rescheduled or replayed.
+    let restarted = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("fresh executor");
+    let restart_scan = restarted.scan_ready().await.expect("restart scan");
+    assert!(
+        restart_scan.inspect_required.contains(&operation_id),
+        "restart classification must keep the ambiguity InspectRequired: {restart_scan:?}"
+    );
+    assert!(
+        restart_scan.scheduled.is_empty(),
+        "restart must never reschedule the ambiguous operation: {restart_scan:?}"
+    );
+    assert!(restart_scan.quarantined.is_empty());
+
+    // Exact idempotent replay must not rearm or reschedule the in-doubt
+    // operation, and repeated scans must remain observation-only.
+    let replay = fixture
+        .authority
+        .submit(online_seed_submission(
+            command,
+            "op-online-lost-reply",
+            "online-lost-reply-key",
+            None,
+        ))
+        .await
+        .expect("idempotent replay");
+    assert_eq!(replay.disposition, Acceptance::Replay);
+    assert_eq!(replay.operation.id, operation_id);
+    assert_eq!(replay.operation.status, OperationStatus::Running);
+    let replay_scan = restarted
+        .scan_ready()
+        .await
+        .expect("replay observation scan");
+    assert!(replay_scan.inspect_required.contains(&operation_id));
+    assert!(
+        replay_scan.scheduled.is_empty(),
+        "replay must remain observation-only: {replay_scan:?}"
+    );
+    let restart_report = restarted.shutdown().await.expect("restart shutdown");
+    assert_eq!(restart_report.acquired, 0);
+    assert_eq!(restart_report.completed, 0);
+    assert!(
+        restart_report.failures.is_empty(),
+        "restart re-observation must not retry or fail again: {restart_report:?}"
+    );
+    let entry_after_restart = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("ambiguous entry after restart");
+    assert_eq!(
+        entry_after_restart.operation.status,
+        OperationStatus::Running
+    );
+    assert_eq!(
+        entry_after_restart.operation.attempt_count, 1,
+        "restart/replay must not claim the ambiguous operation again"
+    );
+
+    assert_eq!(
+        h.controller.resize_calls.lock().unwrap().len(),
+        1,
+        "the backing store was attempted once and never re-mutated by scans/replay"
+    );
+    assert_eq!(
+        h.adapter.resize_disk_calls.lock().unwrap().len(),
+        1,
+        "the ambiguous device send is never blindly replayed"
+    );
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "ambiguous outcome must not truncate/destroy the backing store"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "ambiguous outcome must not create/stop/restart/pause/recreate the VMM"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: ambiguity must not close/reopen/detach the mock session"
+    );
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["resize.storage_grown"],
+        "no device-resized or device-pending evidence may be fabricated for an unknown reply"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_stale_generation_through_executor_is_terminal_typed_refusal() {
+    let fixture = OnlineAuthority::running().await;
+    settle_ready_operations(&fixture.authority).await;
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticResizeEvidence(online_attached_evidence(
+            ONLINE_RESIZE_VM,
+            ONLINE_RESIZE_ATTACHMENT,
+            Some("Running"),
+            Some("Running"),
+        ))))
+        .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(4))))
+    });
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let sessions_before = session_identities(&h.controller);
+    let vm_before = fixture
+        .authority
+        .vm(VmId::new(ONLINE_RESIZE_VM).unwrap())
+        .await
+        .expect("vm before refusal");
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let accepted = fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-stale-generation",
+            "online-stale-generation-key",
+            None,
+        ))
+        .await
+        .expect("online resize accepted while node observation is stale");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let operation_id = accepted.operation.id.clone();
+
+    let executor = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("executor");
+    let scan = executor.scan_ready().await.expect("initial scan");
+    assert_eq!(scan.scheduled, vec![operation_id.clone()]);
+    let report = executor.shutdown().await.expect("shutdown");
+    assert_eq!(
+        report.completed, 1,
+        "deterministic refusal must terminalize"
+    );
+    assert!(
+        report.failures.is_empty(),
+        "deterministic staleness is terminal Failed, never ambiguous/InspectRequired: {report:?}"
+    );
+
+    let entry = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("refused operation entry");
+    assert_eq!(entry.operation.status, OperationStatus::Failed);
+    assert!(entry.recovery_assessment.is_none());
+    assert_eq!(
+        entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("VOLUME_GENERATION_MISMATCH")
+    );
+    assert_eq!(
+        entry.error,
+        Some(serde_json::json!({"code": "VOLUME_GENERATION_MISMATCH"})),
+        "stale generation is a typed deterministic refusal with no partial flags"
+    );
+
+    // Terminal refusal is not InspectRequired and a fresh executor has no work.
+    let resumed = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("fresh executor");
+    let scan = resumed.scan_ready().await.expect("post-refusal scan");
+    assert!(scan.scheduled.is_empty());
+    assert!(scan.inspect_required.is_empty());
+    assert!(scan.quarantined.is_empty());
+    let report = resumed.shutdown().await.expect("fresh shutdown");
+    assert_eq!(report.acquired, 0);
+    assert!(report.failures.is_empty());
+
+    // Exact replay stays terminal; it never re-arms a non-partial refusal.
+    let replay = fixture
+        .authority
+        .submit(online_seed_submission(
+            command,
+            "op-online-stale-generation",
+            "online-stale-generation-key",
+            None,
+        ))
+        .await
+        .expect("terminal replay");
+    assert_eq!(replay.disposition, Acceptance::Replay);
+    assert_eq!(replay.operation.status, OperationStatus::Failed);
+
+    assert!(
+        h.controller.resize_calls.lock().unwrap().is_empty(),
+        "stale generation must refuse before any stord/backing mutation"
+    );
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "stale generation must never destroy/truncate backing storage"
+    );
+    assert!(
+        h.controller.calls.lock().unwrap().is_empty(),
+        "no resource-controller side effect may occur before the generation fence"
+    );
+    assert!(
+        h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+        "stale generation must refuse before any guest device mutation"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: refusal must not close/reopen/detach the mock session"
+    );
+    assert_eq!(
+        fixture
+            .authority
+            .vm(VmId::new(ONLINE_RESIZE_VM).unwrap())
+            .await
+            .expect("vm after refusal"),
+        vm_before,
+        "refusal must preserve the durable VM/attachment identity"
+    );
+    assert!(resize_events(&fixture.authority, &operation_id)
+        .await
+        .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn online_resize_partial_retry_through_executor_rearms_same_operation_idempotently() {
+    let fixture = OnlineAuthority::running().await;
+    settle_ready_operations(&fixture.authority).await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let sessions_before = session_identities(&h.controller);
+    h.adapter.fail_next_resize_disk_with(ChvError::Internal {
+        reason: "device resize refused before applying through executor".to_owned(),
+    });
+
+    let command = online_resize_command(
+        ONLINE_RESIZE_VOLUME,
+        Some(ONLINE_RESIZE_VM),
+        Some(ONLINE_RESIZE_ATTACHMENT),
+    );
+    let accepted = fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-partial-executor",
+            "online-partial-executor-key",
+            None,
+        ))
+        .await
+        .expect("online resize accepted");
+    assert_eq!(accepted.disposition, Acceptance::Accepted);
+    let operation_id = accepted.operation.id.clone();
+
+    let executor = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("partial executor");
+    let scan = executor.scan_ready().await.expect("partial scan");
+    assert_eq!(scan.scheduled, vec![operation_id.clone()]);
+    let report = executor.shutdown().await.expect("partial shutdown");
+    assert_eq!(report.completed, 1);
+    assert!(report.failures.is_empty());
+
+    let partial = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("partial operation entry");
+    assert_eq!(partial.operation.status, OperationStatus::Failed);
+    assert!(partial.recovery_assessment.is_none());
+    let error = partial.error.clone().expect("typed partial error");
+    assert_eq!(
+        error.get("code").and_then(serde_json::Value::as_str),
+        Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING")
+    );
+    assert_eq!(error["partial"], serde_json::json!(true));
+    assert_eq!(error["storage_grown"], serde_json::json!(true));
+    assert_eq!(error["device_pending"], serde_json::json!(true));
+    assert_eq!(h.controller.resize_calls.lock().unwrap().len(), 1);
+    assert_eq!(h.adapter.resize_disk_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        resize_events(&fixture.authority, &operation_id)
+            .await
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["resize.storage_grown", "resize.device_pending"]
+    );
+
+    // Re-submitting the same idempotency key with a fresh submitted operation
+    // id maps back to the existing partial row and re-arms that same operation.
+    let rearmed = fixture
+        .authority
+        .submit(online_seed_submission(
+            command.clone(),
+            "op-online-partial-executor-retry",
+            "online-partial-executor-key",
+            None,
+        ))
+        .await
+        .expect("same-idempotency-key partial retry re-arms the existing operation");
+    assert_eq!(rearmed.disposition, Acceptance::Replay);
+    assert_eq!(rearmed.operation.id, operation_id);
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+
+    let retry_executor = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("retry executor");
+    let scan = retry_executor.scan_ready().await.expect("retry scan");
+    assert_eq!(
+        scan.scheduled,
+        vec![operation_id.clone()],
+        "the retry runs the same operation, never a new operation id"
+    );
+    let report = retry_executor.shutdown().await.expect("retry shutdown");
+    assert_eq!(report.completed, 1);
+    assert!(report.failures.is_empty());
+
+    let completed = fixture
+        .authority
+        .operation(operation_id.clone())
+        .await
+        .expect("completed retry entry");
+    assert_eq!(completed.operation.status, OperationStatus::Succeeded);
+    assert!(completed.error.is_none());
+    let result = completed.result.expect("retry result");
+    assert_eq!(result["capacity_bytes"], serde_json::json!(8192));
+    assert_eq!(result["capacity_exposed"], serde_json::json!(true));
+    assert_eq!(result["volume_id"], serde_json::json!(ONLINE_RESIZE_VOLUME));
+    assert_eq!(
+        result["attached_vm_id"],
+        serde_json::json!(ONLINE_RESIZE_VM)
+    );
+    assert_eq!(
+        result["attachment_id"],
+        serde_json::json!(ONLINE_RESIZE_ATTACHMENT)
+    );
+
+    let stord_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(
+        stord_calls.len(),
+        2,
+        "retry only revalidates the committed stord claim; it never grows a second target"
+    );
+    assert_eq!(stord_calls[0], stord_calls[1]);
+    let device_calls = h.adapter.resize_disk_calls.lock().unwrap().clone();
+    assert_eq!(
+        device_calls.len(),
+        2,
+        "only the pending device step is retried once"
+    );
+    assert_eq!(device_calls[0], device_calls[1]);
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "partial retry must not truncate/destroy the grown backing storage"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: partial retry must not close/reopen/detach the mock session"
+    );
+    let events = resize_events(&fixture.authority, &operation_id).await;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "resize.storage_grown",
+            "resize.device_pending",
+            "resize.device_resized",
+        ],
+        "storage-grown/device-pending evidence is idempotent; retry completes only device"
+    );
+    let non_seed_ops = fixture
+        .authority
+        .operations()
+        .await
+        .expect("operations")
+        .into_iter()
+        .filter(|entry| {
+            entry.operation.subject
+                == OperationSubject::Volume(VolumeId::new(ONLINE_RESIZE_VOLUME).unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        non_seed_ops.len(),
+        1,
+        "retry did not create a duplicate operation"
+    );
+    assert_eq!(non_seed_ops[0].operation.id, operation_id);
+    fixture.finish().await;
+}
+
+/// Wraps the real runtime so the executor-facing seam records whether two
+/// scheduled operations ever enter `CoreVmRuntime::execute` concurrently. The
+/// short sleep widens the overlap window if the per-VM lock were missing.
+struct RaceObservedRuntime {
+    inner: Arc<CloudHypervisorCoreRuntime>,
+    active: std::sync::Mutex<Vec<String>>,
+    overlaps: std::sync::Mutex<Vec<String>>,
+    max_active: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CoreVmRuntime for RaceObservedRuntime {
+    async fn execute(
+        &self,
+        operation: OperationJournalEntry,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let operation_id = operation.operation.id.to_string();
+        {
+            let mut active = self.active.lock().unwrap();
+            if !active.is_empty() {
+                self.overlaps
+                    .lock()
+                    .unwrap()
+                    .push(format!("{operation_id} entered while {active:?} active"));
+            }
+            active.push(operation_id.clone());
+            self.max_active
+                .fetch_max(active.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let result = self.inner.execute(operation).await;
+        self.active
+            .lock()
+            .unwrap()
+            .retain(|active_id| active_id != &operation_id);
+        result
+    }
+
+    async fn bind_migration_authority(&self, authority: AuthorityHandle) {
+        self.inner.bind_migration_authority(authority).await;
+    }
+}
+
+/// Submitting StopVm synchronously persists desired power state `Stopped`
+/// before the executor starts, so an already-accepted online resize must fail
+/// closed regardless of ordering. The executor-facing runtime wrapper also
+/// proves the same-VM operations never overlap in `execute` (single-writer).
+#[tokio::test]
+async fn online_resize_accepted_before_stop_intent_fails_closed_under_serialized_execution() {
+    let fixture = OnlineAuthority::running().await;
+    settle_ready_operations(&fixture.authority).await;
+    let h = online_harness(online_attached_evidence(
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+        Some("Running"),
+        Some("Running"),
+    ));
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    h.adapter.seed_vm(ONLINE_RESIZE_VM, "Running");
+    h.controller.add_volume_session(
+        ONLINE_RESIZE_VOLUME,
+        ONLINE_RESIZE_VM,
+        ONLINE_RESIZE_ATTACHMENT,
+    );
+    let sessions_before = session_identities(&h.controller);
+
+    let vm_id = VmId::new(ONLINE_RESIZE_VM).unwrap();
+    let version = fixture
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .expect("vm before race")
+        .resource_version;
+    let stop_id = OperationId::new("op-online-race-stop").unwrap();
+    let accepted_resize = fixture
+        .authority
+        .submit(online_seed_submission(
+            online_resize_command(
+                ONLINE_RESIZE_VOLUME,
+                Some(ONLINE_RESIZE_VM),
+                Some(ONLINE_RESIZE_ATTACHMENT),
+            ),
+            "op-online-race-resize",
+            "online-race-resize-key",
+            None,
+        ))
+        .await
+        .expect("online resize accepted while VM is running");
+    assert_eq!(accepted_resize.disposition, Acceptance::Accepted);
+    let accepted_stop = fixture
+        .authority
+        .submit(online_seed_submission(
+            MutationCommand::StopVm { vm_id },
+            stop_id.as_str(),
+            "online-race-stop-key",
+            Some(version),
+        ))
+        .await
+        .expect("concurrent stop accepted");
+    assert_eq!(accepted_stop.disposition, Acceptance::Accepted);
+
+    let observed_runtime = Arc::new(RaceObservedRuntime {
+        inner: h.runtime.clone(),
+        active: std::sync::Mutex::new(Vec::new()),
+        overlaps: std::sync::Mutex::new(Vec::new()),
+        max_active: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        observed_runtime.clone(),
+        2,
+        4,
+    )
+    .expect("race executor");
+    let scan = executor.scan_ready().await.expect("race scan");
+    assert_eq!(
+        scan.scheduled.len(),
+        2,
+        "both racing ops are scheduled: {scan:?}"
+    );
+    assert!(scan.scheduled.contains(&accepted_resize.operation.id));
+    assert!(scan.scheduled.contains(&stop_id));
+    let report = executor.shutdown().await.expect("race shutdown");
+    assert_eq!(report.completed, 2);
+    assert!(
+        report.failures.is_empty(),
+        "deterministic refusal is terminal, never ambiguous/quarantined: {report:?}"
+    );
+    assert!(
+        observed_runtime.overlaps.lock().unwrap().is_empty(),
+        "same-VM resize and stop must never overlap in runtime execute: {:?}",
+        observed_runtime.overlaps.lock().unwrap()
+    );
+    assert_eq!(
+        observed_runtime
+            .max_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "same-VM resize and stop must execute single-writer"
+    );
+
+    let resize = fixture
+        .authority
+        .operation(accepted_resize.operation.id.clone())
+        .await
+        .expect("resize entry");
+    assert_eq!(resize.operation.status, OperationStatus::Failed);
+    assert!(resize.recovery_assessment.is_none());
+    assert_eq!(
+        resize.error,
+        Some(serde_json::json!({"code": "RESIZE_VM_NOT_RUNNING"})),
+        "accepted stop intent must fence the racing online resize closed"
+    );
+    let stop = fixture
+        .authority
+        .operation(stop_id)
+        .await
+        .expect("stop entry");
+    assert_eq!(stop.operation.status, OperationStatus::Succeeded);
+
+    assert!(
+        h.controller.resize_calls.lock().unwrap().is_empty(),
+        "fenced resize must not grow backing storage"
+    );
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "fenced resize must not destroy/truncate backing storage"
+    );
+    assert!(
+        h.adapter.resize_disk_calls.lock().unwrap().is_empty(),
+        "fenced resize must not touch the guest device"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(ONLINE_RESIZE_VM)
+            .map(String::as_str),
+        Some("Stopped"),
+        "the serialized stop must be the only lifecycle transition"
+    );
+    assert_eq!(
+        session_identities(&h.controller),
+        sessions_before,
+        "session snapshot guard: stop race must not close/reopen/detach the mock session"
+    );
+    assert!(resize_events(&fixture.authority, &resize.operation.id)
+        .await
+        .is_empty());
+    let resumed = JournalExecutor::start(
+        fixture.authority.execution_handle(),
+        h.runtime.clone(),
+        1,
+        4,
+    )
+    .expect("post-race executor");
+    let scan = resumed.scan_ready().await.expect("post-race scan");
+    assert!(scan.scheduled.is_empty());
+    assert!(scan.inspect_required.is_empty());
+    assert!(scan.quarantined.is_empty());
+    resumed.shutdown().await.expect("post-race shutdown");
     fixture.finish().await;
 }
 
