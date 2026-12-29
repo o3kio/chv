@@ -1221,3 +1221,526 @@ Attempt 2 evidence DB/log hashes:
   `/tmp/opencode/lab` Cloud Hypervisor process, and leaked `/tmp/.tmp*` python
   fake-CH processes from other worktrees) was left untouched and is not
   attributed to this run. Candidate worktree remains clean after the run.
+
+# Wave 9 addendum: firmware boot-order behavior, non-root DAC refusal, UI/browser smoke, and enablement checkpoint
+
+**Date:** 2026-12-29
+**Issue:** #1213 (ISO/CD-ROM media attachment and firmware boot-order ordering)
+**Candidate:** `c819c42abc4b8540836c55c38687f790b14b3f3c` (branch
+`evidence/1213-firmware-boot-order-qual`, worktree
+`/tmp/opencode/chv-wave9-1213-fw-qual`, based on `origin/main`)
+
+## Status and outcome
+
+**Focused Wave 9 qualification passed with explicit limitations. Issue #1213
+remains open and is not closed by this evidence run.** The isolated,
+production-shape non-root deployment passed (200 PASS / 0 FAIL / 0 WARN;
+scenario `rc=0`, finished `2026-12-29T13:44:24Z`) and covered:
+
+- production-default refusal and default-off UI/API gates for
+  `iso-media-attach` and `boot-order-ordering`;
+- capability-injected live attach, persisted boot-order set/reverse/clear,
+  start/stop, detach, and read-only raw block-disk config generation;
+- non-root DAC refusal for mode-000 and wrong-owner ISO fixtures;
+- a real Chromium login and Hardware-tab browser smoke for both default-off
+  and enabled UI states.
+
+**Observed boot selection: both `media-first` and `volume-first` boots started
+`Boot0007 "Ubuntu"` via `shimx64.efi` and ran the Ubuntu cloud-init guest scan;
+neither console contained the ISO GRUB payload marker. The product emitted the
+requested disk order correctly in persisted `vm-config.json` and live CH disk
+order, but the ISO fixture was not selected in either order.**
+
+**However, the ISO fixture failed partition-table validation and was never
+independently proven bootable; no firmware boot-manager enumeration or
+standalone fixture boot is archived.** `xorriso` reports a GPT entry-array
+overlap and `sgdisk` reports invalid/overlapping MBR partitions and
+main-table/first-partition overlap; all three archived serials show only Ubuntu
+`Boot0007`, never an ISO ESP/`ISOHybrid1`/`BOOTX64.EFI` entry. This run
+therefore proves only that the fixture was not selected and Ubuntu booted in
+both orders. It does **not** establish whether pinned firmware ignores valid
+disk ordering or whether the fixture itself was simply unbootable;
+firmware-order discrimination remains unproven. `boot-order-ordering` has no
+positive ordering evidence and **must not be marked supported or enabled** on
+this run; both tokens remain default-off/unadvertised in production. No
+production token was enabled or advertised by this run.
+
+Two failed qualification attempts preceded the passing attempt, both from
+harness/serving-layer issues rather than #1213 mutations:
+
+1. Direct control-plane browser load failed because the pre-existing
+   control-plane CSP (`script-src 'self'`) blocked the static SvelteKit build's
+   inline bootstrap script. The UI smoke was then run through the repository's
+   loopback screenshot edge proxy with the blocker recorded separately.
+2. The strict browser failed-request check treated normal `net::ERR_ABORTED`
+   SSE/poll aborts during navigation/teardown as failures; the harness now
+   records these separately in `aborted_requests` while still failing on
+   non-abort failures.
+
+Neither failed attempt nor the passing attempt patched production code,
+`/etc/chv`, or `/var/lib/chv`.
+
+## Candidate build, environment, and provenance
+
+- Candidate worktree `/tmp/opencode/chv-wave9-1213-fw-qual` remained clean at
+  `c819c42abc4b8540836c55c38687f790b14b3f3c`.
+- Release binaries and the SvelteKit UI were built from detached build
+  worktree `/tmp/opencode/qual-1213-wave9-build` into target dir
+  `/tmp/opencode/qual-1213-wave9-target` and staged under
+  `/tmp/opencode/qual-1213-wave9-root/`.
+- Build log `/tmp/opencode/qual-1213-wave9-build.log` sha256
+  `c59bd1abf0237f00e5d6928ffbf18f710db1190410ac737693ce729fa1e7bd57`
+  (`BUILD_RC=0` in `/tmp/opencode/qual-1213-wave9-build.rc`); UI build log
+  `/tmp/opencode/qual-1213-wave9-ui-build.log` sha256
+  `ac03d3cde9e99180b5dc081b491991f225be225cf9eb26a85dd833a6ed397077`;
+  staged root manifest `/tmp/opencode/qual-1213-wave9-root-stage.txt` sha256
+  `a7defd17bb06e374978413ad3418f25d685e38ba6034fd669428a024de78545a`.
+- Host: `Linux dev 6.8.0-155-generic #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec 2
+  12:32:28 UTC 2026 x86_64`; `/usr/bin/cloud-hypervisor` is Cloud Hypervisor
+  `v53.0`, Migration Protocol Versions `0`.
+- Staged `CANDIDATE_SHA` sha256
+  `9b0e603b2ee4ae07eaaac27542148d9aa9541efe14d17d79b2079be12648f153`,
+  content `c819c42abc4b8540836c55c38687f790b14b3f3c`.
+
+Staged binary hashes (`/tmp/opencode/qual-1213-wave9-bin-hashes.txt` sha256
+`095a0f03fad4563f0b2a1177b3fd84e8817576d245e171d98d68258bd8becf2c`):
+
+| Artifact | sha256 |
+|---|---|
+| `bin/chv-agent` | `f69aece44b1a1af5b1fb473efe7ee5ab82c1eef85e65988374f631ea737b8011` |
+| `bin/chv-controlplane` | `71e48498306107d621efc36d72f4304be954bd6546b64aecad6e720eb357bfb8` |
+| `bin/chv-nwd` | `04de82cca5e50c56d6e082636a250dc73ada58cfbd8373801892077273d44a09` |
+| `bin/chv-stord` | `2d50164d84afab2fa752eaa3fdb3673cf15d16d0711991b593355b0af6236bd4` |
+| `bin/chvctl` | `e3c5d7b29fe73b70403bbea947e5b819dce028e2377685cca025b6e96df1d417` |
+
+Pinned/staged fixture hashes (`/tmp/opencode/qual-1213-wave9-fixture-hashes.txt`
+sha256 `87492b2ca479d96ff6c9c1ed2fdc53e048050fd9ba5abcb326da46ba4138114d`):
+
+| Artifact | sha256 |
+|---|---|
+| `hypervisor-fw` (4,194,304 bytes) | `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| `images/noble-server-cloudimg-amd64.img` | `b1c9e511d5f0e68583f7ceffb9bceffe3544727be4ce390c255685cdda179ee9` |
+| `media-1213/bootable.iso` (17,825,792 bytes) | `64492dcda9dab7e89d5ff7160f8854034e390bd4309abc2821f900e003070b56` |
+| `media-1213/bootable-b.iso` | `646eaf305841f819715ecdf1e9003f9d47ced9afa83977ce25e5abb2a28964ab` |
+| `media-1213/bootable-csv.iso` | `bb4137069311436f0e972385fb05d985b598f8865a8f519d7fea8f81b745d6f8` |
+| `media-1213/install.iso` | `77aedfcb8dc8a0b47b1ac5601bbdcec371fa2db5ba4c284686a37ef1f316c17d` |
+| `media-1213/unreadable.iso` (mode 000 root:root) | `77aedfcb8dc8a0b47b1ac5601bbdcec371fa2db5ba4c284686a37ef1f316c17d` |
+| `media-1213/wrong-owner.iso` (mode 600 nobody:nogroup) | `77aedfcb8dc8a0b47b1ac5601bbdcec371fa2db5ba4c284686a37ef1f316c17d` |
+| `media-1213/install-udf.iso` | `1bd56ca962e1038848e4f4b1a9f5aa4700f56efdbb52bf68878b8ce57ed3b2c9` |
+| `media-1213/not-iso.bin` | `1da1303b1074be2e54057ec9a050e4f4f7d902a19bde1519f9eb23e33f16fc2d` |
+| `media-1213/small.iso` | `359daae12bca832c30acd621d5104f7e556b7a41f1e81ad6c75644df2567744e` |
+| `media-1213/truncated.iso` | `6238f2907a80d8ab46f3f0c8cc2ec98dc1c3d0833e4fb3b3ddb6a785bb5da682` |
+| `media-1213/root-id-zero.iso` | `7a358a8f012b84420e798960fa5cb6b0092dd05a2179bd6b21d4632fa4871e40` |
+
+The fixture `media-1213/bootable.iso` is an ISO9660/El Torito image with an
+appended EFI image (`/efi.img`) and GRUB configuration that emits
+`CHV-WAVE9-ISO-PAYLOAD-BOOTED-1213` (the `-B` variant in `bootable-b.iso`
+emits `...-BOOTED-1213-B`). **Its hybrid GPT/MBR layout failed offline
+validation** (post-run read-only inspection recorded at
+`/tmp/opencode/qual-1213-wave9-review/fixture-validation.txt` sha256
+`4f3794db6be8d32b83634974905967fbbe2334c9689fa85432bce4eab23ed528`):
+`xorriso` reports `GPT entry array : 2 248 overlapping` with GPT partitions
+`ISOHybrid` (start `0`) and `ISOHybrid1` (start `136`), MBR type `0xef`
+partition at `136`, and `sgdisk -p`/`-v` report `Invalid partition data!`,
+`Problem: MBR partitions 1 and 2 overlap!`, and `Warning! Main partition table
+overlaps the first partition by 64 blocks!`. No standalone fixture-boot test or
+firmware boot-manager enumeration is archived; archived serials show only
+`Boot0007 "Ubuntu"` and no fixture ESP/`ISOHybrid1`/`BOOTX64.EFI` entry, so
+firmware ESP recognition is not claimed.
+
+Marker/scan offsets: the GRUB payload marker
+`CHV-WAVE9-ISO-PAYLOAD-BOOTED-1213` is at offset `6217921` (`0x5ee0c1`), and
+the ISO `/marker.txt` payload `CHV-WAVE9-ISO-PAYLOAD-MARKER-1213-PRESENT` is at
+offset `16846848` (`0x1011000`); both are beyond the 4 MiB scan window.
+Separately, the archived Ubuntu cloud-init scan searches for
+`CHV-ISO-MARKER-1213-PRESENT` (built in `user-data.yaml` line 15 from
+`CHV-ISO-MARKER-1213-` + `PRESENT`), not the Wave 9 payload marker, so
+`found=0` would occur even if the Wave 9 marker were within the scan window.
+The serial-line GRUB marker absence and fresh Ubuntu boot IDs remain valid
+evidence that the Ubuntu guest path ran, but prove only that the ISO payload
+did not execute—not that a valid fixture was rejected due to boot ordering.
+
+## Qualification-only harness adaptations (disclosed)
+
+All harness files live outside the repository under
+`/tmp/opencode/qual-1213-wave9*`; no candidate source was modified.
+
+- **Isolation:** `unshare -m -n -p --fork --mount-proc` with private mounts,
+  loopback brought up inside the private net namespace, and disposable binds
+  over `/run`, `/var/lib/chv`, `/etc/chv`, plus `/var/lib/chv-qual` staged root.
+  The host `/etc/chv`, `/var/lib/chv`, `/run`, host services, and pre-existing
+  lab VMs were not modified.
+- **Production-shape non-root runtime:** all four daemons ran as real `chv`
+  uid/gid `997/988` with supplementary groups `987` (`chv-stord`), `988`, and
+  `993` (`kvm`) using `setpriv`. Control-plane ambient/permitted caps were
+  `0x400` (`CAP_NET_BIND_SERVICE`); nwd was `0x203400` (`CAP_NET_ADMIN`,
+  `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`); stord and agent had
+  no effective/permitted caps; agent `UMask=0002`, others `0022`;
+  `CHV_ALLOW_INSECURE` was unset. Configs used production paths under
+  `/etc/chv/*`, `/run/chv/*`, and `/var/lib/chv/*`; generated cert/secret
+  ownership/modes match the production contract recorded in
+  `logs/deployment-modes.txt`. This approximates the production systemd
+  contract with `setpriv`; systemd cgroup/seccomp/`NoNewPrivs` sandboxing is
+  not replicated (`NoNewPrivs: 0` in service identity).
+- **Deployment metadata:** isolated metadata root
+  `/tmp/opencode/qual-1213-wave9-deployments` is `root:root 0755` so `chv` can
+  traverse; the test dir is `root:root 0700`.
+- **Capability injection:** DB-only SQLite injector against the isolated
+  control-plane DB adds exactly `iso-media-attach` and `boot-order-ordering`
+  (preserving base tokens). The control flag
+  `/tmp/opencode/qual-1213-wave9-cap-enabled` was removed and the injector
+  stopped before freeze. Because the final snapshot intentionally captures the
+  enabled leg, the archived isolated DB capability row still shows the two
+  injected tokens; no production DB/token was touched.
+- **UI edge proxy:** `scripts/screenshots/proxy.mjs` was copied unmodified to
+  `/tmp/opencode/qual-1213-wave9/proxy.mjs` (sha256
+  `9eb4db75652e6132f1eac165819db0df4e64f49f9ac9e468d5367714f0835b14`) and run
+  on loopback `127.0.0.1:18081` forwarding API `8080` and agent `8444`. It
+  strips CSP and routes `/ws/vms/...` to the agent, matching its documented
+  repository screenshot/serving-edge behavior. This was required only because
+  the direct control-plane CSP blocker described below is pre-existing; no
+  production proxy/router/nginx code was changed.
+- **Browser abort classification:** `ui-smoke.mjs` records `net::ERR_ABORTED`
+  requests separately as navigation/teardown noise while still failing on any
+  other failed request, page error, or console error.
+
+Harness hashes:
+
+| Script | sha256 |
+|---|---|
+| `scenario9.sh` | `d35ab5ee2869ae3c9bdf9cd33106d0718e0992d0cf2d7d03596bc8d5e2a8cde9` |
+| `deploy9.sh` | `8c73b677d7740dff9569450295a68281182b4dc30441ec5a29aab94076220d8f` |
+| `launch9.sh` | `c6559cac8b1e3ad1250b71d7ebbf11315f5dba7605f337b7c22513f7d81a4c59` |
+| `ui-smoke.mjs` | `47c4111daf1ae7c6786a210a1b583c8eb49b0ea6810dcc68c6f81d2280526b8a` |
+| `proxy.mjs` | `9eb4db75652e6132f1eac165819db0df4e64f49f9ac9e468d5367714f0835b14` |
+| `lib.sh` (identical to candidate/Wave 8d) | `941a2729a09a835d031a814b0cb91ce7c138ec949b0ef9f069befec44ecb68d7` |
+| `helpers.py` | `9f0e1be075e017d5068e220103a8b378dfb235ccfa501e86ea32e654d6ff873b` |
+| `cap_injector.py` | `c4050a473410731bece1385d199d919b69cadd6f41353562891bfffb9e0fe091` |
+| `host-guard.sh` | `56d5e06fa280096529c9561a16e4460ae007a2ff79cf6059a29985c1ddb8000b` |
+
+## Executed command and archives
+
+Passing invocation:
+
+```text
+unshare -m -n -p --fork --mount-proc -- \
+  /tmp/opencode/qual-1213-wave9/launch9.sh \
+  /tmp/opencode/qual-1213-wave9/deploy9.sh \
+  --exec /tmp/opencode/qual-1213-wave9/scenario9.sh \
+  > /tmp/opencode/qual-1213-wave9-run.log 2>&1
+```
+
+- Run log `/tmp/opencode/qual-1213-wave9-run.log` sha256
+  `8a034da05c3dfa8950d70599b8df697d2f8c1bd783ecba1de00ad5a1c3e54350`
+  (`200 PASS`, `0 FAIL`, `0 WARN`; deploy9 + scenario `rc=0`).
+- Passing evidence archive:
+  `/tmp/opencode/qual-1213-wave9-evidence/run-20261229T134116Z/`
+  (244 files, 4.2 MiB; `latest` symlink points here). `result.txt` sha256
+  `5d0c845f73091cd067f86e07b9ffdcf3955c2fd8844a84375e9004874b365a98`
+  (`scenario_rc=0`, `qual_errors=0`, `qual_warnings=0`, finished
+  `2026-12-29T13:44:24Z`); `summary.txt` sha256
+  `e695bf0e7c452c285f44fbd2c37fc1908b858d08424090acc0e21800b0ff0a75`.
+- Preserved checksum manifest for all `/tmp/opencode/qual-1213-wave9*`
+  archives/top-level artifacts:
+  `/tmp/opencode/qual-1213-wave9-evidence/SHA256SUMS` sha256
+  `eb7d7258a341c87620a2227ce6148c62b5b440f2cc63e11098baccafcf036fb8`
+  (470 file hashes).
+- Failed attempt 1 evidence:
+  `/tmp/opencode/qual-1213-wave9-evidence/run-20261229T133534Z/`
+  (84 files, 2.7 MiB), `result.txt` sha256
+  `82f7c45d831dc675ae233db71d1117428f7d4ec7caf9b0e801ba744d9961781c`
+  (`scenario_rc=1`, `qual_errors=2`); direct-CP CSP browser failure JSON
+  `ui/ui-smoke-off.json` sha256
+  `89a4fd90373939612440a275b72fe954a5ed3290052341120eb57f597719a06c`
+  contains `Executing inline script violates ... 'script-src 'self'' ...`.
+  Preserved deployment copy:
+  `/tmp/opencode/qual-1213-wave9-calibration/calibration-run-csp-failure/`.
+- Failed attempt 2 evidence:
+  `/tmp/opencode/qual-1213-wave9-evidence/run-20261229T133933Z/`
+  (89 files, 3.0 MiB), `result.txt` sha256
+  `7d07533440e59367b194acd8f6ce552bd934093b8cc7de231e80cfbaa915a119`
+  (`scenario_rc=1`, `qual_errors=2`); `ui/ui-smoke-off.json` sha256
+  `eaf6c0cffdfa13ed28f520ff0fdcdfa83a285f336000784779dc8c053842bdc9`
+  shows the intentional failure on `net::ERR_ABORTED` SSE/poll requests.
+  Preserved deployment copy:
+  `/tmp/opencode/qual-1213-wave9-calibration/calibration-run-ui-abort-only/`.
+- Earlier calibration deployment logs/map are preserved under
+  `/tmp/opencode/qual-1213-wave9-calibration/` (32 files, 176 KiB).
+  Successful deployment logs and `deployment.map` were verified byte-identical
+  to archived evidence copies and the deployment test dir was removed.
+
+## Production-shape non-root deployment result (PASS)
+
+- Isolated `/etc/chv` and `/run/chv`/`/var/lib/chv` state were generated with
+  the documented production ownership/modes (`/etc/chv` `0755 root:root`,
+  certs `0750 root:chv`, configs `0640 root:chv` except `stord.toml`
+  `root:chv-stord`, `encryption.key` `0600 chv:chv`, `bootstrap.token`
+  `0640 root:chv`, `encryption.env` `0600 root:root`; `/var/lib/chv`
+  `0755 chv:chv`; agent/cache and nwd metadata `0700 chv:chv`; storage
+  `0770 chv:chv-stord`).
+- Control-plane first-pass migrations and second-pass startup ran as `chv`
+  using a dedicated `/etc/chv/encryption.key`; admin `qual-admin`
+  (`username=admin`) and one-time bootstrap token were seeded into the
+  chv-owned DB; token was consumed after enrollment; `chvctl` login, network
+  `default` (`10.200.0.0/24`), image `ubuntu-noble`, node `qual-node-1`
+  `TenantReady`/healthy all passed.
+- Service identity (`logs/service-identity.txt` sha256
+  `14fa36b67d13445ffb0a3abebc8d6f7734542ed70e99671b08cae2869132ada4`;
+  `logs/deployment-modes.txt` sha256
+  `20f26ee144241179fd035bc4f90a5dbc4eb10559b72111a3c729f6e8e1d489c6`)
+  confirms all four daemons ran as non-root `chv` `997/988`; proxy/mount
+  isolation held. `CHV_ALLOW_INSECURE` was not set.
+
+## Default-off gate and capability injection (PASS)
+
+- Base capabilities before enable (`capabilities-base-before-enable.json`):
+  `["live-migration","live-migration.shared-storage","live-migration.memory-stream-tls","hugepage-accounting"]`.
+- Before enable, VM detail omitted `summary.media_boot_gate`,
+  `summary.media_attachments`, and `summary.boot_order`; attach and boot-order
+  requests returned HTTP `501` `FEATURE_UNAVAILABLE`; no operation journal row,
+  media row, media sidecar, or vm-config change was left behind.
+- After isolated DB-only injection, capabilities were the four base tokens plus
+  exactly `iso-media-attach` and `boot-order-ordering`
+  (`capabilities-enabled.json`). Enabled VM detail gates reported
+  `iso_media_attach_capability=true`,
+  `boot_order_ordering_capability=true`, `stopped=true`, `boot_mode=firmware`,
+  `firmware_boot=true`, `iso_media_attach_supported=true`,
+  `boot_order_supported=true`.
+- No production token advertisement or enablement occurred; the injector flag
+  was removed and the injector process was absent before freeze.
+
+## UI/browser smoke and pre-existing CSP serving defect (PASS via disclosed proxy, direct CP blocked)
+
+- Direct control-plane login page (`GET http://127.0.0.1:8080/login`) returned
+  the SvelteKit HTML with header
+  `content-security-policy: default-src 'self'; script-src 'self'; style-src
+  'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';
+  frame-ancestors 'none'` (`ui/direct-controlplane-headers.txt` sha256
+  `8e706f9b20701332120f16c2d2b696ae149f4b68d23d9fe3be5579b627866811`;
+  `ui/serving-edge.txt` sha256
+  `21d21b8964a78ac24413c9d8d76d9f3d5ef7b938c7cc9b0ccf678d1343ad47ca`).
+  Because `crates/chv-controlplane-service/src/api/router.rs` applies this CSP
+  to served UI assets, Chromium blocks the build's inline bootstrap script and
+  the login form never renders. Attempt 1 captured the exact blocked-script
+  console error and failure screenshot.
+- This is a **pre-existing serving-layer browser defect outside the #1213
+  candidate changes**; it was not patched. The repository's documented
+  screenshot edge proxy (`scripts/screenshots/proxy.mjs`, whose comment notes
+  this same CP CSP/inline bootstrap issue and that it mirrors production nginx
+  edge behavior) was used only on isolated loopback to complete browser
+  qualification of the built UI and real BFF. Direct CP and fresh
+  `install.sh` nginx/binary serving were not browser-qualified.
+- Through `http://127.0.0.1:18081`, Chromium completed real login
+  (`chv_session` `HttpOnly`, `Secure`, `SameSite=Strict`; `chv_logged_in=1`)
+  and loaded the VM Hardware tab. Default-off smoke passed 18 checks
+  (`ui/ui-smoke-off.json` sha256
+  `f8bd6daf7bf7c609d3deaf3ca628cf8ff452651f8abdb575726fa375a1b0f1f9`,
+  screenshot sha256 `25675e5b638525518749789ef2a9a69dd661e15f9a10b3d2a84460244bd6d9e4`,
+  1440×1000): exact title `ISO media (read-only disk)`, label `Next boot,
+  firmware-dependent`, truthful read-only/raw-disk and no-live-presence/no-boot
+  wording, no ATAPI/CD-ROM/eject/cloud-init claims, both controls
+  `aria-disabled=true`, capability-not-advertised reasons shown, and clicking
+  each control opened no dialog.
+- Enabled smoke passed 20 checks (`ui/ui-smoke-on.json` sha256
+  `6041e1581dbbf5de6242c966736954e523fd2fc02b3e9163d8104cbea1c80148`,
+  screenshot sha256 `316f824fcd2a7cb0c181f8fc4bf83a383d9943a178caf52d4edd99efea25041f`,
+  1440×1000): attached read-only media row shown, detach blocked while the
+  attachment is referenced by boot order, persisted media-first boot-order list
+  rendered, attach dialog read-only/no-live-boot note validated, boot-order
+  dialog note and media-before-volume selection validated, no ATAPI/CD-ROM/
+  eject/cloud-init claims, and `0` console errors, page errors, or non-abort
+  failed requests (navigation/teardown `net::ERR_ABORTED` requests recorded
+  separately). The UI smoke is read-only: it does not mutate VM state; all
+  mutations were exercised through API tasks.
+
+## Firmware boot selection observation (order discrimination unproven)
+
+Live product-flow evidence (`firmware-boot-order-observation.txt` sha256
+`f83c697b9fa31f34244e35b7b8cceda0b740c78d8354e928e9d22533f330713a`);
+VM `46edefdfe6cf14ae58835fadcbab9dc2`, boot volume
+`d38b5af024f011fa953732c19d079892`, attachment `iso-qual-1213`,
+read-only raw media source `/var/lib/chv-qual/media-1213/bootable.iso`:
+
+| Boot leg | Persisted `vm-config.json` disk-id order | Live CH `vm.info` disk order | Serial boot selection | Guest scan `boot_id` | ISO GRUB marker |
+|---|---|---|---|---|---|
+| baseline | `d38b5af...` | `d38b5af...,_disk0` | `Boot0007 "Ubuntu"` via `HD(15,GPT,...)/EFI/ubuntu/shimx64.efi` | `a33ab61a-12ee-45b2-b1e0-5d733cc74c71` | absent |
+| media-first | `iso-qual-1213,d38b5af...` | `iso-qual-1213,d38b5af...,_disk0` | `Boot0007 "Ubuntu"` via `HD(15,GPT,...)/EFI/ubuntu/shimx64.efi` | `ed30a645-e220-4301-bee7-f33c40314c64` | absent |
+| volume-first | `d38b5af...,iso-qual-1213` | `d38b5af...,iso-qual-1213,_disk0` | `Boot0007 "Ubuntu"` via `HD(15,GPT,...)/EFI/ubuntu/shimx64.efi` | `d005aa98-1048-4c59-93d2-468dd1a4d1af` | absent |
+
+Both media-first and volume-first boots produced fresh Ubuntu scans
+`CHV-ISO-QUAL ... phase=scan` and `CHV-ISO-SCAN-DONE ... found=0`; neither
+serial console contained `CHV-WAVE9-ISO-PAYLOAD-BOOTED-1213`. The attached ISO
+disk appeared read-only `Raw` in persisted config and the product/CH live disk
+order matched the requested boot order, but the archived serial lines show only
+Ubuntu `Boot0007` selected in every leg and no fixture boot-manager entry.
+Because the fixture failed partition validation and has no independent boot
+proof, the ISO's non-selection cannot be attributed to firmware ignoring valid
+boot order; firmware-order discrimination remains unproven. Host fixture ISO
+sha256 stayed
+`64492dcda9dab7e89d5ff7160f8854034e390bd4309abc2821f900e003070b56` across both
+running boots.
+
+Raw serial/console evidence:
+
+- baseline: `boot/baseline/serial-key-lines.txt` sha256
+  `aa95f6e27d007fb81d3ea31cfbd87f356a12d6e49383c95795c3aa4df504618e`
+- media-first: `boot/media-first-boot/serial-key-lines.txt` sha256
+  `f82adee2b57e4545965ac727c3a7beb530273fca6fb1217636683247316cb032`;
+  `boot/media-first-boot/console.log` sha256
+  `380bb4ecccffa0fb55fef0c729f9ce921af35da7202342fc4257a8bce22d5603`
+- volume-first: `boot/volume-first-boot/serial-key-lines.txt` sha256
+  `2dc942f8ca83035cff9f4e85144668735a5abe5eaa3d5b0718d98e848049ef28`;
+  `boot/volume-first-boot/console.log` sha256
+  `b6098394089f49a4b7f476e769c89cddce5f05c4ed4ccd55837ae6ed96cb09be`
+
+## Boot-order persistence/clear and detach flow (PASS at product/config layer)
+
+- `UpdateBootOrder-99c7b0d0fcaae97620c2c5988bc7b786` (media-first) and
+  `UpdateBootOrder-706de2658381a737e454d766fbb9ff50` (reversed volume-first)
+  both reached `Succeeded`; CP `boot_order_json`, media sidecar `boot_order`,
+  `vm-config.json` disk order, and live CH `vm.info` disk order all matched the
+  requested order (see table above). Task responses carried
+  `semantics=next-boot configuration only; not live device presence or boot
+  success` and `firmware_dependent=true`.
+- `UpdateBootOrder-cd55c9bcdfd71d6e812aee9001851496` cleared order to `[]`;
+  VM detail dropped `boot_order` while media stayed attached;
+  `DetachIsoMedia-fa5d2f188cd990f3b5617f5d5232fd00` then reached `Succeeded`,
+  CP media row returned to `0`, vm-config/sidecar returned to baseline disk
+  order (`d38b5af...`), and host ISO sha256 stayed unchanged.
+- Final state: VM desired power state `Stopped`, media rows `0`, boot order
+  cleared `[]`, no scoped Cloud Hypervisor process residue.
+
+## Non-root DAC refusal (PASS; resolves Wave 8d root-DAC gap)
+
+With the agent running as non-root `chv` (uid 997), both negative fixtures were
+registered (`HTTP 200`; registration does not read the source file), accepted
+asynchronously, and then failed at runtime validation:
+
+| Fixture | Mode/owner | Register | Attach HTTP | Task status / code | Agent error | State after failure |
+|---|---|---|---|---|---|---|
+| `unreadable.iso` | `0 0:0` | 200 | 200 | `AttachIsoMedia-67830f917137515217819f32ca90fea3` / `Failed` `ISO_MEDIA_INVALID` | `media.source_path — ISO media file is not readable read-only: Permission denied (os error 13)` | CP media row absent, total media rows unchanged `0`, no disk in vm-config, sidecar empty, config order unchanged, fixture sha unchanged |
+| `wrong-owner.iso` | `600 65534:65534` | 200 | 200 | `AttachIsoMedia-9ea38b02dc2de56f1051498e7fa9ab0a` / `Failed` `ISO_MEDIA_INVALID` | `media.source_path — ISO media file is not readable read-only: Permission denied (os error 13)` | CP media row absent, total media rows unchanged `0`, no disk in vm-config, sidecar empty, config order unchanged, fixture sha unchanged |
+
+Evidence (`negative-fixture-results.txt` sha256
+`a64286e2002eab5a95f0e70ebe6037ccc3fd3dcb94a098ea23a6a5af25e30d60`;
+`logs/agent.log` sha256
+`78e6c44ef8bf30c0230a5c6be893e4f972140deb7c893706a5937ce64eb00c3f`;
+`db/controlplane-queries.txt` sha256
+`8d175e4cd4975b048f6b0a542bf3b8e9696ab97d62c4133210a083ff1f3f03f0`)
+shows CP operations rows `Failed|ISO_MEDIA_INVALID` and no persisted media
+state. HTTP 200 on the attach request is the async task acceptance; the
+terminal task correctly failed. This closes the prior root-DAC environment gap
+for the production-shape non-root runtime.
+
+## Maintainer enablement and closure checkpoint
+
+1. **No production token enablement was performed.** `iso-media-attach` and
+   `boot-order-ordering` remain default-off and unadvertised in production.
+   The only enablement was the DB-only injector against the isolated
+   qualification DB, with its control flag removed and process stopped.
+2. **Do not mark `boot-order-ordering` supported and do not enable it based on
+   this run.** The product persisted/generated the requested disk order and CH
+   received it, but both orders booted Ubuntu/`shimx64.efi`; the ISO fixture was
+   not selected. Because the fixture failed partition validation and has no
+   independent boot proof or archived firmware boot-manager enumeration,
+   firmware-order discrimination is unproven (not evidence of a valid-fixture
+   ordering bug). The UI copy `Next boot, firmware-dependent` and note that
+   firmware/guest selection is not guaranteed are conservative and accurate;
+   any future support claim needs a valid independently bootable fixture plus
+   firmware behavior/enumeration evidence satisfying the product contract.
+3. **`iso-media-attach` passed its focused default-off/enabled/DAC/UI/product
+   flow in isolation**, but remains default-off and is not enabled by this
+   evidence commit. Maintainers may decide separately whether to enable it;
+   keeping both tokens off while the #1213 boot-order contract is unresolved is
+   the conservative outcome.
+4. **Issue #1213 remains open.** This docs/evidence-only commit does not close
+   the issue, open a PR, push to a remote, or patch production code.
+5. **Separate follow-up needed for the pre-existing browser CSP/serving
+   defect** (`script-src 'self'` blocking the static build's inline bootstrap
+   in direct CP/installed nginx serving). Browser evidence here is through the
+   disclosed loopback screenshot proxy only.
+
+## Gaps and explicit non-claims
+
+1. **Firmware boot-order behavioral support is explicitly not claimed and
+   discrimination is unproven.** Archived serials show Ubuntu `Boot0007`
+   selected in baseline/media-first/volume-first and no ISO payload marker, but
+   the fixture failed GPT/MBR validation and lacks independent boot proof or
+   firmware boot-manager enumeration. This run proves only non-selection of
+   that fixture, not how firmware orders a valid bootable ISO;
+   `boot-order-ordering` therefore remains unqualified, disabled, and
+   unadvertised.
+2. **Direct control-plane/installed-edge browser qualification is blocked by
+   the pre-existing CSP defect.** Browser smoke passed only through the
+   repository loopback edge proxy; no production serving/router/proxy code was
+   patched.
+3. **Focused Wave 9 scope only.** This run does not re-execute the full Wave 8d
+   matrix on candidate `c819c42a` (for example the 17-fixture malformed input
+   matrix, ordinary storage coordination, alive/dead-VMM tamper probes,
+   direct-kernel critical regression, duplicate/replay matrix, or all
+   hardening legs). Wave 8d evidence remains prior-candidate evidence and must
+   not be attributed wholesale to `c819c42a`.
+4. **UI smoke does not mutate state through dialogs**; it validates gates,
+   wording, dialogs, and persisted rendering. All state mutations were driven
+   through the BFF API task flow.
+5. **`setpriv` approximates, but does not reproduce, the full systemd service
+   sandbox** (no cgroup/seccomp/`NoNewPrivs` enforcement in this harness; all
+   observed `NoNewPrivs: 0`).
+6. **ISO fixture validation failed and bootability is unproven.** `xorriso`
+   reports a GPT entry-array overlap (`ISOHybrid` start 0, `ISOHybrid1` start
+   136) and `sgdisk` reports invalid partition data, overlapping MBR partitions,
+   and main-table/first-partition overlap. No standalone fixture boot or
+   firmware boot-manager enumeration is archived, and all archived serials show
+   only Ubuntu `Boot0007`; do not claim firmware recognized the fixture ESP or
+   that the fixture was bootable. Marker/scan rationale is corrected in the
+   fixture section (GRUB marker offset `6217921`; marker payload offset
+   `16846848`; cloud-init scans a different needle).
+7. **No ATAPI/CD-ROM/eject behavior, cloud-init editing, boot-success
+   guarantee from ordering, or O4 claim.** Media remains a read-only raw virtio
+   block disk; boot order remains a next-boot generated-config hint only.
+8. **Qualification-only harness adaptations** (mount/net/pid isolation,
+   `setpriv` non-root runtime, DB-only injector, loopback edge proxy, staged
+   fixtures) were used only in the isolated lab and are not committed to this
+   evidence branch.
+
+## Teardown and host comparison
+
+- The isolated PID/net/mount namespace exited after the run; no scoped
+  Cloud Hypervisor/CHV/cap-injector/proxy processes remain, no scoped
+  `/tmp/opencode/qual-1213-wave9` mount entries remain, the injector flag is
+  absent, no harness `__pycache__` exists, and
+  `/tmp/opencode/qual-1213-wave9-deployments` is empty.
+- Harness-only teardown note: `deploy9.sh`'s `cleanup()` guard used
+  `[ condition ] && return || exit`, which short-circuited the EXIT trap before
+  directory removal. Namespace exit still terminated all isolated processes and
+  mounts; successful deployment logs/map were verified byte-identical to
+  archived evidence and the test dir was removed manually after verification.
+  Failed deployment copies remain preserved under
+  `/tmp/opencode/qual-1213-wave9-calibration/`. No product defect is implied.
+- Host guard snapshots: before
+  `/tmp/opencode/qual-1213-wave9-host-before.txt` sha256
+  `1473d6f7e6b8a96e3bc358e01abe91d0411fb261c5c92c121dc3c3ec71afa9ea`
+  (captured `2026-12-29T13:38:53Z`); after
+  `/tmp/opencode/qual-1213-wave9-host-after.txt` sha256
+  `aefb9b5565bd8c31c6b45a71d2f3ffd8c622aa1a333ca13fc2948ec56894b018`
+  (captured `2026-12-29T13:44:28Z`); diff
+  `/tmp/opencode/qual-1213-wave9-host-guard.diff` sha256
+  `1a31f8613413272128e661d02f6c5ef0d00bcbe57ac4daeebddead5e05d40597`;
+  guard script `/tmp/opencode/qual-1213-wave9/host-guard.sh` sha256
+  `56d5e06fa280096529c9561a16e4460ae007a2ff79cf6059a29985c1ddb8000b`;
+  pre-run process inventory
+  `/tmp/opencode/qual-1213-wave9-process-inventory-pre.txt` sha256
+  `8ee9446091b4930c544aa9befe22432da4421cbcd9cb6e2e5041e85b9d990cf3`.
+  The diff contains only the captured timestamp, unrelated host
+  `etcd`/`kube-apiserver` listener PID/port changes, and pre-existing host
+  CHV control-plane/monitoring DB/WAL/SHM hash/size activity. Host CHV systemd
+  PIDs `3566934`/`3566943`/`3566941`/`3567059` (CP/stord/nwd/agent) remained
+  active with unchanged start times; no new host Cloud Hypervisor/lab process,
+  host namespace/link/nft, or host `/etc/chv`/`/var/lib/chv` bind-mount
+  residue appeared.
+- Pre-existing host residue — including `/tmp/opencode/lab` Cloud Hypervisor
+  PIDs `1426518`/`1426521`/`1426525`, host systemd CHV services, leaked
+  `/tmp/.tmp*` fake-CH processes, and prior `/tmp/opencode/qual-1213-*`
+  artifacts from other runs — was left untouched and is not attributed to this
+  Wave 9 run. Candidate worktree contains only this evidence-doc change before
+  commit.
