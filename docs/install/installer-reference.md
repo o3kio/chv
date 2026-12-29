@@ -3,15 +3,18 @@
 This page documents both CHV host installers:
 
 - `scripts/install.sh` — the qualified production path. It installs the
-  release tarball, runs the control plane on loopback `:8080` behind an nginx
-  TLS edge on `:443` (with `:80` redirecting to HTTPS), generates a TLS CA,
-  service certificates, and a CHV-CA-signed edge certificate (or validates and
-  copies `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`), pins
-  `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`, proxies the `/ws/` serial
-  console over `wss://` through a `$ws_backend` map (seeded once in
+  release tarball, enables `[webui]` so the control plane serves the UI/API on
+  loopback `:8080`, and installs a **proxy-only** nginx TLS edge on `:443`
+  (with `:80` redirecting to HTTPS), generates a TLS CA, service certificates,
+  and a CHV-CA-signed edge certificate (or validates and copies
+  `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`), pins `CHV_COOKIE_SECURE=1`
+  in `/etc/chv/webui.env`, proxies the `/ws/` serial console over `wss://`
+  through a `$ws_backend` map (seeded once in
   `/etc/nginx/conf.d/chv-console-backends.conf`, default single-host loopback
   `127.0.0.1:8444`), and seeds the admin login, default network, and
-  `dev-vm-1`. It does not install `chvctl`.
+  `dev-vm-1`. It does not install `chvctl`. Basic WebUI/API access does not
+  require nginx (the binary also supports `[http_tls]`); the nginx edge is
+  needed only for the `/ws/` console proxy.
 - `scripts/quick-install.sh` — the lab path, currently
   `[CONTAINER-VERIFIED]`. It prefers `.deb`/`.rpm` packages (or the tarball),
   has the control-plane binary serve the UI directly over HTTPS on
@@ -350,7 +353,7 @@ host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
 |---|---|---|
 | Purpose and tier | Qualified production installer; the candidate is not qualified until its Stage C window completes. | Lab path; `[CONTAINER-VERIFIED]`. |
 | Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
-| UI | Control plane on loopback `:8080` behind nginx TLS `:443` (`:80` 301 redirect). | Control-plane binary serves the UI directly with `[http_tls]` on `0.0.0.0:443`. |
+| UI | Control-plane binary serves the UI on loopback `:8080` behind a proxy-only nginx TLS edge `:443` (`:80` 301 redirect); nginx is needed only for `/ws/`, and basic UI/API can use binary `[http_tls]`. | Control-plane binary serves the UI directly with `[http_tls]` on `0.0.0.0:443`. |
 | TLS / edge | HTTPS edge on `:443` by default (TLSv1.2/1.3, HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key. | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key; no nginx edge proxy. Explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out serves plain HTTP on `0.0.0.0:8080`. |
 | `/ws/` console | Works through the nginx `$ws_backend` map to the local agent on `127.0.0.1:8444` by default; multi-node mappings live in `/etc/nginx/conf.d/chv-console-backends.conf` (created once, preserved on reruns). | Does not work. |
 | Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |

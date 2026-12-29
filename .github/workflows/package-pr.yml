@@ -61,6 +61,12 @@ jobs:
       - name: Build release binaries and UI
         run: make build-release
 
+      - name: Install Playwright Chromium for WebUI browser smoke
+        # #1345: the converged WebUI package smoke renders the login page
+        # through the default TLS edge in a real browser and fails on CSP
+        # violations. make build-release already installed ui/node_modules.
+        run: cd ui && npx playwright install --with-deps chromium
+
       - name: Derive PR package version
         id: version
         run: |

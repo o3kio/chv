@@ -1,12 +1,33 @@
 # CHV nginx Example
 
-This directory contains a reference nginx configuration for serving the CHV Web UI and proxying API / WebSocket traffic.
+This directory contains a reference **proxy-only** nginx configuration for the
+CHV Web UI/API and the `/ws/` serial-console proxy.
 
 ## File
 
-- **`chv-ui.conf`** — Single-server configuration for the CHV Web UI.
+- **`chv-ui.conf`** — Single-server proxy-only TLS edge for the CHV Web UI.
+
+## Scope: when nginx is (and is not) required
+
+Basic WebUI/API access does **not** require nginx. The `chv-controlplane`
+binary serves the UI, the SPA fallback, cache headers, security/CSP headers,
+and the BFF/API itself when `[webui] enabled = true` is set in
+`/etc/chv/controlplane.toml`, and it supports binary-served TLS via
+`[http_tls]` (the quick-install default). The example below is needed only for
+the `/ws/` serial-console proxy, which the binary does not implement (#447).
+See [Serving the Web UI in package mode](../../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 
 ## Quick Start
+
+Enable the UI in `/etc/chv/controlplane.toml` (manual deployments serving from
+`/opt/chv/ui` must set `dir` explicitly because the config default is
+`/usr/share/chv/ui`):
+
+```toml
+[webui]
+enabled = true
+dir = "/opt/chv/ui"
+```
 
 The example terminates TLS on `:443` by default and redirects `:80` to HTTPS
 (decision D7). Provide the edge certificate and key at
@@ -14,6 +35,12 @@ The example terminates TLS on `:443` by default and redirects `:80` to HTTPS
 `0600`), for example the material written by `scripts/install.sh`, or edit the
 paths in the file. Set `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env` (or the
 service environment) so session cookies carry `Secure`.
+
+The example does not serve static files and does not set or override
+`Content-Security-Policy`: the binary computes per-build inline-bootstrap
+script hashes for the served `index.html` (#1345). Do not reintroduce a
+static `root`/`try_files` or a hard-coded CSP hash in nginx; replacing the UI
+tree on disk requires restarting `chv-controlplane` so it recomputes the hashes.
 
 ```bash
 sudo install -d -m 0750 -o root -g root /etc/chv/certs
@@ -83,6 +110,9 @@ On a `scripts/install.sh` host, the generated site file is installer-managed and
   with a `301`, and emits `Strict-Transport-Security` when configured.
 - Keep `/etc/chv/certs/edge.key` root-only (`0600`) and never serve `/internal/`
   through the edge.
+- Keep the edge proxy-only: the binary owns UI serving and the hash-bearing CSP.
+  Never add a per-build CSP hash override to nginx; a UI rebuild changes the
+  inline-bootstrap hash, and the binary recomputes it on restart.
 - In proxied mode, agent console ports do not need to be exposed to the browser — only nginx needs to reach them. Restrict console ports (`8444` default) to the nginx/control-plane host or trusted management network with a firewall; never expose them to untrusted networks (ADR-029). Cross-host loopback console relay to the controller is tracked in #1348.
 - For large clusters, consider OpenResty/Lua or a dedicated API gateway instead of static map entries.
 

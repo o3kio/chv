@@ -273,9 +273,9 @@ all PCRE metacharacters for hand-minted ids, validate with `nginx -t`, and use
 canonical unencoded node ids). Provide `/etc/chv/certs/edge.{crt,key}` and pin
 `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; do not set `[http_tls]` behind
 nginx. The
-[DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-nginx) serves static
-files from `/opt/chv/ui` and is for the from-source installer layout, not the
-package tree. See
+[DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-edge-binary-tls-or-nginx)
+is proxy-only (the binary serves the UI from `/opt/chv/ui`) and is for the
+from-source installer layout, not the package tree. See
 [Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 TLS termination at the edge is your responsibility (the example is TLS by
 default; plaintext requires an explicit replacement configuration).

@@ -1012,17 +1012,30 @@ for conf in "${REPO_ROOT}/packaging/nginx/chv-example.conf" \
     else
         fail "${name} lost the routed \$ws_backend console contract"
     fi
+    if grep -Fq 'proxy_pass http://127.0.0.1:8080;' "$conf" \
+        && ! grep -Eq '^[[:space:]]*(root|try_files)[[:space:]]' "$conf" \
+        && ! grep -Eq '^[[:space:]]*(proxy_hide_header|add_header)[[:space:]]+Content-Security-Policy' "$conf"; then
+        pass "${name} is proxy-only (binary owns UI serving and CSP)"
+    else
+        fail "${name} serves static files or overrides Content-Security-Policy"
+    fi
 done
 smoke_webui="${REPO_ROOT}/scripts/package/smoke-webui.sh"
 for needle in \
     'EDGE_URL="https://127.0.0.1"' \
     '--cacert /etc/chv/certs/ca.crt' \
     'strict-transport-security' \
-    'WEBUI_SMOKE_TLS_PORT'; do
+    'WEBUI_SMOKE_TLS_PORT' \
+    'CSP_SCRIPT_SRC' \
+    'webui-browser-smoke.mjs' \
+    'WEBUI_SMOKE_URL='; do
     grep -Fq -- "$needle" "$smoke_webui" \
         && pass "smoke-webui.sh asserts TLS edge contract (${needle})" \
         || fail "smoke-webui.sh lost TLS edge assertion: ${needle}"
 done
+grep -Fq -- 'securitypolicyviolation' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+    && pass "webui-browser-smoke.mjs fails on CSP violations" \
+    || fail "webui-browser-smoke.mjs lost the CSP-violation guard"
 grep -Fq 'chv_session=.*; Secure' "$smoke_webui" \
     && pass "smoke-webui.sh asserts the Secure session cookie" \
     || fail "smoke-webui.sh no longer checks the Secure cookie attribute"
