@@ -10,21 +10,192 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
 
 nix::ioctl_write_ptr_bad!(set_winsize, nix::libc::TIOCSWINSZ, nix::libc::winsize);
 
+pub(crate) const CONSOLE_MAX_FRAME_BYTES: usize = 64 * 1024;
+pub(crate) const CONSOLE_SCROLLBACK_CHUNK_BYTES: usize = 32 * 1024;
+pub(crate) const CONSOLE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const CONSOLE_MAX_BOOT_LOG_BYTES: u64 = 256 * 1024;
+pub(crate) const CONSOLE_MAX_BOOT_LOG_LINES: usize = 500;
+
 const MAX_TOKEN_LEN: usize = chv_common::CONSOLE_TOKEN_MAX_LEN;
 const MAX_VM_ID_LEN: usize = 256;
-/// Maximum tail of `console.log` served by the boot-log endpoint. Matches
-/// the BFF's local read so remote and local results have the same shape.
-const MAX_CONSOLE_LOG_BYTES: u64 = 256 * 1024;
-const MAX_CONSOLE_LOG_LINES: usize = 500;
+const CONSOLE_RATE_LIMIT_SECS: u64 = 2;
+const CONSOLE_RATE_LIMIT_CLEANUP_SECS: u64 = 300;
+const MAX_CONSOLE_SESSIONS_PER_VM: usize = 1;
+const MAX_CONSOLE_SESSIONS_PER_USER: usize = 8;
+const MAX_CONSOLE_SESSIONS_PER_NODE: usize = 64;
+const CONSOLE_OUTPUT_CHANNEL_CAPACITY: usize = 32;
+const CONSOLE_INPUT_CHANNEL_CAPACITY: usize = 16;
+const MAX_PTY_DIM: u16 = 1000;
+
+#[derive(Default)]
+struct SessionCounters {
+    by_vm: HashMap<String, usize>,
+    by_user: HashMap<String, usize>,
+    total: usize,
+}
+
+/// Active interactive console session lease. Dropping it releases the
+/// per-VM/per-user/per-node admission slot.
+pub(crate) struct ConsoleSessionLease {
+    counters: Arc<std::sync::Mutex<SessionCounters>>,
+    vm_id: String,
+    username: String,
+}
+
+impl Drop for ConsoleSessionLease {
+    fn drop(&mut self) {
+        let mut counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counters.total = counters.total.saturating_sub(1);
+        if let Some(count) = counters.by_vm.get_mut(&self.vm_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counters.by_vm.remove(&self.vm_id);
+            }
+        }
+        if let Some(count) = counters.by_user.get_mut(&self.username) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counters.by_user.remove(&self.username);
+            }
+        }
+    }
+}
+
+/// Typed console failure shared by the legacy WebSocket listener and the
+/// gRPC `ConsoleService`. Messages never include tickets or host paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConsoleAuthError {
+    InvalidVmId,
+    InvalidTicket(String),
+    RateLimited,
+    Replayed,
+    ReplaySetFull,
+    CapacityExceeded(&'static str),
+    VmUnavailable,
+}
+
+impl ConsoleAuthError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidVmId => "CONSOLE_INVALID_VM_ID",
+            Self::InvalidTicket(_) => "CONSOLE_TICKET_INVALID",
+            Self::RateLimited => "CONSOLE_RATE_LIMITED",
+            Self::Replayed => "CONSOLE_TICKET_REPLAYED",
+            Self::ReplaySetFull => "CONSOLE_REPLAY_SET_FULL",
+            Self::CapacityExceeded(_) => "CONSOLE_CAPACITY_EXCEEDED",
+            Self::VmUnavailable => "CONSOLE_VM_UNAVAILABLE",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::InvalidVmId => "invalid vm_id".to_string(),
+            Self::InvalidTicket(reason) => format!("console ticket rejected: {reason}"),
+            Self::RateLimited => "console attachment rate limit exceeded".to_string(),
+            Self::Replayed => "console ticket replay rejected".to_string(),
+            Self::ReplaySetFull => "console ticket replay set is full".to_string(),
+            Self::CapacityExceeded(scope) => {
+                format!("console session capacity exceeded for {scope}")
+            }
+            Self::VmUnavailable => "VM serial console is not available".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for ConsoleAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ConsoleAuthError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BootLogError {
+    InvalidVmId,
+    InvalidArgument(&'static str),
+    RefusedPath,
+    Io,
+}
+
+impl BootLogError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidVmId => "CONSOLE_INVALID_VM_ID",
+            Self::InvalidArgument(_) => "CONSOLE_INVALID_ARGUMENT",
+            Self::RefusedPath => "CONSOLE_BOOT_LOG_REFUSED",
+            Self::Io => "CONSOLE_BOOT_LOG_IO",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::InvalidVmId => "invalid vm_id".to_string(),
+            Self::InvalidArgument(reason) => format!("invalid boot-log request: {reason}"),
+            Self::RefusedPath => {
+                "boot-log path is not a regular file inside the runtime dir".to_string()
+            }
+            Self::Io => "failed to read boot log".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for BootLogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for BootLogError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootLogTail {
+    pub vm_id: String,
+    pub content: String,
+    pub lines: u64,
+    pub truncated_bytes: bool,
+    pub truncated_lines: bool,
+    pub log_present: bool,
+}
+
+/// Transport-neutral input frame consumed by the shared session core.
+#[derive(Debug, Clone)]
+pub(crate) enum ConsoleInput {
+    Data(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Close,
+}
+
+/// Transport-neutral output event emitted by the shared session core.
+#[derive(Debug, Clone)]
+pub(crate) enum ConsoleOutputEvent {
+    Data(Vec<u8>),
+    Closed {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+pub(crate) struct ConsoleSession {
+    pub(crate) vm_id: String,
+    pty_master: OwnedFd,
+    pty_rx: broadcast::Receiver<Vec<u8>>,
+    scrollback: Vec<u8>,
+}
 
 #[derive(Clone)]
 pub struct ConsoleServer {
@@ -35,6 +206,7 @@ pub struct ConsoleServer {
     runtime_dir: PathBuf,
     rate_limiter: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     consumed_tickets: Arc<tokio::sync::Mutex<chv_common::ConsumedTicketSet>>,
+    session_counters: Arc<std::sync::Mutex<SessionCounters>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -64,6 +236,16 @@ const CONSOLE_LOG_AUDIENCE: &str = chv_common::CONSOLE_LOG_AUDIENCE;
 /// tracking.
 type Claims = chv_common::ConsoleTicketClaims;
 
+fn validate_console_vm_id(vm_id: &str) -> Result<(), ConsoleAuthError> {
+    if vm_id.is_empty()
+        || vm_id.len() > MAX_VM_ID_LEN
+        || chv_common::validate_safe_id(vm_id).is_err()
+    {
+        return Err(ConsoleAuthError::InvalidVmId);
+    }
+    Ok(())
+}
+
 impl ConsoleServer {
     pub fn new(
         vm_runtime: crate::vm_runtime::VmRuntime,
@@ -78,6 +260,7 @@ impl ConsoleServer {
             consumed_tickets: Arc::new(tokio::sync::Mutex::new(
                 chv_common::ConsumedTicketSet::default(),
             )),
+            session_counters: Arc::new(std::sync::Mutex::new(SessionCounters::default())),
         }
     }
 
@@ -100,7 +283,7 @@ impl ConsoleServer {
             loop {
                 interval.tick().await;
                 let now = Instant::now();
-                let cutoff = Duration::from_secs(300);
+                let cutoff = Duration::from_secs(CONSOLE_RATE_LIMIT_CLEANUP_SECS);
                 let mut limits = rate_limiter.lock().await;
                 limits.retain(|_, last| now.duration_since(*last) < cutoff);
                 drop(limits);
@@ -126,48 +309,333 @@ impl ConsoleServer {
         Ok(())
     }
 
+    async fn check_rate_limit_typed(
+        vm_id: &str,
+        rate_limiter: &Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    ) -> Result<(), ConsoleAuthError> {
+        let mut limits = rate_limiter.lock().await;
+        let now = Instant::now();
+        if let Some(last) = limits.get(vm_id) {
+            if now.duration_since(*last) < Duration::from_secs(CONSOLE_RATE_LIMIT_SECS) {
+                tracing::warn!(vm_id = %vm_id, "console connection rate limited");
+                return Err(ConsoleAuthError::RateLimited);
+            }
+        }
+        limits.insert(vm_id.to_string(), now);
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn check_rate_limit(
         vm_id: &str,
         rate_limiter: &Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     ) -> Option<Response> {
-        const RATE_LIMIT_SECS: u64 = 2;
-        let mut limits = rate_limiter.lock().await;
-        let now = Instant::now();
-        if let Some(last) = limits.get(vm_id) {
-            if now.duration_since(*last) < Duration::from_secs(RATE_LIMIT_SECS) {
-                tracing::warn!(vm_id = %vm_id, "console connection rate limited");
-                return Some(StatusCode::TOO_MANY_REQUESTS.into_response());
-            }
-        }
-        limits.insert(vm_id.to_string(), now);
-        None
+        Self::check_rate_limit_typed(vm_id, rate_limiter)
+            .await
+            .err()
+            .map(|_| StatusCode::TOO_MANY_REQUESTS.into_response())
     }
 
-    async fn check_replay(
+    async fn consume_ticket(
         claims: &Claims,
         consumed_tickets: &Arc<tokio::sync::Mutex<chv_common::ConsumedTicketSet>>,
-    ) -> Option<Response> {
+    ) -> Result<(), ConsoleAuthError> {
         let now = chv_common::now_unix_secs();
         let mut consumed = consumed_tickets.lock().await;
         match consumed.consume(&claims.jti, claims.exp, now) {
-            Ok(()) => None,
-            Err(chv_common::ConsoleTicketConsumeError::Replayed) => {
-                Some(StatusCode::UNAUTHORIZED.into_response())
-            }
+            Ok(()) => Ok(()),
+            Err(chv_common::ConsoleTicketConsumeError::Replayed) => Err(ConsoleAuthError::Replayed),
             Err(chv_common::ConsoleTicketConsumeError::CapacityExhausted) => {
                 tracing::error!(
                     "console ticket replay set is full of unexpired entries; failing closed"
                 );
-                Some(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                Err(ConsoleAuthError::ReplaySetFull)
             }
         }
+    }
+
+    #[cfg(test)]
+    async fn check_replay(
+        claims: &Claims,
+        consumed_tickets: &Arc<tokio::sync::Mutex<chv_common::ConsumedTicketSet>>,
+    ) -> Option<Response> {
+        match Self::consume_ticket(claims, consumed_tickets).await {
+            Ok(()) => None,
+            Err(ConsoleAuthError::ReplaySetFull) => {
+                Some(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            }
+            Err(_) => Some(StatusCode::UNAUTHORIZED.into_response()),
+        }
+    }
+
+    /// Shared interactive attach authorization core: validate the VM id,
+    /// ticket signature/claims/audience/node binding, subject, per-VM rate
+    /// limit, and fail-closed single-use replay tracking.
+    pub(crate) async fn authorize_attach(
+        &self,
+        vm_id: &str,
+        token: &str,
+    ) -> Result<Claims, ConsoleAuthError> {
+        validate_console_vm_id(vm_id)?;
+        if token.is_empty() {
+            return Err(ConsoleAuthError::InvalidTicket("empty ticket".to_string()));
+        }
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(ConsoleAuthError::InvalidTicket(
+                "ticket too long".to_string(),
+            ));
+        }
+        let claims = self
+            .ticket_verifier
+            .validate(token, CONSOLE_AUDIENCE)
+            .map_err(|error| ConsoleAuthError::InvalidTicket(error.to_string()))?;
+        if claims.sub != vm_id {
+            return Err(ConsoleAuthError::InvalidTicket(
+                "ticket subject mismatch".to_string(),
+            ));
+        }
+        Self::check_rate_limit_typed(vm_id, &self.rate_limiter).await?;
+        Self::consume_ticket(&claims, &self.consumed_tickets).await?;
+        Ok(claims)
+    }
+
+    /// Shared boot-log authorization core: validate the VM id and
+    /// domain-separated read-only ticket, subject binding, and fail-closed
+    /// replay tracking. The connection rate limit remains attach-only.
+    pub(crate) async fn authorize_console_log(
+        &self,
+        vm_id: &str,
+        token: &str,
+    ) -> Result<Claims, ConsoleAuthError> {
+        validate_console_vm_id(vm_id)?;
+        if token.is_empty() {
+            return Err(ConsoleAuthError::InvalidTicket("empty ticket".to_string()));
+        }
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(ConsoleAuthError::InvalidTicket(
+                "ticket too long".to_string(),
+            ));
+        }
+        let claims = self
+            .ticket_verifier
+            .validate(token, CONSOLE_LOG_AUDIENCE)
+            .map_err(|error| ConsoleAuthError::InvalidTicket(error.to_string()))?;
+        if claims.sub != vm_id {
+            return Err(ConsoleAuthError::InvalidTicket(
+                "ticket subject mismatch".to_string(),
+            ));
+        }
+        Self::consume_ticket(&claims, &self.consumed_tickets).await?;
+        Ok(claims)
+    }
+
+    /// Acquire a bounded active-session slot for this VM/user/node.
+    pub(crate) fn acquire_session_lease(
+        &self,
+        vm_id: &str,
+        username: &str,
+    ) -> Result<ConsoleSessionLease, ConsoleAuthError> {
+        let mut counters = self
+            .session_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counters.total >= MAX_CONSOLE_SESSIONS_PER_NODE {
+            tracing::warn!("console session cap reached for node");
+            return Err(ConsoleAuthError::CapacityExceeded("node"));
+        }
+        if counters.by_vm.get(vm_id).copied().unwrap_or(0) >= MAX_CONSOLE_SESSIONS_PER_VM {
+            tracing::warn!(vm_id = %vm_id, "console session cap reached for VM");
+            return Err(ConsoleAuthError::CapacityExceeded("vm"));
+        }
+        if counters.by_user.get(username).copied().unwrap_or(0) >= MAX_CONSOLE_SESSIONS_PER_USER {
+            tracing::warn!(username = %username, "console session cap reached for user");
+            return Err(ConsoleAuthError::CapacityExceeded("user"));
+        }
+        counters.total += 1;
+        *counters.by_vm.entry(vm_id.to_string()).or_insert(0) += 1;
+        *counters.by_user.entry(username.to_string()).or_insert(0) += 1;
+        Ok(ConsoleSessionLease {
+            counters: self.session_counters.clone(),
+            vm_id: vm_id.to_string(),
+            username: username.to_string(),
+        })
+    }
+
+    /// Resolve and attach to a VM's live PTY after authorization. Shared by
+    /// the WebSocket listener and the gRPC `AttachConsole` stream.
+    pub(crate) async fn prepare_session(
+        &self,
+        vm_id: &str,
+    ) -> Result<ConsoleSession, ConsoleAuthError> {
+        let Some(pty_master) =
+            Self::retry_fetch(|| self.vm_runtime.pty_master(vm_id), vm_id, "pty master").await
+        else {
+            return Err(ConsoleAuthError::VmUnavailable);
+        };
+        // Subscribe to live feed first, then fetch scrollback, to minimize
+        // the window where PTY output between scrollback read and broadcast
+        // subscription could be lost. Duplicates are acceptable for a console.
+        let Some(pty_rx) = Self::retry_fetch(
+            || self.vm_runtime.pty_output_rx(vm_id),
+            vm_id,
+            "pty broadcast channel",
+        )
+        .await
+        else {
+            return Err(ConsoleAuthError::VmUnavailable);
+        };
+        let scrollback = self
+            .vm_runtime
+            .pty_scrollback(vm_id)
+            .await
+            .unwrap_or_default();
+        Ok(ConsoleSession {
+            vm_id: vm_id.to_string(),
+            pty_master,
+            pty_rx,
+            scrollback,
+        })
+    }
+
+    /// Bounded boot-log tail read shared by the legacy HTTP endpoint and the
+    /// gRPC `ReadBootLog` RPC. Accepts only a validated `vm_id` (never a path)
+    /// and resolves `<runtime_dir>/vms/<vm_id>/console.log`, rejecting
+    /// symlinks and non-regular files. Missing logs return empty content.
+    pub(crate) async fn read_boot_log_tail(
+        &self,
+        vm_id: &str,
+        requested_max_bytes: u64,
+        requested_max_lines: u64,
+    ) -> Result<BootLogTail, BootLogError> {
+        if validate_console_vm_id(vm_id).is_err() {
+            return Err(BootLogError::InvalidVmId);
+        }
+        let max_bytes = if requested_max_bytes == 0 {
+            CONSOLE_MAX_BOOT_LOG_BYTES
+        } else if requested_max_bytes > CONSOLE_MAX_BOOT_LOG_BYTES {
+            return Err(BootLogError::InvalidArgument(
+                "max_bytes exceeds 256 KiB cap",
+            ));
+        } else {
+            requested_max_bytes
+        };
+        let max_lines = if requested_max_lines == 0 {
+            CONSOLE_MAX_BOOT_LOG_LINES
+        } else if requested_max_lines > CONSOLE_MAX_BOOT_LOG_LINES as u64 {
+            return Err(BootLogError::InvalidArgument(
+                "max_lines exceeds 500 line cap",
+            ));
+        } else {
+            requested_max_lines as usize
+        };
+
+        let empty_tail = || BootLogTail {
+            vm_id: vm_id.to_string(),
+            content: String::new(),
+            lines: 0,
+            truncated_bytes: false,
+            truncated_lines: false,
+            log_present: false,
+        };
+
+        let vms_dir = self.runtime_dir.join("vms");
+        match tokio::fs::symlink_metadata(&vms_dir).await {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                tracing::warn!(vm_id = %vm_id, "boot-log vms directory refused (symlink/non-dir)");
+                return Err(BootLogError::RefusedPath);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty_tail()),
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to inspect boot-log vms directory");
+                return Err(BootLogError::Io);
+            }
+        }
+        let vm_dir = vms_dir.join(vm_id);
+        match tokio::fs::symlink_metadata(&vm_dir).await {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                tracing::warn!(vm_id = %vm_id, "boot-log VM directory refused (symlink/non-dir)");
+                return Err(BootLogError::RefusedPath);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty_tail()),
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to inspect boot-log VM directory");
+                return Err(BootLogError::Io);
+            }
+        }
+        let log_path = vm_dir.join("console.log");
+        let file_len = match tokio::fs::symlink_metadata(&log_path).await {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                tracing::warn!(vm_id = %vm_id, "boot-log path refused (symlink/non-regular file)");
+                return Err(BootLogError::RefusedPath);
+            }
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty_tail()),
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to inspect boot log");
+                return Err(BootLogError::Io);
+            }
+        };
+        let std_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&log_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty_tail()),
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to open boot log");
+                return Err(BootLogError::Io);
+            }
+        };
+        let metadata = match std_file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Err(BootLogError::RefusedPath),
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to read boot log metadata");
+                return Err(BootLogError::Io);
+            }
+        };
+        let file_len = metadata.len().max(file_len);
+        let mut file = tokio::fs::File::from_std(std_file);
+        let offset = file_len.saturating_sub(max_bytes);
+        if offset > 0 {
+            if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                tracing::warn!(vm_id = %vm_id, error = %error, "failed to seek boot log");
+                return Err(BootLogError::Io);
+            }
+        }
+        let mut buf = Vec::new();
+        if let Err(error) = file.take(max_bytes).read_to_end(&mut buf).await {
+            tracing::warn!(vm_id = %vm_id, error = %error, "failed to read boot log");
+            return Err(BootLogError::Io);
+        }
+        let truncated_bytes = file_len > max_bytes;
+        let log_content = String::from_utf8_lossy(&buf).into_owned();
+        let lines: Vec<&str> = log_content.lines().collect();
+        let line_count = lines.len() as u64;
+        let truncated_lines = lines.len() > max_lines;
+        let content = if truncated_lines {
+            lines[lines.len() - max_lines..].join("\n")
+        } else {
+            log_content
+        };
+        Ok(BootLogTail {
+            vm_id: vm_id.to_string(),
+            content,
+            lines: line_count,
+            truncated_bytes,
+            truncated_lines,
+            log_present: true,
+        })
     }
 
     /// Authenticated HTTP boot-log endpoint used by the control-plane BFF to
     /// read the serial log of a VM hosted on this node. Authenticates with a
     /// short-lived read-only `chv:console-log` JWT, carried in the
     /// `Authorization: Bearer` header (never in the URL). The token is
-    /// single-use: replays are rejected through the same consumed-token cache
+    /// single-use: replays are rejected through the same consumed-ticket set
     /// as interactive console tickets. The connection rate limit remains
     /// WebSocket-only.
     async fn console_log_handler(
@@ -175,10 +643,9 @@ impl ConsoleServer {
         Path(vm_id): Path<String>,
         headers: HeaderMap,
     ) -> Response {
-        if vm_id.len() > MAX_VM_ID_LEN || chv_common::validate_safe_id(&vm_id).is_err() {
+        if validate_console_vm_id(&vm_id).is_err() {
             return StatusCode::BAD_REQUEST.into_response();
         }
-
         let token = match console_bearer_token_from_headers(&headers) {
             Some(token) => token,
             None => {
@@ -189,97 +656,28 @@ impl ConsoleServer {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
         };
-        if token.len() > MAX_TOKEN_LEN {
-            tracing::warn!(token_len = token.len(), "console log token too long");
-            return StatusCode::UNAUTHORIZED.into_response();
+        if let Err(error) = state.authorize_console_log(&vm_id, &token).await {
+            tracing::warn!(vm_id = %vm_id, error = %error, "console log authorization failed");
+            return match error {
+                ConsoleAuthError::ReplaySetFull => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ => StatusCode::UNAUTHORIZED.into_response(),
+            };
         }
-
-        let claims = match state.ticket_verifier.validate(&token, CONSOLE_LOG_AUDIENCE) {
-            Ok(claims) => claims,
+        match state.read_boot_log_tail(&vm_id, 0, 0).await {
+            Ok(tail) => Json(serde_json::json!({
+                "vm_id": tail.vm_id,
+                "content": tail.content,
+                "lines": tail.lines,
+            }))
+            .into_response(),
             Err(error) => {
-                tracing::warn!(error = %error, "console log token validation failed");
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
-        };
-        if claims.sub != vm_id {
-            tracing::warn!(
-                claims_sub = %claims.sub,
-                vm_id = %vm_id,
-                "console log token subject mismatch"
-            );
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-
-        if let Some(response) = Self::check_replay(&claims, &state.consumed_tickets).await {
-            tracing::warn!(vm_id = %vm_id, "console log token replay rejected");
-            return response;
-        }
-
-        let log_path = state
-            .runtime_dir
-            .join("vms")
-            .join(&vm_id)
-            .join("console.log");
-        let log_content = match tokio::fs::File::open(&log_path).await {
-            Ok(mut file) => {
-                let metadata = match file.metadata().await {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        tracing::warn!(
-                            path = %log_path.display(),
-                            error = %error,
-                            "failed to read console log metadata"
-                        );
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    }
-                };
-                let offset = metadata.len().saturating_sub(MAX_CONSOLE_LOG_BYTES);
-                if offset > 0 {
-                    if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
-                        tracing::warn!(
-                            path = %log_path.display(),
-                            error = %error,
-                            "failed to seek console log"
-                        );
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    }
+                tracing::warn!(vm_id = %vm_id, error = %error, "console log read failed");
+                match error {
+                    BootLogError::InvalidVmId => StatusCode::BAD_REQUEST.into_response(),
+                    _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 }
-                let mut buf = Vec::new();
-                if let Err(error) = file.take(MAX_CONSOLE_LOG_BYTES).read_to_end(&mut buf).await {
-                    tracing::warn!(
-                        path = %log_path.display(),
-                        error = %error,
-                        "failed to read console log"
-                    );
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-                String::from_utf8_lossy(&buf).into_owned()
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                tracing::warn!(
-                    path = %log_path.display(),
-                    error = %error,
-                    "failed to open console log"
-                );
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        };
-
-        let lines: Vec<&str> = log_content.lines().collect();
-        let line_count = lines.len();
-        let tail = if line_count > MAX_CONSOLE_LOG_LINES {
-            lines[line_count - MAX_CONSOLE_LOG_LINES..].join("\n")
-        } else {
-            log_content
-        };
-
-        Json(serde_json::json!({
-            "vm_id": vm_id,
-            "content": tail,
-            "lines": line_count,
-        }))
-        .into_response()
+        }
     }
 
     async fn ws_handler(
@@ -288,9 +686,8 @@ impl ConsoleServer {
         headers: HeaderMap,
         ws: WebSocketUpgrade,
     ) -> Response {
-        if vm_id.len() > MAX_VM_ID_LEN {
-            tracing::warn!(vm_id_len = vm_id.len(), "vm_id too long");
-            return StatusCode::UNAUTHORIZED.into_response();
+        if validate_console_vm_id(&vm_id).is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
         }
 
         // #660: the console ticket arrives as a WebSocket subprotocol, never
@@ -309,196 +706,133 @@ impl ConsoleServer {
             }
         };
 
-        if token.len() > MAX_TOKEN_LEN {
-            tracing::warn!(token_len = token.len(), "console token too long");
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-
-        let claims = match state.ticket_verifier.validate(&token, CONSOLE_AUDIENCE) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "console token validation failed");
-                return StatusCode::UNAUTHORIZED.into_response();
+        let claims = match state.authorize_attach(&vm_id, &token).await {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "console attach authorization failed");
+                return match error {
+                    ConsoleAuthError::InvalidVmId => StatusCode::BAD_REQUEST.into_response(),
+                    ConsoleAuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    ConsoleAuthError::ReplaySetFull => {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                    _ => StatusCode::UNAUTHORIZED.into_response(),
+                };
+            }
+        };
+        let lease = match state.acquire_session_lease(&vm_id, &claims.username) {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "console session admission rejected");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         };
 
-        if claims.sub != vm_id {
-            tracing::warn!(claims_sub = %claims.sub, vm_id = %vm_id, "console token subject mismatch");
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-
-        if let Some(response) = Self::check_rate_limit(&vm_id, &state.rate_limiter).await {
-            return response;
-        }
-
-        if let Some(response) = Self::check_replay(&claims, &state.consumed_tickets).await {
-            tracing::warn!(vm_id = %vm_id, "console token replay rejected");
-            return response;
-        }
-
-        let vm_runtime = state.vm_runtime.clone();
         // Echo the accepted ticket as the negotiated subprotocol. Browsers
         // only deliver a 101 to the page when the server selects one of the
         // offered protocols, so this both completes the handshake and keeps
         // the credential out of the URL.
         ws.protocols([token])
-            .max_message_size(64 * 1024)
-            .max_frame_size(64 * 1024)
-            .on_upgrade(move |socket| Self::handle_socket(socket, vm_id, vm_runtime))
+            .max_message_size(CONSOLE_MAX_FRAME_BYTES)
+            .max_frame_size(CONSOLE_MAX_FRAME_BYTES)
+            .on_upgrade(move |socket| Self::handle_socket(socket, vm_id, state, lease))
     }
 
     async fn handle_socket(
         socket: axum::extract::ws::WebSocket,
         vm_id: String,
-        vm_runtime: crate::vm_runtime::VmRuntime,
+        state: ConsoleServer,
+        _lease: ConsoleSessionLease,
     ) {
-        let Some(pty_fd) =
-            Self::retry_fetch(|| vm_runtime.pty_master(&vm_id), &vm_id, "pty master").await
-        else {
-            return;
+        let session = match state.prepare_session(&vm_id).await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(vm_id = %vm_id, error = %error, "console session unavailable");
+                return;
+            }
         };
         let (mut ws_tx, mut ws_rx) = socket.split();
+        let (input_tx, input_rx) = mpsc::channel::<ConsoleInput>(CONSOLE_INPUT_CHANNEL_CAPACITY);
+        let (output_tx, mut output_rx) =
+            mpsc::channel::<ConsoleOutputEvent>(CONSOLE_OUTPUT_CHANNEL_CAPACITY);
 
-        // Subscribe to live feed first, then fetch scrollback, to minimize
-        // the window where PTY output between scrollback read and broadcast
-        // subscription could be lost. Duplicates are acceptable for a console.
-        let mut pty_rx = match Self::retry_fetch(
-            || vm_runtime.pty_output_rx(&vm_id),
-            &vm_id,
-            "pty broadcast channel",
-        )
-        .await
-        {
-            Some(rx) => rx,
-            None => {
-                return;
-            }
-        };
-
-        // Send scrollback history so the client sees previous console
-        // output immediately on connect.
-        if let Some(scrollback) = vm_runtime.pty_scrollback(&vm_id).await {
-            const CHUNK_SIZE: usize = 32 * 1024;
-            for chunk in scrollback.chunks(CHUNK_SIZE) {
-                let msg = axum::extract::ws::Message::Binary(chunk.to_vec());
-                if ws_tx.send(msg).await.is_err() {
-                    drop(pty_fd);
-                    return;
-                }
-            }
-        }
-
-        const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-        const MAX_MSG_SIZE: usize = 64 * 1024;
-
-        let write_pty_fd = match nix::unistd::dup(&pty_fd) {
-            Ok(fd) => fd,
-            Err(error) => {
-                tracing::warn!(%error, "failed to dup pty fd for write");
-                return;
-            }
-        };
-
-        // PTY broadcast → WebSocket
-        let mut read_task = tokio::spawn(async move {
+        let input_task = tokio::spawn(async move {
             loop {
-                match tokio::time::timeout(IDLE_TIMEOUT, pty_rx.recv()).await {
-                    Ok(Ok(data)) => {
-                        let msg = axum::extract::ws::Message::Binary(data);
-                        if ws_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
-                        // The live view is lossy BY DESIGN (issue #476): a
-                        // client whose TCP drain parks the WS send skips
-                        // forward instead of pinning agent memory, and
-                        // recovers via reconnect + scrollback replay. The
-                        // skip is logged so a lagging client stays
-                        // observable instead of silently missing bytes.
-                        tracing::warn!(
-                            vm_id = %vm_id,
-                            skipped,
-                            "console live view lagged; the WS client skipped ahead \
-                             (reconnect replays the scrollback)"
-                        );
-                    }
-                    Err(_) => {
-                        tracing::info!("console connection idle timeout on read");
-                        break;
-                    }
-                }
-            }
-        });
-
-        // WebSocket → PTY
-        let mut write_task = tokio::spawn(async move {
-            // Set FD_CLOEXEC on the dup'd fd so it is not leaked to child processes
-            if let Ok(flags) = nix::fcntl::fcntl(&write_pty_fd, nix::fcntl::FcntlArg::F_GETFD) {
-                let new_flags =
-                    nix::fcntl::FdFlag::from_bits_truncate(flags) | nix::fcntl::FdFlag::FD_CLOEXEC;
-                let _ = nix::fcntl::fcntl(&write_pty_fd, nix::fcntl::FcntlArg::F_SETFD(new_flags));
-            }
-            let std_file = std::fs::File::from(write_pty_fd);
-            let tokio_file = tokio::fs::File::from_std(std_file);
-            let mut pty_writer = tokio_file;
-
-            loop {
-                let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
-                    Ok(Some(Ok(msg))) => msg,
+                let message = match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, ws_rx.next()).await {
+                    Ok(Some(Ok(message))) => message,
                     Ok(Some(Err(_))) | Ok(None) => break,
                     Err(_) => {
                         tracing::info!("console connection idle timeout on write");
                         break;
                     }
                 };
-
-                match msg {
+                match message {
                     axum::extract::ws::Message::Text(text) => {
-                        if text.len() > MAX_MSG_SIZE {
+                        let text = text.as_bytes().to_vec();
+                        if text.len() > CONSOLE_MAX_FRAME_BYTES {
                             tracing::warn!(size = text.len(), "console text message too large");
+                            let _ = input_tx.send(ConsoleInput::Data(text)).await;
                             break;
                         }
-                        match serde_json::from_str::<ResizeMsg>(&text) {
+                        match serde_json::from_slice::<ResizeMsg>(&text) {
                             Ok(resize) if resize.msg_type == "resize" => {
-                                let writer_fd = pty_writer.as_raw_fd();
-                                if let Err(e) = set_pty_size(writer_fd, resize.cols, resize.rows) {
-                                    tracing::warn!(error = %e, "failed to set pty size");
+                                if input_tx
+                                    .send(ConsoleInput::Resize {
+                                        cols: resize.cols,
+                                        rows: resize.rows,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
                             }
                             _ => {
-                                if pty_writer.write_all(text.as_bytes()).await.is_err() {
+                                if input_tx.send(ConsoleInput::Data(text)).await.is_err() {
                                     break;
                                 }
                             }
                         }
                     }
                     axum::extract::ws::Message::Binary(data) => {
-                        if data.len() > MAX_MSG_SIZE {
-                            tracing::warn!(size = data.len(), "console binary message too large");
-                            break;
-                        }
-                        if pty_writer.write_all(&data).await.is_err() {
+                        if input_tx
+                            .send(ConsoleInput::Data(data.to_vec()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                    axum::extract::ws::Message::Close(_) => break,
+                    axum::extract::ws::Message::Close(_) => {
+                        let _ = input_tx.send(ConsoleInput::Close).await;
+                        break;
+                    }
                     _ => {}
                 }
             }
         });
 
-        tokio::select! {
-            _ = &mut read_task => {
-                write_task.abort();
-            },
-            _ = &mut write_task => {
-                read_task.abort();
-            },
-        }
+        let session_task = tokio::spawn(async move {
+            run_console_session(session, input_rx, output_tx, None).await;
+        });
 
-        drop(pty_fd);
+        while let Some(event) = output_rx.recv().await {
+            match event {
+                ConsoleOutputEvent::Data(data) => {
+                    let message = axum::extract::ws::Message::Binary(data);
+                    if ws_tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                ConsoleOutputEvent::Closed { code, message } => {
+                    tracing::debug!(vm_id = %vm_id, code, message, "console session closed");
+                    let _ = ws_tx.send(axum::extract::ws::Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+        input_task.abort();
+        session_task.abort();
     }
 
     /// Retry an async operation up to 10 times with 500 ms delays.
@@ -522,9 +856,158 @@ impl ConsoleServer {
     }
 }
 
+/// Run one transport-neutral console session over a prepared PTY and the
+/// channel pair supplied by the transport adapter. Shared by the legacy
+/// WebSocket listener and the gRPC `AttachConsole` stream so validation,
+/// scrollback, frame limits, resize bounds, lossy lag, idle timeout and
+/// close/drain semantics cannot drift.
+pub(crate) async fn run_console_session(
+    session: ConsoleSession,
+    mut input_rx: mpsc::Receiver<ConsoleInput>,
+    output_tx: mpsc::Sender<ConsoleOutputEvent>,
+    initial_size: Option<(u16, u16)>,
+) {
+    let ConsoleSession {
+        vm_id,
+        pty_master,
+        mut pty_rx,
+        scrollback,
+    } = session;
+    let write_pty_fd = match nix::unistd::dup(&pty_master) {
+        Ok(fd) => fd,
+        Err(error) => {
+            tracing::warn!(vm_id = %vm_id, %error, "failed to dup pty fd for write");
+            let _ = output_tx
+                .send(ConsoleOutputEvent::Closed {
+                    code: "PTY_UNAVAILABLE",
+                    message: "PTY write channel unavailable",
+                })
+                .await;
+            return;
+        }
+    };
+    if let Ok(flags) = nix::fcntl::fcntl(&write_pty_fd, nix::fcntl::FcntlArg::F_GETFD) {
+        let new_flags =
+            nix::fcntl::FdFlag::from_bits_truncate(flags) | nix::fcntl::FdFlag::FD_CLOEXEC;
+        let _ = nix::fcntl::fcntl(&write_pty_fd, nix::fcntl::FcntlArg::F_SETFD(new_flags));
+    }
+    let std_file = std::fs::File::from(write_pty_fd);
+    let mut pty_writer = tokio::fs::File::from_std(std_file);
+    if let Some((cols, rows)) = initial_size {
+        if let Err(error) = set_pty_size(pty_writer.as_raw_fd(), cols, rows) {
+            tracing::warn!(vm_id = %vm_id, error = %error, "failed to set initial pty size");
+        }
+    }
+
+    // Send scrollback history so the client sees previous console output
+    // immediately on connect.
+    for chunk in scrollback.chunks(CONSOLE_SCROLLBACK_CHUNK_BYTES) {
+        if output_tx
+            .send(ConsoleOutputEvent::Data(chunk.to_vec()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let read_vm_id = vm_id.clone();
+    let read_output_tx = output_tx.clone();
+    let mut read_task = tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, pty_rx.recv()).await {
+                Ok(Ok(data)) => {
+                    for chunk in data.chunks(CONSOLE_MAX_FRAME_BYTES) {
+                        if read_output_tx
+                            .send(ConsoleOutputEvent::Data(chunk.to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            return "CLIENT_CLOSED";
+                        }
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return "VM_STOPPED",
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                    // The live view is lossy BY DESIGN (issue #476): a
+                    // client whose transport drain parks send skips forward
+                    // instead of pinning agent memory, and recovers via
+                    // reconnect + scrollback replay.
+                    tracing::warn!(
+                        vm_id = %read_vm_id,
+                        skipped,
+                        "console live view lagged; the client skipped ahead \
+                         (reconnect replays the scrollback)"
+                    );
+                }
+                Err(_) => {
+                    tracing::info!("console connection idle timeout on read");
+                    return "IDLE_TIMEOUT";
+                }
+            }
+        }
+    });
+
+    let write_vm_id = vm_id.clone();
+    let mut write_task = tokio::spawn(async move {
+        loop {
+            let input = match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, input_rx.recv()).await {
+                Ok(Some(input)) => input,
+                Ok(None) => return "CLIENT_CLOSED",
+                Err(_) => {
+                    tracing::info!("console connection idle timeout on write");
+                    return "IDLE_TIMEOUT";
+                }
+            };
+            match input {
+                ConsoleInput::Data(data) => {
+                    if data.len() > CONSOLE_MAX_FRAME_BYTES {
+                        tracing::warn!(
+                            vm_id = %write_vm_id,
+                            size = data.len(),
+                            "console message too large"
+                        );
+                        return "FRAME_TOO_LARGE";
+                    }
+                    if pty_writer.write_all(&data).await.is_err() {
+                        return "PTY_UNAVAILABLE";
+                    }
+                }
+                ConsoleInput::Resize { cols, rows } => {
+                    if let Err(error) = set_pty_size(pty_writer.as_raw_fd(), cols, rows) {
+                        tracing::warn!(vm_id = %write_vm_id, error = %error, "failed to set pty size");
+                    }
+                }
+                ConsoleInput::Close => return "CLIENT_CLOSED",
+            }
+        }
+    });
+
+    let code = tokio::select! {
+        result = &mut read_task => result.unwrap_or("SESSION_ENDED"),
+        result = &mut write_task => result.unwrap_or("SESSION_ENDED"),
+    };
+    read_task.abort();
+    write_task.abort();
+    let message = match code {
+        "VM_STOPPED" => "VM stopped or console closed",
+        "IDLE_TIMEOUT" => "console idle timeout",
+        "CLIENT_CLOSED" => "client closed console",
+        "FRAME_TOO_LARGE" => "console frame exceeds 64 KiB limit",
+        "PTY_UNAVAILABLE" => "PTY unavailable",
+        _ => "console session ended",
+    };
+    tracing::debug!(vm_id = %vm_id, code, "console session ended");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        output_tx.send(ConsoleOutputEvent::Closed { code, message }),
+    )
+    .await;
+    drop(pty_master);
+}
+
 fn set_pty_size(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> Result<(), nix::Error> {
-    const MAX_DIM: u16 = 1000;
-    if cols == 0 || cols > MAX_DIM || rows == 0 || rows > MAX_DIM {
+    if cols == 0 || cols > MAX_PTY_DIM || rows == 0 || rows > MAX_PTY_DIM {
         tracing::warn!(cols = cols, rows = rows, "invalid pty resize dimensions");
         return Ok(());
     }
@@ -548,9 +1031,8 @@ fn set_pty_size(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> Result<(), nix:
 /// the UI calls `new WebSocket(url, [token])`. A handshake may offer several
 /// protocols (comma-separated); the first JWT-shaped candidate is returned.
 /// Non-JWT protocol names (e.g. `graphql-ws`) are skipped so a client that
-/// offers both still authenticates. The candidate is fully validated by
-/// [`validate_console_token`] afterwards, including the `chv:console`
-/// audience.
+/// offers both still authenticates. The candidate is fully validated by the
+/// shared verifier afterwards, including the `chv:console` audience.
 fn console_token_from_headers(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(SEC_WEBSOCKET_PROTOCOL)?.to_str().ok()?;
     raw.split(',')
@@ -573,12 +1055,265 @@ fn console_bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use async_trait::async_trait;
     use chv_errors::ChvError;
     use chv_hypervisor_api::{AddDiskParams, AddNetParams, VmConfig, VmCounters, VmInfo};
-    use std::os::fd::OwnedFd;
+
+    /// Test adapter pinning the PTY seams `handle_socket` consumes: a
+    /// broadcast channel the test drives as the guest serial feed
+    /// (capacity deliberately tiny — the handler reacts to
+    /// `RecvError::Lagged`, whose semantics do not depend on the
+    /// production 4096-message capacity pinned in
+    /// chv-agent-runtime-ch's ConsoleFanout tests), a writable fd
+    /// standing in for the PTY write side (never written to here: the
+    /// test client sends no messages), and an empty scrollback. Every
+    /// non-PTY trait method delegates to the stock mock.
+    pub(crate) struct LagPtyAdapter {
+        inner: chv_agent_runtime_ch::MockCloudHypervisorAdapter,
+        live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+        subscribed: Arc<tokio::sync::Notify>,
+        pty_fd: OwnedFd,
+    }
+
+    impl LagPtyAdapter {
+        pub(crate) fn new(
+            live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+            subscribed: Arc<tokio::sync::Notify>,
+        ) -> Self {
+            let pty_fd = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")
+                .expect("open stand-in fd for the PTY write side")
+                .into();
+            Self {
+                inner: chv_agent_runtime_ch::MockCloudHypervisorAdapter::default(),
+                live_tx,
+                subscribed,
+                pty_fd,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl chv_agent_runtime_ch::CloudHypervisorAdapter for LagPtyAdapter {
+        async fn create_vm(
+            &self,
+            config: &VmConfig,
+            operation_id: Option<&str>,
+        ) -> Result<String, ChvError> {
+            self.inner.create_vm(config, operation_id).await
+        }
+
+        async fn start_vm(
+            &self,
+            vm_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
+            self.inner.start_vm(vm_id, operation_id).await
+        }
+
+        async fn stop_vm(
+            &self,
+            vm_id: &str,
+            force: bool,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner.stop_vm(vm_id, force, operation_id).await
+        }
+
+        async fn delete_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+            self.inner.delete_vm(vm_id, operation_id).await
+        }
+
+        async fn reboot_vm(
+            &self,
+            vm_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
+            self.inner.reboot_vm(vm_id, operation_id).await
+        }
+
+        async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+            self.inner.pause_vm(vm_id, operation_id).await
+        }
+
+        async fn resume_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+            self.inner.resume_vm(vm_id, operation_id).await
+        }
+
+        async fn power_button(
+            &self,
+            vm_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner.power_button(vm_id, operation_id).await
+        }
+
+        async fn resize_vm(
+            &self,
+            vm_id: &str,
+            cpus: Option<u32>,
+            memory_bytes: Option<u64>,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .resize_vm(vm_id, cpus, memory_bytes, operation_id)
+                .await
+        }
+
+        async fn add_disk(
+            &self,
+            vm_id: &str,
+            params: &AddDiskParams,
+            operation_id: Option<&str>,
+        ) -> Result<String, ChvError> {
+            self.inner.add_disk(vm_id, params, operation_id).await
+        }
+
+        async fn remove_device(
+            &self,
+            vm_id: &str,
+            device_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .remove_device(vm_id, device_id, operation_id)
+                .await
+        }
+
+        async fn add_net(
+            &self,
+            vm_id: &str,
+            params: &AddNetParams,
+            operation_id: Option<&str>,
+        ) -> Result<String, ChvError> {
+            self.inner.add_net(vm_id, params, operation_id).await
+        }
+
+        async fn resize_disk(
+            &self,
+            vm_id: &str,
+            disk_id: &str,
+            new_size_bytes: u64,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .resize_disk(vm_id, disk_id, new_size_bytes, operation_id)
+                .await
+        }
+
+        async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
+            self.inner.vm_info(vm_id).await
+        }
+
+        async fn vm_counters(&self, vm_id: &str) -> Result<VmCounters, ChvError> {
+            self.inner.vm_counters(vm_id).await
+        }
+
+        async fn ping(&self, vm_id: &str) -> Result<bool, ChvError> {
+            self.inner.ping(vm_id).await
+        }
+
+        async fn snapshot_vm(
+            &self,
+            vm_id: &str,
+            destination: &str,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .snapshot_vm(vm_id, destination, operation_id)
+                .await
+        }
+
+        async fn restore_snapshot(
+            &self,
+            vm_id: &str,
+            source: &str,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .restore_snapshot(vm_id, source, operation_id)
+                .await
+        }
+
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            destination_url: &str,
+            options: &chv_common::migration_tuning::MigrationSendOptions,
+            tls_dir: Option<&str>,
+            operation_id: Option<&str>,
+            migration_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .send_migration(
+                    vm_id,
+                    destination_url,
+                    options,
+                    tls_dir,
+                    operation_id,
+                    migration_id,
+                )
+                .await
+        }
+
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            receiver_url: &str,
+            tls_dir: Option<&str>,
+            operation_id: Option<&str>,
+            migration_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner
+                .receive_migration(vm_id, receiver_url, tls_dir, operation_id, migration_id)
+                .await
+        }
+
+        async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
+            self.inner.get_vm_state(vm_id).await
+        }
+
+        async fn coredump(
+            &self,
+            vm_id: &str,
+            destination: &str,
+            operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.inner.coredump(vm_id, destination, operation_id).await
+        }
+
+        async fn pty_master(&self, _vm_id: &str) -> Option<OwnedFd> {
+            nix::unistd::dup(&self.pty_fd).ok()
+        }
+
+        async fn pty_output_rx(
+            &self,
+            _vm_id: &str,
+        ) -> Option<tokio::sync::broadcast::Receiver<Vec<u8>>> {
+            // Subscribe first, then notify: the stored permit makes a
+            // later `notified().await` in the test complete
+            // immediately, and by then the receiver exists, so test
+            // sends cannot race the subscription (mirrors the
+            // create_parked knob in the stock mock).
+            let rx = self.live_tx.subscribe();
+            self.subscribed.notify_one();
+            Some(rx)
+        }
+
+        async fn pty_scrollback(&self, _vm_id: &str) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::LagPtyAdapter;
+    use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::AsyncReadExt;
 
@@ -1590,254 +2325,6 @@ MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
         }
     }
 
-    /// Test adapter pinning the PTY seams `handle_socket` consumes: a
-    /// broadcast channel the test drives as the guest serial feed
-    /// (capacity deliberately tiny — the handler reacts to
-    /// `RecvError::Lagged`, whose semantics do not depend on the
-    /// production 4096-message capacity pinned in
-    /// chv-agent-runtime-ch's ConsoleFanout tests), a writable fd
-    /// standing in for the PTY write side (never written to here: the
-    /// test client sends no messages), and an empty scrollback. Every
-    /// non-PTY trait method delegates to the stock mock.
-    struct LagPtyAdapter {
-        inner: chv_agent_runtime_ch::MockCloudHypervisorAdapter,
-        live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-        subscribed: Arc<tokio::sync::Notify>,
-        pty_fd: OwnedFd,
-    }
-
-    impl LagPtyAdapter {
-        fn new(
-            live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-            subscribed: Arc<tokio::sync::Notify>,
-        ) -> Self {
-            let pty_fd = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/null")
-                .expect("open stand-in fd for the PTY write side")
-                .into();
-            Self {
-                inner: chv_agent_runtime_ch::MockCloudHypervisorAdapter::default(),
-                live_tx,
-                subscribed,
-                pty_fd,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl chv_agent_runtime_ch::CloudHypervisorAdapter for LagPtyAdapter {
-        async fn create_vm(
-            &self,
-            config: &VmConfig,
-            operation_id: Option<&str>,
-        ) -> Result<String, ChvError> {
-            self.inner.create_vm(config, operation_id).await
-        }
-
-        async fn start_vm(
-            &self,
-            vm_id: &str,
-            operation_id: Option<&str>,
-        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
-            self.inner.start_vm(vm_id, operation_id).await
-        }
-
-        async fn stop_vm(
-            &self,
-            vm_id: &str,
-            force: bool,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner.stop_vm(vm_id, force, operation_id).await
-        }
-
-        async fn delete_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-            self.inner.delete_vm(vm_id, operation_id).await
-        }
-
-        async fn reboot_vm(
-            &self,
-            vm_id: &str,
-            operation_id: Option<&str>,
-        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
-            self.inner.reboot_vm(vm_id, operation_id).await
-        }
-
-        async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-            self.inner.pause_vm(vm_id, operation_id).await
-        }
-
-        async fn resume_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-            self.inner.resume_vm(vm_id, operation_id).await
-        }
-
-        async fn power_button(
-            &self,
-            vm_id: &str,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner.power_button(vm_id, operation_id).await
-        }
-
-        async fn resize_vm(
-            &self,
-            vm_id: &str,
-            cpus: Option<u32>,
-            memory_bytes: Option<u64>,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .resize_vm(vm_id, cpus, memory_bytes, operation_id)
-                .await
-        }
-
-        async fn add_disk(
-            &self,
-            vm_id: &str,
-            params: &AddDiskParams,
-            operation_id: Option<&str>,
-        ) -> Result<String, ChvError> {
-            self.inner.add_disk(vm_id, params, operation_id).await
-        }
-
-        async fn remove_device(
-            &self,
-            vm_id: &str,
-            device_id: &str,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .remove_device(vm_id, device_id, operation_id)
-                .await
-        }
-
-        async fn add_net(
-            &self,
-            vm_id: &str,
-            params: &AddNetParams,
-            operation_id: Option<&str>,
-        ) -> Result<String, ChvError> {
-            self.inner.add_net(vm_id, params, operation_id).await
-        }
-
-        async fn resize_disk(
-            &self,
-            vm_id: &str,
-            disk_id: &str,
-            new_size_bytes: u64,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .resize_disk(vm_id, disk_id, new_size_bytes, operation_id)
-                .await
-        }
-
-        async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
-            self.inner.vm_info(vm_id).await
-        }
-
-        async fn vm_counters(&self, vm_id: &str) -> Result<VmCounters, ChvError> {
-            self.inner.vm_counters(vm_id).await
-        }
-
-        async fn ping(&self, vm_id: &str) -> Result<bool, ChvError> {
-            self.inner.ping(vm_id).await
-        }
-
-        async fn snapshot_vm(
-            &self,
-            vm_id: &str,
-            destination: &str,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .snapshot_vm(vm_id, destination, operation_id)
-                .await
-        }
-
-        async fn restore_snapshot(
-            &self,
-            vm_id: &str,
-            source: &str,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .restore_snapshot(vm_id, source, operation_id)
-                .await
-        }
-
-        async fn send_migration(
-            &self,
-            vm_id: &str,
-            destination_url: &str,
-            options: &chv_common::migration_tuning::MigrationSendOptions,
-            tls_dir: Option<&str>,
-            operation_id: Option<&str>,
-            migration_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .send_migration(
-                    vm_id,
-                    destination_url,
-                    options,
-                    tls_dir,
-                    operation_id,
-                    migration_id,
-                )
-                .await
-        }
-
-        async fn receive_migration(
-            &self,
-            vm_id: &str,
-            receiver_url: &str,
-            tls_dir: Option<&str>,
-            operation_id: Option<&str>,
-            migration_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner
-                .receive_migration(vm_id, receiver_url, tls_dir, operation_id, migration_id)
-                .await
-        }
-
-        async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
-            self.inner.get_vm_state(vm_id).await
-        }
-
-        async fn coredump(
-            &self,
-            vm_id: &str,
-            destination: &str,
-            operation_id: Option<&str>,
-        ) -> Result<(), ChvError> {
-            self.inner.coredump(vm_id, destination, operation_id).await
-        }
-
-        async fn pty_master(&self, _vm_id: &str) -> Option<OwnedFd> {
-            nix::unistd::dup(&self.pty_fd).ok()
-        }
-
-        async fn pty_output_rx(
-            &self,
-            _vm_id: &str,
-        ) -> Option<tokio::sync::broadcast::Receiver<Vec<u8>>> {
-            // Subscribe first, then notify: the stored permit makes a
-            // later `notified().await` in the test complete
-            // immediately, and by then the receiver exists, so test
-            // sends cannot race the subscription (mirrors the
-            // create_parked knob in the stock mock).
-            let rx = self.live_tx.subscribe();
-            self.subscribed.notify_one();
-            Some(rx)
-        }
-
-        async fn pty_scrollback(&self, _vm_id: &str) -> Option<Vec<u8>> {
-            Some(Vec::new())
-        }
-    }
-
     /// Serves the console router over one end of an in-memory duplex
     /// pair (the same `serve_connection_with_upgrades` shape the Core
     /// API listener uses) and hands back the other end plus the
@@ -2061,5 +2548,133 @@ MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
         })
         .await
         .expect("kept-up test must complete within 30 s");
+    }
+
+    #[tokio::test]
+    async fn console_log_refuses_symlinks_and_non_regular_paths() {
+        let runtime_dir = tempfile::tempdir().expect("runtime dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        let outside_log = outside.path().join("secret.log");
+        std::fs::write(&outside_log, "outside-secret").expect("write outside file");
+
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        let vms = runtime_dir.path().join("vms");
+        std::fs::create_dir_all(&vms).expect("create vms dir");
+
+        // A symlinked VM directory must be refused, never followed.
+        std::os::unix::fs::symlink(outside.path(), vms.join("vm-dir-link")).expect("symlink dir");
+        assert_eq!(
+            server
+                .read_boot_log_tail("vm-dir-link", 0, 0)
+                .await
+                .expect_err("symlinked VM dir must be refused"),
+            BootLogError::RefusedPath
+        );
+
+        // A symlinked console.log must be refused, never followed.
+        let vm_link_log = vms.join("vm-log-link");
+        std::fs::create_dir_all(&vm_link_log).expect("create vm dir");
+        std::os::unix::fs::symlink(&outside_log, vm_link_log.join("console.log"))
+            .expect("symlink log");
+        assert_eq!(
+            server
+                .read_boot_log_tail("vm-log-link", 0, 0)
+                .await
+                .expect_err("symlinked log must be refused"),
+            BootLogError::RefusedPath
+        );
+
+        // A non-regular console.log (directory) must be refused.
+        let vm_dir_log = vms.join("vm-non-regular");
+        std::fs::create_dir_all(vm_dir_log.join("console.log")).expect("dir as log");
+        assert_eq!(
+            server
+                .read_boot_log_tail("vm-non-regular", 0, 0)
+                .await
+                .expect_err("non-regular log must be refused"),
+            BootLogError::RefusedPath
+        );
+
+        // A symlinked vms root must also be refused.
+        let runtime_link = tempfile::tempdir().expect("second runtime");
+        std::os::unix::fs::symlink(outside.path(), runtime_link.path().join("vms"))
+            .expect("symlink vms root");
+        let linked_server = test_console_server_with_runtime_dir(runtime_link.path().to_path_buf());
+        assert_eq!(
+            linked_server
+                .read_boot_log_tail("anything", 0, 0)
+                .await
+                .expect_err("symlinked vms root must be refused"),
+            BootLogError::RefusedPath
+        );
+    }
+
+    #[tokio::test]
+    async fn console_log_reports_truncation_metadata() {
+        let runtime_dir = tempfile::tempdir().expect("runtime dir");
+        let server = test_console_server_with_runtime_dir(runtime_dir.path().to_path_buf());
+        let vms = runtime_dir.path().join("vms");
+        std::fs::create_dir_all(vms.join("vm-1")).expect("create vm dir");
+        let mut content = String::new();
+        for i in 0..20 {
+            content.push_str(&format!("line-{i:02}-abcdef\n"));
+        }
+        std::fs::write(vms.join("vm-1").join("console.log"), content).expect("write log");
+
+        let tail = server
+            .read_boot_log_tail("vm-1", 64, 3)
+            .await
+            .expect("bounded tail");
+        assert!(tail.log_present);
+        assert!(tail.truncated_bytes, "file exceeded max_bytes");
+        assert!(tail.truncated_lines, "tail exceeded max_lines");
+        assert!(
+            tail.lines > 3,
+            "line count must reflect the bounded byte tail before the line cap"
+        );
+        assert_eq!(tail.content.lines().count(), 3);
+        assert!(tail.content.ends_with("line-19-abcdef"));
+    }
+
+    #[test]
+    fn pty_resize_bounds_reject_without_ioctl() {
+        // An invalid descriptor would fail with EBADF if the ioctl ran;
+        // out-of-range/zero dimensions must take the no-op validation path.
+        assert!(set_pty_size(-1, 0, 24).is_ok());
+        assert!(set_pty_size(-1, 80, 0).is_ok());
+        assert!(set_pty_size(-1, MAX_PTY_DIM + 1, 24).is_ok());
+        assert!(set_pty_size(-1, 80, MAX_PTY_DIM + 1).is_ok());
+        assert!(set_pty_size(-1, 80, 24).is_err());
+    }
+    #[tokio::test]
+    async fn run_console_session_reports_vm_stopped_when_pty_feed_closes() {
+        let (live_tx, live_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+        let pty_fd: OwnedFd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null for pty stand-in")
+            .into();
+        let session = ConsoleSession {
+            vm_id: "vm-stop".to_string(),
+            pty_master: pty_fd,
+            pty_rx: live_rx,
+            scrollback: Vec::new(),
+        };
+        let (_input_tx, input_rx) = tokio::sync::mpsc::channel::<ConsoleInput>(4);
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<ConsoleOutputEvent>(4);
+        let task = tokio::spawn(run_console_session(session, input_rx, output_tx, None));
+
+        // Dropping the last PTY broadcast sender mirrors VM stop/delete drain.
+        drop(live_tx);
+        let event = tokio::time::timeout(Duration::from_secs(5), output_rx.recv())
+            .await
+            .expect("timed out waiting for close event")
+            .expect("console session ended without close event");
+        match event {
+            ConsoleOutputEvent::Closed { code, .. } => assert_eq!(code, "VM_STOPPED"),
+            other => panic!("expected Closed VM_STOPPED, got {other:?}"),
+        }
+        task.await.expect("console session task");
     }
 }

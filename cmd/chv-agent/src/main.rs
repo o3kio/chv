@@ -3880,6 +3880,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             vm_lifecycle_locks.clone(),
         )),
     );
+    // #1348: validate the console/boot-log ticket verifier before any
+    // console listener or gRPC surface accepts tickets. A configured
+    // hardened key must parse; without one, single-host/loopback
+    // compatibility uses the domain-separated legacy HS256 secret.
+    let console_ticket_verifier = match config.console_ticket_verify_key_path() {
+        Some(path) => {
+            match chv_common::ConsoleTicketVerifier::from_ed25519_pem_file(&path, &config.node_id) {
+                Ok(verifier) => verifier,
+                Err(error) => {
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %error,
+                        "FATAL: invalid console ticket verification key"
+                    );
+                    process_adapter.drain_and_close_consoles().await;
+                    return Err(format!("invalid console ticket verification key: {error}").into());
+                }
+            }
+        }
+        None => chv_common::ConsoleTicketVerifier::legacy_hs256(
+            config.effective_console_jwt_secret(),
+            &config.node_id,
+        )
+        .map_err(|error| format!("invalid legacy console ticket secret: {error}"))?,
+    };
+    tracing::info!(
+        mode = console_ticket_verifier.mode_name(),
+        node_id = %config.node_id,
+        "console ticket verification configured"
+    );
+    // One shared console security core backs both the legacy loopback
+    // WebSocket listener and the gRPC ConsoleService RPCs on the existing
+    // mTLS/UDS listener (#1348).
+    let console_server = ConsoleServer::new(
+        vm_runtime.clone(),
+        console_ticket_verifier,
+        config.runtime_dir.clone(),
+    );
+
     let mut agent_server = AgentServer::new(
         cache.clone(),
         vm_runtime.clone(),
@@ -3904,7 +3943,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
     .with_agent_auth(agent_auth.clone())
-    .with_allow_insecure_migration_dispatch(config.allow_insecure_migration_dispatch);
+    .with_allow_insecure_migration_dispatch(config.allow_insecure_migration_dispatch)
+    .with_console_server(console_server.clone());
     if config.allow_insecure_migration_dispatch {
         tracing::warn!(
             "SECURITY: allow_insecure_migration_dispatch = true — this agent will honor a \
@@ -4012,37 +4052,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // #1348: validate the console/boot-log ticket verifier before any
-    // console listener or gRPC surface accepts tickets. A configured
-    // hardened key must parse; without one, single-host/loopback
-    // compatibility uses the domain-separated legacy HS256 secret.
-    let console_ticket_verifier = match config.console_ticket_verify_key_path() {
-        Some(path) => {
-            match chv_common::ConsoleTicketVerifier::from_ed25519_pem_file(&path, &config.node_id) {
-                Ok(verifier) => verifier,
-                Err(error) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        error = %error,
-                        "FATAL: invalid console ticket verification key"
-                    );
-                    process_adapter.drain_and_close_consoles().await;
-                    return Err(format!("invalid console ticket verification key: {error}").into());
-                }
-            }
-        }
-        None => chv_common::ConsoleTicketVerifier::legacy_hs256(
-            config.effective_console_jwt_secret(),
-            &config.node_id,
-        )
-        .map_err(|error| format!("invalid legacy console ticket secret: {error}"))?,
-    };
-    tracing::info!(
-        mode = console_ticket_verifier.mode_name(),
-        node_id = %config.node_id,
-        "console ticket verification configured"
-    );
-
     if config.console_enabled {
         let console_bind = config.console_bind.clone();
         let console_listener = match ConsoleServer::try_bind(&console_bind).await {
@@ -4060,13 +4069,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e.into());
             }
         };
-        let console_server = ConsoleServer::new(
-            vm_runtime.clone(),
-            console_ticket_verifier,
-            config.runtime_dir.clone(),
-        );
+        let console_server_for_legacy = console_server.clone();
         tokio::spawn(async move {
-            if let Err(e) = console_server.run(console_listener).await {
+            if let Err(e) = console_server_for_legacy.run(console_listener).await {
                 warn!(error = %e, bind = %console_bind, "console server exited");
             }
         });

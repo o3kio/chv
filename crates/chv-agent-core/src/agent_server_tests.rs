@@ -25418,3 +25418,485 @@ async fn image_delete_rejects_target_mismatch_and_wrong_node() {
     .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
+
+// -----------------------------------------------------------------
+// #1348: gRPC ConsoleService over the existing UDS/mTLS listener.
+// -----------------------------------------------------------------
+
+const TEST_CONSOLE_SECRET: &str = "test-console-secret-0123456789abcdef";
+
+fn console_test_auth() -> AgentAuth {
+    AgentAuth::new(
+        TEST_AGENT_TOKEN,
+        false,
+        vec![nix::unistd::geteuid().as_raw()],
+    )
+}
+
+fn console_test_verifier() -> chv_common::ConsoleTicketVerifier {
+    chv_common::ConsoleTicketVerifier::legacy_hs256(TEST_CONSOLE_SECRET, "node-1")
+        .expect("valid test verifier")
+}
+
+fn console_test_signer() -> chv_common::ConsoleTicketSigner {
+    chv_common::ConsoleTicketSigner::legacy_hs256(TEST_CONSOLE_SECRET).expect("valid test signer")
+}
+
+fn console_test_server(
+    adapter: Arc<dyn chv_agent_runtime_ch::CloudHypervisorAdapter>,
+    runtime_dir: std::path::PathBuf,
+) -> AgentServer {
+    let mut cache = NodeCache::new("node-1");
+    cache.node_state = crate::state_machine::NodeState::TenantReady
+        .as_str()
+        .to_string();
+    cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+    let vm_runtime = VmRuntime::new(adapter);
+    let console = crate::console_server::ConsoleServer::new(
+        vm_runtime.clone(),
+        console_test_verifier(),
+        runtime_dir.clone(),
+    );
+    AgentServer::new(
+        Arc::new(tokio::sync::Mutex::new(cache)),
+        vm_runtime,
+        std::path::PathBuf::from("/run/chv/stord/api.sock"),
+        std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+        None,
+        runtime_dir,
+    )
+    .with_agent_auth(console_test_auth())
+    .with_console_server(console)
+}
+
+async fn connect_console_uds(
+    socket: &std::path::Path,
+) -> proto::console_service_client::ConsoleServiceClient<tonic::transport::Channel> {
+    let path = socket.to_path_buf();
+    let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+        .expect("endpoint")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move {
+                tokio::net::UnixStream::connect(path)
+                    .await
+                    .map(hyper_util::rt::TokioIo::new)
+            }
+        }))
+        .await
+        .expect("connect console client to agent");
+    proto::console_service_client::ConsoleServiceClient::new(channel)
+}
+
+async fn connect_console_tcp(
+    addr: SocketAddr,
+    tls: tonic::transport::ClientTlsConfig,
+) -> proto::console_service_client::ConsoleServiceClient<tonic::transport::Channel> {
+    let channel =
+        tonic::transport::Endpoint::try_from(format!("https://localhost:{}", addr.port()))
+            .expect("endpoint")
+            .tls_config(tls)
+            .expect("client TLS config")
+            .connect()
+            .await
+            .expect("mTLS connect");
+    proto::console_service_client::ConsoleServiceClient::new(channel)
+}
+
+fn console_log_request(vm_id: &str, ticket: &str) -> proto::ReadBootLogRequest {
+    proto::ReadBootLogRequest {
+        meta: Some(test_meta("1")),
+        node_id: "node-1".to_string(),
+        vm_id: vm_id.to_string(),
+        ticket: ticket.to_string(),
+        max_bytes: 0,
+        max_lines: 0,
+    }
+}
+
+fn refusal_code_of(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+}
+
+async fn spawn_console_uds_server(server: AgentServer) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("agent.sock");
+    let serving = server;
+    let server_socket = socket.clone();
+    tokio::spawn(async move {
+        let _ = serving.serve_unix(&server_socket).await;
+    });
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(socket.exists(), "agent socket was not bound");
+    (dir, socket)
+}
+
+fn write_test_boot_log(runtime_dir: &std::path::Path, vm_id: &str, content: &str) {
+    let vm_dir = runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("create vm dir");
+    std::fs::write(vm_dir.join("console.log"), content).expect("write boot log");
+}
+
+async fn exercise_read_boot_log(
+    client: &mut proto::console_service_client::ConsoleServiceClient<tonic::transport::Channel>,
+) {
+    let signer = console_test_signer();
+    let ticket = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_LOG_AUDIENCE)
+        .expect("mint log ticket");
+    let response = client
+        .read_boot_log(with_token(
+            console_log_request("vm-1", &ticket),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect("boot-log read over console service")
+        .into_inner();
+    assert_eq!(response.vm_id, "vm-1");
+    assert_eq!(response.content, "line-1\nline-2\nline-3");
+    assert_eq!(response.lines, 3);
+    assert!(response.log_present);
+    assert!(!response.truncated_bytes && !response.truncated_lines);
+
+    // Replay of the same single-use ticket fails closed.
+    let replay = client
+        .read_boot_log(with_token(
+            console_log_request("vm-1", &ticket),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect_err("replayed log ticket must be refused");
+    assert_eq!(replay.code(), tonic::Code::Unauthenticated);
+    assert_eq!(refusal_code_of(&replay), Some("CONSOLE_TICKET_REPLAYED"));
+
+    // Interactive console audience cannot read boot logs.
+    let interactive = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+        .expect("mint interactive ticket");
+    let wrong_aud = client
+        .read_boot_log(with_token(
+            console_log_request("vm-1", &interactive),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect_err("interactive audience must not read boot logs");
+    assert_eq!(wrong_aud.code(), tonic::Code::Unauthenticated);
+    assert_eq!(refusal_code_of(&wrong_aud), Some("CONSOLE_TICKET_INVALID"));
+
+    // Subject binding is enforced by the agent.
+    let subject = signer
+        .mint("vm-2", "admin", "node-1", chv_common::CONSOLE_LOG_AUDIENCE)
+        .expect("mint subject ticket");
+    let wrong_subject = client
+        .read_boot_log(with_token(
+            console_log_request("vm-1", &subject),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect_err("subject mismatch must be refused");
+    assert_eq!(wrong_subject.code(), tonic::Code::Unauthenticated);
+
+    // Node-bound tickets from another node are refused before IO.
+    let cross_node = signer
+        .mint("vm-1", "admin", "node-2", chv_common::CONSOLE_LOG_AUDIENCE)
+        .expect("mint cross-node ticket");
+    let wrong_node = client
+        .read_boot_log(with_token(
+            console_log_request("vm-1", &cross_node),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect_err("cross-node ticket must be refused");
+    assert_eq!(wrong_node.code(), tonic::Code::Unauthenticated);
+
+    // Request meta target mismatch and capped tail options are typed errors.
+    let mut bad_meta = console_log_request(
+        "vm-1",
+        &signer
+            .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_LOG_AUDIENCE)
+            .expect("mint meta ticket"),
+    );
+    bad_meta.meta.as_mut().expect("meta").target_node_id = "node-2".to_string();
+    let meta_err = client
+        .read_boot_log(with_token(bad_meta, TEST_AGENT_TOKEN))
+        .await
+        .expect_err("meta target mismatch must fail");
+    assert_eq!(meta_err.code(), tonic::Code::InvalidArgument);
+
+    let capped = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_LOG_AUDIENCE)
+        .expect("mint cap ticket");
+    let mut oversized = console_log_request("vm-1", &capped);
+    oversized.max_bytes = 256 * 1024 + 1;
+    let cap_err = client
+        .read_boot_log(with_token(oversized, TEST_AGENT_TOKEN))
+        .await
+        .expect_err("oversized tail must be refused");
+    assert_eq!(cap_err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(refusal_code_of(&cap_err), Some("CONSOLE_INVALID_ARGUMENT"));
+
+    // Missing log returns the historic empty-body shape, not an error.
+    let missing = signer
+        .mint(
+            "vm-missing",
+            "admin",
+            "node-1",
+            chv_common::CONSOLE_LOG_AUDIENCE,
+        )
+        .expect("mint missing ticket");
+    let missing_resp = client
+        .read_boot_log(with_token(
+            console_log_request("vm-missing", &missing),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect("missing log is empty, not an error")
+        .into_inner();
+    assert_eq!(missing_resp.vm_id, "vm-missing");
+    assert!(missing_resp.content.is_empty());
+    assert_eq!(missing_resp.lines, 0);
+    assert!(!missing_resp.log_present);
+
+    // The RPC still sits behind the node auth interceptor.
+    let no_auth = client
+        .read_boot_log(Request::new(console_log_request(
+            "vm-1",
+            &signer
+                .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_LOG_AUDIENCE)
+                .expect("mint no-auth ticket"),
+        )))
+        .await
+        .expect_err("missing node token must be rejected");
+    assert_eq!(no_auth.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn console_rpc_read_boot_log_parity_over_uds_and_mtls() {
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+    write_test_boot_log(runtime_dir.path(), "vm-1", "line-1\nline-2\nline-3");
+    let server = console_test_server(
+        Arc::new(MockCloudHypervisorAdapter::default()),
+        runtime_dir.path().to_path_buf(),
+    );
+
+    let (_uds_dir, socket) = spawn_console_uds_server(server.clone()).await;
+    let mut uds_client = connect_console_uds(&socket).await;
+
+    let pki = TcpTestPki::new();
+    let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral TCP port");
+    let addr = listener.local_addr().expect("listener addr");
+    let tls = pki.listener_config("chv-controlplane-client");
+    let tcp_server = server;
+    let tcp_handle = tokio::spawn(async move {
+        let _ = tcp_server.serve_tcp_listener(listener, tls).await;
+    });
+    let mut tcp_client = connect_console_tcp(addr, pki.client_tls(client_cert, client_key)).await;
+
+    exercise_read_boot_log(&mut uds_client).await;
+    exercise_read_boot_log(&mut tcp_client).await;
+    tcp_handle.abort();
+}
+
+struct ConsoleAttachHarness {
+    server: AgentServer,
+    live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    subscribed: Arc<tokio::sync::Notify>,
+    _runtime_dir: tempfile::TempDir,
+}
+
+fn console_attach_harness() -> ConsoleAttachHarness {
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+    let (live_tx, _) = tokio::sync::broadcast::channel(8);
+    let subscribed = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(crate::console_server::test_support::LagPtyAdapter::new(
+        live_tx.clone(),
+        subscribed.clone(),
+    ));
+    let server = console_test_server(adapter, runtime_dir.path().to_path_buf());
+    ConsoleAttachHarness {
+        server,
+        live_tx,
+        subscribed,
+        _runtime_dir: runtime_dir,
+    }
+}
+
+fn attach_frame(vm_id: &str, ticket: &str, cols: u32, rows: u32) -> proto::ConsoleClientFrame {
+    proto::ConsoleClientFrame {
+        frame: Some(proto::console_client_frame::Frame::Attach(
+            proto::ConsoleAttach {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+                ticket: ticket.to_string(),
+                cols,
+                rows,
+            },
+        )),
+    }
+}
+
+async fn exercise_attach_bridge(
+    mut client: proto::console_service_client::ConsoleServiceClient<tonic::transport::Channel>,
+    harness: &ConsoleAttachHarness,
+) {
+    let signer = console_test_signer();
+    let ticket = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+        .expect("mint attach ticket");
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel::<proto::ConsoleClientFrame>(8);
+    input_tx
+        .send(attach_frame("vm-1", &ticket, 80, 24))
+        .await
+        .expect("queue attach frame");
+    let response = client
+        .attach_console(with_token(
+            tokio_stream::wrappers::ReceiverStream::new(input_rx),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect("attach stream must be accepted");
+    let mut stream = response.into_inner();
+    tokio::time::timeout(Duration::from_secs(5), harness.subscribed.notified())
+        .await
+        .expect("agent subscribed to live PTY feed");
+
+    harness
+        .live_tx
+        .send(b"hello-console".to_vec())
+        .expect("send live PTY output");
+    let output = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("timed out waiting for output")
+        .expect("stream transport error")
+        .expect("stream ended before output");
+    match output.frame {
+        Some(proto::console_server_frame::Frame::Output(output)) => {
+            assert_eq!(output.data, b"hello-console");
+        }
+        other => panic!("expected output frame, got {other:?}"),
+    }
+
+    input_tx
+        .send(proto::ConsoleClientFrame {
+            frame: Some(proto::console_client_frame::Frame::Resize(
+                proto::ConsoleResize {
+                    cols: 120,
+                    rows: 40,
+                },
+            )),
+        })
+        .await
+        .expect("queue resize");
+    input_tx
+        .send(proto::ConsoleClientFrame {
+            frame: Some(proto::console_client_frame::Frame::Input(b"id\n".to_vec())),
+        })
+        .await
+        .expect("queue input");
+    drop(input_tx);
+
+    let closed = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("timed out waiting for close")
+            .expect("stream transport error")
+            .expect("stream ended without close frame");
+        if let Some(proto::console_server_frame::Frame::Closed(closed)) = frame.frame {
+            break closed;
+        }
+    };
+    assert_eq!(closed.code, "CLIENT_CLOSED");
+
+    // A fresh ticket on the same VM is refused by the per-VM attach rate
+    // limiter while the cooldown window is open.
+    let fresh = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+        .expect("mint fresh ticket");
+    let (tx2, rx2) = tokio::sync::mpsc::channel::<proto::ConsoleClientFrame>(8);
+    tx2.send(attach_frame("vm-1", &fresh, 0, 0))
+        .await
+        .expect("queue second attach");
+    let limited = client
+        .attach_console(with_token(
+            tokio_stream::wrappers::ReceiverStream::new(rx2),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect_err("immediate reattach must be rate limited");
+    assert_eq!(limited.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(refusal_code_of(&limited), Some("CONSOLE_RATE_LIMITED"));
+
+    // Frame cap is enforced by the shared session core over gRPC.
+    let oversized_ticket = signer
+        .mint("vm-2", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+        .expect("mint vm-2 ticket");
+    let (tx3, rx3) = tokio::sync::mpsc::channel::<proto::ConsoleClientFrame>(8);
+    tx3.send(attach_frame("vm-2", &oversized_ticket, 0, 0))
+        .await
+        .expect("queue vm-2 attach");
+    let mut oversized_stream = client
+        .attach_console(with_token(
+            tokio_stream::wrappers::ReceiverStream::new(rx3),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect("vm-2 attach must be accepted")
+        .into_inner();
+    tx3.send(proto::ConsoleClientFrame {
+        frame: Some(proto::console_client_frame::Frame::Input(vec![
+            b'x';
+            crate::console_server::CONSOLE_MAX_FRAME_BYTES
+                + 1
+        ])),
+    })
+    .await
+    .expect("queue oversized input");
+    let closed = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), oversized_stream.message())
+            .await
+            .expect("timed out waiting for oversized close")
+            .expect("stream transport error")
+            .expect("stream ended without oversized close");
+        if let Some(proto::console_server_frame::Frame::Closed(closed)) = frame.frame {
+            break closed;
+        }
+    };
+    assert_eq!(closed.code, "FRAME_TOO_LARGE");
+}
+
+#[tokio::test]
+async fn console_rpc_attach_bridge_parity_over_uds_and_mtls() {
+    let uds_harness = console_attach_harness();
+    let server = uds_harness.server.clone();
+    let (_uds_dir, socket) = spawn_console_uds_server(server).await;
+    let uds_client = connect_console_uds(&socket).await;
+    exercise_attach_bridge(uds_client, &uds_harness).await;
+
+    let tcp_harness = console_attach_harness();
+    let pki = TcpTestPki::new();
+    let (client_cert, client_key) = pki.client_ca.issue("chv-controlplane-client", false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral TCP port");
+    let addr = listener.local_addr().expect("listener addr");
+    let tls = pki.listener_config("chv-controlplane-client");
+    let tcp_server = tcp_harness.server.clone();
+    let tcp_handle = tokio::spawn(async move {
+        let _ = tcp_server.serve_tcp_listener(listener, tls).await;
+    });
+    let tcp_client = connect_console_tcp(addr, pki.client_tls(client_cert, client_key)).await;
+    exercise_attach_bridge(tcp_client, &tcp_harness).await;
+    tcp_handle.abort();
+}

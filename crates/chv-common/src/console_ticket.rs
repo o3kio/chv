@@ -21,6 +21,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Inventory capability token advertised by agents that implement the
+/// `ConsoleService` gRPC RPCs (#1348) on the existing mTLS/UDS listener.
+/// The control-plane BFF gates its remote relay/bootstrap-log path on this
+/// token and never falls back to dialing a node's legacy HTTP console port.
+pub const CONSOLE_RPC_CAPABILITY: &str = "console.rpc-v1";
+
 /// Short-lived console ticket TTL minted by the BFF.
 pub const CONSOLE_TOKEN_TTL_SECS: u64 = 60;
 /// Small clock-skew allowance for ticket `exp`/`nbf` validation. Deliberately

@@ -332,15 +332,25 @@ impl InventoryReporter {
         // agents serve the Core migration lane; explicit `legacy` authority
         // advertises no migration token so a CP that understands shared mode
         // refuses dispatch instead of falling back to legacy pause-first.
-        let feature_capabilities = match self.authority_mode {
-            AgentAuthorityMode::Legacy => Vec::new(),
-            AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative => vec![
+        // The console/boot-log gRPC `ConsoleService` is implemented by the
+        // shared agent listener in every authority mode (#1348). Advertising
+        // the token lets the control-plane BFF route remote consoles and boot
+        // logs over the existing mTLS/UDS listener, while old agents without
+        // the token fail closed instead of falling back to a node console
+        // port.
+        let mut feature_capabilities =
+            vec![chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string()];
+        if matches!(
+            self.authority_mode,
+            AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative
+        ) {
+            feature_capabilities.extend([
                 "live-migration".to_string(),
                 "live-migration.shared-storage".to_string(),
                 chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
                 chv_common::hypervisor::HUGE_PAGE_ACCOUNTING_CAPABILITY.to_string(),
-            ],
-        };
+            ]);
+        }
         proto::ServiceVersions {
             node_id: self.node_id.clone(),
             chv_agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -767,6 +777,7 @@ mod tests {
             assert_eq!(
                 versions.feature_capabilities,
                 vec![
+                    chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string(),
                     "live-migration".to_string(),
                     "live-migration.shared-storage".to_string(),
                     chv_common::migration_tls::MIGRATION_TLS_CAPABILITY.to_string(),
@@ -775,13 +786,13 @@ mod tests {
                 "{mode:?} must advertise both migration tokens and the TLS capability"
             );
         }
-        assert!(
+        assert_eq!(
             InventoryReporter::new("n", "h")
                 .with_authority_mode(AgentAuthorityMode::Legacy)
                 .build_versions()
-                .feature_capabilities
-                .is_empty(),
-            "legacy mode must advertise no Core migration token"
+                .feature_capabilities,
+            vec![chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string()],
+            "legacy mode must advertise only the shared console RPC capability"
         );
     }
 

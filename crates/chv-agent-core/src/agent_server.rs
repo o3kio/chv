@@ -653,6 +653,10 @@ pub struct AgentServer {
     pub nwd_socket: std::path::PathBuf,
     pub cache_path: Option<std::path::PathBuf>,
     pub runtime_dir: std::path::PathBuf,
+    /// Shared console/boot-log security core (#1348). `None` leaves the
+    /// `ConsoleService` RPCs typed-unavailable; the production agent always
+    /// installs it and advertises the capability token.
+    console_server: Option<crate::console_server::ConsoleServer>,
     /// #379 DP5: the node's stord backend info (class + LVM volume
     /// group, from `AgentConfig.stord_config_path`) — the source the
     /// LVM locator shaping uses. Defaults to local/no-VG; set via
@@ -999,6 +1003,7 @@ impl AgentServer {
             nwd_socket,
             cache_path,
             runtime_dir,
+            console_server: None,
             stord_backend: crate::stord_backend::StordBackendInfo::default(),
             migration_tasks: Arc::new(MigrationTaskRegistry::new()),
             network_policy_fence: Arc::new(tokio::sync::Mutex::new(
@@ -1042,6 +1047,22 @@ impl AgentServer {
     /// Cloneable handle to the shared per-VM lifecycle lock registry.
     pub fn vm_lifecycle_locks(&self) -> crate::lifecycle_locks::VmLifecycleLocks {
         self.vm_lifecycle_locks.clone()
+    }
+
+    /// Install the shared console/boot-log service core (#1348). The same
+    /// instance (shared replay set, rate limiter, session counters, and PTY
+    /// access) backs both the legacy loopback WebSocket listener and the
+    /// gRPC `ConsoleService` RPCs on the existing mTLS/UDS listener.
+    pub fn with_console_server(
+        mut self,
+        console_server: crate::console_server::ConsoleServer,
+    ) -> Self {
+        self.console_server = Some(console_server);
+        self
+    }
+
+    pub(crate) fn console_server(&self) -> Option<&crate::console_server::ConsoleServer> {
+        self.console_server.as_ref()
     }
 
     /// Install the parsed `[migration] advertise_address` (E09 §5.7). The
@@ -1817,6 +1838,9 @@ impl AgentServer {
                 ),
             )
             .add_service(proto::image_service_server::ImageServiceServer::new(
+                server.clone(),
+            ))
+            .add_service(proto::console_service_server::ConsoleServiceServer::new(
                 server.clone(),
             ))
     }
