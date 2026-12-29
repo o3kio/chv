@@ -506,3 +506,100 @@ review-fix commit `Refs #1208`, not pushed). #1208 stays open.
   `IMAGE_DELETE_REPLAY_CONFLICT` to avoid deleting new data. No
   capability-token enablement/advertisement, release-status change, or
   migration was made.
+
+## 9. Dated implementation/evidence outcome addendum (2026-12-29)
+
+**Date:** 2026-12-29
+**Status/verdict:** **PARTIAL bounded live evidence; #1208 remains open and is
+not qualified.** Canonical attempt 3 recorded 176 live assertions: **173 PASS
+/ 3 FAIL** (`qualification_rc=1`). Two assertions and the final nonterminal
+upload-recovery audit failed on one live product defect; all other executed
+scenarios passed. Full scenario matrix, commands, environment, exact hashes,
+attempt history, and non-claims are in
+[streamed-image-upload-1208.md](../evidence/streamed-image-upload-1208.md).
+
+**Baseline and build:** candidate
+`a34553a4c4da2dcd886d674e7da45810b102dd21` (tree
+`ede001aab2c18ea68be3f436f5f218198148f55e`, branch
+`evidence/1208-image-upload-qual`), production-default release binaries built
+with `rustc 1.98.1` / `cargo 1.98.1`. Standard
+`cargo build --release --workspace --locked` failed (`rc=101`) on the
+pre-existing `tungstenite 0.30.0` lockfile dependency reference to
+`thiserror 2.0.21` versus resolved `thiserror 2.0.27`; a temporary one-line
+normalization was used only for the offline `--locked` build (`rc=0`) and
+`Cargo.lock` was restored byte-exact
+(`a65895170707960e3706bcf41ac9e30e331634002694f026c108524f784c5bd4`). Per
+plan §4/§16 this is a disclosed pre-L0 gap, not a standard qualification
+build. Build provenance:
+`/tmp/opencode/qual-1208-wave9-build/build-provenance.txt` sha256
+`002b4ca1f97117da22d18272be0c5d16deefd8ba994fc0902ccec23a31177baa`.
+
+**Executed live environment/command:** host Ubuntu 24.04.5 LTS, kernel
+`6.8.0-155-generic`, 32 CPUs, Cloud Hypervisor v53.0, host lab VMs/services
+left active and undisturbed; isolated `unshare` mount/net/pid deployment under
+`/tmp/opencode/qual-1208-wave9-*`. Command:
+`timeout 1100 bash /tmp/opencode/qual-1208-wave9-run.sh` (attempt 3 window
+`2026-12-29T12:18:11Z`–`12:23:16Z`, `deploy_rc=1`), archive
+`/tmp/opencode/qual-1208-wave9-artifacts/full-20261229T121833Z`
+(`result-summary.txt` sha256
+`73934b0b5497c970f4c0cbd477585f59d9ad76ba721dc7956820e982942322a2`,
+`qualification.log` sha256
+`fb2a72c0a43f2582c36abb5f445facf4921ef5757c1e529770297a60ef55568c`).
+Attempt 1 (`total=124 passed=108 failed=16`) and attempt 2 (`total=176
+passed=163 failed=13`) are preserved with their harness-only failures
+diagnosed; attempt 3 fixed the harness JSON `Content-Type`/ordering issues and
+is canonical.
+
+**Passed live coverage:** candidate/binary provenance baseline, auth/CSRF,
+pre-dispatch validation, node headroom, global budget and in-flight
+reservations, successful streamed qcow2 upload (artifact path/size/mode/SHA-256,
+metadata, `qemu-img info`/`check`, idempotent replay/conflict), failure
+cleanup (oversize/short/magic/checksum), 60 s idle timeout and client
+disconnect cleanup, CP SIGKILL crash-window recovery (with disclosed
+SQLite-seeded committed/dispatched boundary states), extra-node enrollment
+(node4 `TenantReady`/fresh health/inventory), old-node 501 and non-local
+`lvm` 422 upload refusals, D2 placement mismatch/refusal, reference-protected
+delete, unreferenced delete/reclaim/replay/key-conflict, deleted-image
+template/VM refusal, JSON metadata-only import and `chvctl` import/list/delete,
+synthetic deleting/deleted/VM-reference races, and final artifact/DB/budget
+audits except recovery convergence.
+
+**Live product defect (unresolved gap):** an upload refused with typed
+pre-side-effect error by an old agent (`501 FEATURE_UNAVAILABLE`, node2) or a
+non-local `lvm` backend (`422 IMAGE_LOCAL_BACKEND_REQUIRED`, node3) creates no
+artifact/temp, but its durable `image_upload_recovery` row
+(`42b6263c6243bf84546f94d3c9ae4d0e` and
+`555cfc6d99e5b470a9eddd03955e51de`) remains `cleanup_pending` with
+`last_error` containing the failed `delete_image` 501/422 refusal
+(`lease_generation=2` in the convergence snapshot; the final persisted DB
+records `lease_generation=4` after later startup-recovery attempts). It did
+not converge across 30 s periodic sweeps (`12:22:20Z`, `12:22:50Z`) or
+subsequent CP restarts (startup recovery at `12:23:08Z`), so final audit
+reported two nonterminal rows. No hidden temp or
+committed artifact leaked and committed uploaded bytes were `8,912,904` of
+`1,073,741,824`, but truthful terminal status/reservation convergence is not
+met. This must be fixed in a separate disclosed lane with regression tests and
+live requalification; this evidence branch did not patch source/binaries or
+manually release rows.
+
+**Disclosed gaps/non-claims:** not full readiness/release/capability
+qualification and not closing #1208; pre-L0 lockfile-normalized build gap; no
+exclusive `/dev/kvm` lab, so matching-node1 template clone/VM create success
+and live image boot were skipped (`qemu-img info`/`check` proves readable
+qcow2 structure, not CH boot); `chv-stord` process restart was not exercised
+live (combined BFF/CP restart and durable stord claims were inspected);
+non-local delete path was not exercised end-to-end because CP 422 refusal
+would retain durable `deleting`/`dispatched` retry state; crash/race boundary
+rows were SQLite-seeded while isolated CP was stopped/SIGKILLed (seeded
+crash-window rows recovered and remained terminal in the final DB; separate
+`qual-syn-*` race rows were removed); per-request 100 GiB cap was checked at
+metadata boundary only; no UI/browser qualification.
+
+**High-risk disclosure:** this evidence verifies the streaming upload data
+path, quota/budget/reservation accounting, and delete/reclaim data-loss path.
+The candidate evidence commit is documentation-only: no production code,
+proto/generated Rust, migration, lockfile, `CHANGELOG.md`, capability token,
+release status, or binary was changed. Linked verification evidence is
+[streamed-image-upload-1208.md](../evidence/streamed-image-upload-1208.md) and
+the preserved `/tmp/opencode/qual-1208-wave9-*` archives; the live defect
+above remains an explicit unresolved gap.
