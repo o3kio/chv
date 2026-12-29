@@ -2276,3 +2276,207 @@ All commands ran in worktree `/tmp/opencode/chv-wave9-1203-seams` on branch
   injection.
 - Production enablement/advertisement of online resize/attach, UI/CLI online
   verbs, and O4 remain unchanged/unqualified. `#1203` stays open.
+
+## Wave 9 L6 live fault/race qualification — 2026-12-29
+
+**Date:** 2026-12-29
+**Scope:** Docs/evidence-only Wave 9 Lane L6 #1203 live O3 fault/race
+qualification and staged-enablement evidence on top of the #1334 automated
+addendum above. No production-behavior change was committed; online
+capability tokens remain default-off/unadvertised; O4, token enablement, and
+release closure are not claimed.
+
+### Candidate, build provenance, and diagnostic tooling disclosure
+
+Worktree `/tmp/opencode/chv-wave9-1203-l6-qual`, branch
+`evidence/1203-l6-live-qual`, candidate `origin/main@20d2904398aa8835cc7a718518a7d02a2672218a`
+(tree `c76ba2c26213bc017d8b3b0b164611236887696c`), `Cargo.lock` SHA-256
+`b1fa14887d31d80d6b72c73ba9f0666ac2ffa1a45b750983b908c2b447e78793`
+unchanged before/after both builds, `rustc 1.98.1 (48a229cea 2026-09-01)`,
+`cargo 1.98.1 (797e8a9bc 2026-08-05)`.
+
+- Production build command:
+  `CARGO_TARGET_DIR=/tmp/opencode/qual-1203-wave9-target cargo build --release --workspace --locked`
+  — rc 0 in 2m52s, clean tree, lock unchanged. Production binaries:
+  `chv-controlplane` `b396f4db7b1df2babe5f78006fb9da317ae6e32e8ea806a153f26415b1f8eb61`,
+  `chv-agent` `ee6261cf43c26e1eec65cd499c8bba52a3e347fa18e9a4be2a76eb7b26065e56`,
+  `chv-stord` `803bb89771e14526d1ea030a2c809c5b6bddfdbc5868ee48140b913dcd3b3c31`,
+  `chv-nwd` `904757c42eb9a2e84d36a9071a7aa24b8a879fc6a8cd7b8c33d2a96f0f674492`,
+  `chvctl` `f33199ab91575b1a5e57b49f70c5a9b34c12483202a52b508fedd4376c5126b3`.
+- **Diagnostic gate/advertisement-only build (qualification tooling, not
+  production qualification):** to exercise live online resize/attach behavior
+  behind the existing default-false gates, a temporary local patch (never
+  committed) added `.with_online_volume_resize_enabled(true)` and
+  `.with_online_volume_attach_enabled(true)` to both builder-chain sites in
+  `cmd/chv-controlplane/src/bootstrap.rs` and advertised the two diagnostic
+  tokens in `crates/chv-agent-core/src/inventory.rs`. Patch:
+  `/tmp/opencode/qual-1203-wave9/artifacts/diagnostic-patch-wave9.diff`
+  SHA-256 `edda62f6e5005717128e750580e43c2a0c7ecd4290edf547d044ac2a4f627b04`.
+  The diagnostic build (`CARGO_TARGET_DIR=/tmp/opencode/qual-1203-wave9-target cargo build --release --workspace --locked`,
+  rc 0 in 49.05s, lock unchanged) produced `chv-controlplane`
+  `1ba554951a081bb5759f52a8a602fad435dab866b39899cfd7e4133b9c044d33` and
+  `chv-agent` `718b881ca20f7ff3ffb2a6db7adedc372966639d004bef90e24b4cd053d92bbc`;
+  stord/nwd/chvctl hashes were identical to production. Source was restored to
+  clean `20d29043` immediately after the diagnostic build (restored hashes
+  `bootstrap.rs` `3180ca09858778107ec2616a2ce70ffc5ff0832ae24dd0b1219918309e06d867`,
+  `inventory.rs` `fe2f21ed9c37b7bd344c656506665ea99fe345066aa4e1b743f985ab0d9ae8f2`;
+  worktree clean, `git status=0`). Diagnostic builds are used only for the
+  fault/race/broader legs below and are **not** presented as production
+  qualification. The production-default gate leg used the unpatched production
+  binaries.
+- **Test seam assessment first (Plan §11 L6):** no production bypass flag,
+  no product code change, and no new test-only deterministic seam were added
+  or committed. The existing hermetic #1334 tests above were not duplicated;
+  live fault injection used an external harness-only Cloud Hypervisor API Unix
+  socket proxy (`/tmp/opencode/qual-1203-wave9/harness/ch_proxy.py`, never
+  committed) that renames `vms/<vm>/vm.sock` to `vm.sock.real` and binds a
+  transparent HTTP/1.1 proxy at the original socket pathname, restoring the
+  real socket and verifying `vmm.ping` 200 after each scenario. Modes:
+  `drop-reply-on-resize` (forward the real `PUT /api/v1/vm.resize-disk`, read
+  the HTTP 204 response, then close the agent connection without replying),
+  `paused-info-after-size` (rewrite post-growth `GET /api/v1/vm.info` state to
+  `Paused` until a harness clear file appears), and `race-hold-resize` (hold
+  the first real resize PUT before forwarding until a release file appears).
+  Because the original socket pathname, VMM executable, and `--api-socket`
+  command line are unchanged, agent/VMM identity checks still pass; this is
+  external harness fault injection, not release-runtime injection.
+- Host image/firmware hashes used read-only inside the isolated namespace:
+  `ubuntu-noble-direct.raw` `6e55839182a45da58dd41ac1fd84ee16d9b961b60a8907640e66575b9ec1d584`,
+  `noble-server-cloudimg-amd64.img` `b1c9e511d5f0e68583f7ceffb9bceffe3544727be4ce390c255685cdda179ee9`,
+  `debian-12-genericcloud-amd64.qcow2` `bb108e06add4bcab69b0a4d2129d5cdb9024c51a996d9b8c0ff83993e07db3cb`,
+  firmware `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`.
+
+### Isolation, host guard, and teardown
+
+Each leg ran through `unshare --mount --propagation private --net --pid --fork --mount-proc`
+with a private mount namespace: read-only bind of host
+`/var/lib/chv-qual/images` at `/var/lib/chv-qual/images`, private bind mounts
+for `/run`, `/var/lib/chv`, and `/var/lib/chv-qual`, private `/dev/kvm`
+exclusive use, and isolated deployment/runtime directories under
+`/tmp/opencode/qual-1203-wave9/root`. Preflight checked for no active
+qualification process/harness and an empty staging deployments directory before
+every launch; each `run-leg.sh` wrapper recorded `git status=0`, candidate
+SHA, staged binary hashes, scenario hashes, and `staging_deployments_after=`
+(empty). Every final leg reported teardown complete with no cloud-hypervisor
+processes, no new nwd journal entries, links, network namespaces, nft tables,
+or dnsmasq remaining; test directories were removed.
+
+Host guard baseline `/tmp/opencode/qual-1203-wave9/artifacts/host-guard-before.txt`
+and after `/tmp/opencode/qual-1203-wave9/artifacts/host-guard-after.txt`
+differ only in timestamp and two sizes of files owned by the pre-existing host
+services: `/var/lib/chv/controlplane.db` (`42196992` -> `42344448`) and
+`/var/lib/chv/monitoring/monitoring.db-wal` (`1981752` -> `2027072`), consistent
+with ongoing host service activity. All four host services remained
+`active/running` with identical MainPID/start timestamps
+(`chv-controlplane` 3566934, `chv-stord` 3566943, `chv-nwd` 3566941,
+`chv-agent` 3567059, started 2026-12-27 16:12:56/57 UTC); pre-existing lab
+Cloud Hypervisor PIDs 1426518/1426521/1426525, pre-existing fake-CH processes,
+host links/listeners, netns `ns-4f10802abc15edcfcb37d5d076d7afcb`, and nft
+tables were unchanged. Diff archived as
+`/tmp/opencode/qual-1203-wave9/artifacts/host-guard.diff`. Post-run preflight
+reported `preflight_ok=no_active_qual_harness`, staging deployments empty, and
+no query-harness processes.
+
+### Executed commands and final results
+
+All final legs ran:
+`/tmp/opencode/qual-1203-wave9/run-leg.sh <leg> <prod|diag> noble-server-cloudimg-amd64.img /tmp/opencode/qual-1203-wave9/harness/<scenario>.sh`
+(`prod-gate prod prod-gate.sh`; `broader-xfs diag broader-matrix.sh`;
+`broader-debian diag broader-matrix.sh`; `lost-reply diag lost-reply.sh`;
+`partial-retry diag partial-retry.sh`; `race diag race.sh`). `broader-matrix.sh`
+selects its guest by leg label (XFS leg imports `ubuntu-noble-direct.raw`; Debian
+leg imports `debian-12-genericcloud-amd64.qcow2`); all others default to
+`noble-server-cloudimg-amd64.img`. Final results were rc 0 with
+`errors=0 warnings=0`, `scenario_rc=0`, clean teardown.
+
+| Leg | Result | Key live observations |
+|---|---|---|
+| **prod-gate** (unpatched production binaries) | **PASS** | NodeCache capabilities remained exactly `["live-migration","live-migration.shared-storage","live-migration.memory-stream-tls","hugepage-accounting"]`; online resize/attach valid and nonexistent-volume requests refused HTTP 501 `FEATURE_UNAVAILABLE` before journaling; malformed/missing/unsafe/derived/online-field-on-detach probes HTTP 400 `BAD_REQUEST`; stale offline resize HTTP 409 `CONFLICT`; operations/backing/stord-session/volume desired+observed diffs empty (only the pre-existing CreateVolume row); all 13 refused BFF requests recorded audit-log rows with matching 400/409/501 statuses and zero audit-outbox change. |
+| **broader-xfs** (diagnostic; Ubuntu 24.04 direct-kernel, kernel 6.8.0-147, XFS 512 MiB -> 1 GiB) | **PASS** | Online attach + immediate online resize succeeded with one job/operation row (`Succeeded`, retry_count 0, dispatch_attempts 2); Core events exactly `operation.accepted`, `operation.running`, `resize.storage_grown`, `resize.device_resized`, `operation.succeeded`; NodeCache projected add disk + capacity/generation and running power without agent restart; VMM PID `1808`, agent PID/starttime unchanged, stord session stayed attached with same handle; backing size 536870912 -> 1073741824, inode preserved; guest `xfs_growfs` grew XFS data blocks 131072 -> 262144 (1 GiB), data hash preserved, boot marker count 1/boot_id unchanged. Stale-gen HTTP 409 and malformed HTTP 400 left operations/desired/observed/stord/backing/cache/guest/vm-config unchanged; wrong attachment-id request accepted into terminal `Failed` `RESIZE_ATTACHMENT_ID_MISMATCH` (retry_count 0, next_retry_at empty, dispatch_attempts 1), unchanged after 5 s dwell, backing inode/size/blocks/sha unchanged, one accepted-request audit row, no guest marker mutation. |
+| **broader-debian** (diagnostic; Debian 12 firmware-boot, kernel 6.1.0-59-cloud-amd64, ext4 1 KiB blocks 64 MiB -> 128 MiB) | **PASS** | Online attach + immediate online resize succeeded with same Core ordering and CP row `Succeeded` retry 0; VMM PID `1594`, agent PID/starttime unchanged, NodeCache converged, stord session unchanged; backing 67108864 -> 134217728 inode preserved; guest `resize2fs` grew ext4 from 65536 to 131072 1 KiB blocks (128 MiB), data hash preserved, boot_id unchanged. Backing quiesced (6 consecutive 1 s stable inode/size/blocks/sha samples) before refusal probes; stale 409/malformed 400 left all checked state unchanged; wrong attachment-id terminal `Failed` `RESIZE_ATTACHMENT_ID_MISMATCH`, retry 0, unchanged after 5 s dwell, backing geometry/sha unchanged. |
+| **lost-reply** (diagnostic; Ubuntu direct-kernel ext4 64 MiB -> 128 MiB) | **PASS** | Proxy forwarded exactly one resize PUT (body `desired_size=134217728`, disk id), read a real HTTP 204 response, and dropped the reply; post-dwell summary still `resize_put_count=1`, `drop_count=1`, no duplicate PUT or rollback. Core operation remained non-terminal `running` with one `operation_recovery_assessments` revision 1 (`exited_owned`/`exited_pending_policy`, evidence `{"code":"RUNTIME_AMBIGUOUS","source":"executor-abandonment"}`) and events `operation.accepted`, `operation.running`, `resize.storage_grown`, `operation.recovery_assessed` (no `device_resized`/`succeeded`/`failed`; Core abandoned row `retry_count=1`). CP row stayed same operation id `RetryPending`, error_code empty, retry_count 0, completed_at empty, public-safe message `"the node reports this operation requires operator inspection before it can complete; continuing to poll"`, one new operation row, unchanged status/message/retry_count/row count after dwell; BFF `/v1/tasks/get` surfaced that non-terminal message. Backing size grew 64 -> 128 MiB before the dropped reply with inode preserved; desired capacity marker retained; observed_generation did not advance; stord session/VMM PID/boot marker count unchanged. Truth correction: because the proxy forwarded the real VMM resize before dropping the reply, the guest legitimately observed blockdev growth and grew its filesystem guest-locally (`guest_observed_device_growth_and_grew_fs=yes`, data preserved); CHV still recorded `InspectRequired` without a second resize request or rollback. |
+| **partial-retry** (diagnostic; Ubuntu direct-kernel ext4 64 MiB -> 128 MiB) | **PASS** | Proxy rewrote exactly one post-growth `GET /api/v1/vm.info` state to `Paused` (seq 10 at 15:27:54.127Z), then cleared the override. First attempt grew storage to 128 MiB, then device precheck observed `Paused` and refused (`conflict: vm ... is in state 'Paused', not Running; refusing vm.resize-disk`); Core recorded `operation.accepted`, `operation.running`, `resize.storage_grown`, `resize.device_pending`, `operation.failed` and typed Core row error_json `{code:"RESIZE_STORAGE_GROWN_DEVICE_PENDING", device_pending:true, partial:true, storage_grown:true, reason:"..."}`. CP kept the same operation id non-terminal `RetryPending` with error_code empty, retry_count 0, completed_at empty, next_retry_at set, one operation row; **observed limitation:** that RetryPending row carried the generic public-safe execution-poll message `"core-managed operation is still executing on the node"` (CP poll ran before the typed partial failure became visible), not the partial-specific constant. Same operation id then re-dispatched, Core emitted `operation.rearmed` (code `RESIZE_STORAGE_GROWN_DEVICE_PENDING`), `operation.running`, `resize.device_resized`, `operation.succeeded`; final CP/BFF row same id `Succeeded`, retry 0, dispatch_attempts 3. Transcript proves exactly one device-resize PUT (seq 15) strictly after paused rewrite (seq 10) and no duplicate storage growth/rollback; backing inode preserved size 134217728; VMM PID `1823`, agent PID/starttime and stord session unchanged; NodeCache converged running with resized disk; guest `resize2fs` grew to 128 MiB with data preserved and boot_id unchanged. |
+| **race** (diagnostic; Ubuntu direct-kernel ext4 64 MiB -> 128 MiB) | **PASS** | Proxy received the first resize PUT at 15:29:52.057Z and recorded the `race_hold` event at 15:29:52.058Z before forwarding (harness polling detected the hold file at 15:29:52.124Z); while held, concurrent BFF `PauseVm` produced a CP pause audit mutation at 15:29:52.173Z (`desired_generation=1798558192173`, BFF HTTP response captured at 15:29:52.203Z) but **no `vm.pause` request reached Cloud Hypervisor during the 3 s hold window** (per-VM lifecycle lock serialization). After release, proxy order proof: resize PUT seq 6/response 13, pause PUT seq 14/response 15, resume PUT seq 20/response 21; exactly one each of `vm.resize-disk`, `vm.pause`, `vm.resume`, ordered resize < pause < resume. Resize and Pause final CP rows `Succeeded`, retry 0, error_code empty; Core resize events exactly `storage_grown` then `device_resized` then `operation.succeeded` (one each, no `device_pending`/recovery assessment); post-race Resume `Succeeded` retry 0 and NodeCache power returned running; backing size 67108864 -> 134217728 inode preserved; VMM PID `1801`, agent PID/starttime and stord session unchanged; guest filesystem grew to 128 MiB with data hash preserved and boot_id unchanged; BFF tasks reported Resize/Pause/Resume all Succeeded. During the hold window both CP rows transiently showed `RetryPending`; the resize row carried message `core-managed resize refusal follows an earlier dispatch; keeping its execution state observed`, and the control-plane log recorded two transient `RESIZE_VM_NOT_RUNNING` re-dispatch refusals at 15:29:53.911Z and 15:29:55.910Z after Pause changed the VM desired state to `Paused` while observed state was still `Running`; the final `Succeeded` was then reconciled from the terminal Core node journal at 15:29:55.912Z, with no InspectRequired/partial state. |
+
+### Preserved failed harness attempts (truthful record)
+
+Raw failed-attempt evidence is preserved under
+`/tmp/opencode/qual-1203-wave9/artifacts/failed-*` (deploy logs plus preserved
+test directories moved out of staging) and their timestamped evidence
+directories remain under `artifacts/`. No product defect was found in any
+failed attempt; all were harness/assertion/fixture calibration issues, fixed
+only in the external harness:
+
+- **broader-xfs (3 failed attempts):** guest data-disk XFS ready-marker wait
+  failed; then guest XFS block assertion parsed `after=0` (wrong marker/parser
+  for XFS growth); then wrong-attachment request shape returned HTTP 400
+  instead of the expected accepted asynchronous refusal. Fixed by XFS
+  ready-marker/parser handling, 512 MiB -> 1 GiB XFS capacity, and corrected
+  wrong-attachment request shape.
+- **broader-debian (4 failed attempts):** asserted 4 KiB ext4 blocks instead of
+  actual 1 KiB blocks; strict backing-stat comparison flagged guest-write
+  mtime-only drift (`mtime` `1798557109` -> `1798557111`, with inode, size, and
+  blocks identical); Python helper hit `KeyError: 'mtime'`; strict backing
+  sha comparison changed under the running guest. Fixed by parsing filesystem
+  block size, adding a 6-sample 1 s backing quiesce before refusal probes, and
+  comparing inode/size/blocks/sha without requiring mtime stability.
+- **lost-reply (1 failed attempt):** harness asserted Core abandoned-row
+  `retry_count == 0`, but observed `1`; CP row remained `retry_count=0`.
+  Fixed the harness assertion.
+- **partial-retry (2 failed attempts):** harness first required only the
+  partial-specific CP message, so it ignored the transient generic
+  `RetryPending` row and failed when the row reached `Succeeded`; next it
+  asserted Core row `retry_count == 0` after success, but observed `1`
+  (rearm resets to 0, the single retried claim sets 1). Fixed the harness to
+  capture the `RetryPending` row and accept either public-safe CP message, and
+  to expect Core `retry_count=1` with CP `retry_count=0`.
+
+### Enablement recommendation and remaining gaps
+
+**Recommendation (not an O4 or token-enablement action):**
+
+- `online-volume-resize` (local raw `data`, growth-only, attached running VM)
+  is a **scoped local-raw data growth-only candidate** for future staged O4
+  enablement review after #1334 automated addendum plus this live matrix. It
+  remains **default-off and unadvertised** now; this evidence performs no
+  capability advertisement/enablement and no UI/CLI change. Any enablement
+  must separately address durable attachment-identity/token work, capability
+  policy, and explicit review.
+- `online-volume-attach` has successful live online attach + online resize
+  evidence in the broader matrix, but its failure/ambiguous/rollback paths,
+  broader guest/storage coverage, and O4 enablement are not live-qualified
+  here; it remains **default-off and unadvertised**.
+- `online-nic-attach` was not live-qualified here; it remains **default-off
+  and unadvertised**.
+
+**Remaining gaps (explicit, not claimed):**
+
+- No restart/crash/agent-stord-controlplane restart inspection live scenario
+  was run in this slice; #1334 automated tests cover those seams only.
+- External CH API proxy fault injection is harness-only, not a production
+  runtime fault-injection feature; lost-reply/partial/race evidence depends on
+  this disclosed external seam.
+- No live qualification for non-local/qcow2/other volume classes, shared
+  storage, multi-node/failover, online NIC attach, Windows/other guests,
+  dm-crypt/LVM, multi-disk concurrent reshapes, soak/load, or release runtime
+  fault injection. Online attach failure/ambiguous/rollback paths were not
+  exercised live.
+- The CP partial RetryPending row used a generic public-safe execution-poll
+  message in the observed live scheduling race; partial-specific CP message
+  presentation was not consistently observed (Core typed partial state and
+  same-operation rearm/retry were observed and proven). This is recorded as an
+  observation/UX gap, not a production change or closure claim.
+- No migration, proto, generated-code, production bypass flag, or production
+  behavior change was made. All raw evidence/scripts/patch/provenance and
+  preserved failures are archived under `/tmp/opencode/qual-1203-wave9/`
+  with checksum manifest
+  `/tmp/opencode/qual-1203-wave9/artifacts/raw-evidence-sha256-manifest.txt`
+  (3081 files, SHA-256
+  `3911e6b1d65c771c76ac0fb3aadd20e8c75320977b3260f81ae58c55bd76be7f`).
+  Final evidence directories: `artifacts/prod-20261229T150112Z`,
+  `artifacts/broader-xfs-20261229T150802Z`,
+  `artifacts/broader-debian-20261229T151502Z`,
+  `artifacts/lost-reply-20261229T151843Z`,
+  `artifacts/partial-retry-20261229T152622Z`, `artifacts/race-20261229T152832Z`.
+- `#1203` remains open. `#1050` row 16 disposition is unchanged absent a
+  separate enablement decision; no issue/tracking edits were made.
