@@ -10,7 +10,8 @@ run later under an exclusive lab slot and the claim gates in the
 [claim approval and qualification plan](2026-12-30-claim-approval-and-qualification-plan.md).
 
 **Baseline:** `origin/main@53b1fa23` (implementation work for `#1350` merged in
-PR `#1371` and for `#1348`/`#1345` in PR `#1372`; see the
+PR `#1371`; `#1348`/`#1345` relay implementation in PR `#1372`, plus `#1345`
+CSP/nginx-scope/browser-smoke fixes in PRs `#1356`/`#1361`; see the
 [W2/W3 gap-closure plan](2026-12-30-gap-closure-and-implementation-progress-plan.md)).
 Release truth is unchanged: stable `v0.3.0`, candidate `v0.4.0-rc.23`,
 `qualified: false`; multi-host remains `[CODE-SUPPORTED, UNQUALIFIED]` (see
@@ -617,9 +618,13 @@ Run once on direct CP `[http_tls]` and once on installed edge:
    - verify `chvctl vm console <vm_id>` works through the same managed path
      and `chvctl` resolves the relative URL against the BFF base URL.
 4. Boot-log read: UI and `chvctl vm boot-log <vm_id>` (`POST /v1/vms/console`,
-   `aud = chv:console-log`) return bounded tail with truncation metadata when
-   forced large; verify interactive ticket rejected on boot-log and log ticket
-   rejected on interactive attach.
+   `aud = chv:console-log`) return a bounded tail when forced large. The
+   gRPC/agent transport carries internal `truncated_bytes`/`truncated_lines`
+   flags, but the current BFF response serializes only
+   `{vm_id, content, lines}` (the UI type and `chvctl` consume that same
+   shape); record BFF serialization of those flags as an implementation
+   gap/follow-up rather than current live-run behavior. Verify interactive
+   ticket rejected on boot-log and log ticket rejected on interactive attach.
 5. Audit/metrics: confirm audit rows `console.issue`, `console.attach`,
    `console.close`, `console.boot_log_read` (actor, VM, node, bounded
    result/mode, non-credential `jti` only) and content-free metrics
@@ -668,7 +673,7 @@ Run once on direct CP `[http_tls]` and once on installed edge:
 | Node binding/cross-node | Ticket minted for node A used on node B, or path node id mismatched vs VM live node | Refused `CONSOLE_NODE_MISMATCH` / typed BFF mismatch; never routed/fallback to `:8444` | Both nodes' logs; path/claim mismatch |
 | Expiry | Use ticket after TTL 60 s + 5 s leeway (timed) and just within leeway | Expired refused; within leeway valid until single-use/expiry rules; clock skew >5 s refuses | Timestamps, codes |
 | Missing/invalid `jti` | Token lacking/duplicate `jti` or jti reuse | Mint/validate refuses required `jti`; reuse refused single-use | Validation/refusal |
-| Replay | Reuse consumed interactive ticket; reuse consumed boot-log ticket (same `jti` in each domain) | `CONSOLE_TICKET_REPLAYED`/typed refusal; consumed set retained until expiry; jti domains handled as designed | Replay refusal; consumed set bounded/fail-closed under pressure |
+| Replay | Reuse consumed interactive ticket; reuse consumed boot-log ticket; reuse a `jti` across audiences (consumed-ticket set is shared by `jti` across audiences) | `CONSOLE_TICKET_REPLAYED`/typed refusal; consumed set retained until expiry and keyed only by `jti` (no per-audience replay domains) | Replay refusal; consumed set bounded/fail-closed under pressure |
 | Ticket not in URL/logs | Inspect browser/CLI URL, nginx/CP logs, errors, audit, metrics during valid and failed sessions | No ticket value or token in URL/history/logs/metrics/errors; only `jti` in audit if allowlisted | Grep/scan zero hits (counts only) |
 | Non-owner/non-admin authz | Non-owner non-admin attaches/reads boot-log; owner attaches/reads; admin attaches/reads | Non-owner denied `403` (ownership runs first); owner/admin allowed per contract; absent/deleted VM returns `404` for admin/owner and `403` for non-owner | Status/code matrix |
 | Path node mismatch / deleted VM | Request path node differs from live VM node; delete/move VM and retry | Typed refusal; no route to wrong node/local file | Refusal; audit/metrics |
@@ -699,7 +704,7 @@ mismatch, not an unhandled outage).
 | Resize bounds | Initial `0/0` accepted to keep size; mid-session 0 or >1000 cols/rows | Initial 0/0 accepted; invalid mid-session resize refused typed `CONSOLE_INVALID_ARGUMENT`; valid 1..=1000 applied |
 | Idle timeout | Idle session beyond 300 s (or shortened test harness only if clearly labeled non-live; live uses configured 300 s) | Session closed on idle timeout; cleanup/audit close emitted |
 | Scrollback | Reconnect to a VM with output history | Bounded scrollback replay in chunks; no unbounded growth; lossy lag semantics documented |
-| Boot-log bounds/truncation | Force >256 KiB and >500 lines log tail | Response capped with `truncated_bytes`/`truncated_lines` metadata; response `vm_id` matches request |
+| Boot-log bounds/truncation | Force >256 KiB and >500 lines log tail | Response is a bounded tail and `vm_id` matches request; gRPC/agent transport sets internal `truncated_bytes`/`truncated_lines`, but `POST /v1/vms/console` currently omits them from JSON `{vm_id, content, lines}` (record BFF serialization as implementation gap/follow-up) |
 | Boot-log path/traversal/symlink | Inject/attempt path-like `vm_id`, traversal, symlink/sibling/alternate log path in test fixture | Refused typed (`CONSOLE_INVALID_VM_ID` / `CONSOLE_BOOT_LOG_REFUSED` / invalid argument); never reads outside VM log |
 | Replay set pressure | Fill consumed-ticket set to capacity on disposable agent test/fixture | Fails closed `CONSOLE_REPLAY_SET_FULL` / typed refusal rather than evicting unexpired jti |
 | Audit/metric content-free | After mixed valid/invalid matrix, export audit and metrics | Allowlisted actions/fields only; no ticket/frame/boot-log content, no raw secret/error text; metric labels bounded |
@@ -987,4 +992,5 @@ it does not qualify or approve any capability.
 
 Residual gaps intentionally left for the live lanes: all W2/W3 execution and
 evidence capture, Phase 4 decisions/implementation, explicit `#1345`
-nginx-free limitation disposition (if any), and issue closure/enablement.
+nginx-free limitation disposition (if any), BFF serialization of boot-log
+`truncated_bytes`/`truncated_lines` metadata, and issue closure/enablement.
