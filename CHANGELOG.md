@@ -547,6 +547,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/specs/adr/050-retire-legacy-authority.md`,
   `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
+### Changed
+- **Legacy authority deprecation/migration/rollback guidance (docs only, #1050
+  row 15).** Post-cut docs update on `main` (unreleased; not a published-release
+  claim): added operator guidance in `docs/install/upgrade.md` and
+  `docs/specs/ops/mode-feature-matrix.md` and rollback wording in
+  `docs/specs/ops/compatibility-matrix.md`. `authority_mode = "legacy"` remains
+  deprecated/frozen, single-host compatibility-only with the [ADR-050](docs/specs/adr/050-retire-legacy-authority.md)
+  cluster-1.0 gates off, and is not a supported target for new features,
+  multi-host, or rollback. Existing legacy nodes transition through the
+  checksum-bound NodeCache import/cutover (`cellhv-nodecache-migration` /
+  `StartupTransaction`), not a raw config edit, and a raw flip leaves
+  legacy-only VMs unmanaged/refused. Package upgrade remains forward-only,
+  downgrade/rollback is unqualified, `legacy` is not a supported rollback
+  target for Core-managed nodes/features, flipping config does not revert Core
+  state, and state depending on a newer schema is roll-forward-only for
+  pre-removal binaries (keep `/var/lib/chv` and `/etc/chv` data/backups). No
+  removal date is recorded; `#1050` remains OPEN/NO-GO and the 2027-06-30
+  target remains a gate that may slip only by ADR-050 amendment. Row 15 remains
+  Open; no code, config, capability-token, release-status, qualification, or
+  removal change is made.
+
 ### Fixed
 - **Bare-install control-plane CA validation ordering (#1246).** The control
   plane now reads the mandatory node CA material before the optional
