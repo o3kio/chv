@@ -404,6 +404,20 @@ mod tests {
             }))
         }
 
+        async fn get_enrollment_trust(
+            &self,
+            _request: Request<proto::EnrollmentTrustRequest>,
+        ) -> Result<Response<proto::EnrollmentTrustResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn join_node(
+            &self,
+            _request: Request<proto::JoinNodeRequest>,
+        ) -> Result<Response<proto::JoinNodeResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
         async fn report_bootstrap_result(
             &self,
             _request: Request<proto::ReportBootstrapResultRequest>,

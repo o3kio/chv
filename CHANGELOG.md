@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Online add-host and compute-node enrollment (#1350).** Post-`rc.23` work
+  adds an admin-only WebUI **Add host** flow on `/nodes` (node-bound invitation
+  + one-time strict JSON `chv-join-<node-id>.chvjoin` bundle over the existing
+  mTLS/BFF edge) and a CLI fresh-node path (`chvctl node join-token
+  create|list|revoke` plus a prompt-only checked one-liner). The shipped
+  `chv-node-join` helper consumes bundles or join tokens, verifies CP TLS and
+  artifact checksums before host changes, generates node keypairs locally,
+  enrolls via a bootstrap-class `EnrollNode` path or token-only CSR `JoinNode`
+  with public `GetEnrollmentTrust`, and stages a managed identity generation
+  without interrupting the cluster or rewriting existing config/services. New
+  BFF routes are admin/viewer role-gated, CSRF-protected, audited, rate-limited
+  (30 admin mutations/min/actor; 60 enrollment attempts/min/source IP), return
+  `no-store` on every response, and never log/persist bundle or token secrets.
+  Invitations, bootstrap serials, and join tokens are SHA-256-only at rest,
+  bounded TTL/uses, revocable, and synchronously retired on cancel/expiry;
+  replay is refused fail-closed. Certificates carry explicit
+  `chv-cert-class=managed`/`bootstrap` OU markers with a `CHV_STRICT_NODE_CERT_CLASS`
+  legacy gate; joined nodes set `console_enabled = false`, do not write
+  `jwt.secret`, and report the console explicitly unavailable until per-node
+  console trust (ADR-029 §6.1). Packaging includes `chv-node-join` in tarballs,
+  `.deb`/`.rpm`, release workflow, quick-install, and smoke tests. Multi-host
+  remains **CODE-SUPPORTED, UNQUALIFIED**; no availability or field-qualification
+  claim is added. Contracts: cluster API §3.4, WebUI BFF spec, ADR-029/030 and
+  multi-host-PKI runbook.
 - **ADR-022 dual VM boot model (`firmware` + `direct_kernel`).** Post-cut
   work on `main` after rc.23 (not in `v0.4.0-rc.23`): the runtime payload and
   agent lifecycle support a kernel plus optional initramfs and validated

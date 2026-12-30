@@ -47,7 +47,7 @@ control plane refuses to start if the node/migration separation is violated.
 | Direction | Verified by | Trust anchor | Certificate | Required properties |
 |---|---|---|---|---|
 | Agent → control plane (server) | the agent | `[agent].control_plane_ca_cert_path` | `cp-server.crt` | `serverAuth` EKU, SAN covers the dialled name/address |
-| Agent → control plane (client) | the control plane | `[tls].client_ca_path` | enrolled node-client cert, or the one-time bootstrap certificate | chains to the node CA, `clientAuth`, `CN`/first DNS SAN = node id |
+| Agent → control plane (client) | the control plane | `[tls].client_ca_path` | enrolled managed node-client cert, or the one-time bootstrap-class certificate | chains to the node CA, `clientAuth`, `CN`/first DNS SAN = node id; OU marker `chv-cert-class=managed` or `chv-cert-class=bootstrap` |
 | Control plane → agent | the control plane | `[agent_transport.tls].ca_cert_path` | node `serverAuth` cert | chains to the node CA, `serverAuth`, `CN`/first DNS SAN = node id |
 | Control plane → agent listener | the agent | `[agent.grpc].client_ca_path` | `cp-client.crt` | `clientAuth`, `CN` = `allowed_client_identity` |
 | Migration source → destination (`tcp:` CH memory stream) | Cloud Hypervisor (server leaf) | agent-materialized `tls_dir/ca-cert.pem` | `migration-server.crt` | chains to the dedicated migration CA, `serverAuth`, `CN`/DNS SAN = node id, IP SAN = exact `[migration] advertise_address` |
@@ -188,14 +188,46 @@ repository checkout is not required:
 scripts/mint-node-bootstrap.sh /etc/chv/pki chv-a /root/chv-a-bootstrap
 ```
 
-For a **fresh** node this pair is what makes token-only enrollment work as
-shipped. The control plane returns the long-lived node-client/node-server
+For a **fresh** node this pair is what makes legacy token-only enrollment work
+as shipped. The control plane returns the long-lived node-client/node-server
 identities in the enrollment response and the agent prefers them; delete the
 bootstrap pair once enrollment completes (the agent logs the enrolled identity
 and the control plane reports `TenantReady`). There is no operator
 `enroll-node` command: enrollment is agent-driven when `chv-agent` starts with
 the bootstrap pair and token in place. A node that already has a valid enrolled
 identity does not need a bootstrap pair.
+
+**Online invitation / join-token paths (#1350).** The supported add-host path
+no longer requires minting these files by hand on the control-plane host:
+
+- **WebUI admin Add host:** creates a node-bound invitation and short-lived
+  bootstrap-class certificate (clientAuth only, OU `chv-cert-class=bootstrap`),
+  returns a one-time strict JSON `chv-join-<node-id>.chvjoin` bundle, and
+  retires the token + bootstrap serial synchronously on cancel/expiry. The
+  bundle is consumed by the shipped `chv-node-join` helper via
+  `install.sh --role=node --join-bundle <path>`. The helper validates/stages
+  the bundle before any host mutation; the agent then enrolls over mTLS +
+  token `EnrollNode`.
+- **CLI join token:** `chvctl node join-token create|list|revoke` mints an
+  enrollment-only `chv_jtok_…` token (SHA-256 at rest, one-time display,
+  default 30m/max 1h TTL, `max_uses <= 1000`, optional node binding) and prints
+  a one-liner that prompts for the token, verifies CP TLS against a pinned CA
+  fingerprint, verifies `/install-node.sh`'s checksum, generates node keypairs
+  locally, calls public `GetEnrollmentTrust` then token-only `JoinNode` with
+  CSRs, and stages the resulting managed identity generation. The CP never
+  sees node private keys on this path.
+
+Both paths are fresh-host-only and do not rewrite an existing control plane or
+restart cluster services. Joined nodes are configured with
+`console_enabled = false`, omit `jwt.secret`, and never materialize it; the
+serial console is explicitly unavailable until per-node console trust lands
+(ADR-029 §6.1). Managed certificates carry OU `chv-cert-class=managed` and are
+the only class accepted for steady-state, rotation, and report RPCs.
+Bootstrap-class certificates are accepted only for `EnrollNode`; unmarked
+legacy certificates remain accepted only while the explicit compatibility gate
+`CHV_STRICT_NODE_CERT_CLASS` is unset/false. Setting that gate rejects unmarked
+leaves everywhere. Replay of a consumed invitation/bootstrap/join token is
+refused fail-closed; create a fresh token/invitation to retry.
 
 
 ## 3. Control plane configuration
@@ -216,6 +248,17 @@ mode = "tcp"            # "auto" follows the persisted transport; a non-TCP row 
 client_cert_path = "/etc/chv/pki/cp-client.crt"
 client_key_path  = "/etc/chv/pki/cp-client.key"
 ca_cert_path     = "/etc/chv/pki/node-ca.crt"         # verifies agent node-server certs
+
+# Online add-host / join-token enrollment (#1350). Optional: if absent or
+# unreadable, the control plane still starts and reports enrollment capability
+# unavailable with a reason. The gRPC URL is what nodes dial; the installer
+# base URL is the HTTPS edge serving /install-node.sh.
+[node_enrollment]
+public_url = "https://192.168.122.12:8443"
+installer_base_url = "https://192.168.122.12"
+cp_server_ca_cert_path = "/etc/chv/pki/cp-server-ca.crt"
+cp_client_ca_cert_path = "/etc/chv/pki/cp-client-ca.crt"
+# The node CA public cert is read from [tls].ca_cert_path.
 ```
 
 Startup refuses, with an error naming the field and ADR-029, when:
@@ -307,7 +350,10 @@ advertise_address = "10.44.0.11"
 `scripts/install.sh --role=node` writes this file from the operator-supplied
 `--control-plane-url`, `--node-id`, `--advertise-addr`, bootstrap pair, and the
 two public CP CA certificates. It never mints a certificate on the node: the
-node CA private key must stay on the control-plane host.
+node CA private key must stay on the control-plane host. Join-bundle/join-token
+role installs write `console_enabled = false`, omit `jwt_secret` entirely, and
+rely on the helper-staged identity generation; the console reports unavailable
+rather than loading a shared symmetric secret.
 
 The agent refuses to start when:
 
@@ -427,6 +473,11 @@ bootstrap token (the same path as any failed enrollment). The window is
 bounded to the time between receiving the response and writing the marker.
 
 ## 5. Enrollment sequence
+
+The legacy manual sequence is below. For a fresh node, prefer the online
+WebUI Add host invitation or `chvctl node join-token create` one-liner above;
+both terminate in the same managed enrollment commit (`EnrollNode` or
+token-only CSR `JoinNode`) and never require the control plane to restart.
 
 1. Start the control plane with §3 and an empty database (`--role=control-plane`
    does this and leaves the API healthy).

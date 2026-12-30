@@ -35,12 +35,14 @@ mod network_attachment;
 mod node_client;
 mod node_client_pool;
 pub mod node_endpoint;
+pub mod node_enrollment;
 pub mod node_rehome;
 mod node_rehome_preflight;
 mod orchestrator;
 pub mod overlay;
 pub mod peer_identity;
 mod reconcile;
+mod request_rate_limit;
 mod revocation;
 mod server;
 mod telemetry;
@@ -85,6 +87,11 @@ pub use migration_tls::{
 pub use netbox_projection_worker::NetboxProjectionWorker;
 pub use node_client::NodeClient;
 pub use node_client_pool::NodeClientPool;
+pub use node_enrollment::{
+    validate_public_url, CancelledInvitation, CreateInvitationRequest, CreateJoinTokenRequest,
+    CreatedInvitation, CreatedJoinToken, JoinBundle, NodeEnrollmentCapability,
+    NodeEnrollmentService,
+};
 pub use node_rehome::{NodeRehomeService, NodeRehomeTickReport};
 pub use orchestrator::Orchestrator;
 pub use overlay::OverlayManager;

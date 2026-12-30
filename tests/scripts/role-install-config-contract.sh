@@ -36,11 +36,22 @@ CHV_DB_PATH="$OUT/data/controlplane.db"
 JWT_SECRET="test-role-install-shared-secret-0123456789abcdef"
 
 render_controlplane_multihost_config \
-    "$OUT/controlplane.toml" "0.0.0.0:8443" "$JWT_SECRET"
+    "$OUT/controlplane.toml" "0.0.0.0:8443" "$JWT_SECRET" "192.0.2.12"
 
 render_agent_multihost_config \
     "$OUT/agent.toml" "https://192.0.2.12:8443" "node-a" "$JWT_SECRET" \
     "0.0.0.0:9443" "192.0.2.11" \
     "$OUT/pki/bootstrap-node-a.crt" "$OUT/pki/bootstrap-node-a.key"
 
-printf 'rendered %s and %s\n' "$OUT/controlplane.toml" "$OUT/agent.toml"
+render_agent_join_config \
+    "$OUT/agent-join-bundle.toml" "https://192.0.2.12:8443" "node-a" \
+    "0.0.0.0:9443" "192.0.2.11" \
+    "$OUT/pki/bootstrap-node-a.crt" "$OUT/pki/bootstrap-node-a.key"
+
+render_agent_join_config \
+    "$OUT/agent-join-token.toml" "https://192.0.2.12:8443" "node-a" \
+    "0.0.0.0:9443" "192.0.2.11"
+
+printf 'rendered %s, %s, %s, and %s\n' \
+    "$OUT/controlplane.toml" "$OUT/agent.toml" \
+    "$OUT/agent-join-bundle.toml" "$OUT/agent-join-token.toml"

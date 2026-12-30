@@ -81,6 +81,44 @@ impl PeerNodeId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCertificateSerial(pub Option<String>);
 
+/// Organizational-unit markers embedded in CHV-issued node leaf certificates.
+///
+/// Managed identities (steady-state and rotation) carry the managed marker;
+/// short-lived enrollment bootstrap identities carry the bootstrap marker.
+/// Legacy certificates issued before marker rollout are unmarked and are
+/// accepted only while the explicit legacy compatibility gate is open.
+pub const CERT_CLASS_OU_MANAGED: &str = "chv-cert-class=managed";
+pub const CERT_CLASS_OU_BOOTSTRAP: &str = "chv-cert-class=bootstrap";
+
+/// Concrete certificate class derived from the presented X.509 leaf (never
+/// from wire fields or tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCertificateClass {
+    /// Managed steady-state node identity (marked).
+    Managed,
+    /// Short-lived enrollment bootstrap identity (marked, clientAuth only).
+    Bootstrap,
+    /// Certificate issued before class markers existed (unmarked). Acceptance
+    /// is governed by the explicit legacy compatibility gate.
+    LegacyUnmarked,
+}
+
+/// Environment switch for the legacy unmarked-certificate compatibility
+/// window. Setting `CHV_STRICT_NODE_CERT_CLASS=1` (or `true`) closes the window
+/// and rejects unmarked certificates on every RPC path.
+pub const STRICT_CERT_CLASS_ENV: &str = "CHV_STRICT_NODE_CERT_CLASS";
+
+pub fn strict_certificate_classes_from_env() -> bool {
+    std::env::var(STRICT_CERT_CLASS_ENV)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Marker inserted by the interceptor when the request arrived over an
 /// insecure (non-TLS, dev-mode) channel. Handlers MUST treat this as
 /// "no peer identity available" and accept any wire-asserted node_id —
@@ -122,6 +160,15 @@ pub struct PeerIdentityInterceptor {
     /// does not expose the RPC method (`GrpcMethod` is client-only), so denial
     /// audit rows record the service as their `path`.
     service: &'static str,
+    /// When true the interceptor admits a TLS request that presents no client
+    /// certificate (used only by the enrollment service so the token-only
+    /// `JoinNode` RPC can run before the node owns a certificate). Handlers
+    /// that require an mTLS peer still reject the missing identity.
+    allow_missing_peer_cert: bool,
+    /// When true unmarked (legacy) certificates are rejected. Default comes
+    /// from `CHV_STRICT_NODE_CERT_CLASS`; false keeps the documented
+    /// compatibility window open.
+    strict_certificate_classes: bool,
     /// Optional durable audit sink. `None` in insecure mode and in contexts
     /// that intentionally do not emit denial rows.
     denials: Option<DenialAuditSink>,
@@ -186,6 +233,8 @@ impl PeerIdentityInterceptor {
             revocation_policy,
             service: "unknown",
             denials: None,
+            allow_missing_peer_cert: false,
+            strict_certificate_classes: strict_certificate_classes_from_env(),
         })
     }
 
@@ -195,6 +244,20 @@ impl PeerIdentityInterceptor {
     /// expose the RPC method on the server side.
     pub fn with_service(mut self, service: &'static str) -> Self {
         self.service = service;
+        self
+    }
+
+    /// Admit a missing client certificate at the interceptor layer (the
+    /// token-only `JoinNode` RPC). Handlers that require mTLS identity still
+    /// reject through `verify_peer_matches`.
+    pub fn allow_missing_peer_certificate(mut self) -> Self {
+        self.allow_missing_peer_cert = true;
+        self
+    }
+
+    /// Override the legacy unmarked-certificate compatibility gate.
+    pub fn with_strict_certificate_classes(mut self, strict: bool) -> Self {
+        self.strict_certificate_classes = strict;
         self
     }
 
@@ -248,12 +311,15 @@ impl PeerIdentityInterceptor {
 
         let source_ip = request.remote_addr().map(|addr| addr.ip().to_string());
 
-        // Parse the leaf certificate once and derive both the node identity
-        // and serial from that single X.509 parse (L2 review finding).
-        let (peer_node_id, peer_serial) = match extract_peer_identity_from_extensions(
-            request.extensions(),
-        ) {
+        // Parse the leaf certificate once and derive node identity, serial,
+        // and certificate class from that single X.509 parse (L2 review
+        // finding).
+        let extracted = extract_peer_identity_class_from_extensions(request.extensions());
+        let (peer_node_id, peer_serial, cert_class) = match extracted {
             Ok(identity) => identity,
+            Err(PeerIdentityError::NoClientCertificate) if self.allow_missing_peer_cert => {
+                return Ok(request);
+            }
             Err(err) => {
                 self.emit_denial(DenialReason::MissingCertificate, source_ip, None);
                 tracing::warn!(error = %err, "rejecting request: peer identity extraction failed");
@@ -263,7 +329,7 @@ impl PeerIdentityInterceptor {
             }
         };
 
-        self.authorize_peer(request, peer_node_id, peer_serial)
+        self.authorize_peer(request, peer_node_id, peer_serial, cert_class)
     }
 
     /// Revocation + extension insertion for an already-extracted peer identity.
@@ -278,12 +344,13 @@ impl PeerIdentityInterceptor {
         mut request: tonic::Request<T>,
         peer_node_id: NodeId,
         peer_serial: Option<String>,
+        cert_class: PeerCertificateClass,
     ) -> Result<tonic::Request<T>, tonic::Status> {
         // Enrollment recovery exemption: `EnrollNode` is authenticated by a
         // one-time bootstrap token, not by the old certificate. Bind the
-        // identity/serial so downstream checks still work, but do not consult
-        // the denylist here. Log loudly when the admitted peer is revoked so
-        // the recovery path is auditable.
+        // identity/serial/class so downstream checks still work, but do not
+        // consult the denylist here. RPC-specific class enforcement happens in
+        // `EnrollmentServer` before the service call.
         if self.revocation_policy == RevocationPolicy::Skip {
             if self.revocation.is_revoked(peer_serial.as_deref()) {
                 metrics::counter!("chv_enrollment_revoked_peer_admitted_total").increment(1);
@@ -298,7 +365,36 @@ impl PeerIdentityInterceptor {
             request
                 .extensions_mut()
                 .insert(PeerCertificateSerial(peer_serial));
+            request.extensions_mut().insert(cert_class);
             return Ok(request);
+        }
+
+        // Steady-state RPCs accept managed identities only. Bootstrap certs are
+        // enrollment-only and must never authorize steady-state traffic.
+        if cert_class == PeerCertificateClass::Bootstrap {
+            self.emit_denial(
+                DenialReason::ForbiddenCertificateClass,
+                request.remote_addr().map(|addr| addr.ip().to_string()),
+                peer_serial.clone(),
+            );
+            tracing::warn!(
+                peer_node_id = %peer_node_id,
+                certificate_serial = ?peer_serial,
+                "rejecting steady-state request: bootstrap-class certificate presented"
+            );
+            return Err(tonic::Status::unauthenticated(
+                "bootstrap certificate is not valid for steady-state RPCs",
+            ));
+        }
+        if cert_class == PeerCertificateClass::LegacyUnmarked && self.strict_certificate_classes {
+            tracing::warn!(
+                peer_node_id = %peer_node_id,
+                certificate_serial = ?peer_serial,
+                "rejecting unmarked legacy certificate under strict certificate-class policy"
+            );
+            return Err(tonic::Status::unauthenticated(
+                "unmarked legacy node certificate is no longer accepted",
+            ));
         }
 
         // Revocation is keyed by serial. A certificate whose serial cannot be
@@ -342,6 +438,7 @@ impl PeerIdentityInterceptor {
         request
             .extensions_mut()
             .insert(PeerCertificateSerial(peer_serial));
+        request.extensions_mut().insert(cert_class);
         Ok(request)
     }
 }
@@ -447,12 +544,79 @@ pub fn extract_peer_certificate_serial_from_extensions(
 pub fn parse_peer_identity_from_der(
     der: &[u8],
 ) -> Result<(NodeId, Option<String>), PeerIdentityError> {
+    parse_peer_identity_class_from_der(der).map(|(node_id, serial, _)| (node_id, serial))
+}
+
+/// Parse a DER-encoded leaf once and return node identity, canonical serial,
+/// and certificate class.
+pub fn parse_peer_identity_class_from_der(
+    der: &[u8],
+) -> Result<(NodeId, Option<String>, PeerCertificateClass), PeerIdentityError> {
     use x509_parser::prelude::*;
 
     let (_, cert) = X509Certificate::from_der(der)
         .map_err(|e| PeerIdentityError::InvalidCertificate(e.to_string()))?;
 
-    Ok((node_id_from_cert(&cert)?, serial_from_cert(&cert)))
+    Ok((
+        node_id_from_cert(&cert)?,
+        serial_from_cert(&cert),
+        certificate_class_from_cert(&cert),
+    ))
+}
+
+/// Parse a DER-encoded X.509 certificate and return its certificate class.
+pub fn parse_certificate_class_from_der(
+    der: &[u8],
+) -> Result<PeerCertificateClass, PeerIdentityError> {
+    use x509_parser::prelude::*;
+    let (_, cert) = X509Certificate::from_der(der)
+        .map_err(|e| PeerIdentityError::InvalidCertificate(e.to_string()))?;
+    Ok(certificate_class_from_cert(&cert))
+}
+
+fn certificate_class_from_cert(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> PeerCertificateClass {
+    let mut managed = false;
+    let mut bootstrap = false;
+    for ou in cert.subject().iter_organizational_unit() {
+        if let Ok(value) = ou.as_str() {
+            match value.trim() {
+                CERT_CLASS_OU_MANAGED => managed = true,
+                CERT_CLASS_OU_BOOTSTRAP => bootstrap = true,
+                _ => {}
+            }
+        }
+    }
+    if bootstrap {
+        // A certificate carrying both markers is treated as bootstrap so it
+        // can never be accepted as a managed steady-state identity.
+        PeerCertificateClass::Bootstrap
+    } else if managed {
+        PeerCertificateClass::Managed
+    } else {
+        PeerCertificateClass::LegacyUnmarked
+    }
+}
+
+fn extract_peer_identity_class_from_extensions(
+    extensions: &tonic::Extensions,
+) -> Result<(NodeId, Option<String>, PeerCertificateClass), PeerIdentityError> {
+    use tonic::transport::server::TcpConnectInfo;
+
+    let tls_info: &TlsConnectInfo<TcpConnectInfo> = extensions
+        .get::<TlsConnectInfo<TcpConnectInfo>>()
+        .ok_or(PeerIdentityError::MissingTlsInfo)?;
+
+    let certs: Arc<Vec<_>> = tls_info
+        .peer_certs()
+        .ok_or(PeerIdentityError::NoClientCertificate)?;
+
+    let leaf = certs
+        .first()
+        .ok_or(PeerIdentityError::NoClientCertificate)?;
+
+    parse_peer_identity_class_from_der(leaf.as_ref())
 }
 
 pub(crate) fn serial_from_cert(
@@ -807,6 +971,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 Some("revoked-serial".into()),
+                PeerCertificateClass::Managed,
             )
             .expect_err("revoked peer must be rejected");
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
@@ -826,6 +991,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 Some("good-serial".into()),
+                PeerCertificateClass::Managed,
             )
             .expect("non-revoked peer must pass");
 
@@ -904,6 +1070,7 @@ mod tests {
                 tonic::Request::new(()),
                 node_id.clone(),
                 Some("old-client".into()),
+                PeerCertificateClass::Managed,
             )
             .expect("an older, never-denylisted client leaf is accepted before containment");
         assert_eq!(
@@ -930,7 +1097,12 @@ mod tests {
         let after = RevocationSnapshot::load(&revocation_repo).await.unwrap();
         let after_interceptor = PeerIdentityInterceptor::new(false, after).unwrap();
         let status = after_interceptor
-            .authorize_peer(tonic::Request::new(()), node_id, Some("old-client".into()))
+            .authorize_peer(
+                tonic::Request::new(()),
+                node_id,
+                Some("old-client".into()),
+                PeerCertificateClass::Managed,
+            )
             .expect_err("the same superseded client leaf must be denied after containment");
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
         assert_eq!(status.message(), "peer certificate is revoked");
@@ -953,6 +1125,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 Some("revoked-serial".into()),
+                PeerCertificateClass::Managed,
             )
             .expect("enrollment recovery path must accept the revoked certificate");
 
@@ -989,6 +1162,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 None,
+                PeerCertificateClass::Managed,
             )
             .expect("identity-only enrollment must not require a serial");
 
@@ -1010,6 +1184,7 @@ mod tests {
                     tonic::Request::new(()),
                     NodeId::new("node-a").unwrap(),
                     serial,
+                    PeerCertificateClass::Managed,
                 )
                 .expect_err("a peer that cannot be checked against the denylist must be rejected");
             assert_eq!(status.code(), tonic::Code::Unauthenticated);
@@ -1094,6 +1269,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 Some("revoked-serial".into()),
+                PeerCertificateClass::Managed,
             )
             .expect_err("revoked peer must be rejected");
 
@@ -1120,6 +1296,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 None,
+                PeerCertificateClass::Managed,
             )
             .expect_err("peer without a usable serial must be rejected");
 
@@ -1183,6 +1360,7 @@ mod tests {
                 tonic::Request::new(()),
                 NodeId::new("node-a").unwrap(),
                 Some("revoked-serial".into()),
+                PeerCertificateClass::Managed,
             )
             .expect("enrollment recovery path admits revoked certificate");
         assert!(

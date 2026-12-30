@@ -1542,6 +1542,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "chv-node-join"
+version = "0.4.0"
+dependencies = [
+ "chv-agent-core",
+ "chv-common",
+ "chv-controlplane-types",
+ "clap",
+ "control-plane-node-api",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "x509-parser",
+]
+
+[[package]]
 name = "chv-nwd"
 version = "0.4.0"
 dependencies = [

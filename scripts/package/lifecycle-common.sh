@@ -112,7 +112,7 @@ verify_sentinels_absent() {
 verify_install_state() {
     info "Checking install state..."
 
-    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd; do
+    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd chv-node-join; do
         if [[ -x "/usr/bin/${bin}" ]]; then
             pass "Binary exists: /usr/bin/${bin}"
         else
@@ -141,7 +141,7 @@ verify_install_state() {
 verify_remove_state() {
     info "Checking remove state..."
 
-    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd; do
+    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd chv-node-join; do
         if [[ -e "/usr/bin/${bin}" ]]; then
             error "Binary still present: /usr/bin/${bin}"
         else

@@ -71,6 +71,66 @@ pub enum NodeCommands {
         #[arg(long)]
         expires_at: Option<String>,
     },
+    /// Manage shared one-time enrollment join tokens (admin; enrollment only)
+    JoinToken {
+        #[command(subcommand)]
+        command: JoinTokenCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum JoinTokenCommands {
+    /// Create a shared join token and print the one-time token/one-liner
+    Create {
+        /// Operator label shown in the token list
+        #[arg(long)]
+        label: String,
+        /// Lifetime (e.g. 30m, 1h, 1800s); default 30m, max 1h
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Maximum enrollments using this token (default 1, max 1000)
+        #[arg(long)]
+        max_uses: Option<i64>,
+        /// Optional node id this token is bound to
+        #[arg(long)]
+        intended_node_id: Option<String>,
+    },
+    /// List join tokens (never includes token material)
+    List,
+    /// Revoke a join token (future joins only; enrolled nodes unaffected)
+    Revoke {
+        /// Token identifier
+        token_id: String,
+        /// Optional operator reason
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+fn parse_ttl_seconds(raw: &str) -> Result<u64, CliError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(CliError::Usage("--ttl must not be empty".into()));
+    }
+    let (digits, multiplier) = match raw.as_bytes().last().copied() {
+        Some(b's' | b'S') => (&raw[..raw.len() - 1], 1u64),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 60u64),
+        Some(b'h' | b'H') => (&raw[..raw.len() - 1], 3600u64),
+        Some(byte) if byte.is_ascii_digit() => (raw, 1u64),
+        _ => {
+            return Err(CliError::Usage(format!(
+                "invalid --ttl {raw:?}: use an integer with optional s/m/h suffix (e.g. 30m)"
+            )))
+        }
+    };
+    let value: u64 = digits.parse().map_err(|_| {
+        CliError::Usage(format!(
+            "invalid --ttl {raw:?}: use an integer with optional s/m/h suffix (e.g. 30m)"
+        ))
+    })?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| CliError::Usage(format!("--ttl {raw:?} is too large")))
 }
 
 pub async fn execute(
@@ -233,6 +293,126 @@ pub async fn execute_with_confirmation(
                 );
             }
         }
+        NodeCommands::JoinToken { command } => match command {
+            JoinTokenCommands::Create {
+                label,
+                ttl,
+                max_uses,
+                intended_node_id,
+            } => {
+                let mut body = json!({ "label": label });
+                if let Some(ttl) = ttl.as_deref() {
+                    body["ttl_seconds"] = json!(parse_ttl_seconds(ttl)?);
+                }
+                if let Some(max_uses) = max_uses {
+                    body["max_uses"] = json!(max_uses);
+                }
+                if let Some(intended_node_id) = intended_node_id {
+                    body["intended_node_id"] = json!(intended_node_id);
+                }
+                let resp = client.post("/v1/nodes/join-tokens", &body).await?;
+                if format.is_machine() {
+                    output::print_value(&resp, format)?;
+                } else {
+                    let token = resp
+                        .get("token")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<missing>");
+                    let token_id = resp
+                        .get("token_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    let expires_at = resp
+                        .get("expires_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    let max_uses = resp.get("max_uses").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let cp_url = resp
+                        .get("control_plane_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    let fingerprint = resp
+                        .get("ca_fingerprint_sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unknown>");
+                    let one_liner = resp
+                        .get("one_liner")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<missing>");
+                    println!("Join token (shown once; store securely): {token}");
+                    println!("Token ID:       {token_id}");
+                    println!("Expires at:     {expires_at}");
+                    println!("Max uses:       {max_uses}");
+                    println!("Control plane:  {cp_url}");
+                    println!("CP server CA SHA-256: {fingerprint}");
+                    println!("One-liner (prompts for the token; never put it in a URL or log):");
+                    println!("{one_liner}");
+                }
+            }
+            JoinTokenCommands::List => {
+                let resp = client.get("/v1/nodes/join-tokens").await?;
+                let items = resp
+                    .get("join_tokens")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                output::print_list(
+                    &items,
+                    &[
+                        "token_id",
+                        "label",
+                        "intended_node_id",
+                        "max_uses",
+                        "use_count",
+                        "expires_at",
+                        "revoked_at",
+                        "created_by",
+                    ],
+                    format,
+                )?;
+            }
+            JoinTokenCommands::Revoke { token_id, reason } => {
+                let mut body = json!({ "token_id": token_id });
+                if let Some(reason) = reason {
+                    body["reason"] = json!(reason);
+                }
+                let resp = client.post("/v1/nodes/join-tokens/revoke", &body).await?;
+                let changed = resp
+                    .get("changed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if format.is_machine() {
+                    output::print_value(&resp, format)?;
+                } else if changed {
+                    output::print_status(format, format!("Join token {token_id} revoked."));
+                } else {
+                    output::print_status(
+                        format,
+                        format!("Join token {token_id} was already revoked."),
+                    );
+                }
+            }
+        },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ttl_seconds;
+
+    #[test]
+    fn parse_ttl_supports_seconds_minutes_hours_and_machine_units() {
+        assert_eq!(parse_ttl_seconds("300").expect("seconds"), 300);
+        assert_eq!(parse_ttl_seconds("300s").expect("suffix seconds"), 300);
+        assert_eq!(parse_ttl_seconds("15m").expect("minutes"), 900);
+        assert_eq!(parse_ttl_seconds("1H").expect("hours"), 3600);
+    }
+
+    #[test]
+    fn parse_ttl_rejects_empty_fractional_and_invalid_suffixes() {
+        for raw in ["", "  ", "1.5h", "30d", "-5m", "18446744073709551615h"] {
+            assert!(parse_ttl_seconds(raw).is_err(), "{raw:?} must be rejected");
+        }
+    }
 }

@@ -278,6 +278,63 @@ message MigrationTlsIdentity {
   string server_serial = 5;
 }
 
+// Public trust anchors needed by a fresh compute node before it can verify
+// the control-plane TLS endpoint for a shared join token. Contains only public
+// CA certificates; callers must verify their SHA-256 fingerprints out of band.
+message EnrollmentTrustRequest {}
+
+message EnrollmentTrustResponse {
+  bytes cp_server_ca_pem = 1;
+  bytes cp_client_ca_pem = 2;
+  bytes node_ca_pem = 3;
+}
+
+// Token-only CSR enrollment for a fresh compute node (#1350, Phase 2.5).
+//
+// Authenticated by a shared, high-entropy join token over verified CP server
+// TLS. No client certificate is required before issuance and no private key
+// is ever sent to or produced by the control plane: the node sends CSRs for
+// its managed client/server identities and receives signed certificates only.
+message JoinNodeRequest {
+  // Enrollment-only shared join token. Never logged, audited, or echoed.
+  string join_token = 1;
+  // Immutable node identity. Must equal the CSR subject CN and DNS SAN.
+  string node_id = 2;
+  // Validated unicast IP literal advertised for the node's agent gRPC
+  // listener. Required; never auto-detected by the control plane.
+  string advertise_addr = 3;
+  // Agent inventory/version facts (node_id/endpoint fields are normalized
+  // from node_id/advertise_addr/agent_grpc_port above).
+  NodeInventory inventory = 4;
+  ServiceVersions versions = 5;
+  // Node-generated PKCS#10 CSRs (PEM). Private keys stay on the node.
+  bytes client_csr_pem = 6;
+  bytes server_csr_pem = 7;
+  // Optional ADR-056 migration CSRs + advertise address (public data only).
+  MigrationIdentityRequest migration_tls = 8;
+}
+
+// Token-only CSR enrollment response. Contains no private keys and no
+// `jwt.secret`; the per-node credential is returned exactly once.
+message JoinNodeResponse {
+  ResultMeta result = 1;
+  string issued_node_id = 2;
+  // Managed client identity certificate (EKU clientAuth, managed marker).
+  bytes certificate_pem = 3;
+  // Managed node-server identity certificate (EKU serverAuth, managed marker,
+  // IP SAN = advertised address).
+  bytes server_certificate_pem = 4;
+  // Node CA certificate used to verify node identities.
+  bytes ca_pem = 5;
+  // Per-node control-plane -> agent credential (#1054, ADR-029 §6).
+  string node_credential_id = 6;
+  string node_credential_secret = 7;
+  string node_credential_audience = 8;
+  uint64 node_credential_epoch = 9;
+  // ADR-056 public migration certificates + migration CA.
+  MigrationTlsIdentity migration_tls = 10;
+}
+
 message RotateNodeCertificateRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -1093,6 +1150,10 @@ message PublishAlertRequest {
 
 service EnrollmentService {
   rpc EnrollNode(EnrollmentRequest) returns (EnrollmentResponse);
+  // Public CP/node trust anchors for first-contact bootstrap. No secrets.
+  rpc GetEnrollmentTrust(EnrollmentTrustRequest) returns (EnrollmentTrustResponse);
+  // First-contact token-only CSR enrollment; no client certificate required.
+  rpc JoinNode(JoinNodeRequest) returns (JoinNodeResponse);
   rpc RotateNodeCertificate(RotateNodeCertificateRequest) returns (RotateNodeCertificateResponse);
   rpc ReportBootstrapResult(ReportBootstrapResultRequest) returns (AckResponse);
 }

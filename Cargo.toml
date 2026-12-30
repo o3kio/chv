@@ -44,6 +44,7 @@ members = [
     "crates/chv-netbox-adapter",
     "crates/chv-netbox-sim",
     "cmd/chvctl",
+    "cmd/chv-node-join",
 ]
 resolver = "2"
 

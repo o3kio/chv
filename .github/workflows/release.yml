@@ -393,6 +393,7 @@ jobs:
             target/release/chv-controlplane
             target/release/chv-monitor-agent
             target/release/chv-nwd
+            target/release/chv-node-join
             target/release/chv-stord
 
       - name: Upload UI build
@@ -461,6 +462,7 @@ jobs:
                   target/release/chv-controlplane \
                   target/release/chv-monitor-agent \
                   target/release/chv-nwd \
+                  target/release/chv-node-join \
                   target/release/chv-stord
 
       - name: Install packaging tools

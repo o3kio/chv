@@ -289,8 +289,9 @@ impl ControlPlaneService {
             move |req: tonic::Request<()>| interceptor.intercept(req)
         };
 
-        let mut enrollment_interceptor =
-            enrollment_interceptor.with_service(ENROLLMENT_SERVICE_PATH);
+        let mut enrollment_interceptor = enrollment_interceptor
+            .with_service(ENROLLMENT_SERVICE_PATH)
+            .allow_missing_peer_certificate();
         if let Some(sink) = &denial_sink {
             enrollment_interceptor = enrollment_interceptor.with_denial_audit(sink.clone());
         }

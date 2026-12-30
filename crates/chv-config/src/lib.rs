@@ -321,6 +321,34 @@ pub enum DeploymentTopology {
     MultiHost,
 }
 
+/// Online node enrollment (`[node_enrollment]`, #1350).
+///
+/// Capability is derived from runtime state: the deployment topology must be
+/// `multi-host`, the node CA issuer must be configured, per-node credential
+/// encryption must be available, and the public trust/URL fields below must
+/// be present. Missing fields leave enrollment honestly unavailable rather
+/// than failing control-plane startup.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct NodeEnrollmentConfig {
+    /// HTTPS endpoint nodes and the installer dial for the control plane,
+    /// e.g. `https://192.0.2.10:8443`. Never carries credentials, query, or
+    /// fragment.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Base URL used by generated one-liner download commands (defaults to
+    /// `public_url` when unset).
+    #[serde(default)]
+    pub installer_base_url: Option<String>,
+    /// Public CP server CA certificate (PEM path) nodes pin as their trust
+    /// anchor for the control-plane TLS leaf.
+    #[serde(default)]
+    pub cp_server_ca_cert_path: Option<PathBuf>,
+    /// Public CP client CA certificate (PEM path) nodes trust when accepting
+    /// control-plane agent-listener connections.
+    #[serde(default)]
+    pub cp_client_ca_cert_path: Option<PathBuf>,
+}
+
 /// `[deployment]` declaration. The value is a declaration, not a switch:
 /// startup validates it against the actual listener configuration.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -1561,6 +1589,13 @@ pub struct AgentConfig {
     pub nwd_config_path: Option<PathBuf>,
     #[serde(default = "default_console_bind")]
     pub console_bind: String,
+    /// Whether this agent serves the VM serial-console endpoint. Defaults to
+    /// `true` for legacy/all-in-one installs. Joined compute nodes set this to
+    /// `false`: they do not receive the shared console JWT secret, and the
+    /// console endpoint stays explicitly unavailable until per-node console
+    /// trust is rolled out (ADR-029 §6.1).
+    #[serde(default = "default_console_enabled")]
+    pub console_enabled: bool,
     #[serde(default = "default_agent_jwt_secret")]
     pub jwt_secret: String,
     /// Per-purpose secrets (#662). `console_jwt` must match the control
@@ -1734,6 +1769,7 @@ impl Default for AgentConfig {
             stord_config_path: None,
             nwd_config_path: None,
             console_bind: default_console_bind(),
+            console_enabled: default_console_enabled(),
             jwt_secret: default_agent_jwt_secret(),
             secrets: SecretsConfig::default(),
             security: SecurityConfig::default(),
@@ -1774,6 +1810,10 @@ fn default_agent_firmware_path() -> PathBuf {
 
 fn default_console_bind() -> String {
     "127.0.0.1:8444".to_string()
+}
+
+fn default_console_enabled() -> bool {
+    true
 }
 
 fn default_agent_jwt_secret() -> String {
@@ -1894,7 +1934,11 @@ impl AgentConfig {
         // validating control-plane-only keys it would not consume, so a
         // weak value in agent.toml cannot block startup confusingly.
         self.secrets.validate_explicit(false)?;
-        if self.security.allow_insecure_agent_auth {
+        if self.security.allow_insecure_agent_auth || !self.console_enabled {
+            // A join-mode node has no console endpoint and authenticates with
+            // its per-node credential, so it neither requires nor derives a
+            // shared JWT secret. Explicitly configured per-purpose secrets are
+            // still shape-checked above.
             return Ok(());
         }
         let console = self.effective_console_jwt_secret();
@@ -1946,6 +1990,7 @@ fn materialize_agent_jwt_secret(cfg: &mut AgentConfig) {
     // the console exists: no in-process consumer, so the configured value is
     // left untouched and no secret is minted on disk.
     if cfg.authority_mode != AgentAuthorityMode::CoreNative
+        && cfg.console_enabled
         && (cfg.jwt_secret == DEV_SECRET || cfg.jwt_secret.len() < 32)
     {
         cfg.jwt_secret = resolve_jwt_secret(&cfg.jwt_secret, "agent");
@@ -3367,6 +3412,9 @@ pub struct ControlPlaneConfig {
     /// Declared deployment shape (ADR-029 §7). Defaults to single-host.
     #[serde(default)]
     pub deployment: DeploymentConfig,
+    /// Online node enrollment surface (`[node_enrollment]`, #1350).
+    #[serde(default)]
+    pub node_enrollment: NodeEnrollmentConfig,
     /// `[cluster] enabled = true`: the cluster-1.0 program master gate.
     #[serde(default)]
     pub cluster: FeatureGate,
@@ -3494,6 +3542,7 @@ impl Default for ControlPlaneConfig {
             webui: WebUiConfig::default(),
             audit: AuditConfig::default(),
             deployment: DeploymentConfig::default(),
+            node_enrollment: NodeEnrollmentConfig::default(),
             cluster: FeatureGate::default(),
             storage: StorageFeatures::default(),
             network: NetworkFeatures::default(),
@@ -4318,10 +4367,40 @@ jwt_secret = "0123456789abcdef0123456789abcdef"
     #[test]
     fn load_agent_config_auto_generates_secret_when_default() {
         let cfg = load_agent_config(None).expect("should succeed with auto-generated secret");
+        assert!(cfg.console_enabled);
         assert_ne!(cfg.jwt_secret, "chv-dev-secret-change-in-production");
         assert!(
             cfg.jwt_secret.len() >= 32,
             "auto-generated secret should be at least 32 chars"
+        );
+    }
+
+    #[test]
+    fn join_mode_agent_config_keeps_console_disabled_and_never_requires_shared_secret() {
+        let cfg = load_agent_config_from_str(
+            r#"
+socket_path = "/run/chv/agent/api.sock"
+runtime_dir = "/var/lib/chv/agent"
+log_level = "info"
+control_plane_addr = "https://10.0.0.1:8443"
+stord_socket = "/run/chv/stord/api.sock"
+nwd_socket = "/run/chv/nwd/api.sock"
+chv_binary_path = "/usr/bin/cloud-hypervisor"
+stord_binary_path = "/usr/bin/chv-stord"
+nwd_binary_path = "/usr/bin/chv-nwd"
+cache_path = "/var/lib/chv/cache/agent-cache.json"
+node_id = "node-a"
+deployment.topology = "single-host"
+authority_mode = "core-managed"
+console_enabled = false
+jwt_secret = ""
+"#,
+        )
+        .expect("join-mode config must load without a shared JWT secret");
+        assert!(!cfg.console_enabled);
+        assert_eq!(
+            cfg.jwt_secret, "",
+            "join-mode config must not auto-generate or materialize a shared secret"
         );
     }
 

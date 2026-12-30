@@ -661,6 +661,33 @@ pub fn admin_router_with_guest_agents_and_tls(
     build_info: chv_common::build_info::BuildInfo,
     tls_enabled: bool,
 ) -> Router {
+    admin_router_with_invitations_and_tls(
+        bff_state,
+        convergence_metrics,
+        webui,
+        agent_browser,
+        agent_ingest,
+        None,
+        build_info,
+        tls_enabled,
+    )
+}
+
+/// Full admin router variant that also mounts the online node-enrollment
+/// browser routes (`#1350`): a viewer-tier pair (capabilities/status) and an
+/// admin-tier pair (create/cancel invitation). Both carry the same CSRF,
+/// role-floor, and `no-store` layers as the BFF surface.
+#[allow(clippy::too_many_arguments)] // one argument per mountable surface; callers are assembly points
+pub fn admin_router_with_invitations_and_tls(
+    bff_state: AppState,
+    convergence_metrics: SharedConvergenceMetrics,
+    webui: chv_config::WebUiConfig,
+    agent_browser: Option<(Router<AppState>, Router<AppState>)>,
+    agent_ingest: Option<Router<AppState>>,
+    node_enrollment_browser: Option<(Router<AppState>, Router<AppState>)>,
+    build_info: chv_common::build_info::BuildInfo,
+    tls_enabled: bool,
+) -> Router {
     // The BFF's /v1 surface WITHOUT its own audit/metrics/correlation
     // wrappers: this router applies them at the very end so they wrap
     // every route below AND the fallback — the extra privileged
@@ -794,6 +821,16 @@ pub fn admin_router_with_guest_agents_and_tls(
             "/internal/bootstrap-token",
             post(bootstrap::seed_bootstrap_token),
         )
+        // Compute-node one-liner installer artifacts (public, read-only; the
+        // script and its checksum contain no cluster state or secrets).
+        .route(
+            "/install-node.sh",
+            get(crate::api::node_enrollment::install_node_script),
+        )
+        .route(
+            "/install-node.sh.sha256",
+            get(crate::api::node_enrollment::install_node_checksum),
+        )
         // Admin-protected routes
         .merge(admin_routes)
         // Auth routes
@@ -843,6 +880,36 @@ pub fn admin_router_with_guest_agents_and_tls(
                     .layer(middleware::from_fn_with_state(
                         bff_state.clone(),
                         chv_webui_bff::auth::operator_middleware,
+                    )),
+            ),
+        None => router,
+    };
+    let router = match node_enrollment_browser {
+        Some((viewer, admin)) => router
+            .merge(
+                viewer
+                    .layer(middleware::from_fn(
+                        chv_webui_bff::csrf_middleware::csrf_protection,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        bff_state.clone(),
+                        chv_webui_bff::auth::viewer_middleware,
+                    ))
+                    .layer(middleware::from_fn(
+                        crate::api::node_enrollment::no_store_headers,
+                    )),
+            )
+            .merge(
+                admin
+                    .layer(middleware::from_fn(
+                        chv_webui_bff::csrf_middleware::csrf_protection,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        bff_state.clone(),
+                        chv_webui_bff::auth::admin_middleware,
+                    ))
+                    .layer(middleware::from_fn(
+                        crate::api::node_enrollment::no_store_headers,
                     )),
             ),
         None => router,

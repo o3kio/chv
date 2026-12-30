@@ -195,7 +195,69 @@ network, never public (ADR-029). The node role currently keeps its
 `console_bind` on loopback by default; cross-host loopback relay to the
 controller is tracked separately in #1348.
 
-### 2. Mint one bootstrap credential and token per node
+The generated `controlplane.toml` also carries the public enrollment config:
+`[node_enrollment]` with `public_url =
+"https://<cp>:8443"` for gRPC enrollment, `installer_base_url` for the HTTPS
+edge serving `/install-node.sh`, and the public `cp_server_ca_cert_path` /
+`cp_client_ca_cert_path` (the node CA public cert is read from
+`[tls].ca_cert_path`). If those public files/URL are absent, the control plane
+still starts and online enrollment reports capability unavailable with an
+explicit reason; adding a host never rewrites existing config, services, nginx,
+or cluster state.
+
+### 2. Add a node with online enrollment (recommended)
+
+Two online paths exist and require no control-plane restart or database edit:
+
+- **WebUI Add host (admin-only):** open `/nodes` and click **Add host** (the
+  capability must be ready). Enter a strict node id, an optional display name,
+  and the node's canonical unicast management IP, then confirm. The modal
+  downloads a one-time `chv-join-<node-id>.chvjoin` bundle containing the
+  short-lived bootstrap-class certificate/key, one-time invitation token, and
+  public CP/node CA trust anchors. On the fresh node, run the shipped helper
+  via the release installer:
+
+  ```bash
+  sudo ./install.sh --role=node --join-bundle /root/chv-join-<node-id>.chvjoin
+  ```
+
+  The bundle is mode `0600`, sensitive one-time material; delete it after
+  enrollment. The preflight refuses an existing CHV install, active services,
+  persistent workload/database state, or non-empty role artifacts before
+  changing the host. The role install does not install a control plane, does
+  not write `jwt.secret`, and starts only `chv-stord`, `chv-nwd`, `chv-agent`;
+  the node's serial console remains explicitly unavailable until per-node
+  console trust exists (ADR-029 §6.1).
+
+- **CLI join token + one-liner:** on the control-plane host (admin bearer
+  session), run:
+
+  ```bash
+  chvctl node join-token create --label rack-a --ttl 30m --max-uses 1 \
+    [--intended-node-id <node-id>]
+  chvctl node join-token list
+  chvctl node join-token revoke <token-id>
+  ```
+
+  The create response prints the token once and a one-liner that prompts for
+  the token (`read -rsp`), verifies CP TLS with a pinned CA fingerprint and
+  verifies the `/install-node.sh` checksum before any host change. The token
+  is enrollment-only (`chv_jtok_…`), stored as SHA-256 at rest, bounded to
+  1 h TTL and `max_uses <= 1000`, revocable, and never embedded in the command
+  line or URL. The fresh node runs the one-liner; the helper generates
+  keypairs locally, submits CSRs over a CP-TLS-verified connection to
+  `JoinNode`, receives managed node-client/node-server certificates plus the
+  one-time per-node credential, and stages the identity generation before
+  starting services. Invitations and join tokens are authenticated/audited;
+  enrollment attempts are rate-limited per source IP and admin mutations per
+  actor.
+
+The legacy offline bootstrap-token procedure below remains supported for
+manual/air-gapped use, but it is no longer required for a fresh multi-host
+node. Multi-host operation remains **unqualified** (see ADR-029/030); this
+workflow does not change qualification status.
+
+### 2a. Legacy manual: mint one bootstrap credential and token per node
 
 On the control-plane host:
 

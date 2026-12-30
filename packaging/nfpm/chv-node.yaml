@@ -55,6 +55,8 @@ contents:
     dst: /usr/bin/chv-stord
   - src: target/release/chv-nwd
     dst: /usr/bin/chv-nwd
+  - src: target/release/chv-node-join
+    dst: /usr/bin/chv-node-join
   - src: packaging/systemd/chv-agent.service
     dst: /lib/systemd/system/chv-agent.service
   - src: packaging/systemd/chv-stord.service

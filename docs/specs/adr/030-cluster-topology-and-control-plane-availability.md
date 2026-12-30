@@ -326,7 +326,14 @@ and the spec is
 **Enrollment** (executes ADR-029 P1.6/P2.2): bootstrap token → node identity
 issued (`CN=<node_id>`), serial recorded, `membership_state = enrolled`.
 Enrollment is refused when quorum is not met, and refused when
-`cluster.enabled = false`.
+`cluster.enabled = false`. Online enrollment may be initiated by an admin
+invitation (node-bound bootstrap-class certificate + one-time join bundle) or
+by a shared join token presented to token-only CSR `JoinNode`; both paths keep
+the token enrollment-only and distinct from steady-state/auth secrets.
+Consumed/revoked tokens are **not** replay-idempotent: replay is refused
+fail-closed before consuming state or issuing certificates, and a fresh
+invitation/token is required to retry (see cluster API contract §3.4).
+Tombstoned node ids remain refused for new enrollment.
 
 **Admission to service**: first inventory report with a validated
 `advertise_addr`, matching certificate identity, and a compatible version

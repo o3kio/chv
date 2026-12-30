@@ -3014,6 +3014,90 @@ role_scripts_dir=/opt/chv/scripts
             self.assertEqual(pids, ["123", "127"], f"{relative}: matcher selected {pids}")
 
 
+    def test_node_join_helper_is_packaged_in_tarball_packages_and_release_workflow(self):
+        # #1350: the one-shot enrollment helper must ship everywhere the
+        # compute-node role is installed so a fresh host can consume the
+        # strict join bundle/token without a repository checkout.
+        assemble = (ROOT / "scripts/release/assemble-tarball.sh").read_text()
+        self.assertRegex(
+            assemble,
+            r"for bin in [^\n]*\bchv-node-join\b",
+            "tarball assembler must fail closed when chv-node-join is missing",
+        )
+        self.assertIn(
+            'cp target/release/chv-node-join   "${RELEASE_DIR}/bin/"',
+            assemble,
+        )
+
+        nfpm = (ROOT / "packaging/nfpm/chv-node.yaml").read_text()
+        self.assertIn(
+            "  - src: target/release/chv-node-join\n    dst: /usr/bin/chv-node-join\n",
+            nfpm,
+        )
+        for relative in (
+            "scripts/package/smoke-common.sh",
+            "scripts/package/lifecycle-common.sh",
+        ):
+            text = (ROOT / relative).read_text()
+            install_loop = re.search(
+                r"for bin in ([^;]+); do", text, re.S
+            )
+            self.assertIsNotNone(install_loop, relative)
+            self.assertIn("chv-node-join", install_loop.group(1))
+            self.assertIn(
+                '"/usr/bin/${bin}"',
+                text,
+                f"{relative} must verify the installed helper binary",
+            )
+            for loop in re.findall(r"for bin in ([^;]+); do", text, re.S):
+                if "chvctl" in loop:
+                    self.assertIn(
+                        "chv-node-join",
+                        loop,
+                        f"{relative} install/remove binary loops must include chv-node-join",
+                    )
+
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertGreaterEqual(
+            release.count("target/release/chv-node-join"),
+            2,
+            "release workflow must upload and download the helper artifact",
+        )
+
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        self.assertIn(
+            'if [ -f "${extract_dir}/bin/chv-node-join" ]; then',
+            quick,
+        )
+        self.assertIn(
+            'install -m 0755 "${extract_dir}/bin/chv-node-join" /usr/bin/',
+            quick,
+        )
+        self.assertIn("/usr/bin/chv-node-join", quick.split("uninstall()", 1)[1])
+
+        installer = (ROOT / "scripts/install.sh").read_text()
+        all_in_one = re.search(
+            r"^install_binaries_and_assets\(\) \{(.*?)^\}", installer, re.S | re.M
+        )
+        self.assertIsNotNone(all_in_one)
+        self.assertIn("chv-node-join", all_in_one.group(1))
+        role_node = re.search(
+            r"^install_role_binaries\(\) \{(.*?)^\}", installer, re.S | re.M
+        )
+        self.assertIsNotNone(role_node)
+        self.assertIn(
+            'fatal "release tarball is missing bin/chv-node-join, required for node join"',
+            role_node.group(1),
+        )
+        subprocess.run(["bash", "-n", str(ROOT / "scripts/install.sh")], check=True)
+        subprocess.run(
+            ["bash", "-n", str(ROOT / "scripts/quick-install.sh")], check=True
+        )
+        subprocess.run(
+            ["bash", "-n", str(ROOT / "scripts/release/assemble-tarball.sh")],
+            check=True,
+        )
+
     def test_node_package_declares_runtime_tools_without_widening_the_agent_root(self):
         # The node package's external tools are not extras: agent/nwd/stord
         # invoke them on the VM-create path. genisoimage and wireguard-tools
@@ -3038,12 +3122,13 @@ role_scripts_dir=/opt/chv/scripts
         surfaces = {
             "docs/examples/agent.toml": {"stord_path_allowlist": 1},
             "docs/examples/stord.toml": {"path_allowlist": 1},
-            # install.sh carries the all-in-one template and the multi-host
-            # role template; both agent pass-throughs and both stord configs
-            # must stay confined to the same disk roots.
+            # install.sh carries the all-in-one template, the multi-host
+            # role template, and the online join role template; all agent
+            # pass-throughs and all stord configs must stay confined to the
+            # same disk roots.
             "scripts/install.sh": {
-                "stord_path_allowlist": 2,
-                "path_allowlist": 2,
+                "stord_path_allowlist": 3,
+                "path_allowlist": 3,
             },
             "scripts/quick-install.sh": {
                 "stord_path_allowlist": 1,

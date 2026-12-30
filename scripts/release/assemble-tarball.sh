@@ -11,7 +11,7 @@
 #   <version>  version WITHOUT the leading 'v' (e.g. 0.2.0, 0.2.0-rc.1)
 #
 # Requires (must already be built):
-#   target/release/{chv-controlplane,chv-agent,chv-stord,chv-nwd,chvctl}
+#   target/release/{chv-controlplane,chv-agent,chv-stord,chv-nwd,chvctl,chv-node-join}
 #   ui/build/
 #
 # Output:
@@ -40,7 +40,7 @@ TARBALL="dist/${RELEASE_NAME}.tar.gz"
 
 # Fail closed on missing build inputs — a tarball assembled from stale or
 # partial artifacts must never reach a release.
-for bin in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+for bin in chv-controlplane chv-agent chv-stord chv-nwd chvctl chv-node-join; do
     if [ ! -f "target/release/${bin}" ]; then
         echo "ERROR: target/release/${bin} not found — run 'cargo build --workspace --release' first" >&2
         exit 1
@@ -68,6 +68,7 @@ cp target/release/chv-agent       "${RELEASE_DIR}/bin/"
 cp target/release/chv-stord       "${RELEASE_DIR}/bin/"
 cp target/release/chv-nwd         "${RELEASE_DIR}/bin/"
 cp target/release/chvctl          "${RELEASE_DIR}/bin/"
+cp target/release/chv-node-join   "${RELEASE_DIR}/bin/"
 
 cp -r ui/build/* "${RELEASE_DIR}/ui/"
 cp -r cmd/chv-controlplane/migrations/* "${RELEASE_DIR}/migrations/"

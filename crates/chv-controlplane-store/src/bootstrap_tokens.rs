@@ -1,9 +1,10 @@
 use crate::{StoreError, StorePool};
 
 /// Atomically validate and consume a one-time-use bootstrap token in a single UPDATE.
-/// All checks (existence, expiry, already-used) are pushed into the WHERE clause to
-/// eliminate the TOCTOU race between SELECT and UPDATE. The consuming node identity
-/// is recorded in the same statement so a later reuse can be attributed (§8).
+/// All checks (existence, expiry, already-used, revocation, intended-node
+/// binding) are pushed into the WHERE clause to eliminate the TOCTOU race
+/// between SELECT and UPDATE. The consuming node identity is recorded in the
+/// same statement so a later reuse can be attributed (§8).
 const ATOMIC_CONSUME_SQL: &str = r#"
 UPDATE bootstrap_tokens
 SET used_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
@@ -12,13 +13,16 @@ SET used_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
 WHERE token_hash = $1
   AND one_time_use = 1
   AND used_at IS NULL
+  AND revoked_at IS NULL
+  AND (intended_node_id IS NULL OR intended_node_id = $2)
   AND (expires_at IS NULL OR expires_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 RETURNING token_hash
 "#;
 
-/// Check token validity for multi-use tokens (no consumption needed).
+/// Check token validity for multi-use tokens and preflight (no consumption).
 const VALIDATE_TOKEN_SQL: &str = r#"
-SELECT token_hash, one_time_use, used_at, expires_at, consumed_by_node_id
+SELECT token_hash, one_time_use, used_at, expires_at, consumed_by_node_id,
+       intended_node_id, revoked_at
 FROM bootstrap_tokens
 WHERE token_hash = $1
 "#;
@@ -31,6 +35,10 @@ pub struct BootstrapTokenRepository {
 impl BootstrapTokenRepository {
     pub fn new(pool: StorePool) -> Self {
         Self { pool }
+    }
+
+    pub fn pool(&self) -> &StorePool {
+        &self.pool
     }
 
     /// Validate `token` for `consuming_node_id`, consuming it when it is a
@@ -51,35 +59,40 @@ impl BootstrapTokenRepository {
             .await
     }
 
-    /// Read-only preflight validation of `token`.
-    ///
-    /// This is advisory: it lets `EnrollNode` refuse an unknown, expired, or
-    /// already-used token before asking the certificate issuer to mint key
-    /// material and before opening the enrollment transaction. The
-    /// authoritative check-and-consume still runs inside that transaction
-    /// (`validate_and_consume_on`), so a token consumed by a concurrent
-    /// enrollment between this read and the transaction is still refused.
+    /// Read-only preflight validation of `token` (legacy callers with no
+    /// consuming node id). Advisory: enrollment still performs the
+    /// authoritative check-and-consume inside its transaction.
     pub async fn validate(&self, token: &str) -> Result<BootstrapTokenValidation, StoreError> {
         let token_hash = sha256(token);
         let row = sqlx::query_as::<_, BootstrapTokenRow>(VALIDATE_TOKEN_SQL)
             .bind(&token_hash)
             .fetch_optional(&self.pool)
             .await?;
-        let row = match row {
-            None => return Ok(BootstrapTokenValidation::Invalid),
-            Some(r) => r,
+        let Some(row) = row else {
+            return Ok(BootstrapTokenValidation::Invalid);
         };
-        if row.one_time_use && row.used_at.is_some() {
-            return Ok(BootstrapTokenValidation::AlreadyUsed {
-                consumed_by_node_id: row.consumed_by_node_id,
-            });
-        }
-        if let Some(expires_at) = row.expires_at {
-            if expires_at < time::OffsetDateTime::now_utc() {
-                return Ok(BootstrapTokenValidation::Expired);
-            }
-        }
-        Ok(BootstrapTokenValidation::Valid)
+        Ok(row.preflight(None))
+    }
+
+    /// Read-only preflight validation of `token` bound to `consuming_node_id`.
+    ///
+    /// Unlike [`Self::validate`], this rejects a token whose intended node is
+    /// a different node. The returned state is advisory; the authoritative
+    /// check runs in `validate_and_consume_on`.
+    pub async fn validate_for_node(
+        &self,
+        token: &str,
+        consuming_node_id: &str,
+    ) -> Result<BootstrapTokenValidation, StoreError> {
+        let token_hash = sha256(token);
+        let row = sqlx::query_as::<_, BootstrapTokenRow>(VALIDATE_TOKEN_SQL)
+            .bind(&token_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(BootstrapTokenValidation::Invalid);
+        };
+        Ok(row.preflight(Some(consuming_node_id)))
     }
 
     /// Transaction-participating form of [`Self::validate_and_consume`].
@@ -99,24 +112,24 @@ impl BootstrapTokenRepository {
             .fetch_optional(&mut *conn)
             .await?;
 
-        let row = match row {
-            None => return Ok(BootstrapTokenValidation::Invalid),
-            Some(r) => r,
+        let Some(row) = row else {
+            return Ok(BootstrapTokenValidation::Invalid);
         };
 
-        // For multi-use tokens, just check expiry — no consumption needed.
+        // Binding and revocation apply to every token kind (one-time and
+        // reusable), not only the atomic one-time UPDATE.
+        match row.preflight(Some(consuming_node_id)) {
+            BootstrapTokenValidation::Valid => {}
+            refusal => return Ok(refusal),
+        }
+
+        // For multi-use tokens, preflight already checked all eligibility
+        // conditions; no per-token consumption is needed.
         if !row.one_time_use {
-            if let Some(expires_at) = row.expires_at {
-                if expires_at < time::OffsetDateTime::now_utc() {
-                    return Ok(BootstrapTokenValidation::Expired);
-                }
-            }
             return Ok(BootstrapTokenValidation::Valid);
         }
 
         // For one-time-use tokens, atomically consume via a single UPDATE … RETURNING.
-        // The WHERE clause checks: exists, not yet used, and not expired.
-        // This eliminates the TOCTOU race entirely.
         let consumed: Option<(String,)> = sqlx::query_as(ATOMIC_CONSUME_SQL)
             .bind(&token_hash)
             .bind(consuming_node_id)
@@ -126,37 +139,44 @@ impl BootstrapTokenRepository {
         match consumed {
             Some(_) => Ok(BootstrapTokenValidation::Valid),
             None => {
-                // The atomic UPDATE didn't match. Determine why for a helpful response.
-                if row.used_at.is_some() {
-                    Ok(BootstrapTokenValidation::AlreadyUsed {
-                        consumed_by_node_id: row.consumed_by_node_id,
-                    })
-                } else if row
-                    .expires_at
-                    .is_some_and(|e| e < time::OffsetDateTime::now_utc())
-                {
-                    Ok(BootstrapTokenValidation::Expired)
-                } else {
-                    // Raced with another consumer — token was used between our SELECT and UPDATE.
-                    // Re-read the row so the refusal can still name the actual consumer.
-                    let consumer: Option<(Option<String>,)> = sqlx::query_as(
-                        "SELECT consumed_by_node_id FROM bootstrap_tokens WHERE token_hash = $1",
-                    )
+                // The atomic UPDATE didn't match. Re-read the row to classify
+                // the refusal without consuming anything.
+                let current = sqlx::query_as::<_, BootstrapTokenRow>(VALIDATE_TOKEN_SQL)
                     .bind(&token_hash)
                     .fetch_optional(&mut *conn)
                     .await?;
-                    match consumer {
-                        Some((consumed_by_node_id,)) => Ok(BootstrapTokenValidation::AlreadyUsed {
-                            consumed_by_node_id,
-                        }),
-                        // The row disappeared between the UPDATE and the re-read
-                        // (deleted token): report the generic outcome, never a
-                        // false attribution.
-                        None => Ok(BootstrapTokenValidation::Invalid),
-                    }
-                }
+                Ok(match current {
+                    Some(current) => match current.preflight(Some(consuming_node_id)) {
+                        BootstrapTokenValidation::Valid => {
+                            // Consumed between our SELECT and UPDATE.
+                            BootstrapTokenValidation::AlreadyUsed {
+                                consumed_by_node_id: current.consumed_by_node_id,
+                            }
+                        }
+                        refusal => refusal,
+                    },
+                    None => BootstrapTokenValidation::Invalid,
+                })
             }
         }
+    }
+
+    /// Revoke a token inside an existing transaction (used by invitation
+    /// cancellation and synchronous bootstrap-certificate retirement).
+    pub(crate) async fn revoke_on(
+        conn: &mut sqlx::SqliteConnection,
+        token_hash: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE bootstrap_tokens \
+             SET revoked_at = COALESCE(revoked_at, strftime('%Y-%m-%dT%H:%M:%SZ','now')), \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE token_hash = $1",
+        )
+        .bind(token_hash)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 }
 
@@ -177,6 +197,34 @@ struct BootstrapTokenRow {
     expires_at: Option<time::OffsetDateTime>,
     /// NULL for rows consumed before migration 0090 and for reusable tokens.
     consumed_by_node_id: Option<String>,
+    intended_node_id: Option<String>,
+    revoked_at: Option<time::OffsetDateTime>,
+}
+
+impl BootstrapTokenRow {
+    fn preflight(&self, consuming_node_id: Option<&str>) -> BootstrapTokenValidation {
+        if self.revoked_at.is_some() {
+            return BootstrapTokenValidation::Revoked;
+        }
+        if let (Some(intended), Some(node_id)) =
+            (self.intended_node_id.as_deref(), consuming_node_id)
+        {
+            if intended != node_id {
+                return BootstrapTokenValidation::NodeMismatch;
+            }
+        }
+        if self.one_time_use && self.used_at.is_some() {
+            return BootstrapTokenValidation::AlreadyUsed {
+                consumed_by_node_id: self.consumed_by_node_id.clone(),
+            };
+        }
+        if let Some(expires_at) = self.expires_at {
+            if expires_at < time::OffsetDateTime::now_utc() {
+                return BootstrapTokenValidation::Expired;
+            }
+        }
+        BootstrapTokenValidation::Valid
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,6 +232,11 @@ pub enum BootstrapTokenValidation {
     Valid,
     Invalid,
     Expired,
+    /// The token was revoked (for example when its invitation was cancelled).
+    Revoked,
+    /// The token is bound to a different node id. The refusal deliberately
+    /// does not carry the intended node id.
+    NodeMismatch,
     /// The one-time token was already consumed; `consumed_by_node_id` is the
     /// identity that consumed it when the store recorded one.
     AlreadyUsed {

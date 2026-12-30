@@ -44,6 +44,7 @@
 		emptyTitle: string;
 		emptyDescription: string;
 		emptyHint: string;
+		emptyAction?: Snippet;
 		columns: ColumnDef<T>[];
 		rows: T[];
 		rowHref: (row: T) => string;
@@ -75,6 +76,7 @@
 		emptyTitle,
 		emptyDescription,
 		emptyHint,
+		emptyAction,
 		columns,
 		rows,
 		rowHref,
@@ -168,6 +170,7 @@
 					title={emptyTitle}
 					description={emptyDescription}
 					hint={emptyHint}
+					action={emptyAction}
 				/>
 			{:else}
 				<InventoryTable
