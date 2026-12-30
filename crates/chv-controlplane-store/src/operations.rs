@@ -6444,6 +6444,15 @@ impl OperationRepository {
             .execute(&mut *tx)
             .await?;
 
+        // #1256 slice 3b: the physical `vms` tombstone row is retained, so
+        // the `vm_cpu_placement` FK ON DELETE CASCADE does not fire. Clear
+        // the portable placement row in this same transaction so a reused
+        // vm_id can never inherit stale placement semantics.
+        sqlx::query("DELETE FROM vm_cpu_placement WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(&mut *tx)
+            .await?;
+
         tx.commit().await?;
         Ok(detached_count)
     }

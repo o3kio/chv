@@ -57,6 +57,8 @@ mod backups;
 mod boot_artifacts;
 mod bootstrap_tokens;
 mod certificate_revocations;
+mod cpu_inventory;
+mod cpu_placement;
 mod credential_crypto;
 
 pub use credential_crypto::{
@@ -134,6 +136,16 @@ pub use certificate_revocations::{
     normalize_chv_certificate_serial, CertificateRevocationRepository, NodeCertificateRevocation,
     RevokeCertificateInput, RevokeCertificateOutcome, RevokedNodeIdentities,
     CHV_CERTIFICATE_SERIAL_HEX_LEN,
+};
+pub use cpu_inventory::{
+    validate_node_cpu_inventory_input, CpuInventoryRepository, CpuTopologyProbeStatus,
+    NodeCpuInventoryInput, NodeCpuInventoryRecord, NodeCpuTopologyCpuInput, NodeCpuTopologyRecord,
+    UnknownCpuTopologyProbeStatus, CPU_INVENTORY_FUTURE_SKEW_MS, CPU_INVENTORY_STALE_AFTER_MS,
+};
+pub use cpu_placement::{
+    validate_cpu_placement_input, CpuAffinityMapping, CpuAllocationMode, CpuPlacementInput,
+    CpuPlacementRecord, CpuPlacementRepository, UnknownCpuAllocationMode,
+    CPU_PLACEMENT_AFFINITY_MAX_BYTES, CPU_PLACEMENT_TOPOLOGY_MAX_BYTES,
 };
 pub use db::{
     connect_pool, migrations_path, migrator, run_migrations, ControlPlaneStoreConfig, StoreError,

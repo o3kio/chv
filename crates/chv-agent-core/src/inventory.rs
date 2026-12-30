@@ -92,6 +92,11 @@ pub struct InventoryReporter {
     /// (#1348). Default false so callers cannot advertise `console.rpc-v1`
     /// without explicitly enabling a configured console service.
     console_rpc_available: bool,
+    /// #1256 slice 3b internal default-off CPU topology probe gate. Production
+    /// default is false and emits `cpu_topology_inventory` absent; automated
+    /// tests opt in through the internal builder. No capability token is
+    /// advertised by this gate.
+    cpu_topology_inventory_enabled: bool,
 }
 
 impl InventoryReporter {
@@ -107,6 +112,7 @@ impl InventoryReporter {
             migration_tls_paths: Arc::new(RwLock::new(None)),
             compute_reservation_support: false,
             console_rpc_available: false,
+            cpu_topology_inventory_enabled: false,
         }
     }
 
@@ -186,6 +192,14 @@ impl InventoryReporter {
     /// pass `true`; the resulting inventory advertises `console.rpc-v1`.
     pub fn with_console_rpc_available(mut self, available: bool) -> Self {
         self.console_rpc_available = available;
+        self
+    }
+
+    /// Enable the internal #1256 slice 3b CPU topology probe report. Default
+    /// false so production inventory omits the additive field; tests use this
+    /// gate to exercise the field without advertising `cpu-allocation`.
+    pub fn with_cpu_topology_inventory(mut self, enabled: bool) -> Self {
+        self.cpu_topology_inventory_enabled = enabled;
         self
     }
 
@@ -336,6 +350,11 @@ impl InventoryReporter {
             migration_tls,
             hugepage_inventory: Some(probe_hugepage_inventory()),
             compute_reservation_support: self.compute_reservation_support,
+            cpu_topology_inventory: if self.cpu_topology_inventory_enabled {
+                Some(crate::cpu_topology::probe_cpu_topology_inventory())
+            } else {
+                None
+            },
         }
     }
 
@@ -695,6 +714,56 @@ pub fn core_hugepage_snapshot_from_proto(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn node_inventory_cpu_topology_round_trips_and_old_bytes_omit_field() {
+        use prost::Message;
+
+        let inventory = proto::CpuTopologyInventory {
+            status: proto::CpuTopologyProbeStatus::Ok as i32,
+            architecture: "x86_64".into(),
+            probed_unix_ms: 42,
+            detail: String::new(),
+            possible_cpu_ids: vec![0, 1],
+            online_cpu_ids: vec![0],
+            offline_cpu_ids: vec![1],
+            isolated_cpu_ids: vec![],
+            cpus: vec![
+                proto::CpuTopologyCpu {
+                    cpu_id: 0,
+                    online: true,
+                    isolated: false,
+                    package_id: 0,
+                    die_id: Some(0),
+                    core_id: 0,
+                    smt_siblings: vec![0, 1],
+                },
+                proto::CpuTopologyCpu {
+                    cpu_id: 1,
+                    online: false,
+                    isolated: false,
+                    package_id: 0,
+                    die_id: Some(0),
+                    core_id: 0,
+                    smt_siblings: vec![0, 1],
+                },
+            ],
+        };
+        let mut report = InventoryReporter::new("node-rt", "host-rt").build_inventory();
+        report.cpu_topology_inventory = Some(inventory.clone());
+        let encoded = report.encode_to_vec();
+        let decoded = proto::NodeInventory::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.cpu_topology_inventory, Some(inventory));
+
+        // Old/absent-field bytes decode with the additive field absent; a
+        // default production report emits it absent as well.
+        let old = proto::NodeInventory::decode([].as_slice()).unwrap();
+        assert!(old.cpu_topology_inventory.is_none());
+        assert!(InventoryReporter::new("node-rt", "host-rt")
+            .build_inventory()
+            .cpu_topology_inventory
+            .is_none());
+    }
 
     #[test]
     fn inventory_has_node_id() {
@@ -1293,6 +1362,54 @@ mod tests {
                     .iter()
                     .all(|token| !token.to_ascii_lowercase().contains("reservation")),
                 "must not advertise a reservation token: {:?}",
+                versions.feature_capabilities
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_cpu_topology_is_default_off_and_gate_emits_field_without_token() {
+        let default = InventoryReporter::new("n", "h").build_inventory();
+        assert!(
+            default.cpu_topology_inventory.is_none(),
+            "production default must omit cpu_topology_inventory"
+        );
+        let enabled = InventoryReporter::new("n", "h")
+            .with_cpu_topology_inventory(true)
+            .build_inventory();
+        let report = enabled
+            .cpu_topology_inventory
+            .expect("internal gate must emit the field");
+        assert_eq!(report.architecture, std::env::consts::ARCH);
+        assert!(report.probed_unix_ms > 0);
+        assert_ne!(
+            report.status,
+            proto::CpuTopologyProbeStatus::Unspecified as i32
+        );
+        let disabled = InventoryReporter::new("n", "h")
+            .with_cpu_topology_inventory(false)
+            .build_inventory();
+        assert!(disabled.cpu_topology_inventory.is_none());
+
+        assert_eq!(
+            chv_common::hypervisor::CPU_ALLOCATION_CAPABILITY,
+            "cpu-allocation"
+        );
+        for mode in [
+            AgentAuthorityMode::Legacy,
+            AgentAuthorityMode::CoreManaged,
+            AgentAuthorityMode::CoreNative,
+        ] {
+            let versions = InventoryReporter::new("n", "h")
+                .with_authority_mode(mode)
+                .with_cpu_topology_inventory(true)
+                .build_versions();
+            assert!(
+                versions
+                    .feature_capabilities
+                    .iter()
+                    .all(|token| token != chv_common::hypervisor::CPU_ALLOCATION_CAPABILITY),
+                "cpu-allocation must stay unadvertised: {:?}",
                 versions.feature_capabilities
             );
         }

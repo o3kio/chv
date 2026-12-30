@@ -35,6 +35,20 @@ pub const SUPPORTED_HUGEPAGE_SIZES_BYTES: &[u64] =
 /// Compatibility-matrix feature token advertised by slice-2 agents that
 /// enforce host hugepage inventory and durable reservation accounting.
 pub const HUGE_PAGE_ACCOUNTING_CAPABILITY: &str = "hugepage-accounting";
+/// Compatibility-matrix feature token reserved for #1256 slice 3 CPU
+/// allocation. Slice 3b defines it only; no agent advertises it and no
+/// control-plane surface enables it until the later qualification gate.
+pub const CPU_ALLOCATION_CAPABILITY: &str = "cpu-allocation";
+/// Maximum number of possible host CPUs accepted in the bounded CPU topology
+/// inventory (and the maximum host CPU id is `MAX - 1`).
+pub const CPU_TOPOLOGY_MAX_CPUS: usize = 4096;
+/// Maximum number of SMT siblings accepted for one logical CPU. Bounded so the
+/// canonical JSON array always fits the CP `smt_siblings_json` length CHECK.
+pub const CPU_TOPOLOGY_MAX_SMT_SIBLINGS: usize = 32;
+/// Maximum bytes accepted for the topology architecture identifier.
+pub const CPU_TOPOLOGY_MAX_ARCHITECTURE_BYTES: usize = 64;
+/// Maximum bytes accepted for topology probe degradation detail.
+pub const CPU_TOPOLOGY_MAX_DETAIL_BYTES: usize = 1024;
 pub const DEFAULT_MEMORY_SHARED: bool = false;
 pub const DEFAULT_MEMORY_PREFAULT: bool = false;
 pub const DEFAULT_IOMMU: bool = false;

@@ -1,11 +1,15 @@
 use crate::error::ControlPlaneServiceError;
 use async_trait::async_trait;
+use chv_common::cpu_topology::{
+    validate_cpu_topology_facts, CpuTopologyCpuFacts, CpuTopologyFacts,
+};
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
-    HugepageInventoryInput, HugepageInventoryRepository, HugepagePoolInput, HugepageProbeStatus,
-    MigrationEndpointInput, MigrationEndpointRepository, MigrationTlsMetadataRepository,
-    NfsMountInput, NfsMountRepository, NfsMountStatus, NodeInventoryInput, NodeRepository,
-    NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
+    CpuInventoryRepository, CpuTopologyProbeStatus, HugepageInventoryInput,
+    HugepageInventoryRepository, HugepagePoolInput, HugepageProbeStatus, MigrationEndpointInput,
+    MigrationEndpointRepository, MigrationTlsMetadataRepository, NfsMountInput, NfsMountRepository,
+    NfsMountStatus, NodeCpuInventoryInput, NodeCpuTopologyCpuInput, NodeInventoryInput,
+    NodeRepository, NodeVersionInput, VtepRepository, NFS_MOUNT_FUTURE_SKEW_MS,
 };
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::{NodeEndpoint, NodeTransport};
@@ -43,6 +47,7 @@ pub struct InventoryServiceImplementation {
     migration_endpoint_repo: MigrationEndpointRepository,
     migration_tls_metadata_repo: MigrationTlsMetadataRepository,
     hugepage_inventory_repo: HugepageInventoryRepository,
+    cpu_inventory_repo: CpuInventoryRepository,
     deployment_topology: DeploymentTopology,
     /// #1204 B4.1 internal support fence, process-local only. Absent keeps
     /// reservation admission fail-closed (tests/embedders default unproven).
@@ -59,6 +64,7 @@ impl InventoryServiceImplementation {
         let migration_tls_metadata_repo =
             MigrationTlsMetadataRepository::new(node_repo.pool().clone());
         let hugepage_inventory_repo = HugepageInventoryRepository::new(node_repo.pool().clone());
+        let cpu_inventory_repo = CpuInventoryRepository::new(node_repo.pool().clone());
         Self {
             node_repo,
             vtep_repo,
@@ -66,6 +72,7 @@ impl InventoryServiceImplementation {
             migration_endpoint_repo,
             migration_tls_metadata_repo,
             hugepage_inventory_repo,
+            cpu_inventory_repo,
             deployment_topology: DeploymentTopology::SingleHost,
             compute_reservation_support_cache: None,
         }
@@ -149,6 +156,81 @@ pub(crate) fn hugepage_probe_status(mode: i32) -> HugepageProbeStatus {
         Ok(proto::HugepageProbeStatus::Unavailable) => HugepageProbeStatus::Unavailable,
         Ok(proto::HugepageProbeStatus::Unspecified) | Err(_) => HugepageProbeStatus::Unspecified,
     }
+}
+
+pub(crate) fn cpu_topology_probe_status(mode: i32) -> CpuTopologyProbeStatus {
+    match proto::CpuTopologyProbeStatus::try_from(mode) {
+        Ok(proto::CpuTopologyProbeStatus::Ok) => CpuTopologyProbeStatus::Ok,
+        Ok(proto::CpuTopologyProbeStatus::Partial) => CpuTopologyProbeStatus::Partial,
+        Ok(proto::CpuTopologyProbeStatus::Unavailable) => CpuTopologyProbeStatus::Unavailable,
+        Ok(proto::CpuTopologyProbeStatus::Unspecified) | Err(_) => {
+            CpuTopologyProbeStatus::Unspecified
+        }
+    }
+}
+
+/// Validate a reported `OK` CPU topology inventory and convert it to the
+/// bounded store input. Any mismatch, missing/duplicate/out-of-range id,
+/// incomplete offline-CPU record set, asymmetric SMT group, contradiction, or
+/// oversized fact is rejected before persistence.
+pub(crate) fn cpu_inventory_input_from_report(
+    node_id: &NodeId,
+    inventory_architecture: &str,
+    reported: &proto::CpuTopologyInventory,
+) -> Result<NodeCpuInventoryInput, String> {
+    if reported.architecture != inventory_architecture {
+        return Err(format!(
+            "architecture {:?} does not match inventory architecture {:?}",
+            reported.architecture, inventory_architecture
+        ));
+    }
+    if reported.probed_unix_ms < 0 {
+        return Err("probed_unix_ms must be non-negative".into());
+    }
+    let cpu_facts: Vec<CpuTopologyCpuFacts> = reported
+        .cpus
+        .iter()
+        .map(|cpu| CpuTopologyCpuFacts {
+            cpu_id: cpu.cpu_id,
+            online: cpu.online,
+            isolated: cpu.isolated,
+            package_id: cpu.package_id,
+            die_id: cpu.die_id,
+            core_id: cpu.core_id,
+            smt_siblings: cpu.smt_siblings.clone(),
+        })
+        .collect();
+    let facts = CpuTopologyFacts {
+        architecture: reported.architecture.clone(),
+        probed_unix_ms: reported.probed_unix_ms,
+        detail: non_empty(&reported.detail),
+        possible_cpu_ids: reported.possible_cpu_ids.clone(),
+        online_cpu_ids: reported.online_cpu_ids.clone(),
+        offline_cpu_ids: reported.offline_cpu_ids.clone(),
+        isolated_cpu_ids: reported.isolated_cpu_ids.clone(),
+        cpus: cpu_facts,
+    };
+    validate_cpu_topology_facts(&facts)?;
+    Ok(NodeCpuInventoryInput {
+        node_id: node_id.clone(),
+        architecture: reported.architecture.clone(),
+        probed_unix_ms: reported.probed_unix_ms,
+        status: CpuTopologyProbeStatus::Ok,
+        detail: non_empty(&reported.detail),
+        cpus: reported
+            .cpus
+            .iter()
+            .map(|cpu| NodeCpuTopologyCpuInput {
+                host_cpu: cpu.cpu_id,
+                online: cpu.online,
+                isolated: cpu.isolated,
+                package_id: cpu.package_id,
+                die_id: cpu.die_id,
+                core_id: cpu.core_id,
+                smt_siblings: cpu.smt_siblings.clone(),
+            })
+            .collect(),
+    })
 }
 
 /// Clamp an absurdly-future probe timestamp (clock skew) to now. The
@@ -287,6 +369,32 @@ impl InventoryService for InventoryServiceImplementation {
                  agent_advertise_addr in [agent.grpc], ADR-029 §1). Nothing was written."
             )));
         }
+
+        // #1256 slice 3b: validate a reported OK CPU topology inventory
+        // before any write. A malformed/inconsistent OK report is rejected
+        // and withdraws any previously accepted CPU facts; absent/non-OK
+        // reports are withdrawn after the inventory row is accepted.
+        let cpu_inventory = match inventory.cpu_topology_inventory.as_ref() {
+            None => None,
+            Some(reported) => match cpu_topology_probe_status(reported.status) {
+                CpuTopologyProbeStatus::Ok => match cpu_inventory_input_from_report(
+                    &node_id,
+                    &inventory.architecture,
+                    reported,
+                ) {
+                    Ok(input) => Some(input),
+                    Err(reason) => {
+                        self.cpu_inventory_repo.delete(&node_id).await?;
+                        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                            "invalid cpu_topology_inventory: {reason}"
+                        )));
+                    }
+                },
+                CpuTopologyProbeStatus::Partial
+                | CpuTopologyProbeStatus::Unavailable
+                | CpuTopologyProbeStatus::Unspecified => None,
+            },
+        };
 
         let now = self.now_ms();
 
@@ -437,6 +545,14 @@ impl InventoryService for InventoryServiceImplementation {
                     .await?;
             }
             _ => self.hugepage_inventory_repo.delete(&node_id).await?,
+        }
+
+        // #1256 slice 3b: CPU topology facts follow the same ordered-write
+        // discipline. Only a validated OK report persists rows; absent,
+        // non-OK, or malformed/withdrawn reports delete prior rows.
+        match cpu_inventory {
+            Some(input) => self.cpu_inventory_repo.replace(&input).await?,
+            None => self.cpu_inventory_repo.delete(&node_id).await?,
         }
 
         // E09 §5.7: the migration-network proof input. Written only after the

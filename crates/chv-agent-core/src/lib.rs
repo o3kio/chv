@@ -8,6 +8,7 @@ mod console_service;
 pub mod control_plane;
 pub mod controlplane_identity;
 pub mod core_migration_fence_oracle;
+pub mod cpu_topology;
 pub mod daemon_clients;
 pub use cellhv_core_types as domain;
 pub mod enrollment;

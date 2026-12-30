@@ -411,6 +411,7 @@ fn build_inventory(
         legacy_copy_replay_v1: true,
         migration_tls: None,
         hugepage_inventory: None,
+        cpu_topology_inventory: None,
         compute_reservation_support: true,
     }
 }

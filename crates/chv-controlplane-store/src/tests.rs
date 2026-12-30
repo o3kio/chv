@@ -23937,13 +23937,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0118");
+        .expect("clean populated pre-0105 database must upgrade through 0119");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        118
+        119
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24145,13 +24145,13 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0115 database must upgrade through 0118");
+        .expect("pre-0115 database must upgrade through 0119");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        118
+        119
     );
     type LegacySnapshotRow = (
         String,
@@ -24349,13 +24349,13 @@ async fn migration_0116_is_additive_and_constrains_media_and_boot_order() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0116 database must upgrade through 0118");
+        .expect("pre-0116 database must upgrade through 0119");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        118
+        119
     );
     let presaved: (i64, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, boot_order_json \

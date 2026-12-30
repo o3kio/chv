@@ -5,8 +5,10 @@
 **Proposed — 2026-12-26.** Decision record for
 [issue #1256](https://github.com/o3kio/chv/issues/1256) (Wave 4 lane L2).
 
-**Slice 1 and slice 2 are implemented (slice 2 remains unqualified); slices
-3–4 remain follow-ups and #1256 stays open.** The **Slice 2 design gate
+**Slice 1 and slice 2 are implemented (slice 2 remains unqualified); slice
+3b host CPU topology inventory and the additive CP carrier are implemented
+(unadvertised and unqualified); remaining slice 3 stages and slice 4 remain
+follow-ups and #1256 stays open.** The **Slice 2 design gate
 amendment (2026-12-27)** is appended below; its design is implemented in
 slice 2 and remains unqualified pending live nested-KVM evidence. Slice 1 adds
 the explicit Cloud Hypervisor v53 knobs `cpus.topology`
@@ -653,3 +655,50 @@ scope), and hugepages-only (`memory_shared=false`) migration evidence for the
 open contract question. If no suitable host is available, the evidence file
 records explicit non-claims and #1256 stays open; a partial run is never
 recorded as qualified.
+
+## Slice 3b implementation note (2026-12-29)
+
+**Status: host CPU inventory and additive CP carrier implemented; slice 3
+remains staged and unqualified; #1256 stays open.** This note records only the
+bounded slice-3b behavior from the accepted
+[`2026-12-29-1256-slice3-cpu-allocation-design.md`](../../plans/2026-12-29-1256-slice3-cpu-allocation-design.md)
+and
+[`2026-12-29-wave10-1256-slice3b-cpu-allocation-implementation-plan.md`](../../plans/2026-12-29-wave10-1256-slice3b-cpu-allocation-implementation-plan.md).
+
+- **Agent probe/parser.** The agent strictly parses canonical CPU lists/ranges
+  and older hex SMT bitmaps, reads `/sys/devices/system/cpu` plus per-CPU
+  `online`/`topology` facts for every possible CPU (online and offline), and
+  cross-checks `/proc/cmdline` isolation (`isolcpus=`, supplementary
+  `nohz_full=`/`rcu_nocbs=`) with sysfs `isolated`. Any missing, malformed,
+  asymmetric, contradictory, or incomplete fact produces `PARTIAL`/
+  `UNAVAILABLE` with bounded detail and never fabricated records.
+- **Additive proto and default-off emission.** `NodeInventory` gains
+  `CpuTopologyInventory cpu_topology_inventory = 23` (field 22 is
+  `compute_reservation_support`), carrying status, architecture,
+  `probed_unix_ms`, bounded detail, canonical possible/online/offline/isolated
+  CPU-id sets, and bounded per-possible-CPU records. Production default emits
+  the field absent; only an internal default-off test gate enables it.
+- **Unadvertised token.** `cpu-allocation` exists only as the
+  `CPU_ALLOCATION_CAPABILITY` constant. No agent advertises it, no CP/BFF
+  surface accepts affinity/dedicated placement, and no Cloud Hypervisor
+  `cpus.affinity` payload or Core durable allocation projection is added by
+  slice 3b.
+- **Additive CP migration.** CP migration
+  `0119_vm_cpu_allocation_carrier.sql` (pinned in
+  `tests/fixtures/immutable-migrations.sha256`) creates exactly
+  `vm_cpu_placement`, `node_cpu_inventory`, and `node_cpu_topology` with the
+  accepted NULL-safe schema/CHECKs. No Core migration and no historical
+  migration edit occurred.
+- **Repository/ingest discipline.** Only a fully validated `OK` report
+  atomically replaces inventory plus all possible-CPU rows; absent, malformed,
+  `PARTIAL`, `UNAVAILABLE`, withdrawn, or node-tombstone reports withdraw CPU
+  facts (cascade removes topology rows). Freshness uses the existing 45 s bound
+  with future-skew refusal. The placement carrier is store/test boundary only;
+  VM deletion tombstones clear its row, and absent rows remain semantically
+  absent.
+- **Non-claims.** Slice 3b does not implement model/API affinity or
+  `dedicated` acceptance, CP desired-state/placement editing or dispatch,
+  migration re-pin or `MIGRATION_CPU_*` codes, Core durable CPU ownership/
+  admission, runtime pinning/respawn/restore, capability advertisement, or
+  any qualification evidence. Existing `standard`/slice-1 behavior and
+  `MIGRATION_UNSUPPORTED_CPU_PLACEMENT` remain unchanged until later stages.
