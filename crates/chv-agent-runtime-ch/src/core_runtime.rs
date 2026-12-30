@@ -1982,6 +1982,13 @@ impl CloudHypervisorCoreRuntime {
             cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN => {
                 Some(RuntimeFailure::LiveComputeUpdateGranularityUnproven)
             }
+            // #1204 B4.3 QP-2: an unaligned measured memory target is a
+            // deterministic pre-send granularity refusal. The executor's
+            // closed RuntimeFailure set is unchanged, so it keeps the stable
+            // granularity-unproven failure class.
+            crate::live_compute_granularity::LIVE_COMPUTE_UPDATE_MEMORY_GRANULARITY_UNALIGNED => {
+                Some(RuntimeFailure::LiveComputeUpdateGranularityUnproven)
+            }
             _ => None,
         }
     }
@@ -15868,6 +15875,19 @@ mod tests {
         assert!(matches!(
             CloudHypervisorCoreRuntime::map_media_persist_error(attach_invalid_path, &attach),
             RuntimeFailure::IsoMediaInvalid
+        ));
+    }
+
+    #[test]
+    fn unaligned_live_memory_refusal_maps_to_granularity_unproven() {
+        let error = ChvError::Precondition {
+            code: crate::live_compute_granularity::LIVE_COMPUTE_UPDATE_MEMORY_GRANULARITY_UNALIGNED
+                .to_string(),
+            reason: "live memory target is not aligned to the measured block size".to_string(),
+        };
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_update_err(error),
+            RuntimeFailure::LiveComputeUpdateGranularityUnproven
         ));
     }
 }
