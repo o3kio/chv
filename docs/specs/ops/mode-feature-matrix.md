@@ -15,13 +15,15 @@ key fails closed), and every shipped configuration also selects it explicitly:
 `scripts/install.sh` template. `core-native` is an explicit opt-in production
 composition; it is not the shipped default.
 
-> **Legacy removal target: 2027-06-30.** This is a maintainer decision
-> recorded here and in [ADR-050](../adr/050-retire-legacy-authority.md), not a
-> claim that removal has happened or a guarantee that legacy will remain until
-> that date. Legacy is still selectable in the current release for single-host
-> compatibility. Removal requires the exit criteria in §"Legacy exit
-> criteria" to be met and recorded; the current go/no-go verdict is **NO-GO**
-> because the tracked parity gaps are open.
+> **Legacy removal target gate: 2027-06-30; no removal date is recorded.**
+> This is a maintainer target recorded here and in
+> [ADR-050](../adr/050-retire-legacy-authority.md), not a claim that removal
+> has happened or a guarantee that legacy will remain until that date. The
+> target remains a gate and may slip only by amendment to ADR-050. Legacy is
+> still selectable in the current release for single-host compatibility.
+> Removal requires the exit criteria in §"Legacy exit criteria" to be met and
+> recorded; `#1050` remains **OPEN/NO-GO** because the tracked parity gaps are
+> open.
 
 ## Feature freeze and legacy fence
 
@@ -217,10 +219,26 @@ of performing its legacy side effect.
 
 ### Changing `authority_mode` on an existing node
 
+`authority_mode = "legacy"` is deprecated and frozen: it is a single-host,
+compatibility-only mode with the ADR-050 cluster-1.0 gates off, and is not a
+supported target for new features, multi-host deployments, or rollback. Package
+upgrade is forward only, and downgrade/rollback is unqualified; `legacy` is
+**not** a supported rollback target for Core-managed nodes or features.
+
 The mode is read when the agent starts. A raw `authority_mode` edit changes
 which authority the agent consults; it does **not** run the supported
 legacy→Core import/cutover and does not import legacy-only VMs or state.
+Flipping the config back to `legacy` likewise does not revert Core authority,
+journals, or schema state, and does not restore Core-managed state or features
+to legacy authority. Pre-removal binaries cannot read newer schema state, so
+state depending on a newer schema is roll-forward-only; keep existing data and
+backups.
 
+- The supported transition route is the checksum-bound NodeCache
+  import/cutover (`cellhv-nodecache-migration` / `StartupTransaction`; see the
+  [import/cutover path](../cellhv-core-startup-authority.md) and
+  [NodeCache migration contract](../cellhv-nodecache-migration.md)), not a raw
+  configuration edit.
 - A VM created while the node was `legacy` has no Core journal entry. If the
   node is flipped to `core-managed` and the agent restarted, a `DeleteVm` for
   that VM is dispatched to the Core authority, refused as not found, retried
@@ -233,6 +251,12 @@ legacy→Core import/cutover and does not import legacy-only VMs or state.
   configuration edit.
 - The same rule applies before selecting `core-native`, which refuses to
   activate while a legacy cache is present.
+
+No removal date is recorded. `#1050` remains **OPEN/NO-GO**; the 2027-06-30
+target remains a gate and may slip only by amendment to
+[ADR-050](../adr/050-retire-legacy-authority.md). See the
+[compatibility matrix](compatibility-matrix.md#legacy-authority-mode-and-rollback-boundary)
+and [upgrade rollback guidance](../../install/upgrade.md#rollback).
 
 Lab observation and command output:
 [`docs/evidence/cluster-1.0/2026-12-13-first-test-environment.md` §12.5](../../evidence/cluster-1.0/2026-12-13-first-test-environment.md).

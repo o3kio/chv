@@ -89,6 +89,28 @@ restoring the matching pre-upgrade database can fail at startup; see
 [Rollback](#rollback) and the
 [package contract](../release/package-contract.md#rollback-and-downgrade).
 
+### 6. Check for legacy authority mode
+
+`authority_mode = "legacy"` is **deprecated and frozen** (#1050,
+[ADR-050](../specs/adr/050-retire-legacy-authority.md)). It is a single-host
+compatibility-only mode with the ADR-050 cluster-1.0 gates off, not a supported
+target for new features or multi-host deployments. A legacy config with any
+fenced gate enabled fails closed at startup.
+
+Do not migrate a node by hand-editing `authority_mode`. The supported
+transition is the checksum-bound NodeCache import/cutover through
+`cellhv-nodecache-migration` / `StartupTransaction` (see the
+[NodeCache migration contract](../specs/cellhv-nodecache-migration.md) and
+[startup authority coordinator](../specs/cellhv-core-startup-authority.md)).
+A raw config flip does not import legacy state: legacy-only VMs have no Core
+journal entry and are left unmanaged/refused by Core (for example a delete is
+refused as not found and eventually fails dispatch). Delete legacy-only VMs
+while the node is still `legacy`, or complete the documented cutover first.
+Keep `/var/lib/chv` and `/etc/chv` backups as described above.
+
+No removal date is recorded: `#1050` remains **OPEN/NO-GO**, and the 2027-06-30
+retirement target remains a gate that may slip only by an ADR-050 amendment.
+
 ## Package upgrade (`.deb` and `.rpm`)
 
 Package upgrade scripts deliberately do **not** stop services during an
@@ -629,7 +651,17 @@ journalctl -u 'chv-*' --since '15 min ago' --no-pager
 
 Rollback is **not qualified**. Package managers may refuse a downgrade or
 require force flags, configuration schemas may have changed, and the control
-plane has no down-migration. The only documented procedure is manual:
+plane has no down-migration. Upgrade is forward only, and **`legacy` authority
+is not a supported rollback target** for Core-managed nodes or features.
+Changing `authority_mode` back to `legacy` does not revert Core authority,
+journals, or schema state, and does not make Core-managed state or features
+work on legacy again. Keep the pre-upgrade `/var/lib/chv` and `/etc/chv` data
+and backups: pre-removal binaries cannot read newer schema state, so state
+written by a newer schema is roll-forward-only. See the
+[compatibility matrix](../specs/ops/compatibility-matrix.md#legacy-authority-mode-and-rollback-boundary)
+and [ADR-050](../specs/adr/050-retire-legacy-authority.md#5-existing-legacy-nodes-and-rollback-boundary).
+
+The only documented procedure is manual:
 
 1. Stop all four services.
 2. Back up the current `/var/lib/chv` and `/etc/chv`.
@@ -642,7 +674,9 @@ plane has no down-migration. The only documented procedure is manual:
 
 The exact commands are in the
 [package contract § Manual rollback procedure](../release/package-contract.md#manual-rollback-procedure).
-Automated rollback support does not exist.
+Automated rollback support does not exist. This manual procedure is a
+best-effort recovery path, not a qualified rollback target or a supported
+downgrade to legacy authority.
 
 ## See also
 
