@@ -1056,6 +1056,45 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::ObserveVmCoreStateResponse, ChvError> {
+        self.observe_vm_core_state_with_staging_scope(
+            node_id,
+            vm_id,
+            operation_id,
+            requested_by,
+            None,
+        )
+        .await
+    }
+
+    /// Read-only observation scoped to one exact destination migration
+    /// operation so clean staging tombstone provenance can be verified.
+    pub async fn observe_vm_core_state_for_destination_migration(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        migration_id: &str,
+        destination_operation_id: &str,
+    ) -> Result<proto::ObserveVmCoreStateResponse, ChvError> {
+        self.observe_vm_core_state_with_staging_scope(
+            node_id,
+            vm_id,
+            operation_id,
+            requested_by,
+            Some((migration_id, destination_operation_id)),
+        )
+        .await
+    }
+
+    async fn observe_vm_core_state_with_staging_scope(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        staging_scope: Option<(&str, &str)>,
+    ) -> Result<proto::ObserveVmCoreStateResponse, ChvError> {
         let req = proto::ObserveVmCoreStateRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1066,6 +1105,17 @@ impl NodeClient {
             }),
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
+            staging_migration_id: staging_scope
+                .map(|(migration_id, _)| migration_id.to_string())
+                .unwrap_or_default(),
+            staging_operation_id: staging_scope
+                .map(|(_, operation_id)| operation_id.to_string())
+                .unwrap_or_default(),
+            staging_role: if staging_scope.is_some() {
+                proto::MigrationRole::Destination as i32
+            } else {
+                proto::MigrationRole::Unspecified as i32
+            },
         };
         let method = "observe_vm_core_state";
         let span = tracing::info_span!("observe_vm_core_state", operation_id);

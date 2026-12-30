@@ -939,7 +939,10 @@ pub struct LegacyMigrationState {
     pub cutover: bool,
 }
 
-pub use cellhv_core_store::{VmCoreStateObservation, VmCoreStateStatus};
+pub use cellhv_core_store::MigrationAcceptance as CancelMigrationAcceptance;
+pub use cellhv_core_store::{
+    VmCoreStateObservation, VmCoreStateStagingProvenance, VmCoreStateStatus,
+};
 
 pub struct OperationService {
     store: CoreStore,
@@ -1106,6 +1109,33 @@ impl OperationService {
     }
 
     pub fn submit(&mut self, submission: SubmitMutation) -> Result<AcceptedOperation> {
+        let vm_id = submission.command.vm_id().cloned();
+        match self.submit_inner(submission)? {
+            CancelMigrationAcceptance::Accepted(accepted) => Ok(accepted),
+            CancelMigrationAcceptance::NotTracked => Err(OperationServiceError::Store(
+                cellhv_core_store::StoreError::NotFound {
+                    kind: "vm",
+                    id: vm_id.map(|id| id.to_string()).unwrap_or_default(),
+                },
+            )),
+        }
+    }
+
+    /// Submit a Core `CancelMigration` control while preserving the truthful
+    /// no-side-effect `NotTracked` outcome for an absent destination target.
+    pub fn submit_cancel_migration(
+        &mut self,
+        submission: SubmitMutation,
+    ) -> Result<CancelMigrationAcceptance> {
+        if !matches!(submission.command, MutationCommand::CancelMigration { .. }) {
+            return Err(OperationServiceError::Invalid(
+                "submit_cancel_migration requires a cancel_migration command".to_owned(),
+            ));
+        }
+        self.submit_inner(submission)
+    }
+
+    fn submit_inner(&mut self, submission: SubmitMutation) -> Result<CancelMigrationAcceptance> {
         if submission.idempotency_scope.trim().is_empty() {
             return Err(OperationServiceError::Invalid(
                 "idempotency scope must not be empty".to_owned(),
@@ -1148,7 +1178,7 @@ impl OperationService {
                     &submission.idempotency_key,
                     &fingerprint,
                 )? {
-                    return Ok(rearmed);
+                    return Ok(CancelMigrationAcceptance::Accepted(rearmed));
                 }
             }
             if replay.operation.kind == cellhv_core_types::OperationKind::UpdateVm {
@@ -1163,10 +1193,10 @@ impl OperationService {
                     )
                     .map_err(map_migration_store_error)?
                 {
-                    return Ok(rearmed);
+                    return Ok(CancelMigrationAcceptance::Accepted(rearmed));
                 }
             }
-            return Ok(replay);
+            return Ok(CancelMigrationAcceptance::Accepted(replay));
         }
         validate_submission_subject(&submission)?;
         validate_migration_operation_binding(&submission)?;
@@ -1195,7 +1225,7 @@ impl OperationService {
             let active_vm_id = submission.command.vm_id().cloned();
             return self
                 .store
-                .accept_migration_operation_with_hugepage_admission(
+                .accept_migration_operation_outcome_with_hugepage_admission(
                     &cellhv_core_store::AcceptMigration {
                         operation: &operation,
                         request: &request,
@@ -1224,7 +1254,8 @@ impl OperationService {
                     other => map_migration_store_error(other),
                 });
         }
-        self.store
+        let accepted = self
+            .store
             .accept_operation_with_hugepage_admission(
                 &AcceptOperation {
                     operation: &operation,
@@ -1237,7 +1268,8 @@ impl OperationService {
                 },
                 probe_snapshot.as_ref(),
             )
-            .map_err(map_migration_store_error)
+            .map_err(map_migration_store_error)?;
+        Ok(CancelMigrationAcceptance::Accepted(accepted))
     }
 
     /// #1256 slice 2: materialization-time hugepage admission revalidation.
@@ -1277,6 +1309,23 @@ impl OperationService {
         vm_id: &VmId,
     ) -> Result<cellhv_core_store::VmCoreStateObservation> {
         Ok(self.store.observe_vm_core_state(vm_id)?)
+    }
+
+    /// Read-only Core VM state observation scoped to one exact migration
+    /// destination operation for clean staging tombstone provenance.
+    pub fn observe_vm_core_state_for_migration(
+        &self,
+        vm_id: &VmId,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        role: MigrationRole,
+    ) -> Result<cellhv_core_store::VmCoreStateObservation> {
+        Ok(self.store.observe_vm_core_state_for_migration(
+            vm_id,
+            migration_id,
+            operation_id,
+            role,
+        )?)
     }
 
     /// Read-only lookup of durable destination staging provenance for a
@@ -2977,23 +3026,13 @@ impl OperationService {
             } => {
                 require_strict_safe_id(migration_id.as_str(), "migration_id")?;
                 require_strict_safe_id(vm_id.as_str(), "vm_id")?;
-                let _ = target_operation_id;
                 require_positive_generation(
                     *expected_placement_generation,
                     "expected_placement_generation",
                 )?;
                 require_positive_generation(*handoff_epoch, "handoff_epoch")?;
-                let current = self.store.get_vm(vm_id)?;
-                if current.resource_version != expected {
-                    return Err(cellhv_core_store::StoreError::StaleVersion {
-                        kind: "vm",
-                        id: vm_id.to_string(),
-                        expected: expected.get(),
-                        actual: current.resource_version.get(),
-                    }
-                    .into());
-                }
-                if let Some(record) = self.store.migration_record(migration_id, *target_role)? {
+                let existing_record = self.store.migration_record(migration_id, *target_role)?;
+                if let Some(record) = &existing_record {
                     if record.migration_id != *migration_id
                         || record.role != *target_role
                         || record.operation_id != *target_operation_id
@@ -3007,7 +3046,87 @@ impl OperationService {
                         });
                     }
                 }
-                Ok(None)
+                match self.store.get_vm(vm_id) {
+                    Ok(current) => {
+                        if current.resource_version != expected {
+                            return Err(cellhv_core_store::StoreError::StaleVersion {
+                                kind: "vm",
+                                id: vm_id.to_string(),
+                                expected: expected.get(),
+                                actual: current.resource_version.get(),
+                            }
+                            .into());
+                        }
+                        Ok(None)
+                    }
+                    Err(cellhv_core_store::StoreError::NotFound { .. }) => {
+                        // `get_vm` returns NotFound for both a truly absent
+                        // row and a delete tombstone. Observation tells them
+                        // apart without ever accepting an ordinary tombstone.
+                        let observed = self.store.observe_vm_core_state(vm_id)?;
+                        match observed.status {
+                            VmCoreStateStatus::Absent => {
+                                if *target_role != MigrationRole::Destination {
+                                    return Err(cellhv_core_store::StoreError::NotFound {
+                                        kind: "vm",
+                                        id: vm_id.to_string(),
+                                    }
+                                    .into());
+                                }
+                                if expected.get() != 1 {
+                                    return Err(OperationServiceError::Refused {
+                                        code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                        reason: "absent destination cancellation requires expected_vm_version=1".to_owned(),
+                                    });
+                                }
+                                // No VM and no conflicting target record is a
+                                // no-side-effect not_tracked cancellation (the
+                                // store returns that outcome atomically). A
+                                // matching durable record falls through to the
+                                // marker path without creating a VM.
+                                Ok(None)
+                            }
+                            VmCoreStateStatus::Found | VmCoreStateStatus::CleanStagingTombstone => {
+                                if *target_role != MigrationRole::Destination {
+                                    return Err(cellhv_core_store::StoreError::NotFound {
+                                        kind: "vm",
+                                        id: vm_id.to_string(),
+                                    }
+                                    .into());
+                                }
+                                let version = observed.resource_version.ok_or_else(|| {
+                                    OperationServiceError::Refused {
+                                        code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                        reason:
+                                            "cancellation target tombstone has no resource version"
+                                                .to_owned(),
+                                    }
+                                })?;
+                                let exact = self
+                                    .store
+                                    .exact_cleaned_destination_staging_tombstone_version(
+                                        migration_id,
+                                        target_operation_id,
+                                        vm_id,
+                                    )?;
+                                if existing_record.is_none() || exact != Some(version) {
+                                    return Err(OperationServiceError::Refused {
+                                        code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                        reason: "cancellation target tombstone is not the exact cleaned destination staging tombstone for this migration".to_owned(),
+                                    });
+                                }
+                                if expected > version {
+                                    return Err(OperationServiceError::Refused {
+                                        code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                        reason: "cancellation expected_vm_version exceeds the cleaned destination staging tombstone version".to_owned(),
+                                    });
+                                }
+                                Ok(None)
+                            }
+                        }
+                    }
+                    Err(error) => Err(error.into()),
+                }
             }
             MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
@@ -10325,6 +10444,95 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn destination_absent_cancel_reports_not_tracked_without_journaling() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("absent-destination").unwrap();
+        let command = cancel_migration_command(
+            "m-absent-destination",
+            &vm_id,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        let cancel_id =
+            OperationId::new("migration:m-absent-destination:cancel:destination").unwrap();
+        let absent_submission = submission(
+            command.clone(),
+            cancel_id.as_str(),
+            "cancel-m-absent-destination",
+            1,
+        );
+
+        let outcome = service
+            .submit_cancel_migration(absent_submission.clone())
+            .unwrap();
+        assert_eq!(outcome, CancelMigrationAcceptance::NotTracked);
+
+        // No operation, idempotency mapping, cancellation marker, migration
+        // record, event, or VM row was created.
+        assert!(service.operation(&cancel_id).is_err());
+        assert!(service
+            .migration_cancellation(&cancel_id)
+            .unwrap()
+            .is_none());
+        assert!(service.migration_records().unwrap().is_empty());
+        assert!(service.vm(&vm_id).is_err());
+        assert!(service
+            .pending_migration_cancellation(
+                &OperationId::new("migration:m-absent-destination:destination").unwrap()
+            )
+            .unwrap()
+            .is_none());
+
+        // Repeating the same dispatch-scoped cancellation remains not_tracked.
+        let replay = service
+            .submit_cancel_migration(absent_submission.clone())
+            .unwrap();
+        assert_eq!(replay, CancelMigrationAcceptance::NotTracked);
+        assert!(service.operation(&cancel_id).is_err());
+
+        // The legacy `submit` wrapper still maps not_tracked to a VM
+        // not-found error for callers that cannot carry the outcome.
+        let legacy = service.submit(absent_submission).unwrap_err();
+        assert!(matches!(
+            legacy,
+            OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+        ));
+
+        // Source-absent cancellation remains a refusal.
+        let source_command =
+            cancel_migration_command("m-absent-source", &vm_id, MigrationRole::Source, 3, 4);
+        let source_refused = service
+            .submit_cancel_migration(submission(
+                source_command,
+                "migration:m-absent-source:cancel:source",
+                "cancel-m-absent-source",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            source_refused,
+            OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+        ));
+
+        // Absent destination cancellation requires the initial expected VM
+        // version.
+        let wrong_version = service
+            .submit_cancel_migration(submission(
+                command,
+                cancel_id.as_str(),
+                "cancel-m-absent-wrong-version",
+                2,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            wrong_version,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_PRECONDITION_FAILED"
+        ));
+        assert!(service.operation(&cancel_id).is_err());
     }
 
     #[test]

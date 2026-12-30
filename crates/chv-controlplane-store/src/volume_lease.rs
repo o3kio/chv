@@ -603,6 +603,20 @@ WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_prepared'
     AND handoff_destination_node_id = ? AND handoff_epoch = ?
 "#;
 
+/// Owner-scoped variant: cleanup must never release a ticket that changed
+/// owner between selection and update. Foreign/malformed owners are refused
+/// before any query in `release_prepared_handoffs*`.
+const RELEASE_OWNED_HANDOFF_TICKET_SQL: &str = r#"
+UPDATE volume_lease
+SET
+    state = 'held',
+    handoff_released_unix_ms = ?,
+    handoff_release_reason = ?
+WHERE volume_id = ? AND released_unix_ms IS NULL AND state = 'handoff_prepared'
+    AND handoff_destination_node_id = ? AND handoff_epoch = ?
+    AND handoff_operation_id = ?
+"#;
+
 const REPORT_WRITE_UNFENCED_SQL: &str = r#"
 UPDATE volume_lease
 SET
@@ -1107,6 +1121,8 @@ impl VolumeLeaseRepository {
         now_unix_ms: i64,
         reason: &str,
     ) -> Result<usize, VolumeLeaseError> {
+        ensure_operation_id(operation_id)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let rows: Vec<(String, String, i64)> = sqlx::query_as(
             r#"SELECT volume_id, handoff_destination_node_id, handoff_epoch
                FROM volume_lease
@@ -1115,20 +1131,22 @@ impl VolumeLeaseRepository {
                  AND handoff_operation_id = ?"#,
         )
         .bind(operation_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let mut released = 0;
         for (volume_id, destination, epoch) in rows {
-            let result = sqlx::query(RELEASE_HANDOFF_TICKET_SQL)
+            let result = sqlx::query(RELEASE_OWNED_HANDOFF_TICKET_SQL)
                 .bind(now_unix_ms)
                 .bind(reason)
                 .bind(&volume_id)
                 .bind(&destination)
                 .bind(epoch)
-                .execute(&self.pool)
+                .bind(operation_id)
+                .execute(&mut *tx)
                 .await?;
             released += usize::try_from(result.rows_affected()).unwrap_or(0);
         }
+        tx.commit().await?;
         Ok(released)
     }
 
@@ -1151,6 +1169,7 @@ impl VolumeLeaseRepository {
         now_unix_ms: i64,
         reason: &str,
     ) -> Result<usize, VolumeLeaseError> {
+        ensure_operation_id(operation_id)?;
         if terminal_phases.is_empty() {
             return Ok(0);
         }
@@ -1167,12 +1186,15 @@ impl VolumeLeaseRepository {
                  AND handoff_operation_id = ?
                  AND NOT EXISTS (
                        SELECT 1 FROM migrations m
-                        WHERE m.operation_id = ?
-                          AND m.phase NOT IN ({placeholders})
+                        WHERE (m.destination_core_operation_id = ?
+                               OR (m.operation_id = ?
+                                   AND (m.phase NOT IN ({placeholders})
+                                        OR COALESCE(m.migration_lane, 'legacy') != 'legacy')))
                  )"#
         );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(orphan_sql))
+            .bind(operation_id)
             .bind(operation_id)
             .bind(operation_id);
         for phase in terminal_phases {
@@ -1181,12 +1203,13 @@ impl VolumeLeaseRepository {
         let rows = query.fetch_all(&mut *tx).await?;
         let mut released = 0;
         for (volume_id, destination, epoch) in rows {
-            let result = sqlx::query(RELEASE_HANDOFF_TICKET_SQL)
+            let result = sqlx::query(RELEASE_OWNED_HANDOFF_TICKET_SQL)
                 .bind(now_unix_ms)
                 .bind(reason)
                 .bind(&volume_id)
                 .bind(&destination)
                 .bind(epoch)
+                .bind(operation_id)
                 .execute(&mut *tx)
                 .await?;
             released += usize::try_from(result.rows_affected()).unwrap_or(0);
@@ -3425,6 +3448,16 @@ mod tests {
             0,
             "another operation's cleanup must not release these tickets"
         );
+        for malformed in ["", "   ", "\t"] {
+            let refused = repo
+                .release_prepared_handoffs(malformed, 1_200, "malformed owner")
+                .await
+                .expect_err("malformed owner must fail closed");
+            assert!(
+                matches!(refused, VolumeLeaseError::Invalid { .. }),
+                "{malformed:?}: {refused:?}"
+            );
+        }
         let live = repo.get(&volume("vol-1")).await.unwrap().unwrap();
         assert_eq!(live.state, LeaseState::HandoffPrepared);
 
@@ -3529,5 +3562,126 @@ mod tests {
         let live = repo.get(&volume("vol-1")).await.unwrap().unwrap();
         assert_eq!(live.state, LeaseState::Held);
         assert_eq!(live.handoff_released_unix_ms, Some(1_300));
+    }
+
+    #[tokio::test]
+    async fn orphan_guarded_release_never_sweeps_core_or_unknown_lane_tickets() {
+        let db = TestDb::new().await;
+        seed_node(&db.pool, "node-src").await;
+        seed_node(&db.pool, "node-dst").await;
+        for (volume_id, owner) in [
+            ("vol-core-canonical", "migration:mig-core:destination"),
+            ("vol-core-cp-owner", "op-core-pre-fix"),
+            ("vol-unknown-lane", "op-unknown-lane"),
+        ] {
+            seed_volume(&db.pool, volume_id).await;
+            sqlx::query(r#"INSERT INTO vms (vm_id, display_name) VALUES (?, ?)"#)
+                .bind(format!("vm-{volume_id}"))
+                .bind(format!("vm-{volume_id}"))
+                .execute(&db.pool)
+                .await
+                .expect("insert vm");
+            let repo = VolumeLeaseRepository::new(db.pool.clone());
+            repo.acquire(
+                &volume(volume_id),
+                &node("node-src"),
+                owner,
+                LeasePurpose::Write,
+                1_000,
+            )
+            .await
+            .expect("source claim");
+            repo.prepare_handoff_batch(&[volume(volume_id)], &node("node-dst"), owner, 1_100)
+                .await
+                .expect("ticket");
+        }
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-core-pre-fix', 'idem-core-pre-fix', 'vm', 'vm-vol-core-cp-owner',
+                       'MigrateVm', 'Failed', strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert operation");
+        sqlx::query(
+            r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_at)
+               VALUES ('op-unknown-lane', 'idem-unknown-lane', 'vm', 'vm-vol-unknown-lane',
+                       'MigrateVm', 'Failed', strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert unknown-lane operation");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, mode, migration_lane,
+                    source_expected_vm_version, destination_expected_vm_version,
+                    core_placement_generation, core_handoff_epoch,
+                    source_core_operation_id, destination_core_operation_id)
+               VALUES ('mig-core', 'op-core-pre-fix', 'vm-vol-core-cp-owner',
+                       'node-src', 'node-dst', 'RolledBack', 'shared_storage_memory',
+                       'core', 1, 1, 1, 1,
+                       'migration:mig-core:source', 'migration:mig-core:destination')"#,
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert Core migration");
+        let mut conn = db.pool.acquire().await.expect("acquire SQLite connection");
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .expect("disable CHECK constraints for raw unknown-lane row");
+        sqlx::query(
+            r#"INSERT INTO migrations
+                   (migration_id, operation_id, vm_id, source_node_id,
+                    destination_node_id, phase, mode, migration_lane)
+               VALUES ('mig-unknown', 'op-unknown-lane', 'vm-vol-unknown-lane',
+                       'node-src', 'node-dst', 'RolledBack', 'shared_storage_memory',
+                       'mystery')"#,
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("insert unknown-lane migration");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await
+            .expect("restore CHECK constraints");
+        drop(conn);
+
+        let repo = VolumeLeaseRepository::new(db.pool.clone());
+        const TERMINAL: [&str; 4] = ["Completed", "Failed", "RolledBack", "NeedsAttention"];
+        for owner in [
+            "migration:mig-core:destination",
+            "op-core-pre-fix",
+            "op-unknown-lane",
+        ] {
+            assert_eq!(
+                repo.release_prepared_handoffs_if_orphaned(owner, &TERMINAL, 1_200, "sweep")
+                    .await
+                    .expect("guarded release"),
+                0,
+                "{owner} must never be swept by the legacy orphan sweep"
+            );
+        }
+        for volume_id in [
+            "vol-core-canonical",
+            "vol-core-cp-owner",
+            "vol-unknown-lane",
+        ] {
+            let live = repo.get(&volume(volume_id)).await.unwrap().unwrap();
+            assert_eq!(live.state, LeaseState::HandoffPrepared);
+            assert_eq!(live.handoff_released_unix_ms, None);
+        }
+        for malformed in ["", "  "] {
+            assert!(matches!(
+                repo.release_prepared_handoffs_if_orphaned(malformed, &TERMINAL, 1_200, "sweep")
+                    .await,
+                Err(VolumeLeaseError::Invalid { .. })
+            ));
+        }
     }
 }

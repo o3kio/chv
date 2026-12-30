@@ -305,10 +305,11 @@ is the inverse gate: available only in core-managed mode.
 ## 2. Parity-gap checklist
 
 Statuses are the baseline on 2026-12-16 at commit `6b1b66b0` plus the #1050
-fence/documentation change and the 2026-12-29 maintainer decision record
+fence/documentation change, the 2026-12-29 maintainer decision record
 ([`2026-12-29-wave9-maintainer-decisions.md`](../../plans/2026-12-29-wave9-maintainer-decisions.md)
-§4.2). `#1050` remains **OPEN/NO-GO**: the recorded row dispositions below
-keep legacy compatibility until the named backend/lab/evidence gates close, set
+§4.2), and the 2026-12-30 row-15 documentation guidance. `#1050` remains
+**OPEN/NO-GO**: the recorded row dispositions below keep legacy compatibility
+until the named backend/lab/evidence gates close, set
 no removal date, and authorize no legacy handler deletion. Closing a row
 requires linked code and test evidence plus an updated mode-matrix/checklist
 row; do not close by prose.
@@ -329,7 +330,7 @@ row; do not close by prose.
 | 12 | Legacy NodeCache authority + `cellhv-nodecache-migration` import/cutover | Retained compatibility projection/import path; core-native refuses live cache; unsupported fields fail closed | Keep migration path through supported upgrade window; document final legacy-node migration and archive retention/rollback before removing legacy | **Retained — migration gate** |
 | 13 | Shared Controller-facing stack in core-managed (legacy gRPC `AgentServer`, enrollment/inventory, console server, metrics listener, stord/nwd supervisor, `apply_network_policy` carve-out) | Still composed in core-managed; some are not authority-specific. `apply_network_policy` is accepted by #355 M2.2b as a shared policy carrier, not a legacy mutation blocker | Decouple/keep product-required surfaces; retire only authority-specific legacy parts in the removal change; do not delete still-supported console/metrics/supervisor behavior or `apply_network_policy` blindly | **Retained — decouple at removal** |
 | 14 | Authority-mode branching in CP/BFF/agent (`legacy` vs `core-managed` special cases, config enum, inventory mapping) | Code branches exist for accept-time guards and mode reporting | Delete legacy branches with mode collapse; stale `legacy` config must fail closed with migration error; historical rows retained | **Retained — removal after gate** |
-| 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | v0.4.0 deprecation announcement planned/added in this change (see CHANGELOG); no published removal release; compatibility matrix lacks removal-era row. Maintainer decision recorded 2026-12-29: `#1050` remains OPEN/NO-GO and no removal date is recorded; the 2027-06-30 target remains a gate and may slip only by amendment | Ship deprecation/migration guidance in released notes; update compatibility/rollback matrix to drop `legacy` rollback target; set a removal date only after all rows are closed/dispositioned and the ADR-050 exit evidence exists; record go/no-go evidence | **Open — decision recorded 2026-12-29; no removal date set** |
+| 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | Deprecation/migration/rollback guidance landed on `main` (docs-only, 2026-12-30): operator guidance in `docs/install/upgrade.md` and `docs/specs/ops/mode-feature-matrix.md`, compatibility/rollback wording in `docs/specs/ops/compatibility-matrix.md` stating `legacy` is not a supported rollback target, and a short `CHANGELOG.md` `[Unreleased]` docs note. The earlier deprecation announcement is in pre-stable RC notes (rc.20), not a published minor release's released notes; no published removal release; the compatibility matrix remains guidance-only with no tested/qualified removal-era version or rollback table. Maintainer decision recorded 2026-12-29: `#1050` remains OPEN/NO-GO and no removal date is recorded; the 2027-06-30 target remains a gate and may slip only by amendment | Ship deprecation/migration guidance in released notes for a published minor; record the real tested/qualified compatibility and rollback-matrix exit evidence (not just wording); set a removal date only after all rows are closed/dispositioned and the ADR-050 exit evidence exists; record go/no-go evidence | **Open — guidance landed on main (2026-12-30); released notes, real rollback-matrix exit evidence, and removal decision pending** |
 | 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for non-local/qcow2/online-attached cases. Core-managed resize is qualified **only** for local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`, either detached or attached to a VM proven `Stopped` in durable desired and observed state with explicit matching `attached_vm_id` (B3 step 1, #1203): fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance/attachment/power-state resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`; no new B3 migration), Core VM-subject lock for attached resize, executor/projection, and stord operation-scoped resize with durable claims and no session/lease. Offline attached resize requires missing/running/paused/transitioning/unobserved/ambiguous evidence to fail closed typed and never hot-plugs or calls `vm.resize-disk`; shared delete/snapshot `any_attachment` remains fail-closed and a distinct resize oracle carries attachment/power evidence. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and online/running/paused/unobserved attached volumes remain refused or unimplemented by default; the merged C1b stopped/offline-only `chvctl vm disk resize` CLI exists for the B3 path but sends no online intent and exposes no online resize capability (running/unknown-state VMs remain server-refused), and no claim of all-class/online/all-case retirement is made. O2a adds an additive Core/stord/runtime online path behind an internal default-false CP/BFF gate only: the agent does not advertise `online-volume-resize`, while CP/BFF admission requires the owning node's exact durable `ServiceVersions.feature_capabilities` report (additive CP migration `0107_node_feature_capabilities.sql`; absent/empty/stale/malformed reports fail closed `FEATURE_UNAVAILABLE` before journaling and dispatch rechecks withdrawal; the same `node_feature_capabilities` table is reused by O2b online disk attach with no new CP migration), no online UI/CLI control or capability exists, and online remains unqualified pending nested-KVM O3 and token/UI/CLI O4. Offline canonical requests/digests remain byte-compatible. CP admission validates durable volume/owner/kind/class/format/durable attachment-owner/VM evidence, strict desired+observed `Running`, and positive generation, but CP schema has no durable storage `attachment_id`, so it carries the caller's explicit safe `attachment_id`; Core durable attachment evidence, stord exact matching-session validation, and runtime evidence enforce exact equality and never derive the id from `volume_id`. Stord grows only the exact matching active session bound to `attached_vm_id` with file+parent sync, keeps it open, and binds online/VM/attachment/old+new sizes/options into the durable claim; runtime calls `adapter.resize_disk` with the exact disk id/size only after durable storage growth, records durable step events in the existing Core `events` table (no new Core migration; additive CP migration `0107_node_feature_capabilities.sql` persists durable node capability reports), never stops/restarts/pauses/recreates the VM, and never falls back to legacy session-first resize or legacy `resize_disk`. Proven-not-applied device failure records typed partial state (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`) with same-operation rearm retrying only the device step; ambiguous/lost replies retain the claim in `InspectRequired`/outcome-unknown with no truncate/rollback/blind resend; new different-size operations are refused until resolved/inspected; restart classifies in-flight online resize for inspection; success reports capacity exposed, not guest-grown. Distinct from VM resize row 7 | Non-local classes and online attached resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted; O2a online scope still requires nested-KVM qualification (O3) and token/durable attachment-identity enablement (O4) before any production qualification | **Open — local raw detached and offline-attached growth-only qualification; O2a online default-off/unqualified** |
 | 17 | Standalone volume snapshot delete (`DeleteVolumeSnapshot`) | Core-routed in core-managed mode (#1103, additive migration `0009_delete_volume_snapshot_operation.sql`) for detached, lease-clean standalone `data` volumes on the local carrier family: accept-time existence/ambiguity probe via read-only `StatVolumeSnapshot`, generation fencing/replay, authority/provenance checks, executor runtime, and stord operation-scoped pending/committed deletion records. Legacy direct-stord deletion is preserved; non-local classes, attached volumes, and invalid authority fail closed | Retain evidence; non-local carrier classes remain refused on core-managed nodes and legacy-only, consistent with their unqualified storage-class status | **Closed for local carrier family — #1103** |
 
@@ -368,10 +369,15 @@ map to this checklist as follows:
    remains default-off and unqualified pending O3/O4), and the other open
    lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
-   release notes for at least one published minor release — #1050 adds the
-   unreleased announcement; a released minor still must ship it.
+   release notes for at least one published minor release — the deprecation
+   announcement is in pre-stable RC notes (rc.20), and the 2026-12-30 row-15
+   guidance landed on `main` (unreleased), but a published minor release still
+   must ship it in released notes.
 6. Upgrade/rollback compatibility matrix no longer lists `legacy` as a
-   supported rollback target — blocked by row 15 / compatibility matrix update.
+   supported rollback target — the 2026-12-30 wording on `main` explicitly
+   states `legacy` is not a supported rollback target, but the matrix still
+   lacks a tested/qualified removal-era compatibility table and rollback exit
+   evidence; keep open until that evidence exists.
 7. Maintainer removes legacy authority and sets the removal date — recorded
    decision 2026-12-29 keeps `#1050` OPEN/NO-GO and sets no removal date; set
    a date only after all checklist rows are closed/dispositioned and the
@@ -393,6 +399,28 @@ Changed:
 - recorded the #1080 `DeleteVolume` closure, the standalone volume-resize gap
   (`mutate_volume` `action = "resize"` / `resize_volume`), the
   `apply_network_policy` core-managed carve-out, and the remaining open gaps.
+
+Row 15 update (2026-12-30, docs-only guidance; `#1050` remains OPEN/NO-GO):
+
+- added operator-facing legacy deprecation, migration, and rollback guidance
+  in [`docs/install/upgrade.md`](../../install/upgrade.md) and the
+  [authority-mode feature matrix](mode-feature-matrix.md): `legacy` is
+  deprecated/frozen and single-host compatibility-only with the ADR-050 fences
+  off, and not a supported target for new features, multi-host, or rollback;
+  the supported transition is checksum-bound NodeCache import/cutover
+  (`cellhv-nodecache-migration` / `StartupTransaction`), not a raw config edit,
+  and a raw flip leaves legacy-only VMs unmanaged/refused; downgrade/rollback
+  is unqualified, flipping config does not revert Core state, and newer-schema
+  state is roll-forward-only for pre-removal binaries.
+- updated the [compatibility matrix](compatibility-matrix.md) to state that
+  `legacy` is not a supported rollback target and that no tested rollback
+  target or removal-era version table is claimed; no version table, tested
+  rollback, release disposition, or removal date was invented.
+- recorded no removal date: `#1050` stays OPEN/NO-GO, and the 2027-06-30
+  target remains a gate that may slip only by ADR-050 amendment. Row 15 stays
+  Open until a published minor ships the guidance in released notes, real
+  rollback-matrix exit evidence is recorded, and the maintainer removal
+  decision is made.
 
 Subsequent Row 7 closure (not part of #1050) added Core `UpdateVm` execution,
 legacy desired-state generation ≥ 2 and direct `resize_vm` routing, CP

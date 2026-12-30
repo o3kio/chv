@@ -6,8 +6,8 @@
 //! deliberately transport-neutral and has no VMM or provider execution hooks.
 
 use crate::{
-    AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord,
-    HugePageMaterializationEvidence, LatestCreateState, MigrationCancellation,
+    AcceptedOperation, AttemptToken, CancelMigrationAcceptance, ClaimResult, CompletionResult,
+    HostRecord, HugePageMaterializationEvidence, LatestCreateState, MigrationCancellation,
     MigrationCancellationOutcome, MigrationDestinationStaging, MigrationInspection, MigrationPhase,
     MigrationRecord, MigrationRestartClass, MigrationStartFence, MigrationStatus,
     OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
@@ -45,10 +45,18 @@ type Reply<T> = oneshot::Sender<std::result::Result<T, OperationServiceError>>;
 
 enum Request {
     Submit(Box<SubmitMutation>, Reply<AcceptedOperation>),
+    SubmitCancelMigration(Box<SubmitMutation>, Reply<CancelMigrationAcceptance>),
     RequeueFailedCreate(Box<RequeueCreateSubmission>, Reply<AcceptedOperation>),
     Operation(OperationId, Reply<OperationJournalEntry>),
     Vm(VmId, Reply<VmDefinition>),
     ObserveVmCoreState(VmId, Reply<cellhv_core_store::VmCoreStateObservation>),
+    ObserveVmCoreStateForMigration(
+        VmId,
+        cellhv_core_types::MigrationId,
+        OperationId,
+        cellhv_core_types::MigrationRole,
+        Reply<cellhv_core_store::VmCoreStateObservation>,
+    ),
     Vms(Reply<Vec<VmDefinition>>),
     Operations(Reply<Vec<OperationJournalEntry>>),
     EventsAfter(u64, u32, Reply<Vec<OperationEvent>>),
@@ -269,6 +277,21 @@ impl AuthorityHandle {
         .await
     }
 
+    /// Submit a Core migration cancellation control, preserving the truthful
+    /// no-side-effect `NotTracked` outcome for an absent destination.
+    pub async fn submit_cancel_migration(
+        &self,
+        submission: SubmitMutation,
+    ) -> Result<CancelMigrationAcceptance> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::SubmitCancelMigration(Box::new(submission), reply),
+            receive,
+        )
+        .await
+    }
+
     /// #368 C1: re-drive the create of a VM whose latest journaled create
     /// terminally failed (see [`crate::RequeueCreateSubmission`]). Refusal
     /// (tombstoned VM, superseded spec, incomplete create, non-failed
@@ -326,6 +349,24 @@ impl AuthorityHandle {
         Self::send(
             &self.sender,
             Request::ObserveVmCoreState(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    /// Read-only Core VM state observation scoped to one exact migration
+    /// destination operation for clean staging tombstone provenance.
+    pub async fn observe_vm_core_state_for_migration(
+        &self,
+        vm_id: VmId,
+        migration_id: cellhv_core_types::MigrationId,
+        operation_id: OperationId,
+        role: cellhv_core_types::MigrationRole,
+    ) -> Result<cellhv_core_store::VmCoreStateObservation> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::ObserveVmCoreStateForMigration(vm_id, migration_id, operation_id, role, reply),
             receive,
         )
         .await
@@ -1223,6 +1264,9 @@ impl AuthorityActor {
                         Request::Submit(value, reply) => {
                             let _ = reply.send(service.submit(*value));
                         }
+                        Request::SubmitCancelMigration(value, reply) => {
+                            let _ = reply.send(service.submit_cancel_migration(*value));
+                        }
                         Request::RequeueFailedCreate(value, reply) => {
                             let _ = reply.send(service.requeue_failed_create(*value));
                         }
@@ -1234,6 +1278,20 @@ impl AuthorityActor {
                         }
                         Request::ObserveVmCoreState(vm_id, reply) => {
                             let _ = reply.send(service.observe_vm_core_state(&vm_id));
+                        }
+                        Request::ObserveVmCoreStateForMigration(
+                            vm_id,
+                            migration_id,
+                            operation_id,
+                            role,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.observe_vm_core_state_for_migration(
+                                &vm_id,
+                                &migration_id,
+                                &operation_id,
+                                role,
+                            ));
                         }
                         Request::Vms(reply) => {
                             let _ = reply.send(service.vms());

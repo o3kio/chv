@@ -36897,6 +36897,7 @@ macro_rules! fake_core_preflight_agent_impl {
                     requested_power_state: self.state.power.clone(),
                     observed_power_state: self.state.power.clone(),
                     observed_at_ms: self.state.observed_at_ms,
+                    ..Default::default()
                 }))
             }
 

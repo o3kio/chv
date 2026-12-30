@@ -2315,10 +2315,21 @@ impl AgentServer {
             "target_role",
         )
         .map_err(Status::from)?;
-        let accepted = authority
-            .submit(intent.submission)
+        let accepted = match authority
+            .submit_cancel_migration(intent.submission)
             .await
-            .map_err(map_authority_error)?;
+            .map_err(map_authority_error)?
+        {
+            cellhv_core_operations::CancelMigrationAcceptance::NotTracked => {
+                // Absent destination with no durable target record: truthful
+                // no-side-effect outcome, no journal row/marker/idempotency.
+                return Ok(Response::new(proto::CancelMigrationResponse {
+                    cancelled: false,
+                    outcome: "not_tracked".to_string(),
+                }));
+            }
+            cellhv_core_operations::CancelMigrationAcceptance::Accepted(accepted) => accepted,
+        };
         if matches!(
             accepted.operation.status,
             cellhv_core_types::OperationStatus::Failed
@@ -11364,6 +11375,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 requested_power_state,
                 observed_power_state,
                 observed_at_ms: chv_common::now_unix_ms().max(1),
+                staging_migration_id: String::new(),
+                staging_operation_id: String::new(),
+                staging_role: proto::MigrationRole::Unspecified as i32,
             }
         };
         // Authenticated-node binding is checked before payload parsing: a
@@ -11379,6 +11393,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }
         let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
             .map_err(|e| Status::invalid_argument(format!("invalid vm_id: {e}")))?;
+        let requested_staging_scope = match (
+            cellhv_core_types::MigrationId::new(&inner.staging_migration_id),
+            cellhv_core_types::OperationId::new(&inner.staging_operation_id),
+            proto::MigrationRole::try_from(inner.staging_role).ok(),
+        ) {
+            (Ok(migration_id), Ok(operation_id), Some(proto::MigrationRole::Destination)) => {
+                Some((migration_id, operation_id))
+            }
+            _ => None,
+        };
         // Read-only capability routing: a node with no Core authority (legacy
         // bootstrap or not-yet-attached Core authority) answers the typed
         // OBSERVATION_UNSUPPORTED success, never gRPC UNAVAILABLE. A
@@ -11410,12 +11434,25 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }
             }
         };
-        let observed = authority
-            .observe_vm_core_state(vm_id.clone())
-            .await
-            .map_err(|error| {
-                Status::unavailable(format!("core vm observation read failed: {error}"))
-            })?;
+        let observed = match requested_staging_scope.as_ref() {
+            Some((migration_id, operation_id)) => authority
+                .observe_vm_core_state_for_migration(
+                    vm_id.clone(),
+                    migration_id.clone(),
+                    operation_id.clone(),
+                    cellhv_core_types::MigrationRole::Destination,
+                )
+                .await
+                .map_err(|error| {
+                    Status::unavailable(format!("core vm observation read failed: {error}"))
+                })?,
+            None => authority
+                .observe_vm_core_state(vm_id.clone())
+                .await
+                .map_err(|error| {
+                    Status::unavailable(format!("core vm observation read failed: {error}"))
+                })?,
+        };
         if observed.vm_id != vm_id {
             return Ok(Response::new(response(
                 proto::ObserveVmCoreStateStatus::IdentityMismatch,
@@ -11424,6 +11461,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 String::new(),
             )));
         }
+        let exact_requested_provenance =
+            requested_staging_scope
+                .as_ref()
+                .and_then(|(migration_id, operation_id)| {
+                    observed.staging_provenance.as_ref().filter(|provenance| {
+                        provenance.role == cellhv_core_types::MigrationRole::Destination
+                            && provenance.migration_id == *migration_id
+                            && provenance.operation_id == *operation_id
+                    })
+                });
         let status = match observed.status {
             cellhv_core_operations::VmCoreStateStatus::Found => {
                 proto::ObserveVmCoreStateStatus::Found
@@ -11432,7 +11479,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 proto::ObserveVmCoreStateStatus::Absent
             }
             cellhv_core_operations::VmCoreStateStatus::CleanStagingTombstone => {
-                proto::ObserveVmCoreStateStatus::CleanStagingTombstone
+                if exact_requested_provenance.is_some() {
+                    proto::ObserveVmCoreStateStatus::CleanStagingTombstone
+                } else {
+                    // Missing or mismatched provenance never certifies a
+                    // clean staging tombstone; expose it as an ordinary
+                    // existing row so callers fail closed without changing
+                    // normal FOUND/ABSENT behavior.
+                    proto::ObserveVmCoreStateStatus::Found
+                }
             }
         };
         let resource_version = observed.resource_version.map(|v| v.get()).unwrap_or(0);
@@ -11469,12 +11524,20 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             None => "",
         }
         .to_string();
-        Ok(Response::new(response(
+        let mut response = response(
             status,
             resource_version,
             requested_power_state,
             observed_power_state,
-        )))
+        );
+        if status == proto::ObserveVmCoreStateStatus::CleanStagingTombstone {
+            if let Some(provenance) = exact_requested_provenance {
+                response.staging_migration_id = provenance.migration_id.as_str().to_owned();
+                response.staging_operation_id = provenance.operation_id.as_str().to_owned();
+                response.staging_role = proto::MigrationRole::Destination as i32;
+            }
+        }
+        Ok(Response::new(response))
     }
 
     /// #947: read-only observation of a core-managed execution operation's

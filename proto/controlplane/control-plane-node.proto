@@ -1743,6 +1743,14 @@ message ObserveVmCoreStateRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   string vm_id = 3;
+  // Optional destination-staging tombstone provenance scope (additive). The
+  // agent reports CLEAN_STAGING_TOMBSTONE only when all three fields name the
+  // exact migration destination operation and role and the store proves the
+  // tombstone belongs to it. Missing/invalid scope never suppresses normal
+  // FOUND / ABSENT observations.
+  string staging_migration_id = 4;
+  string staging_operation_id = 5;
+  MigrationRole staging_role = 6;
 }
 
 message ObserveVmCoreStateResponse {
@@ -1757,6 +1765,12 @@ message ObserveVmCoreStateResponse {
   string observed_power_state = 7;
   // Server-generated observation timestamp.
   int64 observed_at_ms = 8;
+  // Provenance echoed only for CLEAN_STAGING_TOMBSTONE. Control plane rejects
+  // CLEAN_STAGING_TOMBSTONE whose echoed provenance is missing or differs
+  // from the expected migration destination operation.
+  string staging_migration_id = 9;
+  string staging_operation_id = 10;
+  MigrationRole staging_role = 11;
 }
 
 message MigrationProgress {
