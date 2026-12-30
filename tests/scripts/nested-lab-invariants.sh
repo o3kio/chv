@@ -51,8 +51,13 @@ required_source_guards=(
     'refusing to provision without --execute'
     'nested=on,profile=host'
     'refusing to remove lab root while owned resources remain'
+    'refusing deprovision while recorded PID ownership is unresolved'
     'lab state topology does not match the shipped topology definition'
+    'lab ownership state on disk no longer matches the loaded lab state'
     'planned lab link .* is a protected host interface'
+    'must have mode'
+    'require_lab_link'
+    'ownership_nonce'
 )
 for guard in "${required_source_guards[@]}"; do
     if grep -Eq -- "$guard" "$HARNESS"; then
@@ -66,6 +71,12 @@ if grep -q 'sysctl -w' "$HARNESS"; then
     fail "harness must not change host sysctl state (found sysctl -w)"
 else
     pass "harness never writes host sysctl state"
+fi
+
+if grep -q 'statvfs(Path("/tmp"))' "$HARNESS"; then
+    fail "harness must size the requested lab root filesystem, not hardcode /tmp"
+else
+    pass "harness disk preflight targets the requested lab root filesystem"
 fi
 
 if grep -Eq '/etc/chv|/var/lib/chv' "$HARNESS"; then
@@ -215,6 +226,49 @@ if [ "$(grep -c 'nested=on,profile=host' "${lab_root}/launch-nodes.sh")" -eq 3 ]
     pass "rendered scripts keep nested flags, nine taps, scoped NAT, and no eth0/sysctl mutation"
 else
     fail "rendered scripts lost a required network/nested-KVM guard"
+fi
+
+# Generated net-setup must refuse to mutate a pre-existing foreign link.
+net_fake_bin="${tmp}/fake-net-bin"
+net_host_log="${tmp}/net-host-commands.log"
+mkdir -p "$net_fake_bin"
+: > "$net_host_log"
+real_cat="$(command -v cat)"
+cat > "${net_fake_bin}/cat" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = /proc/sys/net/ipv4/ip_forward ]; then
+    printf '1\n'
+    exit 0
+fi
+exec ${real_cat} "\$@"
+EOF
+cat > "${net_fake_bin}/ip" <<'EOF'
+#!/bin/sh
+printf 'ip %s\n' "$*" >> "${NET_HOST_LOG:?}"
+case "$*" in
+    "link show dev br-lab-mgmt") exit 0 ;;
+    "-d -j link show dev br-lab-mgmt")
+        printf '%s\n' '[{"ifname":"br-lab-mgmt","ifalias":"foreign-alias","linkinfo":{"info_kind":"bridge"}}]'
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "${net_fake_bin}/cat" "${net_fake_bin}/ip"
+net_err="${tmp}/net-setup-foreign.err"
+if PATH="${net_fake_bin}:${PATH}" NET_HOST_LOG="$net_host_log"     bash "${lab_root}/net-setup.sh" >/dev/null 2>"$net_err"; then
+    fail "net-setup mutated or accepted a pre-existing foreign link"
+elif ! grep -q 'not a lab-owned bridge' "$net_err"; then
+    fail "net-setup failed without refusing the foreign link explicitly"
+elif awk '
+    /^ip link show dev br-lab-mgmt$/ { next }
+    /^ip -d -j link show dev br-lab-mgmt$/ { next }
+    { bad = 1; print }
+    END { exit bad ? 1 : 0 }
+' "$net_host_log"; then
+    pass "net-setup refuses a pre-existing foreign link without mutating it"
+else
+    fail "net-setup issued a mutation against a foreign link"
 fi
 
 state_hash="$(sha256sum "${lab_root}/lab-state.json" | awk '{print $1}')"

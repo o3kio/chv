@@ -13,17 +13,20 @@ only touch resources recorded in a harness-owned state file.
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,6 +36,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 TOPOLOGY_PATH = SCRIPT_DIR / "topology.json"
 CREATED_BY = "scripts/labs/nested-lab/nested_lab.py"
 SAFE_BASENAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
+OWNER_TOKEN_FILE = ".lab-owner-token"
+OWNERSHIP_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 DENIED_ROOTS = {
     Path("/"),
     Path("/tmp"),
@@ -183,16 +188,30 @@ def validate_topology(topology: dict) -> None:
         raise LabError("topology has duplicate network names")
     if len({network["bridge"] for network in networks}) != len(networks):
         raise LabError("topology has duplicate bridge names")
+    protected_interfaces = set(topology["protected"].get("interfaces", []))
+    if not protected_interfaces or "" in protected_interfaces:
+        raise LabError("topology protected interfaces must be non-empty names")
     planned_cidrs = []
     protected_cidrs = [
         ipaddress.ip_network(cidr) for cidr in topology["protected"]["cidrs"]
     ]
+    network_host_ips: dict[str, ipaddress.IPv4Address | ipaddress.IPv6Address] = {}
     for network in networks:
         net = ipaddress.ip_network(network["host_cidr"])
         if not network["bridge"].startswith(topology["prefixes"]["bridge"]):
             raise LabError(
                 f"bridge {network['bridge']} must start with {topology['prefixes']['bridge']}"
             )
+        if network["bridge"] in protected_interfaces:
+            raise LabError(
+                f"network {network['name']} bridge {network['bridge']} is a protected host interface"
+            )
+        host_address = ipaddress.ip_interface(network["host_address"])
+        if host_address.ip not in net:
+            raise LabError(
+                f"network {network['name']} host address {host_address} is outside {net}"
+            )
+        network_host_ips[network["name"]] = host_address.ip
         for existing_name, existing_cidr in planned_cidrs:
             if net.overlaps(existing_cidr):
                 raise LabError(
@@ -220,10 +239,18 @@ def validate_topology(topology: dict) -> None:
                 raise LabError(f"duplicate node MAC {mac}")
             if tap in seen_taps:
                 raise LabError(f"duplicate node tap {tap}")
+            if tap in protected_interfaces:
+                raise LabError(f"node {node['name']} tap {tap} is a protected host interface")
             if not tap.startswith(topology["prefixes"]["tap"]):
                 raise LabError(f"tap {tap} must start with {topology['prefixes']['tap']}")
-            if ipaddress.ip_address(address) not in ipaddress.ip_network(network["host_cidr"]):
+            address_obj = ipaddress.ip_address(address)
+            if address_obj not in ipaddress.ip_network(network["host_cidr"]):
                 raise LabError(f"address {address} is outside {network['host_cidr']}")
+            if address_obj == network_host_ips[name]:
+                raise LabError(
+                    f"node {node['name']} address {address} collides with "
+                    f"{name} host/gateway {network_host_ips[name]}"
+                )
             seen_addresses.add(address)
             seen_macs.add(mac)
             seen_taps.add(tap)
@@ -375,7 +402,8 @@ def evaluate_preflight(
     check(
         "disk_capacity",
         free_disk >= required_disk_gib,
-        f"free_gib={free_disk:.1f} required_gib={required_disk_gib}",
+        f"free_gib={free_disk:.1f} required_gib={required_disk_gib} "
+        f"path={observation.get('disk_path', 'unknown')}",
     )
 
     tools = observation.get("tools", {})
@@ -425,7 +453,7 @@ def _ensure_no_symlink_components(path: Path) -> None:
             raise LabError(f"refusing path with symlink component: {current}")
 
 
-def validate_new_lab_root_path(lab_root: Path) -> None:
+def _validate_lab_root_path_shape(lab_root: Path) -> None:
     _ensure_no_symlink_components(lab_root)
     if lab_root in DENIED_ROOTS:
         raise LabError(f"refusing insecure lab root: {lab_root}")
@@ -433,6 +461,10 @@ def validate_new_lab_root_path(lab_root: Path) -> None:
         raise LabError(
             f"lab root basename '{lab_root.name}' must match {SAFE_BASENAME.pattern}"
         )
+
+
+def validate_new_lab_root_path(lab_root: Path) -> None:
+    _validate_lab_root_path_shape(lab_root)
     if lab_root.exists() or lab_root.is_symlink():
         raise LabError(f"refusing to reuse existing lab root: {lab_root}")
     if not lab_root.parent.is_dir():
@@ -443,22 +475,62 @@ def _state_path(lab_root: Path) -> Path:
     return lab_root / "lab-state.json"
 
 
-def load_lab_state(lab_root: Path) -> dict:
-    """Load and validate a harness ownership marker before any mutation."""
-    _ensure_no_symlink_components(lab_root)
+def _owner_token_path(lab_root: Path) -> Path:
+    return lab_root / OWNER_TOKEN_FILE
+
+
+def _verify_owned_stat(
+    path: Path,
+    label: str,
+    expected_mode: int,
+    *,
+    directory: bool,
+) -> os.stat_result:
+    try:
+        details = os.lstat(path)
+    except OSError as error:
+        raise LabError(f"cannot inspect {label} {path}: {error}") from error
+    if stat.S_ISLNK(details.st_mode):
+        raise LabError(f"refusing {label} with symlink component: {path}")
+    if directory and not stat.S_ISDIR(details.st_mode):
+        raise LabError(f"{label} is not a directory: {path}")
+    if not directory and not stat.S_ISREG(details.st_mode):
+        raise LabError(f"{label} is not a regular file: {path}")
+    euid = os.geteuid()
+    if details.st_uid != euid:
+        raise LabError(
+            f"{label} {path} is owned by uid {details.st_uid}, expected euid {euid}"
+        )
+    mode = stat.S_IMODE(details.st_mode)
+    if mode != expected_mode:
+        raise LabError(
+            f"{label} {path} must have mode {expected_mode:04o} (found {mode:04o})"
+        )
+    if not directory and details.st_nlink != 1:
+        raise LabError(f"{label} {path} must not be hard-linked")
+    return details
+
+
+def _validate_existing_lab_root_path(lab_root: Path) -> None:
+    _validate_lab_root_path_shape(lab_root)
     if not lab_root.is_dir():
         raise LabError(f"lab root is not an existing directory: {lab_root}")
+    _verify_owned_stat(lab_root, "lab root", 0o700, directory=True)
+
+
+def load_lab_state(lab_root: Path) -> dict:
+    """Load and validate a harness ownership marker before any mutation."""
+    _validate_existing_lab_root_path(lab_root)
     state_file = _state_path(lab_root)
-    if state_file.is_symlink() or not state_file.is_file():
+    if not state_file.exists() and not state_file.is_symlink():
         raise LabError(f"missing harness ownership marker: {state_file}")
+    _verify_owned_stat(state_file, "ownership marker", 0o600, directory=False)
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise LabError(f"cannot parse ownership marker {state_file}: {error}") from error
     if state.get("schema") != "chv-nested-lab-state-v1":
         raise LabError(f"unsupported lab state schema: {state.get('schema')}")
-    if state.get("marker") != "chv-nested-lab-disposable-v1":
-        raise LabError(f"lab state marker is not a harness ownership marker: {state.get('marker')}")
     if state.get("created_by") != CREATED_BY:
         raise LabError(f"lab state created_by mismatch: {state.get('created_by')}")
     if state.get("lab_root") != str(lab_root):
@@ -474,6 +546,25 @@ def load_lab_state(lab_root: Path) -> dict:
     )
     if topology != expected:
         raise LabError("lab state topology does not match the shipped topology definition")
+    nonce = state.get("ownership_nonce")
+    marker = state.get("marker")
+    base_marker = expected["lab_marker"]
+    if not isinstance(marker, str) or not marker.startswith(base_marker + ":"):
+        raise LabError(f"lab state marker is not a harness ownership marker: {marker}")
+    if not isinstance(nonce, str) or not OWNERSHIP_NONCE_RE.fullmatch(nonce):
+        raise LabError("lab state lacks a valid per-render ownership nonce")
+    if marker != f"{base_marker}:{nonce}":
+        raise LabError("lab state marker is not bound to the render ownership nonce")
+    token_file = _owner_token_path(lab_root)
+    if not token_file.exists() and not token_file.is_symlink():
+        raise LabError(f"missing lab ownership token file: {token_file}")
+    _verify_owned_stat(token_file, "ownership token file", 0o600, directory=False)
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise LabError(f"cannot read lab ownership token file {token_file}: {error}") from error
+    if token != nonce:
+        raise LabError("lab ownership token file does not match the render ownership nonce")
     owned = state.get("owned_resources") or {}
     expected_bridges = {network["bridge"] for network in expected["networks"]}
     expected_taps = {tap for node in expected["nodes"] for tap in node["taps"].values()}
@@ -493,6 +584,13 @@ def load_lab_state(lab_root: Path) -> dict:
     expected_pids = [node["pid_file"] for node in expected["nodes"]]
     if owned.get("node_pids") != expected_pids:
         raise LabError("lab state node PID ownership does not match the topology")
+    inputs = state.get("inputs")
+    if (
+        not isinstance(inputs, dict)
+        or not isinstance(inputs.get("ch_binary"), str)
+        or not Path(inputs["ch_binary"]).is_absolute()
+    ):
+        raise LabError("lab state lacks a recorded cloud-hypervisor binary path")
     return state
 
 
@@ -588,35 +686,58 @@ def _render_meta_data(node: dict) -> str:
     return f"instance-id: {node['instance_id']}\nlocal-hostname: {node['name']}\n"
 
 
-def render_net_setup(topology: dict, lab_root: Path) -> str:
+def render_net_setup(topology: dict, lab_root: Path, ownership_nonce: str) -> str:
     management = next(net for net in topology["networks"] if net["name"] == "management")
     cidr = management["host_cidr"]
+    owner_alias = f"chv-nested-lab:{ownership_nonce}"
     lines = [
         "#!/bin/bash",
         "set -euo pipefail",
         f"# Generated by {CREATED_BY} for {topology['profile']} (lab-only).",
         f"# Owned lab root: {lab_root}",
         "# Creates only lab-prefixed bridges/taps and one scoped management NAT rule.",
+        "# Refuses to modify pre-existing links unless type and lab alias prove ownership.",
         "# It never changes the host primary NIC, default route, DNS, or /dev/kvm.",
+        "",
+        f"LAB_OWNER_ALIAS={_q(owner_alias)}",
         "",
         'if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]; then',
         '  echo "refusing: net.ipv4.ip_forward is not enabled; enable it explicitly per docs/labs/nested-lab.md" >&2',
         "  exit 1",
         "fi",
         "",
+        "require_lab_link() {",
+        '  local name="$1" kind="$2"',
+        '  local details',
+        '  if ! details="$(ip -d -j link show dev "$name" 2>/dev/null)"; then',
+        '    echo "refusing: cannot inspect existing link $name; not mutating it" >&2',
+        "    exit 1",
+        "  fi",
+        '  if ! printf \'%s\' "$details" | grep -Fq "\\"ifalias\\":\\"$LAB_OWNER_ALIAS\\"" \\',
+        '    || ! printf \'%s\' "$details" | grep -Fq "\\"info_kind\\":\\"$kind\\""; then',
+        '    echo "refusing: existing link $name is not a lab-owned $kind; not mutating it" >&2',
+        "    exit 1",
+        "  fi",
+        "}",
         "ensure_bridge() {",
         '  local name="$1" address="$2"',
-        '  if ip link show "$name" >/dev/null 2>&1; then',
-        '    ip addr replace "$address" dev "$name"',
+        '  if ip link show dev "$name" >/dev/null 2>&1; then',
+        '    require_lab_link "$name" bridge',
         "  else",
         '    ip link add name "$name" type bridge',
-        '    ip addr replace "$address" dev "$name"',
+        '    ip link set dev "$name" alias "$LAB_OWNER_ALIAS"',
         "  fi",
+        '  ip addr replace "$address" dev "$name"',
         '  ip link set "$name" up',
         "}",
         "ensure_tap() {",
         '  local name="$1" bridge="$2"',
-        '  ip link show "$name" >/dev/null 2>&1 || ip tuntap add dev "$name" mode tap user root',
+        '  if ip link show dev "$name" >/dev/null 2>&1; then',
+        '    require_lab_link "$name" tun',
+        "  else",
+        '    ip tuntap add dev "$name" mode tap user root',
+        '    ip link set dev "$name" alias "$LAB_OWNER_ALIAS"',
+        "  fi",
         '  ip link set "$name" master "$bridge"',
         '  ip link set "$name" up',
         "}",
@@ -792,78 +913,105 @@ def render_lab(
     kernel = _validate_regular_file(kernel, "kernel")
     initramfs = _validate_regular_file(initramfs, "initramfs")
 
+    ownership_nonce = secrets.token_hex(32)
+    marker = f"{topology['lab_marker']}:{ownership_nonce}"
+    staging: Path | None = None
     try:
-        lab_root.mkdir(mode=0o700)
-    except OSError as error:
-        raise LabError(f"cannot create lab root {lab_root}: {error}") from error
-    os.chmod(lab_root, 0o700)
-    if lab_root.is_symlink() or not lab_root.is_dir():
-        raise LabError(f"lab root was replaced while created: {lab_root}")
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix=f".{lab_root.name}.staging-",
+                dir=str(lab_root.parent),
+            )
+        )
+        os.chmod(staging, 0o700)
 
-    for node in topology["nodes"]:
-        node_dir = lab_root / node["name"]
-        node_dir.mkdir(mode=0o700)
+        for node in topology["nodes"]:
+            node_dir = staging / node["name"]
+            node_dir.mkdir(mode=0o700)
+            _write_new_file(
+                node_dir / "network-config",
+                _render_network_config(topology, node),
+                0o600,
+            )
+            _write_new_file(node_dir / "user-data", _render_user_data(pubkeys), 0o600)
+            _write_new_file(node_dir / "meta-data", _render_meta_data(node), 0o600)
+
         _write_new_file(
-            node_dir / "network-config",
-            _render_network_config(topology, node),
+            staging / "net-setup.sh",
+            render_net_setup(topology, lab_root, ownership_nonce),
+            0o755,
+        )
+        _write_new_file(
+            staging / "prepare-disks.sh",
+            render_prepare_disks(topology, lab_root, base_image),
+            0o755,
+        )
+        _write_new_file(
+            staging / "launch-nodes.sh",
+            render_launch_nodes(topology, lab_root, ch_binary, kernel, initramfs),
+            0o755,
+        )
+        _write_new_file(
+            staging / "verify-nodes.sh",
+            render_verify_nodes(topology, lab_root, lab_key),
+            0o755,
+        )
+
+        management = next(net for net in topology["networks"] if net["name"] == "management")
+        state = {
+            "schema": topology["lab_state_schema"],
+            "marker": marker,
+            "ownership_nonce": ownership_nonce,
+            "created_by": CREATED_BY,
+            "lab_root": str(lab_root),
+            "profile": topology["profile"],
+            "topology": topology,
+            "inputs": {
+                "lab_key": str(lab_key),
+                "base_image": str(base_image),
+                "ch_binary": str(ch_binary),
+                "kernel": str(kernel),
+                "initramfs": str(initramfs),
+            },
+            "owned_resources": {
+                "bridges": [network["bridge"] for network in topology["networks"]],
+                "taps": [
+                    tap for node in topology["nodes"] for tap in node["taps"].values()
+                ],
+                "nat_rules": [
+                    {
+                        "table": "nat",
+                        "chain": "POSTROUTING",
+                        "source": management["host_cidr"],
+                        "destination": management["host_cidr"],
+                    }
+                ],
+                "node_pids": [node["pid_file"] for node in topology["nodes"]],
+                "node_disks": [node["disk_file"] for node in topology["nodes"]],
+                "node_seeds": [node["seed_file"] for node in topology["nodes"]],
+            },
+        }
+        _write_new_file(
+            _owner_token_path(staging),
+            ownership_nonce + "\n",
             0o600,
         )
-        _write_new_file(node_dir / "user-data", _render_user_data(pubkeys), 0o600)
-        _write_new_file(node_dir / "meta-data", _render_meta_data(node), 0o600)
-
-    _write_new_file(
-        lab_root / "net-setup.sh", render_net_setup(topology, lab_root), 0o755
-    )
-    _write_new_file(
-        lab_root / "prepare-disks.sh",
-        render_prepare_disks(topology, lab_root, base_image),
-        0o755,
-    )
-    _write_new_file(
-        lab_root / "launch-nodes.sh",
-        render_launch_nodes(topology, lab_root, ch_binary, kernel, initramfs),
-        0o755,
-    )
-    _write_new_file(
-        lab_root / "verify-nodes.sh",
-        render_verify_nodes(topology, lab_root, lab_key),
-        0o755,
-    )
-
-    management = next(net for net in topology["networks"] if net["name"] == "management")
-    state = {
-        "schema": topology["lab_state_schema"],
-        "marker": topology["lab_marker"],
-        "created_by": CREATED_BY,
-        "lab_root": str(lab_root),
-        "profile": topology["profile"],
-        "topology": topology,
-        "inputs": {
-            "lab_key": str(lab_key),
-            "base_image": str(base_image),
-            "ch_binary": str(ch_binary),
-            "kernel": str(kernel),
-            "initramfs": str(initramfs),
-        },
-        "owned_resources": {
-            "bridges": [network["bridge"] for network in topology["networks"]],
-            "taps": [
-                tap for node in topology["nodes"] for tap in node["taps"].values()
-            ],
-            "nat_rules": [
-                {
-                    "table": "nat",
-                    "chain": "POSTROUTING",
-                    "source": management["host_cidr"],
-                    "destination": management["host_cidr"],
-                }
-            ],
-            "node_pids": [node["pid_file"] for node in topology["nodes"]],
-            "node_disks": [node["disk_file"] for node in topology["nodes"]],
-            "node_seeds": [node["seed_file"] for node in topology["nodes"]],
-        },
-    }
-    _write_new_file(_state_path(lab_root), json.dumps(state, indent=2) + "\n", 0o600)
+        _write_new_file(
+            _state_path(staging),
+            json.dumps(state, indent=2) + "\n",
+            0o600,
+        )
+        validate_new_lab_root_path(lab_root)
+        os.rename(staging, lab_root)
+        staging = None
+    except LabError:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except OSError as error:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise LabError(f"cannot render lab root {lab_root}: {error}") from error
     return state
 
 
@@ -897,16 +1045,65 @@ class HostOps:
     def process_cmdline(self, pid: int) -> list[str] | None:
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
+        except OSError as error:
+            raise LabError(f"cannot inspect command line for pid {pid}: {error}") from error
         parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
         return parts or None
 
-    def kill(self, pid: int, sig: int) -> None:
+    def process_start_time(self, pid: int) -> str | None:
         try:
-            os.kill(pid, sig)
-        except OSError:
-            pass
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError as error:
+            raise LabError(f"cannot inspect process identity for pid {pid}: {error}") from error
+        close_paren = stat_text.rfind(")")
+        if close_paren == -1:
+            raise LabError(f"cannot parse process identity for pid {pid}")
+        fields = stat_text[close_paren + 1 :].split()
+        if len(fields) < 20:
+            raise LabError(f"cannot parse process identity for pid {pid}")
+        state = fields[0]
+        if state == "Z":
+            return None
+        start_time = fields[19]
+        if not start_time.isdigit():
+            raise LabError(f"cannot parse process start time for pid {pid}")
+        return start_time
+
+    def open_pidfd(self, pid: int) -> int | None:
+        if not hasattr(signal, "pidfd_send_signal"):
+            return None
+        opener = getattr(os, "pidfd_open", None)
+        if opener is None:
+            return None
+        try:
+            return opener(pid, 0)
+        except ProcessLookupError:
+            return None
+        except OSError as error:
+            if error.errno in (errno.ENOSYS, errno.EINVAL):
+                return None
+            raise LabError(f"cannot open pidfd for pid {pid}: {error}") from error
+
+    def close_pidfd(self, fd: int) -> None:
+        try:
+            os.close(fd)
+        except OSError as error:
+            raise LabError(f"cannot close pidfd {fd}: {error}") from error
+
+    def kill(self, pid: int, sig: int, pidfd: int | None = None) -> None:
+        try:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig)
+            else:
+                os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        except OSError as error:
+            raise LabError(f"failed to send signal {sig} to pid {pid}: {error}") from error
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
@@ -938,7 +1135,7 @@ class HostOps:
         shutil.rmtree(path)
 
 
-def collect_host_observation(ops: HostOps, ch_binary: Path) -> dict:
+def collect_host_observation(ops: HostOps, ch_binary: Path, lab_root: Path) -> dict:
     """Collect read-only host facts for evaluate_preflight (no mutations)."""
     ip_addr = ops.run(["ip", "-j", "addr", "show"], check=True, timeout=15).stdout
     ip_route = ops.run(["ip", "-j", "route", "show"], check=True, timeout=15).stdout
@@ -1022,9 +1219,10 @@ def collect_host_observation(ops: HostOps, ch_binary: Path) -> dict:
     except AttributeError:
         affinity = os.cpu_count() or 0
 
+    disk_target = lab_root.parent
     free_disk_gib = 0.0
     try:
-        usage = os.statvfs(Path("/tmp"))
+        usage = os.statvfs(disk_target)
         free_disk_gib = usage.f_bavail * usage.f_frsize / (1024**3)
     except OSError:
         pass
@@ -1054,6 +1252,7 @@ def collect_host_observation(ops: HostOps, ch_binary: Path) -> dict:
         "kvm_device": kvm_device,
         "ip_forward": ip_forward,
         "free_disk_gib": free_disk_gib,
+        "disk_path": str(disk_target),
         "default_interface": default_interface,
         "links": links,
         "routes": routes,
@@ -1079,7 +1278,9 @@ def execute_provision(
     if ops.euid() != 0:
         raise LabError("provision --execute must run as root")
     validate_new_lab_root_path(lab_root)
-    observation = collect_host_observation(ops, ch_binary.expanduser().resolve())
+    observation = collect_host_observation(
+        ops, ch_binary.expanduser().resolve(), lab_root
+    )
     checks = evaluate_preflight(topology, observation)
     if not report_ok(checks):
         failures = [f"{c['name']}: {c['detail']}" for c in checks if not c["ok"]]
@@ -1098,36 +1299,258 @@ def execute_provision(
 # ---------------------------------------------------------------------------
 # Deprovision / cleanup (state-scoped only)
 # ---------------------------------------------------------------------------
-def _owned_pid_for_node(state: dict, node: dict, ops: HostOps) -> tuple[int | None, str]:
+def _recorded_ch_binary(state: dict) -> str:
+    inputs = state.get("inputs")
+    if not isinstance(inputs, dict):
+        raise LabError("lab state lacks recorded inputs")
+    value = inputs.get("ch_binary")
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise LabError("lab state lacks an absolute recorded cloud-hypervisor binary path")
+    return value
+
+
+def _disk_argument_matches(cmdline: list[str], disk_path: str) -> bool:
+    expected = f"path={disk_path}"
+    for index, arg in enumerate(cmdline):
+        value = None
+        if arg == "--disk" and index + 1 < len(cmdline):
+            value = cmdline[index + 1]
+        elif arg.startswith("--disk="):
+            value = arg.split("=", 1)[1]
+        if value is None:
+            continue
+        if value == expected or value.startswith(expected + ","):
+            return True
+    return False
+
+
+def _read_process_identity(ops: HostOps, pid: int) -> dict:
+    start_time = ops.process_start_time(pid)
+    if start_time is None:
+        cmdline = ops.process_cmdline(pid)
+        if cmdline:
+            return {
+                "status": "unresolved",
+                "start_time": None,
+                "cmdline": cmdline,
+                "detail": f"pid {pid} has a live command line but no readable start time",
+            }
+        return {"status": "dead", "start_time": None, "cmdline": None}
+    cmdline = ops.process_cmdline(pid)
+    if not cmdline:
+        if ops.process_start_time(pid) is None:
+            return {"status": "dead", "start_time": None, "cmdline": None}
+        return {
+            "status": "unresolved",
+            "start_time": start_time,
+            "cmdline": None,
+            "detail": f"pid {pid} is live but its command line cannot be read",
+        }
+    return {
+        "status": "live",
+        "start_time": start_time,
+        "cmdline": cmdline,
+    }
+
+
+def _inspect_node_pid(state: dict, node: dict, ops: HostOps) -> dict:
     lab_root = Path(state["lab_root"])
     pid_file = lab_root / node["pid_file"]
-    if not pid_file.is_file() or pid_file.is_symlink():
-        return None, "pid file absent"
+    if not pid_file.exists() and not pid_file.is_symlink():
+        return {"status": "absent", "detail": "pid file absent"}
+    if pid_file.is_symlink() or not pid_file.is_file():
+        return {
+            "status": "unresolved",
+            "detail": f"pid file is not a regular file: {pid_file}",
+        }
     try:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        return None, "pid file unreadable"
+        return {
+            "status": "unresolved",
+            "detail": f"pid file unreadable or invalid for {node['name']}",
+        }
     if pid <= 1:
-        return None, f"refusing invalid pid {pid}"
-    cmdline = ops.process_cmdline(pid)
-    if not cmdline:
-        return None, f"pid {pid} not running"
+        return {
+            "status": "unresolved",
+            "detail": f"refusing invalid pid {pid} for {node['name']}",
+        }
+    identity = _read_process_identity(ops, pid)
+    if identity["status"] == "dead":
+        return {
+            "status": "dead",
+            "pid": pid,
+            "detail": f"pid {pid} not running (stale pid file)",
+        }
+    if identity["status"] == "unresolved":
+        return {
+            "status": "unresolved",
+            "pid": pid,
+            "start_time": identity.get("start_time"),
+            "detail": (
+                f"pid {pid} is not provably dead or foreign for {node['name']} "
+                f"(not this lab's cloud-hypervisor; not killed): {identity['detail']}"
+            ),
+        }
+    cmdline = identity["cmdline"]
+    recorded_binary = _recorded_ch_binary(state)
+    if cmdline[0] != recorded_binary:
+        return {
+            "status": "unresolved",
+            "pid": pid,
+            "start_time": identity["start_time"],
+            "cmdline": cmdline,
+            "detail": (
+                f"pid {pid} is not this lab's cloud-hypervisor "
+                f"(recorded executable mismatch; not killed)"
+            ),
+        }
     disk_path = str(lab_root / node["disk_file"])
-    executable = Path(cmdline[0]).name
-    if executable != "cloud-hypervisor" or not any(disk_path in arg for arg in cmdline):
-        return None, f"pid {pid} is not this lab's cloud-hypervisor (not killed)"
-    return pid, "owned"
+    if not _disk_argument_matches(cmdline, disk_path):
+        return {
+            "status": "unresolved",
+            "pid": pid,
+            "start_time": identity["start_time"],
+            "cmdline": cmdline,
+            "detail": (
+                f"pid {pid} is not this lab's cloud-hypervisor "
+                f"(exact disk argument mismatch; not killed)"
+            ),
+        }
+    return {
+        "status": "owned",
+        "pid": pid,
+        "start_time": identity["start_time"],
+        "cmdline": cmdline,
+        "detail": "owned",
+    }
+
+
+def _owned_pid_for_node(state: dict, node: dict, ops: HostOps) -> tuple[int | None, str]:
+    info = _inspect_node_pid(state, node, ops)
+    if info["status"] == "owned":
+        return info["pid"], "owned"
+    return None, info["detail"]
+
+
+def _identity_is_same_owned(identity: dict, start_time: str, cmdline: list[str]) -> bool:
+    return (
+        identity.get("status") == "live"
+        and identity.get("start_time") == start_time
+        and identity.get("cmdline") == cmdline
+    )
+
+
+def _identity_gone_or_reused(identity: dict, expected_start_time: str) -> bool:
+    if identity.get("status") == "dead":
+        return True
+    current_start = identity.get("start_time")
+    return current_start is not None and current_start != expected_start_time
+
+
+def _wait_for_process_exit(
+    ops: HostOps,
+    pid: int,
+    expected_start_time: str,
+    attempts: int,
+    delay: float,
+) -> bool:
+    for attempt in range(attempts):
+        identity = _read_process_identity(ops, pid)
+        if _identity_gone_or_reused(identity, expected_start_time):
+            return True
+        if attempt + 1 < attempts:
+            ops.sleep(delay)
+    return False
+
+
+def _stop_owned_process(state: dict, node: dict, info: dict, ops: HostOps) -> str:
+    del state
+    pid = int(info["pid"])
+    expected_start_time = str(info["start_time"])
+    expected_cmdline = list(info["cmdline"])
+    pidfd = ops.open_pidfd(pid)
+    try:
+        identity = _read_process_identity(ops, pid)
+        if _identity_gone_or_reused(identity, expected_start_time):
+            return f"stopped {node['name']} pid {pid} (already exited)"
+        if not _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+            raise LabError(
+                f"refusing to signal pid {pid} for {node['name']}: "
+                "process identity changed before SIGTERM"
+            )
+        ops.kill(pid, signal.SIGTERM, pidfd=pidfd)
+        stopped = _wait_for_process_exit(
+            ops, pid, expected_start_time, attempts=15, delay=1.0
+        )
+        if not stopped:
+            identity = _read_process_identity(ops, pid)
+            if _identity_gone_or_reused(identity, expected_start_time):
+                stopped = True
+            elif _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+                # Revalidate immediately before the escalation signal so a
+                # reused PID can never be killed.
+                ops.kill(pid, signal.SIGKILL, pidfd=pidfd)
+                stopped = _wait_for_process_exit(
+                    ops, pid, expected_start_time, attempts=15, delay=0.2
+                )
+            else:
+                raise LabError(
+                    f"refusing to send SIGKILL to pid {pid} for {node['name']}: "
+                    "ownership could not be revalidated"
+                )
+        if not stopped:
+            identity = _read_process_identity(ops, pid)
+            if _identity_gone_or_reused(identity, expected_start_time):
+                stopped = True
+            elif _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+                raise LabError(
+                    f"pid {pid} for {node['name']} is still running after SIGKILL; "
+                    "not reporting stopped"
+                )
+            else:
+                raise LabError(
+                    f"refusing to report stopped for pid {pid} ({node['name']}): "
+                    "process absence could not be verified"
+                )
+        return f"stopped {node['name']} pid {pid}"
+    finally:
+        if pidfd is not None:
+            ops.close_pidfd(pidfd)
+
+
+def _require_current_state(state: dict) -> Path:
+    lab_root_value = state.get("lab_root") if isinstance(state, dict) else None
+    if not isinstance(lab_root_value, str) or not Path(lab_root_value).is_absolute():
+        raise LabError("lab state has no absolute lab_root")
+    lab_root = Path(lab_root_value)
+    _validate_lab_root_path_shape(lab_root)
+    if not lab_root.exists() and not lab_root.is_symlink():
+        raise LabError(f"lab root disappeared before operation: {lab_root}")
+    _validate_existing_lab_root_path(lab_root)
+    state_file = _state_path(lab_root)
+    if not state_file.exists() and not state_file.is_symlink():
+        raise LabError(f"missing harness ownership marker: {state_file}")
+    disk_state = load_lab_state(lab_root)
+    if disk_state != state:
+        raise LabError(
+            "lab ownership state on disk no longer matches the loaded lab state; refusing to touch it"
+        )
+    return lab_root
 
 
 def deprovision_actions(state: dict, ops: HostOps) -> list[str]:
     """Compute a read-only deprovision plan without mutating anything."""
     actions: list[str] = []
     for node in state["topology"]["nodes"]:
-        pid, detail = _owned_pid_for_node(state, node, ops)
-        if pid is None:
-            actions.append(f"skip stop {node['name']}: {detail}")
+        info = _inspect_node_pid(state, node, ops)
+        if info["status"] != "owned":
+            actions.append(f"skip stop {node['name']}: {info['detail']}")
         else:
-            actions.append(f"stop {node['name']} pid {pid} (cloud-hypervisor for lab disk)")
+            actions.append(
+                f"stop {node['name']} pid {info['pid']} "
+                "(recorded cloud-hypervisor for exact lab disk)"
+            )
     owned = state["owned_resources"]
     for tap in owned["taps"]:
         if ops.link_exists(tap):
@@ -1153,26 +1576,29 @@ def execute_deprovision(
     ops = ops or HostOps()
     if execute and ops.euid() != 0:
         raise LabError("deprovision --execute must run as root")
+    _require_current_state(state)
     if not execute:
         return deprovision_actions(state, ops)
     actions: list[str] = []
-
-    for node in state["topology"]["nodes"]:
-        pid, detail = _owned_pid_for_node(state, node, ops)
-        if pid is None:
-            if detail != "pid file absent" and detail != "pid file unreadable":
-                actions.append(f"skip stop {node['name']}: {detail}")
-            continue
-        ops.kill(pid, signal.SIGTERM)
-        for _ in range(15):
-            if not ops.process_cmdline(pid):
-                break
-            ops.sleep(1)
-        if ops.process_cmdline(pid):
-            ops.kill(pid, signal.SIGKILL)
-            ops.sleep(0.2)
-        actions.append(f"stopped {node['name']} pid {pid}")
-
+    inspections = [
+        (node, _inspect_node_pid(state, node, ops))
+        for node in state["topology"]["nodes"]
+    ]
+    unresolved = [
+        f"{node['name']}: {info['detail']}"
+        for node, info in inspections
+        if info["status"] == "unresolved"
+    ]
+    if unresolved:
+        raise LabError(
+            "refusing deprovision while recorded PID ownership is unresolved: "
+            + "; ".join(unresolved)
+        )
+    for node, info in inspections:
+        if info["status"] == "owned":
+            actions.append(_stop_owned_process(state, node, info, ops))
+        elif info["status"] == "dead":
+            actions.append(f"skip stop {node['name']}: {info['detail']}")
     for tap in state["owned_resources"]["taps"]:
         if ops.link_exists(tap):
             ops.run(["ip", "link", "del", tap], check=True, timeout=30)
@@ -1208,9 +1634,15 @@ def execute_deprovision(
 def cleanup_residuals(state: dict, ops: HostOps) -> list[str]:
     residuals: list[str] = []
     for node in state["topology"]["nodes"]:
-        pid, detail = _owned_pid_for_node(state, node, ops)
-        if pid is not None:
-            residuals.append(f"lab VMM still running for {node['name']} pid {pid} ({detail})")
+        info = _inspect_node_pid(state, node, ops)
+        if info["status"] == "owned":
+            residuals.append(
+                f"lab VMM still running for {node['name']} pid {info['pid']}"
+            )
+        elif info["status"] == "unresolved":
+            residuals.append(
+                f"unresolved live PID for {node['name']}: {info['detail']}"
+            )
     for tap in state["owned_resources"]["taps"]:
         if ops.link_exists(tap):
             residuals.append(f"tap still exists: {tap}")
@@ -1230,11 +1662,11 @@ def execute_cleanup(
 ) -> list[str]:
     """Deprovision, verify absence of owned resources, then remove lab root."""
     ops = ops or HostOps()
-    lab_root = Path(state["lab_root"])
+    if execute and ops.euid() != 0:
+        raise LabError("cleanup --execute must run as root")
+    lab_root = _require_current_state(state)
     if not execute:
         return deprovision_actions(state, ops) + [f"remove lab root {lab_root}"]
-    if ops.euid() != 0:
-        raise LabError("cleanup --execute must run as root")
     actions = execute_deprovision(state, ops, execute=True)
     residuals = cleanup_residuals(state, ops)
     if residuals:
@@ -1242,10 +1674,20 @@ def execute_cleanup(
             "refusing to remove lab root while owned resources remain: "
             + "; ".join(residuals)
         )
+    # Re-read and revalidate ownership, mode, nonce, and marker immediately
+    # before recursive deletion.
+    lab_root = _require_current_state(state)
     if lab_root.is_symlink() or not lab_root.is_dir():
         raise LabError(f"lab root is not a real directory: {lab_root}")
-    if not _state_path(lab_root).is_file():
+    if not _state_path(lab_root).is_file() or _state_path(lab_root).is_symlink():
         raise LabError(f"ownership marker disappeared before cleanup: {_state_path(lab_root)}")
+    if (
+        not _owner_token_path(lab_root).is_file()
+        or _owner_token_path(lab_root).is_symlink()
+    ):
+        raise LabError(
+            f"ownership token disappeared before cleanup: {_owner_token_path(lab_root)}"
+        )
     ops.remove_tree(lab_root)
     actions.append(f"removed lab root {lab_root}")
     return actions
@@ -1351,7 +1793,7 @@ def main(argv: list[str] | None = None) -> int:
             topology = build_topology(args.profile, control_plane_node=args.control_plane_node)
             validate_new_lab_root_path(args.lab_root)
             ops = HostOps()
-            observation = collect_host_observation(ops, args.ch_binary)
+            observation = collect_host_observation(ops, args.ch_binary, args.lab_root)
             checks = evaluate_preflight(topology, observation)
             if args.json:
                 print(

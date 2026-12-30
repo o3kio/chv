@@ -20,22 +20,29 @@ new qualification matrix, change any evidence tier, or close #480.
 
 | Area | This slice | Status |
 |---|---|---|
-| 3-node and parameterized 5-node topology definition | `topology.json` + `build_topology()`; 3-node is the existing node1/node3 agents + node2 control-plane shape; 5-node adds node4/node5 as agents | code + offline unit tests |
-| Host-safety preflight | root, x86_64, `/dev/kvm` char device, nested `svm`/`npt` (or `vmx`), `ip_forward=1`, CPU/memory/disk reserve, required tools, Cloud Hypervisor executable/version, protected interface/CIDR and foreign link/route/address collision checks | code + offline unit tests; **not run against a live host by this slice** |
-| Render path | deterministic cloud-init network/meta/user-data, `net-setup.sh`, `prepare-disks.sh`, `launch-nodes.sh`, `verify-nodes.sh`, owned `lab-state.json`; renders only, mutates nothing | code + offline unit tests + `bash -n` on rendered scripts |
+| 3-node and parameterized 5-node topology definition | `topology.json` + `build_topology()`; 3-node is the existing node1/node3 agents + node2 control-plane shape; 5-node adds node4/node5 as agents; validation rejects duplicate MAC/address/tap, node address colliding with host/gateway, protected interface names on bridges/taps, and overlapping networks/protected CIDRs | code + offline unit tests |
+| Host-safety preflight | root, x86_64, `/dev/kvm` char device, nested `svm`/`npt` (or `vmx`), `ip_forward=1`, CPU/memory reserve, free disk on the requested lab root's existing parent filesystem, required tools, Cloud Hypervisor executable/version, protected interface/CIDR and foreign link/route/address collision checks | code + offline unit tests; **not run against a live host by this slice** |
+| Render path | deterministic cloud-init network/meta/user-data, `net-setup.sh`, `prepare-disks.sh`, `launch-nodes.sh`, `verify-nodes.sh`, `lab-state.json`, and a per-render ownership nonce/token; staged in a sibling temporary directory and renamed into the final lab root only after all assets and ownership files exist (failed renders clean up the staging directory); renders only, mutates nothing | code + offline unit tests + `bash -n` on rendered scripts |
 | Provision path | requires `--execute` and root; runs preflight, renders into a fresh lab root, then executes disk/network/launch/verify scripts | implemented, **not live-run**; live failures require verification |
-| Deprovision path | state-scoped only: kills only recorded `cloud-hypervisor` PIDs whose argv contains this lab root's disk path, deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership marker | code + offline unit tests with fake host ops |
-| Cleanup path | deprovision + verify no owned residue + remove lab root; without `--execute` prints plan only | code + offline unit tests with fake host ops |
+| Deprovision path | state-scoped only: stops recorded PIDs only when the executable exactly matches the recorded binary path and the argv has an exact `--disk path=<lab-root>/<disk-file>,...` argument; revalidates PID start time and exact argv (with pidfd when available) immediately before SIGTERM and SIGKILL, verifies process absence, and propagates signal failures; deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership state, wrong root/token ownership or mode, and any unresolved or mismatched live PID | code + offline unit tests with fake host ops |
+| Cleanup path | validates denied roots/basename/symlinks/root ownership/mode and state/token ownership/mode/nonce, deprovisions + verifies no owned or unresolved live PID residue + revalidates ownership before removing the lab root; never removes the root on an unresolved live PID; without `--execute` prints plan only | code + offline unit tests with fake host ops |
 | Scenario executor / assertions / evidence runner | **not implemented in this slice** | declared below; requires live #480 work |
 | 5-node live topology | parameterized and rendered offline only | **never live-tested**; no 5-node capacity/lane claim |
 
 The harness does not modify the host primary NIC, default route, DNS, SSH
 path, or `/dev/kvm`; it requires `net.ipv4.ip_forward=1` to already be set
 rather than changing host forwarding itself. It refuses a lab root whose
-basename is unsafe, that already exists, or whose path has a symlink
-component. The only host network mutation path is the generated
-`net-setup.sh` plus the scoped management `MASQUERADE` rule, and cleanup
-removes only the resource names recorded in the harness-owned state file.
+basename is unsafe, that is/contains denied paths such as `/tmp` or `/var`,
+that already exists, or whose path has a symlink component. For any destructive
+operation it also requires the lab root, state file, and ownership-token file to
+be owned by the effective user (root for `--execute`) with modes `0700`/`0600`
+and a per-render nonce matching the marker/state and token file. The only host
+network mutation path is the generated `net-setup.sh` plus the scoped
+management `MASQUERADE` rule; `net-setup.sh` fails closed rather than modifying
+pre-existing links whose type and per-render lab alias do not prove harness
+ownership. Cleanup removes only the resource names recorded in the
+harness-owned state file and only after revalidating ownership and confirming no
+recorded VMM PID remains unresolved.
 
 ## 2. Harness command surface (live path unverified)
 

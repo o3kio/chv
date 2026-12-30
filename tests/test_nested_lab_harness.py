@@ -12,6 +12,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -136,11 +137,13 @@ class TopologyTests(unittest.TestCase):
 
         overlapping_cidr = copy.deepcopy(base)
         overlapping_cidr["networks"][1]["host_cidr"] = "192.168.122.128/25"
+        overlapping_cidr["networks"][1]["host_address"] = "192.168.122.129/25"
         with self.assertRaisesRegex(NESTED_LAB.LabError, "overlaps"):
             NESTED_LAB.validate_topology(overlapping_cidr)
 
         protected_overlap = copy.deepcopy(base)
         protected_overlap["networks"][2]["host_cidr"] = "10.1.199.0/24"
+        protected_overlap["networks"][2]["host_address"] = "10.1.199.1/24"
         with self.assertRaisesRegex(NESTED_LAB.LabError, "protected CIDR"):
             NESTED_LAB.validate_topology(protected_overlap)
 
@@ -154,6 +157,26 @@ class TopologyTests(unittest.TestCase):
         duplicate_address["nodes"][1]["addresses"]["storage"] = base["nodes"][0]["addresses"]["storage"]
         with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate node address"):
             NESTED_LAB.validate_topology(duplicate_address)
+
+        gateway_collision = copy.deepcopy(base)
+        gateway_collision["nodes"][0]["addresses"]["management"] = "192.168.122.1/24"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "host/gateway"):
+            NESTED_LAB.validate_topology(gateway_collision)
+
+        protected_bridge = copy.deepcopy(base)
+        protected_bridge["protected"]["interfaces"].append("br-lab-mgmt")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "protected host interface"):
+            NESTED_LAB.validate_topology(protected_bridge)
+
+        protected_tap = copy.deepcopy(base)
+        protected_tap["protected"]["interfaces"].append("tap-n1-mgmt")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "protected host interface"):
+            NESTED_LAB.validate_topology(protected_tap)
+
+        empty_protected = copy.deepcopy(base)
+        empty_protected["protected"]["interfaces"] = []
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "protected interfaces must be non-empty"):
+            NESTED_LAB.validate_topology(empty_protected)
 
     def test_network_safety_rejects_collisions_and_accepts_owned_links(self):
         topology = NESTED_LAB.build_topology("3-node")
@@ -281,6 +304,70 @@ class PreflightTests(unittest.TestCase):
         observation["links"].append({"name": "br-lab-storage", "addresses": []})
         self.assert_single_failure(observation, "network_safety", "br-lab-storage")
 
+    def test_collect_host_observation_checks_target_lab_root_filesystem(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        temp = Path(tempdir.name)
+        target_parent = temp / "target"
+        target_parent.mkdir()
+        lab_root = target_parent / "nested-lab"
+        ch_binary = temp / "cloud-hypervisor"
+        ch_binary.write_text("#!/bin/sh\necho cloud-hypervisor v55.0\n", encoding="utf-8")
+        ch_binary.chmod(0o755)
+
+        class ProbeOps(NESTED_LAB.HostOps):
+            def euid(self):
+                return 0
+
+            def run(self, argv, check=False, timeout=120):
+                if argv == ["ip", "-j", "addr", "show"]:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps(
+                            [
+                                {"ifname": "lo", "addr_info": []},
+                                {
+                                    "ifname": "eth0",
+                                    "addr_info": [
+                                        {
+                                            "family": "inet",
+                                            "local": "10.1.199.5",
+                                            "prefixlen": 24,
+                                        }
+                                    ],
+                                },
+                            ]
+                        ),
+                        stderr="",
+                    )
+                if argv == ["ip", "-j", "route", "show"]:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps([{"dst": "default", "dev": "eth0"}]),
+                        stderr="",
+                    )
+                if argv == [str(ch_binary), "--version"]:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout="cloud-hypervisor v55.0\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected probe command: {argv}")
+
+        fake_usage = mock.Mock(f_bavail=100, f_frsize=1024**3)
+        with mock.patch.object(NESTED_LAB.os, "statvfs", return_value=fake_usage) as statvfs_mock:
+            observation = NESTED_LAB.collect_host_observation(
+                ProbeOps(), ch_binary, lab_root
+            )
+        statvfs_mock.assert_called_once_with(target_parent)
+        self.assertEqual(observation["disk_path"], str(target_parent))
+        self.assertEqual(observation["free_disk_gib"], 100.0)
+        checks = NESTED_LAB.evaluate_preflight(
+            NESTED_LAB.build_topology("3-node"), observation
+        )
+        detail = checks_by_name(checks)["disk_capacity"]["detail"]
+        self.assertIn(f"path={target_parent}", detail)
+
     def test_intel_vmx_flag_is_accepted(self):
         observation = good_observation()
         observation["cpu_flags"] = ["vmx"]
@@ -332,8 +419,13 @@ class RenderTests(unittest.TestCase):
             state = self.render("3-node")
 
         self.assertEqual(state["schema"], "chv-nested-lab-state-v1")
-        self.assertEqual(state["marker"], "chv-nested-lab-disposable-v1")
+        nonce = state["ownership_nonce"]
+        self.assertRegex(nonce, r"^[0-9a-f]{64}$")
+        self.assertEqual(state["marker"], f"chv-nested-lab-disposable-v1:{nonce}")
         self.assertEqual(state["created_by"], "scripts/labs/nested-lab/nested_lab.py")
+        token_file = self.lab_root / NESTED_LAB.OWNER_TOKEN_FILE
+        self.assertEqual(token_file.read_text(encoding="utf-8").strip(), nonce)
+        self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(state["lab_root"], str(self.lab_root))
         self.assertEqual(state["profile"], "3-node")
         self.assertEqual(
@@ -381,6 +473,10 @@ class RenderTests(unittest.TestCase):
         net_setup = (self.lab_root / "net-setup.sh").read_text(encoding="utf-8")
         self.assertIn("ensure_bridge br-lab-mgmt 192.168.122.1/24", net_setup)
         self.assertIn("iptables -t nat", net_setup)
+        self.assertIn("require_lab_link", net_setup)
+        self.assertIn(f"chv-nested-lab:{nonce}", net_setup)
+        self.assertIn('require_lab_link "$name" bridge', net_setup)
+        self.assertIn('require_lab_link "$name" tun', net_setup)
         self.assertNotIn("sysctl -w", net_setup)
         self.assertNotIn("eth0", net_setup)
 
@@ -419,6 +515,23 @@ class RenderTests(unittest.TestCase):
         with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
             self.render(lab_root=link / "nested-lab")
         self.assertFalse((real / "nested-lab").exists())
+
+    def test_failed_render_cleans_staging_without_leaving_partial_lab_root(self):
+        original = NESTED_LAB._write_new_file
+        calls = 0
+
+        def failing_write(path, content, mode):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise NESTED_LAB.LabError("injected render failure")
+            return original(path, content, mode)
+
+        with mock.patch.object(NESTED_LAB, "_write_new_file", side_effect=failing_write):
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "injected render failure"):
+                self.render()
+        self.assertFalse(self.lab_root.exists())
+        self.assertEqual(list(self.temp.glob(".nested-lab.staging-*")), [])
 
     def test_render_refuses_bad_inputs_without_creating_lab_root(self):
         bad_key = self.temp / "bad_key"
@@ -473,19 +586,34 @@ class FakeHostOps(NESTED_LAB.HostOps):
         *,
         euid: int = 0,
         cmdlines: dict[int, list[str]] | None = None,
+        start_times: dict[int, str] | None = None,
         links: set[str] | None = None,
         nat_rules: set[tuple[str, str, str]] | None = None,
         sticky_links: set[str] | None = None,
+        sticky_pids: set[int] | None = None,
+        pidfd_supported: bool = True,
+        kill_error: Exception | None = None,
+        on_kill=None,
     ):
         self._euid = euid
         self.cmdlines = {pid: list(cmdline) for pid, cmdline in (cmdlines or {}).items()}
+        self.start_times = {pid: f"start-{pid}" for pid in self.cmdlines}
+        if start_times:
+            self.start_times.update({int(pid): str(value) for pid, value in start_times.items()})
         self.links = set(links or ())
         self.nat_rules = set(nat_rules or ())
         self.sticky_links = set(sticky_links or ())
+        self.sticky_pids = set(sticky_pids or ())
+        self.pidfd_supported = pidfd_supported
+        self.kill_error = kill_error
+        self.on_kill = on_kill
         self.calls: list[tuple[str, object]] = []
         self.kills: list[tuple[int, int]] = []
         self.removed: list[Path] = []
         self.sleeps = 0
+        self.pidfds: dict[int, int] = {}
+        self.closed_pidfds: list[int] = []
+        self.next_pidfd = 500
 
     def euid(self) -> int:
         return self._euid
@@ -515,10 +643,35 @@ class FakeHostOps(NESTED_LAB.HostOps):
         cmdline = self.cmdlines.get(pid)
         return list(cmdline) if cmdline else None
 
-    def kill(self, pid: int, sig: int) -> None:
+    def process_start_time(self, pid: int):
+        return self.start_times.get(pid)
+
+    def open_pidfd(self, pid: int):
+        if not self.pidfd_supported:
+            return None
+        if pid not in self.start_times:
+            return None
+        fd = self.next_pidfd
+        self.next_pidfd += 1
+        self.pidfds[fd] = pid
+        return fd
+
+    def close_pidfd(self, fd: int) -> None:
+        if self.pidfds.pop(fd, None) is None:
+            raise AssertionError(f"closing unknown pidfd {fd}")
+        self.closed_pidfds.append(fd)
+
+    def kill(self, pid: int, sig: int, pidfd: int | None = None) -> None:
         self.kills.append((pid, sig))
-        if sig in (NESTED_LAB.signal.SIGTERM, NESTED_LAB.signal.SIGKILL):
+        if pidfd is not None and self.pidfds.get(pidfd) != pid:
+            raise AssertionError(f"pidfd {pidfd} does not match pid {pid}")
+        if self.kill_error is not None:
+            raise self.kill_error
+        if pid not in self.sticky_pids:
             self.cmdlines.pop(pid, None)
+            self.start_times.pop(pid, None)
+        if self.on_kill is not None:
+            self.on_kill(pid, sig)
 
     def sleep(self, seconds: float) -> None:
         self.sleeps += 1
@@ -572,11 +725,12 @@ class StateAndCleanupTests(unittest.TestCase):
 
     def owned_ops(self, **kwargs) -> FakeHostOps:
         cmdlines = {}
+        recorded_binary = self.state["inputs"]["ch_binary"]
         for node in self.state["topology"]["nodes"]:
             pid = 1000 + node["index"]
             (self.lab_root / node["pid_file"]).write_text(f"{pid}\n", encoding="utf-8")
             cmdlines[pid] = [
-                "/usr/bin/cloud-hypervisor",
+                recorded_binary,
                 "--disk",
                 f"path={self.lab_root}/{node['disk_file']},image_type=qcow2",
             ]
@@ -599,6 +753,7 @@ class StateAndCleanupTests(unittest.TestCase):
         loaded = NESTED_LAB.load_lab_state(self.lab_root)
         self.assertEqual(loaded, self.state)
         self.assertTrue((self.lab_root / "lab-state.json").is_file())
+        self.assertTrue((self.lab_root / NESTED_LAB.OWNER_TOKEN_FILE).is_file())
 
     def test_load_lab_state_rejects_tampering(self):
         original = (self.lab_root / "lab-state.json").read_text(encoding="utf-8")
@@ -606,6 +761,12 @@ class StateAndCleanupTests(unittest.TestCase):
         mutations = [
             (lambda state: state.update(schema="other"), "unsupported lab state schema"),
             (lambda state: state.update(marker="not-ours"), "not a harness ownership marker"),
+            (lambda state: state.update(marker="chv-nested-lab-disposable-v1"), "not a harness ownership marker"),
+            (
+                lambda state: state.update(ownership_nonce="0" * 64),
+                "not bound to the render ownership nonce",
+            ),
+            (lambda state: state.update(ownership_nonce="not-a-nonce"), "per-render ownership nonce"),
             (lambda state: state.update(created_by="someone-else"), "created_by mismatch"),
             (lambda state: state.update(lab_root="/tmp/other-lab"), "refusing to touch it"),
             (lambda state: state["topology"].update(control_plane_node="node1"), "does not match"),
@@ -613,6 +774,7 @@ class StateAndCleanupTests(unittest.TestCase):
             (lambda state: state["owned_resources"].update(taps=[]), "tap ownership"),
             (lambda state: state["owned_resources"].update(nat_rules=[]), "NAT ownership"),
             (lambda state: state["owned_resources"].update(node_pids=[]), "PID ownership"),
+            (lambda state: state["inputs"].update(ch_binary="relative/cloud-hypervisor"), "recorded cloud-hypervisor binary path"),
         ]
         for mutate, expected in mutations:
             with self.subTest(expected=expected):
@@ -621,6 +783,7 @@ class StateAndCleanupTests(unittest.TestCase):
                 with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
                     NESTED_LAB.load_lab_state(self.lab_root)
 
+        (self.lab_root / "lab-state.json").write_text(original, encoding="utf-8")
         (self.lab_root / "lab-state.json").unlink()
         with self.assertRaisesRegex(NESTED_LAB.LabError, "missing harness ownership marker"):
             NESTED_LAB.load_lab_state(self.lab_root)
@@ -631,8 +794,102 @@ class StateAndCleanupTests(unittest.TestCase):
         real.write_text(state_file.read_text(encoding="utf-8"), encoding="utf-8")
         state_file.unlink()
         state_file.symlink_to(real)
-        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component|missing harness ownership marker"):
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
             NESTED_LAB.load_lab_state(self.lab_root)
+
+        state_file.unlink()
+        state_file.write_text(real.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(state_file, 0o600)
+        root_link = self.temp / "linked-lab"
+        root_link.symlink_to(self.lab_root)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            NESTED_LAB.load_lab_state(root_link)
+
+    def test_load_lab_state_rejects_token_tamper_and_missing_token(self):
+        token_file = self.lab_root / NESTED_LAB.OWNER_TOKEN_FILE
+        original = token_file.read_text(encoding="utf-8")
+        token_file.write_text("0" * 64 + "\n", encoding="utf-8")
+        os.chmod(token_file, 0o600)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "does not match"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+        token_file.write_text(original, encoding="utf-8")
+        token_file.unlink()
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "missing lab ownership token"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+
+    def test_cleanup_rejects_denied_roots_and_forged_static_marker(self):
+        for denied in (Path("/tmp"), Path("/var")):
+            with self.subTest(denied=denied):
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "refusing insecure lab root"):
+                    NESTED_LAB.load_lab_state(denied)
+
+        denied_state = copy.deepcopy(self.state)
+        denied_state["lab_root"] = "/tmp"
+        ops = FakeHostOps(euid=0)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "refusing insecure lab root"):
+            NESTED_LAB.execute_cleanup(denied_state, ops, execute=True)
+        self.assertEqual(ops.removed, [])
+        self.assertTrue(Path("/tmp").is_dir())
+
+        forged = self.temp / "forged-lab"
+        forged.mkdir(mode=0o700)
+        os.chmod(forged, 0o700)
+        forged_state = copy.deepcopy(self.state)
+        forged_state["lab_root"] = str(forged)
+        forged_state["marker"] = "chv-nested-lab-disposable-v1"
+        forged_state.pop("ownership_nonce", None)
+        forged_state_file = forged / "lab-state.json"
+        forged_state_file.write_text(json.dumps(forged_state, indent=2) + "\n", encoding="utf-8")
+        os.chmod(forged_state_file, 0o600)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "not a harness ownership marker"):
+            NESTED_LAB.load_lab_state(forged)
+        ops = FakeHostOps(euid=0)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "not a harness ownership marker"):
+            NESTED_LAB.execute_cleanup(forged_state, ops, execute=True)
+        self.assertEqual(ops.removed, [])
+        self.assertTrue(forged_state_file.is_file())
+
+    def test_cleanup_rejects_wrong_owner_mode_or_token(self):
+        state_file = self.lab_root / "lab-state.json"
+        token_file = self.lab_root / NESTED_LAB.OWNER_TOKEN_FILE
+        original_token = token_file.read_text(encoding="utf-8")
+
+        os.chmod(self.lab_root, 0o755)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must have mode 0700"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+        ops = FakeHostOps(euid=0)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must have mode 0700"):
+            NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+        self.assertEqual(ops.removed, [])
+        os.chmod(self.lab_root, 0o700)
+
+        os.chmod(state_file, 0o644)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must have mode 0600"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+        os.chmod(state_file, 0o600)
+
+        os.chmod(token_file, 0o644)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must have mode 0600"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+        os.chmod(token_file, 0o600)
+
+        token_file.write_text("1" * 64 + "\n", encoding="utf-8")
+        os.chmod(token_file, 0o600)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "does not match"):
+            NESTED_LAB.load_lab_state(self.lab_root)
+        token_file.write_text(original_token, encoding="utf-8")
+        os.chmod(token_file, 0o600)
+
+        if os.geteuid() == 0:
+            os.chown(self.lab_root, 65534, -1)
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "owned by uid 65534"):
+                NESTED_LAB.load_lab_state(self.lab_root)
+            os.chown(self.lab_root, 0, -1)
+            os.chown(state_file, 65534, -1)
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "owned by uid 65534"):
+                NESTED_LAB.load_lab_state(self.lab_root)
+            os.chown(state_file, 0, -1)
+        self.assertTrue(self.lab_root.is_dir())
 
     def test_deprovision_dry_run_never_mutates(self):
         ops = self.owned_ops()
@@ -649,29 +906,165 @@ class StateAndCleanupTests(unittest.TestCase):
 
     def test_deprovision_execute_stops_only_owned_vms_and_links(self):
         ops = self.owned_ops()
-        foreign_pid = 2001
-        ops.cmdlines[foreign_pid] = [
-            "/usr/bin/cloud-hypervisor",
-            "--disk",
-            "path=/tmp/some-other-lab/node1.qcow2,image_type=qcow2",
-        ]
-        state = copy.deepcopy(self.state)
-        # Point node1 at the foreign process without changing the owned name:
-        # the ownership check must reject the mismatched disk path.
-        (self.lab_root / "node1.pid").write_text(f"{foreign_pid}\n", encoding="utf-8")
-        pid, detail = NESTED_LAB._owned_pid_for_node(state, state["topology"]["nodes"][0], ops)
-        self.assertIsNone(pid)
-        self.assertIn("not this lab's cloud-hypervisor", detail)
-
-        actions = NESTED_LAB.execute_deprovision(state, ops, execute=True)
-        self.assertNotIn((foreign_pid, NESTED_LAB.signal.SIGTERM), ops.kills)
-        self.assertTrue(any("not this lab's cloud-hypervisor" in action for action in actions))
-        self.assertIn((1002, NESTED_LAB.signal.SIGTERM), ops.kills)
-        self.assertIn((1003, NESTED_LAB.signal.SIGTERM), ops.kills)
+        actions = NESTED_LAB.execute_deprovision(self.state, ops, execute=True)
+        for node in self.state["topology"]["nodes"]:
+            pid = 1000 + node["index"]
+            self.assertIn((pid, NESTED_LAB.signal.SIGTERM), ops.kills)
+            self.assertIn(f"stopped {node['name']} pid {pid}", actions)
+        self.assertNotIn(NESTED_LAB.signal.SIGKILL, [sig for _, sig in ops.kills])
         self.assertEqual(ops.links, set())
         self.assertEqual(ops.nat_rules, set())
+        self.assertEqual(ops.pidfds, {})
+        self.assertEqual(len(ops.closed_pidfds), 3)
         self.assertTrue(any(action.startswith("deleted bridge br-lab-mgmt") for action in actions))
         self.assertTrue(any("deleted nat rule" in action for action in actions))
+
+    def test_pid_matching_uses_recorded_versioned_binary_and_exact_disk_argument(self):
+        alt_binary = self.temp / "cloud-hypervisor-v55"
+        alt_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        alt_binary.chmod(0o755)
+        self.rewrite_state(lambda state: state["inputs"].update(ch_binary=str(alt_binary)))
+        state = NESTED_LAB.load_lab_state(self.lab_root)
+        node = state["topology"]["nodes"][0]
+        pid = 3001
+        disk_path = str(self.lab_root / node["disk_file"])
+        (self.lab_root / node["pid_file"]).write_text(f"{pid}\n", encoding="utf-8")
+        ops = FakeHostOps(
+            cmdlines={
+                pid: [
+                    str(alt_binary),
+                    "--disk",
+                    f"path={disk_path},image_type=qcow2",
+                ]
+            },
+            start_times={pid: "42"},
+        )
+        owned_pid, detail = NESTED_LAB._owned_pid_for_node(state, node, ops)
+        self.assertEqual((owned_pid, detail), (pid, "owned"))
+        self.assertTrue(
+            NESTED_LAB._disk_argument_matches(
+                [str(alt_binary), f"--disk=path={disk_path},image_type=qcow2"],
+                disk_path,
+            )
+        )
+        actions = NESTED_LAB.execute_deprovision(state, ops, execute=True)
+        self.assertIn((pid, NESTED_LAB.signal.SIGTERM), ops.kills)
+        self.assertIn(f"stopped node1 pid {pid}", actions)
+
+    def test_live_unrecognized_prefix_and_unverifiable_pids_fail_closed(self):
+        node = self.state["topology"]["nodes"][0]
+        pid_file = self.lab_root / node["pid_file"]
+        disk_path = str(self.lab_root / node["disk_file"])
+        recorded_binary = self.state["inputs"]["ch_binary"]
+        pid = 4001
+        scenarios = [
+            (
+                "unrecognized binary",
+                {
+                    pid: [
+                        "/usr/bin/cloud-hypervisor",
+                        "--disk",
+                        f"path={disk_path},image_type=qcow2",
+                    ]
+                },
+                {pid: "50"},
+            ),
+            (
+                "disk prefix false match",
+                {
+                    pid: [
+                        recorded_binary,
+                        "--disk",
+                        f"path={disk_path}.evil,image_type=qcow2",
+                    ]
+                },
+                {pid: "51"},
+            ),
+            (
+                "live pid without readable cmdline",
+                {},
+                {pid: "52"},
+            ),
+        ]
+        for label, cmdlines, start_times in scenarios:
+            with self.subTest(label=label):
+                pid_file.write_text(f"{pid}\n", encoding="utf-8")
+                ops = FakeHostOps(
+                    cmdlines=cmdlines,
+                    start_times=start_times,
+                )
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "unresolved"):
+                    NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+                self.assertEqual(ops.kills, [])
+                self.assertEqual(ops.removed, [])
+                self.assertTrue(self.lab_root.is_dir())
+
+        for invalid in ("not-a-pid", "0", "-5", "1"):
+            with self.subTest(invalid=invalid):
+                pid_file.write_text(invalid + "\n", encoding="utf-8")
+                ops = FakeHostOps(euid=0)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "unresolved"):
+                    NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+                self.assertEqual(ops.removed, [])
+                self.assertTrue(self.lab_root.is_dir())
+
+        # Point node1 at a live process in another lab path: fail closed, never
+        # kill it and never delete the lab root.
+        pid = 4002
+        pid_file.write_text(f"{pid}\n", encoding="utf-8")
+        foreign_pid_ops = FakeHostOps(
+            cmdlines={
+                pid: [
+                    recorded_binary,
+                    "--disk",
+                    "path=/tmp/some-other-lab/node1.qcow2,image_type=qcow2",
+                ]
+            },
+            start_times={pid: "53"},
+        )
+        owned_pid, detail = NESTED_LAB._owned_pid_for_node(
+            self.state, node, foreign_pid_ops
+        )
+        self.assertIsNone(owned_pid)
+        self.assertIn("not this lab's cloud-hypervisor", detail)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "unresolved"):
+            NESTED_LAB.execute_deprovision(self.state, foreign_pid_ops, execute=True)
+        self.assertEqual(foreign_pid_ops.kills, [])
+
+    def test_stop_revalidates_before_sigkill_and_avoids_pid_reuse(self):
+        ops = self.owned_ops()
+
+        def reuse_pid(pid, sig):
+            if pid == 1001 and sig == NESTED_LAB.signal.SIGTERM:
+                ops.cmdlines[pid] = ["/usr/bin/unrelated-process", "--flag"]
+                ops.start_times[pid] = "reused-start-time"
+
+        ops.on_kill = reuse_pid
+        actions = NESTED_LAB.execute_deprovision(self.state, ops, execute=True)
+        self.assertIn((1001, NESTED_LAB.signal.SIGTERM), ops.kills)
+        self.assertNotIn((1001, NESTED_LAB.signal.SIGKILL), ops.kills)
+        self.assertEqual(ops.cmdlines[1001], ["/usr/bin/unrelated-process", "--flag"])
+        self.assertTrue(any(action.startswith("stopped node1 pid 1001") for action in actions))
+
+    def test_signal_failure_propagates_and_cleanup_does_not_remove_root(self):
+        ops = self.owned_ops(kill_error=NESTED_LAB.LabError("injected EPERM"))
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "injected EPERM"):
+            NESTED_LAB.execute_deprovision(self.state, ops, execute=True)
+        ops = self.owned_ops(kill_error=NESTED_LAB.LabError("injected EPERM"))
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "injected EPERM"):
+            NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+        self.assertEqual(ops.removed, [])
+        self.assertTrue(self.lab_root.is_dir())
+
+    def test_sigkill_resistant_process_blocks_cleanup(self):
+        ops = self.owned_ops(sticky_pids={1001, 1002, 1003})
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "still running after SIGKILL"):
+            NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+        self.assertIn((1001, NESTED_LAB.signal.SIGTERM), ops.kills)
+        self.assertIn((1001, NESTED_LAB.signal.SIGKILL), ops.kills)
+        self.assertEqual(ops.pidfds, {})
+        self.assertEqual(ops.removed, [])
+        self.assertTrue(self.lab_root.is_dir())
 
     def test_deprovision_execute_requires_root(self):
         ops = self.owned_ops(euid=1000)
@@ -708,7 +1101,7 @@ class StateAndCleanupTests(unittest.TestCase):
 
         root_ops = self.owned_ops()
         (self.lab_root / "lab-state.json").unlink()
-        with self.assertRaisesRegex(NESTED_LAB.LabError, "ownership marker disappeared"):
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "missing harness ownership marker"):
             NESTED_LAB.execute_cleanup(self.state, root_ops, execute=True)
         self.assertEqual(root_ops.removed, [])
 
