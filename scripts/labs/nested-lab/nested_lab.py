@@ -446,52 +446,104 @@ def _ensure_no_symlink_components(path: Path) -> None:
         raise LabError(f"path must be absolute: {path}")
     if any(part in (".", "..") for part in path.parts):
         raise LabError(f"path must be normalised without '.' or '..': {path}")
-    current = Path(path.anchor)
+    if path.anchor != "/":
+        raise LabError(f"refusing unsupported path anchor in lab root: {path}")
+    current = Path("/")
     for part in path.parts[1:]:
         current = current / part
         if current.is_symlink():
             raise LabError(f"refusing path with symlink component: {current}")
 
 
-def _validate_lab_root_path_shape(lab_root: Path) -> None:
-    _ensure_no_symlink_components(lab_root)
-    if lab_root in DENIED_ROOTS:
-        raise LabError(f"refusing insecure lab root: {lab_root}")
-    if not SAFE_BASENAME.fullmatch(lab_root.name):
+def _dir_open_flags() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _file_open_flags() -> int:
+    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _verify_safe_ancestor_fd(fd: int, path: Path) -> None:
+    try:
+        details = os.fstat(fd)
+    except OSError as error:
+        raise LabError(f"cannot inspect lab root parent {path}: {error}") from error
+    if not stat.S_ISDIR(details.st_mode):
+        raise LabError(f"lab root parent is not a directory: {path}")
+    euid = os.geteuid()
+    if details.st_uid not in (0, euid):
         raise LabError(
-            f"lab root basename '{lab_root.name}' must match {SAFE_BASENAME.pattern}"
+            f"unsafe lab root parent {path} is owned by uid {details.st_uid}; "
+            f"expected root or euid {euid}"
+        )
+    mode = stat.S_IMODE(details.st_mode)
+    if mode & 0o022 and not (mode & stat.S_ISVTX):
+        raise LabError(
+            f"unsafe lab root parent {path} is group/other writable without sticky bit "
+            f"(mode {mode:04o})"
         )
 
 
-def validate_new_lab_root_path(lab_root: Path) -> None:
-    _validate_lab_root_path_shape(lab_root)
-    if lab_root.exists() or lab_root.is_symlink():
-        raise LabError(f"refusing to reuse existing lab root: {lab_root}")
-    if not lab_root.parent.is_dir():
-        raise LabError(f"lab root parent directory does not exist: {lab_root.parent}")
+def _open_safe_parent_fd(parent: Path) -> int:
+    if not parent.is_absolute():
+        raise LabError(f"lab root parent must be absolute: {parent}")
+    if any(part in (".", "..") for part in parent.parts):
+        raise LabError(f"lab root parent must be normalised: {parent}")
+    if parent.anchor != "/":
+        raise LabError(f"Lab root parent has unsupported anchor: {parent}")
+    flags = _dir_open_flags()
+    fd = None
+    try:
+        try:
+            fd = os.open("/", flags)
+        except OSError as error:
+            raise LabError(f"cannot open filesystem root for validation: {error}") from error
+        current = Path("/")
+        _verify_safe_ancestor_fd(fd, current)
+        for part in parent.parts[1:]:
+            current = current / part
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError as error:
+                raise LabError(
+                    f"lab root parent directory does not exist: {current}"
+                ) from error
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise LabError(
+                        f"refusing path with symlink component: {current}"
+                    ) from error
+                raise LabError(
+                    f"cannot open lab root parent {current}: {error}"
+                ) from error
+            try:
+                _verify_safe_ancestor_fd(next_fd, current)
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        parent_fd = fd
+        fd = None
+        return parent_fd
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
-def _state_path(lab_root: Path) -> Path:
-    return lab_root / "lab-state.json"
-
-
-def _owner_token_path(lab_root: Path) -> Path:
-    return lab_root / OWNER_TOKEN_FILE
-
-
-def _verify_owned_stat(
+def _verify_owned_fd(
+    details: os.stat_result,
     path: Path,
     label: str,
     expected_mode: int,
     *,
     directory: bool,
-) -> os.stat_result:
-    try:
-        details = os.lstat(path)
-    except OSError as error:
-        raise LabError(f"cannot inspect {label} {path}: {error}") from error
-    if stat.S_ISLNK(details.st_mode):
-        raise LabError(f"refusing {label} with symlink component: {path}")
+) -> None:
     if directory and not stat.S_ISDIR(details.st_mode):
         raise LabError(f"{label} is not a directory: {path}")
     if not directory and not stat.S_ISREG(details.st_mode):
@@ -508,91 +560,220 @@ def _verify_owned_stat(
         )
     if not directory and details.st_nlink != 1:
         raise LabError(f"{label} {path} must not be hard-linked")
-    return details
 
 
-def _validate_existing_lab_root_path(lab_root: Path) -> None:
+def _read_fd_all(fd: int) -> bytes:
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_owned_file_at(
+    root_fd: int,
+    name: str,
+    path: Path,
+    label: str,
+    *,
+    missing_message: str,
+) -> bytes:
+    try:
+        fd = os.open(name, _file_open_flags(), dir_fd=root_fd)
+    except FileNotFoundError as error:
+        raise LabError(f"{missing_message}: {path}") from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LabError(
+                f"refusing {label} with symlink component: {path}"
+            ) from error
+        raise LabError(f"cannot inspect {label} {path}: {error}") from error
+    try:
+        details = os.fstat(fd)
+        _verify_owned_fd(details, path, label, 0o600, directory=False)
+        return _read_fd_all(fd)
+    except OSError as error:
+        raise LabError(f"cannot read {label} {path}: {error}") from error
+    finally:
+        os.close(fd)
+
+
+class _LabRootHandle:
+    def __init__(
+        self,
+        lab_root: Path,
+        parent_fd: int,
+        root_fd: int,
+        root_stat: os.stat_result,
+        state: dict,
+    ):
+        self.lab_root = lab_root
+        self.parent_fd = parent_fd
+        self.root_fd = root_fd
+        self.root_stat = root_stat
+        self.state = state
+
+    def __enter__(self) -> "_LabRootHandle":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.root_fd is not None:
+            os.close(self.root_fd)
+            self.root_fd = None
+        if self.parent_fd is not None:
+            os.close(self.parent_fd)
+            self.parent_fd = None
+
+
+def _validate_lab_root_path_shape(lab_root: Path) -> None:
+    raw = os.fspath(lab_root)
+    if raw.startswith("//"):
+        raise LabError(f"refusing lab root with ambiguous '//' anchor: {lab_root}")
+    _ensure_no_symlink_components(lab_root)
+    if lab_root in DENIED_ROOTS:
+        raise LabError(f"refusing insecure lab root: {lab_root}")
+    if not SAFE_BASENAME.fullmatch(lab_root.name):
+        raise LabError(
+            f"lab root basename '{lab_root.name}' must match {SAFE_BASENAME.pattern}"
+        )
+
+
+def validate_new_lab_root_path(lab_root: Path) -> None:
     _validate_lab_root_path_shape(lab_root)
-    if not lab_root.is_dir():
-        raise LabError(f"lab root is not an existing directory: {lab_root}")
-    _verify_owned_stat(lab_root, "lab root", 0o700, directory=True)
+    if lab_root.exists() or lab_root.is_symlink():
+        raise LabError(f"refusing to reuse existing lab root: {lab_root}")
+    parent_fd = _open_safe_parent_fd(lab_root.parent)
+    os.close(parent_fd)
+
+
+def _state_path(lab_root: Path) -> Path:
+    return lab_root / "lab-state.json"
+
+
+def _owner_token_path(lab_root: Path) -> Path:
+    return lab_root / OWNER_TOKEN_FILE
+
+
+def _open_lab_root_handle(lab_root: Path) -> _LabRootHandle:
+    """Open and validate the lab root/state/token via fd-relative operations."""
+    _validate_lab_root_path_shape(lab_root)
+    parent_fd = _open_safe_parent_fd(lab_root.parent)
+    root_fd = None
+    try:
+        try:
+            root_fd = os.open(lab_root.name, _dir_open_flags(), dir_fd=parent_fd)
+        except FileNotFoundError as error:
+            raise LabError(f"lab root is not an existing directory: {lab_root}") from error
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise LabError(
+                    f"refusing path with symlink component: {lab_root}"
+                ) from error
+            raise LabError(f"cannot open lab root directory {lab_root}: {error}") from error
+        root_stat = os.fstat(root_fd)
+        _verify_owned_fd(root_stat, lab_root, "lab root", 0o700, directory=True)
+
+        state_file = _state_path(lab_root)
+        raw_state = _read_owned_file_at(
+            root_fd,
+            "lab-state.json",
+            state_file,
+            "ownership marker",
+            missing_message="missing harness ownership marker",
+        )
+        try:
+            state = json.loads(raw_state.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise LabError(
+                f"cannot parse ownership marker {state_file}: {error}"
+            ) from error
+        if not isinstance(state, dict):
+            raise LabError(f"cannot parse ownership marker {state_file}: expected object")
+        if state.get("schema") != "chv-nested-lab-state-v1":
+            raise LabError(f"unsupported lab state schema: {state.get('schema')}")
+        if state.get("created_by") != CREATED_BY:
+            raise LabError(f"lab state created_by mismatch: {state.get('created_by')}")
+        if state.get("lab_root") != str(lab_root):
+            raise LabError(
+                f"lab state belongs to {state.get('lab_root')}, not {lab_root}; refusing to touch it"
+            )
+        topology = state.get("topology")
+        if not isinstance(topology, dict) or topology.get("profile") not in ("3-node", "5-node"):
+            raise LabError("lab state lacks a supported topology snapshot")
+        expected = build_topology(
+            topology["profile"],
+            control_plane_node=topology.get("control_plane_node"),
+        )
+        if topology != expected:
+            raise LabError("lab state topology does not match the shipped topology definition")
+        nonce = state.get("ownership_nonce")
+        marker = state.get("marker")
+        base_marker = expected["lab_marker"]
+        if not isinstance(marker, str) or not marker.startswith(base_marker + ":"):
+            raise LabError(f"lab state marker is not a harness ownership marker: {marker}")
+        if not isinstance(nonce, str) or not OWNERSHIP_NONCE_RE.fullmatch(nonce):
+            raise LabError("lab state lacks a valid per-render ownership nonce")
+        if marker != f"{base_marker}:{nonce}":
+            raise LabError("lab state marker is not bound to the render ownership nonce")
+        token_file = _owner_token_path(lab_root)
+        raw_token = _read_owned_file_at(
+            root_fd,
+            OWNER_TOKEN_FILE,
+            token_file,
+            "ownership token file",
+            missing_message="missing lab ownership token file",
+        )
+        try:
+            token = raw_token.decode("utf-8").strip()
+        except UnicodeDecodeError as error:
+            raise LabError(
+                f"cannot read lab ownership token file {token_file}: {error}"
+            ) from error
+        if token != nonce:
+            raise LabError("lab ownership token file does not match the render ownership nonce")
+        owned = state.get("owned_resources") or {}
+        expected_bridges = {network["bridge"] for network in expected["networks"]}
+        expected_taps = {tap for node in expected["nodes"] for tap in node["taps"].values()}
+        if set(owned.get("bridges", [])) != expected_bridges:
+            raise LabError("lab state bridge ownership does not match the topology")
+        if set(owned.get("taps", [])) != expected_taps:
+            raise LabError("lab state tap ownership does not match the topology")
+        management = next(net for net in expected["networks"] if net["name"] == "management")
+        expected_rule = {
+            "table": "nat",
+            "chain": "POSTROUTING",
+            "source": management["host_cidr"],
+            "destination": management["host_cidr"],
+        }
+        if owned.get("nat_rules") != [expected_rule]:
+            raise LabError("lab state NAT ownership does not match the topology")
+        expected_pids = [node["pid_file"] for node in expected["nodes"]]
+        if owned.get("node_pids") != expected_pids:
+            raise LabError("lab state node PID ownership does not match the topology")
+        inputs = state.get("inputs")
+        if (
+            not isinstance(inputs, dict)
+            or not isinstance(inputs.get("ch_binary"), str)
+            or not Path(inputs["ch_binary"]).is_absolute()
+        ):
+            raise LabError("lab state lacks a recorded cloud-hypervisor binary path")
+        return _LabRootHandle(lab_root, parent_fd, root_fd, root_stat, state)
+    except BaseException:
+        if root_fd is not None:
+            os.close(root_fd)
+        os.close(parent_fd)
+        raise
 
 
 def load_lab_state(lab_root: Path) -> dict:
     """Load and validate a harness ownership marker before any mutation."""
-    _validate_existing_lab_root_path(lab_root)
-    state_file = _state_path(lab_root)
-    if not state_file.exists() and not state_file.is_symlink():
-        raise LabError(f"missing harness ownership marker: {state_file}")
-    _verify_owned_stat(state_file, "ownership marker", 0o600, directory=False)
-    try:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise LabError(f"cannot parse ownership marker {state_file}: {error}") from error
-    if state.get("schema") != "chv-nested-lab-state-v1":
-        raise LabError(f"unsupported lab state schema: {state.get('schema')}")
-    if state.get("created_by") != CREATED_BY:
-        raise LabError(f"lab state created_by mismatch: {state.get('created_by')}")
-    if state.get("lab_root") != str(lab_root):
-        raise LabError(
-            f"lab state belongs to {state.get('lab_root')}, not {lab_root}; refusing to touch it"
-        )
-    topology = state.get("topology")
-    if not isinstance(topology, dict) or topology.get("profile") not in ("3-node", "5-node"):
-        raise LabError("lab state lacks a supported topology snapshot")
-    expected = build_topology(
-        topology["profile"],
-        control_plane_node=topology.get("control_plane_node"),
-    )
-    if topology != expected:
-        raise LabError("lab state topology does not match the shipped topology definition")
-    nonce = state.get("ownership_nonce")
-    marker = state.get("marker")
-    base_marker = expected["lab_marker"]
-    if not isinstance(marker, str) or not marker.startswith(base_marker + ":"):
-        raise LabError(f"lab state marker is not a harness ownership marker: {marker}")
-    if not isinstance(nonce, str) or not OWNERSHIP_NONCE_RE.fullmatch(nonce):
-        raise LabError("lab state lacks a valid per-render ownership nonce")
-    if marker != f"{base_marker}:{nonce}":
-        raise LabError("lab state marker is not bound to the render ownership nonce")
-    token_file = _owner_token_path(lab_root)
-    if not token_file.exists() and not token_file.is_symlink():
-        raise LabError(f"missing lab ownership token file: {token_file}")
-    _verify_owned_stat(token_file, "ownership token file", 0o600, directory=False)
-    try:
-        token = token_file.read_text(encoding="utf-8").strip()
-    except OSError as error:
-        raise LabError(f"cannot read lab ownership token file {token_file}: {error}") from error
-    if token != nonce:
-        raise LabError("lab ownership token file does not match the render ownership nonce")
-    owned = state.get("owned_resources") or {}
-    expected_bridges = {network["bridge"] for network in expected["networks"]}
-    expected_taps = {tap for node in expected["nodes"] for tap in node["taps"].values()}
-    if set(owned.get("bridges", [])) != expected_bridges:
-        raise LabError("lab state bridge ownership does not match the topology")
-    if set(owned.get("taps", [])) != expected_taps:
-        raise LabError("lab state tap ownership does not match the topology")
-    management = next(net for net in expected["networks"] if net["name"] == "management")
-    expected_rule = {
-        "table": "nat",
-        "chain": "POSTROUTING",
-        "source": management["host_cidr"],
-        "destination": management["host_cidr"],
-    }
-    if owned.get("nat_rules") != [expected_rule]:
-        raise LabError("lab state NAT ownership does not match the topology")
-    expected_pids = [node["pid_file"] for node in expected["nodes"]]
-    if owned.get("node_pids") != expected_pids:
-        raise LabError("lab state node PID ownership does not match the topology")
-    inputs = state.get("inputs")
-    if (
-        not isinstance(inputs, dict)
-        or not isinstance(inputs.get("ch_binary"), str)
-        or not Path(inputs["ch_binary"]).is_absolute()
-    ):
-        raise LabError("lab state lacks a recorded cloud-hypervisor binary path")
-    return state
-
+    with _open_lab_root_handle(lab_root) as handle:
+        return handle.state
 
 def _write_new_file(path: Path, content: str, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1018,6 +1199,98 @@ def render_lab(
 # ---------------------------------------------------------------------------
 # Live host operations (never invoked by offline tests)
 # ---------------------------------------------------------------------------
+def _verify_dir_entry_matches(
+    parent_fd: int,
+    name: str,
+    expected_stat: os.stat_result,
+    label: Path,
+) -> None:
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        raise LabError(f"cannot verify {label} before deletion: {error}") from error
+    if stat.S_ISLNK(current.st_mode) or (
+        current.st_dev,
+        current.st_ino,
+    ) != (expected_stat.st_dev, expected_stat.st_ino):
+        raise LabError(
+            f"refusing to remove {label}: directory identity changed before deletion"
+        )
+
+
+def _remove_directory_contents_at(root_fd: int, root_dev: int, label: Path) -> None:
+    try:
+        entries = list(os.scandir(root_fd))
+    except OSError as error:
+        raise LabError(f"cannot enumerate {label} for deletion: {error}") from error
+    for entry in entries:
+        name = entry.name
+        try:
+            details = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except OSError as error:
+            raise LabError(
+                f"cannot inspect {label.name}/{name} during deletion: {error}"
+            ) from error
+        if stat.S_ISDIR(details.st_mode):
+            if details.st_dev != root_dev:
+                raise LabError(
+                    f"refusing to cross filesystem boundary inside {label}: {name}"
+                )
+            child_fd = None
+            try:
+                try:
+                    child_fd = os.open(name, _dir_open_flags(), dir_fd=root_fd)
+                except OSError as error:
+                    raise LabError(
+                        f"cannot open directory {label.name}/{name} for deletion: {error}"
+                    ) from error
+                child_stat = os.fstat(child_fd)
+                if (
+                    not stat.S_ISDIR(child_stat.st_mode)
+                    or (child_stat.st_dev, child_stat.st_ino)
+                    != (details.st_dev, details.st_ino)
+                ):
+                    raise LabError(
+                        f"refusing to delete {label.name}/{name}: directory identity changed"
+                    )
+                _remove_directory_contents_at(
+                    child_fd, root_dev, label / name
+                )
+                _verify_dir_entry_matches(
+                    root_fd, name, child_stat, label / name
+                )
+                os.rmdir(name, dir_fd=root_fd)
+            except OSError as error:
+                raise LabError(
+                    f"cannot remove directory {label.name}/{name}: {error}"
+                ) from error
+            finally:
+                if child_fd is not None:
+                    os.close(child_fd)
+        else:
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            except OSError as error:
+                raise LabError(
+                    f"cannot remove {label.name}/{name}: {error}"
+                ) from error
+
+
+def _remove_lab_root_fd_relative(
+    parent_fd: int,
+    root_fd: int,
+    expected_stat: os.stat_result,
+    lab_root: Path,
+) -> None:
+    _verify_dir_entry_matches(parent_fd, lab_root.name, expected_stat, lab_root)
+    _remove_directory_contents_at(root_fd, expected_stat.st_dev, lab_root)
+    _verify_dir_entry_matches(parent_fd, lab_root.name, expected_stat, lab_root)
+    try:
+        os.rmdir(lab_root.name, dir_fd=parent_fd)
+    except OSError as error:
+        raise LabError(f"cannot remove lab root {lab_root}: {error}") from error
+
+
 class HostOps:
     def euid(self) -> int:
         return os.geteuid()
@@ -1051,6 +1324,14 @@ class HostOps:
             raise LabError(f"cannot inspect command line for pid {pid}: {error}") from error
         parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
         return parts or None
+
+    def process_exe(self, pid: int) -> str | None:
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError as error:
+            raise LabError(f"cannot inspect executable for pid {pid}: {error}") from error
 
     def process_start_time(self, pid: int) -> str | None:
         try:
@@ -1131,8 +1412,19 @@ class HostOps:
         )
         return result.returncode == 0
 
-    def remove_tree(self, path: Path) -> None:
-        shutil.rmtree(path)
+    def remove_tree(
+        self,
+        path: Path,
+        parent_fd: int | None = None,
+        root_fd: int | None = None,
+        expected_stat: os.stat_result | None = None,
+    ) -> None:
+        if parent_fd is None or root_fd is None or expected_stat is None:
+            raise LabError(
+                f"refusing path-based lab root deletion for {path}; "
+                "fd-relative validated identity required"
+            )
+        _remove_lab_root_fd_relative(parent_fd, root_fd, expected_stat, path)
 
 
 def collect_host_observation(ops: HostOps, ch_binary: Path, lab_root: Path) -> dict:
@@ -1346,11 +1638,35 @@ def _read_process_identity(ops: HostOps, pid: int) -> dict:
             "cmdline": None,
             "detail": f"pid {pid} is live but its command line cannot be read",
         }
+    exe = ops.process_exe(pid)
     return {
         "status": "live",
         "start_time": start_time,
         "cmdline": cmdline,
+        "exe": exe,
     }
+
+
+def _exe_matches_recorded(exe: str | None, recorded_binary: str) -> bool:
+    if not isinstance(exe, str) or not exe or exe.endswith(" (deleted)"):
+        return False
+    try:
+        exe_path = Path(exe)
+        recorded_path = Path(recorded_binary)
+        if not exe_path.is_absolute() or not recorded_path.is_absolute():
+            return False
+        if os.path.realpath(exe_path) != os.path.realpath(recorded_path):
+            return False
+        exe_stat = os.stat(exe_path)
+        recorded_stat = os.stat(recorded_path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(exe_stat.st_mode)
+        and stat.S_ISREG(recorded_stat.st_mode)
+        and (exe_stat.st_dev, exe_stat.st_ino)
+        == (recorded_stat.st_dev, recorded_stat.st_ino)
+    )
 
 
 def _inspect_node_pid(state: dict, node: dict, ops: HostOps) -> dict:
@@ -1405,6 +1721,24 @@ def _inspect_node_pid(state: dict, node: dict, ops: HostOps) -> dict:
                 f"(recorded executable mismatch; not killed)"
             ),
         }
+    exe = identity.get("exe")
+    if not _exe_matches_recorded(exe, recorded_binary):
+        reason = (
+            "executable identity could not be verified"
+            if exe is None
+            else "executable identity mismatch"
+        )
+        return {
+            "status": "unresolved",
+            "pid": pid,
+            "start_time": identity["start_time"],
+            "cmdline": cmdline,
+            "exe": exe,
+            "detail": (
+                f"pid {pid} is not this lab's cloud-hypervisor "
+                f"({reason}; not killed)"
+            ),
+        }
     disk_path = str(lab_root / node["disk_file"])
     if not _disk_argument_matches(cmdline, disk_path):
         return {
@@ -1422,6 +1756,7 @@ def _inspect_node_pid(state: dict, node: dict, ops: HostOps) -> dict:
         "pid": pid,
         "start_time": identity["start_time"],
         "cmdline": cmdline,
+        "exe": exe,
         "detail": "owned",
     }
 
@@ -1433,11 +1768,19 @@ def _owned_pid_for_node(state: dict, node: dict, ops: HostOps) -> tuple[int | No
     return None, info["detail"]
 
 
-def _identity_is_same_owned(identity: dict, start_time: str, cmdline: list[str]) -> bool:
+def _identity_is_same_owned(
+    identity: dict,
+    start_time: str,
+    cmdline: list[str],
+    exe: str | None,
+    recorded_binary: str,
+) -> bool:
     return (
         identity.get("status") == "live"
         and identity.get("start_time") == start_time
         and identity.get("cmdline") == cmdline
+        and identity.get("exe") == exe
+        and _exe_matches_recorded(identity.get("exe"), recorded_binary)
     )
 
 
@@ -1465,16 +1808,23 @@ def _wait_for_process_exit(
 
 
 def _stop_owned_process(state: dict, node: dict, info: dict, ops: HostOps) -> str:
-    del state
+    recorded_binary = _recorded_ch_binary(state)
     pid = int(info["pid"])
     expected_start_time = str(info["start_time"])
     expected_cmdline = list(info["cmdline"])
+    expected_exe = info.get("exe")
     pidfd = ops.open_pidfd(pid)
     try:
         identity = _read_process_identity(ops, pid)
         if _identity_gone_or_reused(identity, expected_start_time):
             return f"stopped {node['name']} pid {pid} (already exited)"
-        if not _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+        if not _identity_is_same_owned(
+            identity,
+            expected_start_time,
+            expected_cmdline,
+            expected_exe,
+            recorded_binary,
+        ):
             raise LabError(
                 f"refusing to signal pid {pid} for {node['name']}: "
                 "process identity changed before SIGTERM"
@@ -1487,7 +1837,13 @@ def _stop_owned_process(state: dict, node: dict, info: dict, ops: HostOps) -> st
             identity = _read_process_identity(ops, pid)
             if _identity_gone_or_reused(identity, expected_start_time):
                 stopped = True
-            elif _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+            elif _identity_is_same_owned(
+                identity,
+                expected_start_time,
+                expected_cmdline,
+                expected_exe,
+                recorded_binary,
+            ):
                 # Revalidate immediately before the escalation signal so a
                 # reused PID can never be killed.
                 ops.kill(pid, signal.SIGKILL, pidfd=pidfd)
@@ -1503,7 +1859,13 @@ def _stop_owned_process(state: dict, node: dict, info: dict, ops: HostOps) -> st
             identity = _read_process_identity(ops, pid)
             if _identity_gone_or_reused(identity, expected_start_time):
                 stopped = True
-            elif _identity_is_same_owned(identity, expected_start_time, expected_cmdline):
+            elif _identity_is_same_owned(
+                identity,
+                expected_start_time,
+                expected_cmdline,
+                expected_exe,
+                recorded_binary,
+            ):
                 raise LabError(
                     f"pid {pid} for {node['name']} is still running after SIGKILL; "
                     "not reporting stopped"
@@ -1527,10 +1889,6 @@ def _require_current_state(state: dict) -> Path:
     _validate_lab_root_path_shape(lab_root)
     if not lab_root.exists() and not lab_root.is_symlink():
         raise LabError(f"lab root disappeared before operation: {lab_root}")
-    _validate_existing_lab_root_path(lab_root)
-    state_file = _state_path(lab_root)
-    if not state_file.exists() and not state_file.is_symlink():
-        raise LabError(f"missing harness ownership marker: {state_file}")
     disk_state = load_lab_state(lab_root)
     if disk_state != state:
         raise LabError(
@@ -1674,21 +2032,20 @@ def execute_cleanup(
             "refusing to remove lab root while owned resources remain: "
             + "; ".join(residuals)
         )
-    # Re-read and revalidate ownership, mode, nonce, and marker immediately
-    # before recursive deletion.
-    lab_root = _require_current_state(state)
-    if lab_root.is_symlink() or not lab_root.is_dir():
-        raise LabError(f"lab root is not a real directory: {lab_root}")
-    if not _state_path(lab_root).is_file() or _state_path(lab_root).is_symlink():
-        raise LabError(f"ownership marker disappeared before cleanup: {_state_path(lab_root)}")
-    if (
-        not _owner_token_path(lab_root).is_file()
-        or _owner_token_path(lab_root).is_symlink()
-    ):
-        raise LabError(
-            f"ownership token disappeared before cleanup: {_owner_token_path(lab_root)}"
+    # Hold an O_DIRECTORY|O_NOFOLLOW descriptor for the validated root and its
+    # parent, revalidate the state/token through the root fd, and delete
+    # fd-relatively so a path swap cannot redirect recursive deletion.
+    with _open_lab_root_handle(lab_root) as handle:
+        if handle.state != state:
+            raise LabError(
+                "lab ownership state on disk no longer matches the loaded lab state; refusing to touch it"
+            )
+        ops.remove_tree(
+            lab_root,
+            parent_fd=handle.parent_fd,
+            root_fd=handle.root_fd,
+            expected_stat=handle.root_stat,
         )
-    ops.remove_tree(lab_root)
     actions.append(f"removed lab root {lab_root}")
     return actions
 

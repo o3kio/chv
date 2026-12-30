@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -587,6 +588,7 @@ class FakeHostOps(NESTED_LAB.HostOps):
         euid: int = 0,
         cmdlines: dict[int, list[str]] | None = None,
         start_times: dict[int, str] | None = None,
+        exes: dict[int, str | None] | None = None,
         links: set[str] | None = None,
         nat_rules: set[tuple[str, str, str]] | None = None,
         sticky_links: set[str] | None = None,
@@ -600,6 +602,12 @@ class FakeHostOps(NESTED_LAB.HostOps):
         self.start_times = {pid: f"start-{pid}" for pid in self.cmdlines}
         if start_times:
             self.start_times.update({int(pid): str(value) for pid, value in start_times.items()})
+        self.exes = {
+            pid: (cmdline[0] if cmdline else None)
+            for pid, cmdline in self.cmdlines.items()
+        }
+        if exes:
+            self.exes.update({int(pid): value for pid, value in exes.items()})
         self.links = set(links or ())
         self.nat_rules = set(nat_rules or ())
         self.sticky_links = set(sticky_links or ())
@@ -646,6 +654,11 @@ class FakeHostOps(NESTED_LAB.HostOps):
     def process_start_time(self, pid: int):
         return self.start_times.get(pid)
 
+    def process_exe(self, pid: int):
+        if pid not in self.start_times:
+            return None
+        return self.exes.get(pid)
+
     def open_pidfd(self, pid: int):
         if not self.pidfd_supported:
             return None
@@ -670,6 +683,7 @@ class FakeHostOps(NESTED_LAB.HostOps):
         if pid not in self.sticky_pids:
             self.cmdlines.pop(pid, None)
             self.start_times.pop(pid, None)
+            self.exes.pop(pid, None)
         if self.on_kill is not None:
             self.on_kill(pid, sig)
 
@@ -684,10 +698,21 @@ class FakeHostOps(NESTED_LAB.HostOps):
         self.calls.append(("nat_rule_exists", dict(rule)))
         return self.nat_key(rule) in self.nat_rules
 
-    def remove_tree(self, path: Path) -> None:
+    def remove_tree(
+        self,
+        path: Path,
+        parent_fd: int | None = None,
+        root_fd: int | None = None,
+        expected_stat=None,
+    ) -> None:
         self.calls.append(("remove_tree", str(path)))
         self.removed.append(path)
-        shutil.rmtree(path)
+        super().remove_tree(
+            path,
+            parent_fd=parent_fd,
+            root_fd=root_fd,
+            expected_stat=expected_stat,
+        )
 
 
 class StateAndCleanupTests(unittest.TestCase):
@@ -817,11 +842,35 @@ class StateAndCleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(NESTED_LAB.LabError, "missing lab ownership token"):
             NESTED_LAB.load_lab_state(self.lab_root)
 
+    def test_load_lab_state_rejects_hardlinked_state_and_token(self):
+        for filename in ("lab-state.json", NESTED_LAB.OWNER_TOKEN_FILE):
+            with self.subTest(filename=filename):
+                target = self.lab_root / filename
+                extra = self.temp / f"hardlink-{filename.replace('.', '-')}"
+                os.link(target, extra)
+                try:
+                    with self.assertRaisesRegex(NESTED_LAB.LabError, "must not be hard-linked"):
+                        NESTED_LAB.load_lab_state(self.lab_root)
+                finally:
+                    extra.unlink()
+
     def test_cleanup_rejects_denied_roots_and_forged_static_marker(self):
         for denied in (Path("/tmp"), Path("/var")):
             with self.subTest(denied=denied):
                 with self.assertRaisesRegex(NESTED_LAB.LabError, "refusing insecure lab root"):
                     NESTED_LAB.load_lab_state(denied)
+        for ambiguous in (Path("//root"), Path("//tmp")):
+            with self.subTest(ambiguous=ambiguous):
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "ambiguous '//' anchor"):
+                    NESTED_LAB.load_lab_state(ambiguous)
+
+        double_slash_state = copy.deepcopy(self.state)
+        double_slash_state["lab_root"] = "//root"
+        ops = FakeHostOps(euid=0)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "ambiguous '//' anchor"):
+            NESTED_LAB.execute_cleanup(double_slash_state, ops, execute=True)
+        self.assertEqual(ops.removed, [])
+        self.assertTrue(Path("/root").is_dir())
 
         denied_state = copy.deepcopy(self.state)
         denied_state["lab_root"] = "/tmp"
@@ -889,6 +938,17 @@ class StateAndCleanupTests(unittest.TestCase):
             with self.assertRaisesRegex(NESTED_LAB.LabError, "owned by uid 65534"):
                 NESTED_LAB.load_lab_state(self.lab_root)
             os.chown(state_file, 0, -1)
+            os.chown(token_file, 65534, -1)
+            try:
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "owned by uid 65534"):
+                    NESTED_LAB.load_lab_state(self.lab_root)
+                ops = FakeHostOps(euid=0)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "owned by uid 65534"):
+                    NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+                self.assertEqual(ops.removed, [])
+                self.assertTrue(self.lab_root.is_dir())
+            finally:
+                os.chown(token_file, 0, -1)
         self.assertTrue(self.lab_root.is_dir())
 
     def test_deprovision_dry_run_never_mutates(self):
@@ -918,6 +978,16 @@ class StateAndCleanupTests(unittest.TestCase):
         self.assertEqual(len(ops.closed_pidfds), 3)
         self.assertTrue(any(action.startswith("deleted bridge br-lab-mgmt") for action in actions))
         self.assertTrue(any("deleted nat rule" in action for action in actions))
+
+    def test_deprovision_without_pidfd_uses_revalidated_fallback_signals(self):
+        ops = self.owned_ops(pidfd_supported=False)
+        actions = NESTED_LAB.execute_deprovision(self.state, ops, execute=True)
+        for node in self.state["topology"]["nodes"]:
+            pid = 1000 + node["index"]
+            self.assertIn((pid, NESTED_LAB.signal.SIGTERM), ops.kills)
+            self.assertIn(f"stopped {node['name']} pid {pid}", actions)
+        self.assertEqual(ops.pidfds, {})
+        self.assertEqual(ops.closed_pidfds, [])
 
     def test_pid_matching_uses_recorded_versioned_binary_and_exact_disk_argument(self):
         alt_binary = self.temp / "cloud-hypervisor-v55"
@@ -950,6 +1020,39 @@ class StateAndCleanupTests(unittest.TestCase):
         actions = NESTED_LAB.execute_deprovision(state, ops, execute=True)
         self.assertIn((pid, NESTED_LAB.signal.SIGTERM), ops.kills)
         self.assertIn(f"stopped node1 pid {pid}", actions)
+
+    def test_spoofed_argv_and_unverifiable_exe_fail_closed(self):
+        node = self.state["topology"]["nodes"][0]
+        pid = 3501
+        disk_path = str(self.lab_root / node["disk_file"])
+        recorded_binary = self.state["inputs"]["ch_binary"]
+        pid_file = self.lab_root / node["pid_file"]
+        pid_file.write_text(f"{pid}\n", encoding="utf-8")
+        other_binary = self.temp / "unrelated-binary"
+        other_binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        other_binary.chmod(0o755)
+        cmdline = [
+            recorded_binary,
+            "--disk",
+            f"path={disk_path},image_type=qcow2",
+        ]
+        for label, exe in (("mismatched exe", str(other_binary)), ("unverifiable exe", None)):
+            with self.subTest(label=label):
+                ops = FakeHostOps(
+                    cmdlines={pid: cmdline},
+                    start_times={pid: "88"},
+                    exes={pid: exe},
+                )
+                owned_pid, detail = NESTED_LAB._owned_pid_for_node(
+                    self.state, node, ops
+                )
+                self.assertIsNone(owned_pid)
+                self.assertIn("executable identity", detail)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "unresolved"):
+                    NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+                self.assertEqual(ops.kills, [])
+                self.assertEqual(ops.removed, [])
+                self.assertTrue(self.lab_root.is_dir())
 
     def test_live_unrecognized_prefix_and_unverifiable_pids_fail_closed(self):
         node = self.state["topology"]["nodes"][0]
@@ -1072,6 +1175,69 @@ class StateAndCleanupTests(unittest.TestCase):
             NESTED_LAB.execute_deprovision(self.state, ops, execute=True)
         self.assertEqual(ops.kills, [])
         self.assertFalse(any(name == "run" for name, _ in ops.calls))
+
+    def test_cleanup_rejects_unsafe_parent_hierarchy(self):
+        original_mode = stat.S_IMODE(self.temp.stat().st_mode)
+        os.chmod(self.temp, 0o777)
+        try:
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "unsafe lab root parent"):
+                NESTED_LAB.load_lab_state(self.lab_root)
+            ops = FakeHostOps(euid=0)
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "unsafe lab root parent"):
+                NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+            self.assertEqual(ops.removed, [])
+            self.assertTrue(self.lab_root.is_dir())
+        finally:
+            os.chmod(self.temp, original_mode)
+
+        if os.geteuid() == 0:
+            os.chown(self.temp, 65534, -1)
+            try:
+                with self.assertRaisesRegex(NESTED_LAB.LabError, "unsafe lab root parent"):
+                    NESTED_LAB.load_lab_state(self.lab_root)
+            finally:
+                os.chown(self.temp, 0, -1)
+        self.assertTrue(self.lab_root.is_dir())
+
+    def test_cleanup_fd_relative_deletion_rejects_path_swap_and_symlink_escape(self):
+        outside = self.temp / "outside"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "keep.txt"
+        sentinel.write_text("keep\n", encoding="utf-8")
+        (self.lab_root / "escape-link").symlink_to(outside)
+
+        # Opening the validated handle swaps the path out from under cleanup:
+        # fd-relative deletion must refuse to touch the substituted directory.
+        handle = NESTED_LAB._open_lab_root_handle(self.lab_root)
+        swapped = self.temp / "swapped-lab"
+        os.rename(self.lab_root, swapped)
+        replacement = self.lab_root
+        replacement.mkdir(mode=0o700)
+        replacement_sentinel = replacement / "replacement.txt"
+        replacement_sentinel.write_text("do not delete\n", encoding="utf-8")
+        try:
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "identity changed"):
+                NESTED_LAB.HostOps().remove_tree(
+                    self.lab_root,
+                    parent_fd=handle.parent_fd,
+                    root_fd=handle.root_fd,
+                    expected_stat=handle.root_stat,
+                )
+            self.assertTrue(replacement_sentinel.is_file())
+            self.assertTrue((swapped / "escape-link").is_symlink())
+            self.assertTrue((swapped / NESTED_LAB.OWNER_TOKEN_FILE).is_file())
+        finally:
+            handle.close()
+            replacement_sentinel.unlink()
+            replacement.rmdir()
+            os.rename(swapped, self.lab_root)
+
+        ops = self.owned_ops()
+        actions = NESTED_LAB.execute_cleanup(self.state, ops, execute=True)
+        self.assertFalse(self.lab_root.exists())
+        self.assertIn(f"removed lab root {self.lab_root}", actions)
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
 
     def test_cleanup_dry_run_and_execute_remove_only_after_residue_check(self):
         ops = self.owned_ops()

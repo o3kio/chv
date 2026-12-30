@@ -56,6 +56,11 @@ required_source_guards=(
     'lab ownership state on disk no longer matches the loaded lab state'
     'planned lab link .* is a protected host interface'
     'must have mode'
+    'must not be hard-linked'
+    'unsafe lab root parent'
+    "ambiguous '//' anchor"
+    'executable identity'
+    'fd-relative validated identity required'
     'require_lab_link'
     'ownership_nonce'
 )

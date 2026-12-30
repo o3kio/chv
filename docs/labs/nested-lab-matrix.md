@@ -24,19 +24,24 @@ new qualification matrix, change any evidence tier, or close #480.
 | Host-safety preflight | root, x86_64, `/dev/kvm` char device, nested `svm`/`npt` (or `vmx`), `ip_forward=1`, CPU/memory reserve, free disk on the requested lab root's existing parent filesystem, required tools, Cloud Hypervisor executable/version, protected interface/CIDR and foreign link/route/address collision checks | code + offline unit tests; **not run against a live host by this slice** |
 | Render path | deterministic cloud-init network/meta/user-data, `net-setup.sh`, `prepare-disks.sh`, `launch-nodes.sh`, `verify-nodes.sh`, `lab-state.json`, and a per-render ownership nonce/token; staged in a sibling temporary directory and renamed into the final lab root only after all assets and ownership files exist (failed renders clean up the staging directory); renders only, mutates nothing | code + offline unit tests + `bash -n` on rendered scripts |
 | Provision path | requires `--execute` and root; runs preflight, renders into a fresh lab root, then executes disk/network/launch/verify scripts | implemented, **not live-run**; live failures require verification |
-| Deprovision path | state-scoped only: stops recorded PIDs only when the executable exactly matches the recorded binary path and the argv has an exact `--disk path=<lab-root>/<disk-file>,...` argument; revalidates PID start time and exact argv (with pidfd when available) immediately before SIGTERM and SIGKILL, verifies process absence, and propagates signal failures; deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership state, wrong root/token ownership or mode, and any unresolved or mismatched live PID | code + offline unit tests with fake host ops |
-| Cleanup path | validates denied roots/basename/symlinks/root ownership/mode and state/token ownership/mode/nonce, deprovisions + verifies no owned or unresolved live PID residue + revalidates ownership before removing the lab root; never removes the root on an unresolved live PID; without `--execute` prints plan only | code + offline unit tests with fake host ops |
+| Deprovision path | state-scoped only: stops recorded PIDs only when both argv[0] and `/proc/<pid>/exe` resolve to the recorded binary (canonical path/inode) and the argv has an exact `--disk path=<lab-root>/<disk-file>,...` argument; revalidates PID start time, executable identity, and exact argv (with pidfd when available) immediately before SIGTERM and SIGKILL, verifies process absence, and propagates signal failures; deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership state, wrong root/token ownership, mode, or hard links, and any unresolved or mismatched live PID | code + offline unit tests with fake host ops |
+| Cleanup path | validates denied roots, `//` anchors, basename, symlinks, safe ancestor hierarchy (non-writable non-sticky ancestors; root-owned for `--execute`), root ownership/mode, and state/token ownership/mode/nonce/hard-link state through opened directory/file descriptors; deprovisions + verifies no owned or unresolved live PID residue + revalidates through opened descriptors and deletes through a held `O_DIRECTORY|O_NOFOLLOW` fd with fd-relative recursion, refusing path/inode swaps and symlink escapes; never removes the root on an unresolved live PID; without `--execute` prints plan only | code + offline unit tests with fake host ops |
 | Scenario executor / assertions / evidence runner | **not implemented in this slice** | declared below; requires live #480 work |
 | 5-node live topology | parameterized and rendered offline only | **never live-tested**; no 5-node capacity/lane claim |
 
 The harness does not modify the host primary NIC, default route, DNS, SSH
 path, or `/dev/kvm`; it requires `net.ipv4.ip_forward=1` to already be set
 rather than changing host forwarding itself. It refuses a lab root whose
-basename is unsafe, that is/contains denied paths such as `/tmp` or `/var`,
-that already exists, or whose path has a symlink component. For any destructive
-operation it also requires the lab root, state file, and ownership-token file to
-be owned by the effective user (root for `--execute`) with modes `0700`/`0600`
-and a per-render nonce matching the marker/state and token file. The only host
+basename is unsafe, that is a denied root such as `/tmp` or `/var`,
+that already exists, whose path has a symlink component, or whose root has an
+ambiguous `//` anchor. For any destructive operation it also requires a safe
+ancestor hierarchy (no symlink components; ancestors not group/other writable
+unless root-owned sticky directories such as `/tmp`; root-owned ancestors when
+running `--execute`) and requires the lab root, state file, and ownership-token
+file to be owned by the effective user (root for `--execute`) with modes
+`0700`/`0600`, no hard links on ownership files, and a per-render nonce matching
+the marker/state and token file. Cleanup holds validated directory descriptors
+and removes entries fd-relatively so a path swap cannot redirect deletion. The only host
 network mutation path is the generated `net-setup.sh` plus the scoped
 management `MASQUERADE` rule; `net-setup.sh` fails closed rather than modifying
 pre-existing links whose type and per-render lab alias do not prove harness
