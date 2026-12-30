@@ -101,6 +101,45 @@ message NodeInventory {
   // control planes ignore it; absence/false withdraws support on the next
   // inventory cycle and makes reservation admission fail closed.
   bool compute_reservation_support = 22;
+  // #1256 slice 3b: host CPU topology/SMT/offline/isolated inventory probed
+  // from sysfs/proc. Absent or non-OK withdraws persisted facts so stale
+  // topology can never look eligible. Field 22 was claimed by
+  // compute_reservation_support above, so the next free additive field is 23.
+  // Older control planes ignore it.
+  CpuTopologyInventory cpu_topology_inventory = 23;
+}
+
+// #1256 slice 3b: status of the agent's host CPU topology probe.
+enum CpuTopologyProbeStatus {
+  CPU_TOPOLOGY_PROBE_STATUS_UNSPECIFIED = 0;
+  CPU_TOPOLOGY_PROBE_STATUS_OK = 1;
+  CPU_TOPOLOGY_PROBE_STATUS_PARTIAL = 2;
+  CPU_TOPOLOGY_PROBE_STATUS_UNAVAILABLE = 3;
+}
+
+// #1256 slice 3b: one possible host logical CPU with topology/SMT facts.
+message CpuTopologyCpu {
+  uint32 cpu_id = 1;
+  bool online = 2;
+  bool isolated = 3;
+  uint32 package_id = 4;
+  optional uint32 die_id = 5;
+  uint32 core_id = 6;
+  repeated uint32 smt_siblings = 7;
+}
+
+// #1256 slice 3b: host CPU topology/SMT inventory. Never carries Core durable
+// CPU allocation ownership or fabricated topology facts.
+message CpuTopologyInventory {
+  CpuTopologyProbeStatus status = 1;
+  string architecture = 2;
+  int64 probed_unix_ms = 3;
+  string detail = 4;
+  repeated uint32 possible_cpu_ids = 5;
+  repeated uint32 online_cpu_ids = 6;
+  repeated uint32 offline_cpu_ids = 7;
+  repeated uint32 isolated_cpu_ids = 8;
+  repeated CpuTopologyCpu cpus = 9;
 }
 
 // #1256 slice 2: status of the agent's host hugepage probe.

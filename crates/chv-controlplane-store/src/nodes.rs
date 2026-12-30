@@ -2843,6 +2843,19 @@ impl NodeRepository {
             .execute(&mut *tx)
             .await?;
 
+        // #1256 slice 3b: removal withdraws host CPU topology facts in the
+        // same transaction for the same soft-tombstone reason. Delete the
+        // topology rows explicitly before the inventory row so no stale
+        // possible-CPU facts outlive node removal.
+        sqlx::query("DELETE FROM node_cpu_topology WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM node_cpu_inventory WHERE node_id = ?")
+            .bind(input.node_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+
         // Same for the migration-network endpoint: a removed node must never
         // keep an eligible-looking advertise address that a shared migration
         // preflight could trust.

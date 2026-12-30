@@ -133,6 +133,7 @@ pub mod boot;
 pub mod build_info;
 pub mod clock;
 pub mod console_ticket;
+pub mod cpu_topology;
 pub mod datetime;
 pub mod disk_qos;
 pub mod firewall;

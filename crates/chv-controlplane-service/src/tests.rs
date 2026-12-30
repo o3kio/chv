@@ -3906,6 +3906,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -4170,6 +4171,7 @@ async fn test_enrollment_registers_fabric_identity() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -4257,6 +4259,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
                 hugepage_inventory: None,
+                cpu_topology_inventory: None,
                 compute_reservation_support: false,
             }),
         },
@@ -4334,6 +4337,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -4440,6 +4444,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -4518,6 +4523,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -4578,6 +4584,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 migration_advertise_addr: String::new(),
                 legacy_copy_replay_v1: false,
                 hugepage_inventory: None,
+                cpu_topology_inventory: None,
                 compute_reservation_support: false,
             }),
         },
@@ -6913,6 +6920,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -19363,6 +19371,7 @@ async fn report_node_inventory_persists_authority_mode() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
     };
@@ -19576,6 +19585,7 @@ fn nfs_inventory_report(
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
     }
@@ -26674,6 +26684,7 @@ fn endpoint_inventory_report(
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
     }
@@ -26859,6 +26870,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             migration_advertise_addr: String::new(),
             legacy_copy_replay_v1: false,
             hugepage_inventory: None,
+            cpu_topology_inventory: None,
             compute_reservation_support: false,
         }),
         versions: Some(proto::ServiceVersions {
@@ -43622,5 +43634,366 @@ async fn compute_reservation_projected_maxima_are_charged_by_placement_without_o
         (candidate.cpu_count, candidate.memory_bytes),
         (8, 8192),
         "candidate records charged reserved maxima"
+    );
+}
+
+// ── #1256 slice 3b: host CPU topology inventory ingest/withdraw ─────────
+
+fn cpu_test_inventory(status: proto::CpuTopologyProbeStatus) -> proto::CpuTopologyInventory {
+    proto::CpuTopologyInventory {
+        status: status as i32,
+        architecture: "x86_64".into(),
+        probed_unix_ms: 1_700_000_000_000,
+        detail: String::new(),
+        possible_cpu_ids: vec![0, 1, 2, 3],
+        online_cpu_ids: vec![0, 1],
+        offline_cpu_ids: vec![2, 3],
+        isolated_cpu_ids: vec![1],
+        cpus: vec![
+            proto::CpuTopologyCpu {
+                cpu_id: 0,
+                online: true,
+                isolated: false,
+                package_id: 0,
+                die_id: None,
+                core_id: 0,
+                smt_siblings: vec![0, 2],
+            },
+            proto::CpuTopologyCpu {
+                cpu_id: 1,
+                online: true,
+                isolated: true,
+                package_id: 0,
+                die_id: None,
+                core_id: 1,
+                smt_siblings: vec![1, 3],
+            },
+            proto::CpuTopologyCpu {
+                cpu_id: 2,
+                online: false,
+                isolated: false,
+                package_id: 0,
+                die_id: None,
+                core_id: 0,
+                smt_siblings: vec![0, 2],
+            },
+            proto::CpuTopologyCpu {
+                cpu_id: 3,
+                online: false,
+                isolated: false,
+                package_id: 0,
+                die_id: None,
+                core_id: 1,
+                smt_siblings: vec![1, 3],
+            },
+        ],
+    }
+}
+
+fn cpu_inventory_report(
+    node: &str,
+    architecture: &str,
+    cpu_topology_inventory: Option<proto::CpuTopologyInventory>,
+) -> proto::ReportNodeInventoryRequest {
+    proto::ReportNodeInventoryRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: format!("op-{node}"),
+            requested_by: "test".into(),
+            target_node_id: node.into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1_000,
+        }),
+        inventory: Some(proto::NodeInventory {
+            node_id: node.into(),
+            hostname: format!("host-{node}"),
+            architecture: architecture.into(),
+            cpu_threads: 4,
+            memory_bytes: 1024,
+            cpu_topology_inventory,
+            ..Default::default()
+        }),
+    }
+}
+
+fn cpu_test_service(pool: StorePool) -> crate::inventory::InventoryServiceImplementation {
+    nfs_test_service(pool)
+}
+
+#[tokio::test]
+async fn report_node_inventory_persists_replaces_and_withdraws_cpu_topology() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = cpu_test_service(pool.clone());
+    let node_id = NodeId::new("node-cpu-ok").unwrap();
+    let repo = CpuInventoryRepository::new(pool.clone());
+
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        cpu_inventory_report(
+            "node-cpu-ok",
+            "x86_64",
+            Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect("valid OK CPU report must persist");
+    assert!(
+        !NodeRepository::new(pool.clone())
+            .has_feature_capability(&node_id, chv_common::hypervisor::CPU_ALLOCATION_CAPABILITY)
+            .await
+            .unwrap(),
+        "CPU topology ingest must never advertise cpu-allocation"
+    );
+    let record = repo.get(&node_id).await.unwrap().unwrap();
+    assert_eq!(record.status, CpuTopologyProbeStatus::Ok);
+    assert_eq!(record.detail, None, "empty OK detail persists as NULL");
+    assert_eq!(record.possible_cpu_ids(), vec![0, 1, 2, 3]);
+    assert_eq!(record.online_cpu_ids(), vec![0, 1]);
+    assert_eq!(record.offline_cpu_ids(), vec![2, 3]);
+    assert_eq!(record.isolated_cpu_ids(), vec![1]);
+    assert_eq!(record.cpus.len(), 4);
+    assert!(record.is_fresh(
+        record.probed_unix_ms + CPU_INVENTORY_STALE_AFTER_MS,
+        CPU_INVENTORY_STALE_AFTER_MS
+    ));
+    assert!(!record.is_fresh(
+        record.probed_unix_ms + CPU_INVENTORY_STALE_AFTER_MS + 1,
+        CPU_INVENTORY_STALE_AFTER_MS
+    ));
+    assert!(!record.is_fresh(
+        record.probed_unix_ms - CPU_INVENTORY_FUTURE_SKEW_MS - 1,
+        CPU_INVENTORY_STALE_AFTER_MS
+    ));
+
+    // A later OK report atomically replaces the topology rows.
+    let mut replaced = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    replaced.probed_unix_ms += 1000;
+    replaced.detail = "updated".into();
+    replaced.possible_cpu_ids = vec![0];
+    replaced.online_cpu_ids = vec![0];
+    replaced.offline_cpu_ids.clear();
+    replaced.isolated_cpu_ids.clear();
+    replaced.cpus = vec![proto::CpuTopologyCpu {
+        cpu_id: 0,
+        online: true,
+        isolated: false,
+        package_id: 0,
+        die_id: Some(3),
+        core_id: 0,
+        smt_siblings: vec![0],
+    }];
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        cpu_inventory_report("node-cpu-ok", "x86_64", Some(replaced)),
+        None,
+    )
+    .await
+    .expect("replacement OK report must persist");
+    let record = repo.get(&node_id).await.unwrap().unwrap();
+    assert_eq!(record.cpus.len(), 1, "old topology rows must be replaced");
+    assert_eq!(record.detail.as_deref(), Some("updated"));
+    assert_eq!(record.cpus[0].die_id, Some(3));
+
+    // Absent and non-OK reports withdraw previously accepted facts.
+    for withdrawal in [
+        None,
+        Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Partial)),
+        Some(cpu_test_inventory(
+            proto::CpuTopologyProbeStatus::Unavailable,
+        )),
+        Some(cpu_test_inventory(
+            proto::CpuTopologyProbeStatus::Unspecified,
+        )),
+        Some(proto::CpuTopologyInventory {
+            status: 99,
+            ..cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)
+        }),
+    ] {
+        crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            cpu_inventory_report(
+                "node-cpu-ok",
+                "x86_64",
+                Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(repo.get(&node_id).await.unwrap().is_some());
+        crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            cpu_inventory_report("node-cpu-ok", "x86_64", withdrawal),
+            None,
+        )
+        .await
+        .expect("withdrawal report must succeed");
+        assert!(repo.get(&node_id).await.unwrap().is_none());
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM node_cpu_topology WHERE node_id = 'node-cpu-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
+#[tokio::test]
+async fn report_node_inventory_rejects_malformed_cpu_ok_and_withdraws_prior_facts() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = cpu_test_service(pool.clone());
+    let node_id = NodeId::new("node-cpu-bad").unwrap();
+    let repo = CpuInventoryRepository::new(pool.clone());
+
+    let mut bad_reports = Vec::new();
+    let mut arch_mismatch = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    arch_mismatch.architecture = "aarch64".into();
+    bad_reports.push(("architecture", "x86_64", arch_mismatch));
+
+    let mut missing_offline = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    missing_offline.cpus.pop();
+    bad_reports.push(("missing offline", "x86_64", missing_offline));
+
+    let mut asymmetric = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    asymmetric.cpus[1].smt_siblings = vec![1];
+    bad_reports.push(("asymmetric siblings", "x86_64", asymmetric));
+
+    let mut duplicate_set = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    duplicate_set.online_cpu_ids = vec![0, 0, 1];
+    bad_reports.push(("duplicate online id", "x86_64", duplicate_set));
+
+    let mut partitioned = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    partitioned.offline_cpu_ids = vec![3];
+    bad_reports.push(("partition mismatch", "x86_64", partitioned));
+
+    let mut out_of_range = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    out_of_range.possible_cpu_ids = vec![0, 1, 2, 4096];
+    out_of_range.offline_cpu_ids = vec![2, 4096];
+    out_of_range.cpus[3].cpu_id = 4096;
+    out_of_range.cpus[3].smt_siblings = vec![1, 4096];
+    bad_reports.push(("out of range id", "x86_64", out_of_range));
+
+    let mut flag_contradiction = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    flag_contradiction.cpus[2].online = true;
+    bad_reports.push(("online flag contradiction", "x86_64", flag_contradiction));
+
+    let mut die_inconsistent = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    die_inconsistent.cpus[0].die_id = Some(0);
+    bad_reports.push(("die exposure mismatch", "x86_64", die_inconsistent));
+
+    let mut oversized_detail = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    oversized_detail.detail = "x".repeat(chv_common::hypervisor::CPU_TOPOLOGY_MAX_DETAIL_BYTES + 1);
+    bad_reports.push(("oversized detail", "x86_64", oversized_detail));
+
+    let mut negative_probe = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    negative_probe.probed_unix_ms = -1;
+    bad_reports.push(("negative probe time", "x86_64", negative_probe));
+
+    let mut empty_possible = cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok);
+    empty_possible.possible_cpu_ids.clear();
+    empty_possible.online_cpu_ids.clear();
+    empty_possible.offline_cpu_ids.clear();
+    empty_possible.isolated_cpu_ids.clear();
+    empty_possible.cpus.clear();
+    bad_reports.push(("empty possible", "x86_64", empty_possible));
+
+    for (label, architecture, bad) in bad_reports {
+        crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            cpu_inventory_report(
+                "node-cpu-bad",
+                "x86_64",
+                Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(repo.get(&node_id).await.unwrap().is_some(), "{label}");
+        let error = crate::inventory::InventoryService::report_node_inventory(
+            &service,
+            cpu_inventory_report("node-cpu-bad", architecture, Some(bad)),
+            None,
+        )
+        .await
+        .expect_err(label);
+        assert!(
+            matches!(error, ControlPlaneServiceError::InvalidArgument(ref message) if message.starts_with("invalid cpu_topology_inventory:")),
+            "{label}: {error:?}"
+        );
+        assert!(
+            repo.get(&node_id).await.unwrap().is_none(),
+            "{label}: malformed OK report must withdraw prior facts"
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM node_cpu_topology WHERE node_id = 'node-cpu-bad'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "{label}: no partial topology rows may remain");
+    }
+}
+
+#[tokio::test]
+async fn tombstoned_node_cpu_inventory_cannot_repopulate() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = cpu_test_service(pool.clone());
+    let node_id = NodeId::new("node-cpu-tombstoned").unwrap();
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        cpu_inventory_report(
+            "node-cpu-tombstoned",
+            "x86_64",
+            Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let repo = CpuInventoryRepository::new(pool.clone());
+    assert!(repo.get(&node_id).await.unwrap().is_some());
+    NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-node-cpu-tombstoned".into(),
+                reason: "retire".into(),
+                removed_by: Some("admin".into()),
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .expect("tombstone node");
+    assert!(
+        repo.get(&node_id).await.unwrap().is_none(),
+        "node removal tombstone must withdraw CPU inventory and topology rows"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM node_cpu_topology WHERE node_id = 'node-cpu-tombstoned'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    crate::inventory::InventoryService::report_node_inventory(
+        &service,
+        cpu_inventory_report(
+            "node-cpu-tombstoned",
+            "x86_64",
+            Some(cpu_test_inventory(proto::CpuTopologyProbeStatus::Ok)),
+        ),
+        None,
+    )
+    .await
+    .expect_err("tombstoned node report must fail");
+    assert!(
+        repo.get(&node_id).await.unwrap().is_none(),
+        "a rejected report must not repopulate CPU inventory"
     );
 }
