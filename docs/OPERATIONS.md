@@ -505,7 +505,14 @@ policy above applies. Verify the VM's state before issuing another NMI.
   For the managed path keep `console_bind = "127.0.0.1:8444"` (loopback
   default, must not be exposed) and restrict only the existing management
   mTLS `:9443` to the control-plane/management network; never open `8444`
-  remotely for this feature. Without `--follow`, `table` prints the raw
+  remotely for this feature. Console issuance, attach/close, and boot-log
+  reads are audited (`console.issue`, `console.attach`, `console.close`,
+  `console.boot_log_read`) with body/content-free metadata, and expose only
+  content-free operation/session/frame/byte metrics; ticket bytes, console
+  frames, and boot-log content never appear in audit metadata or metric
+  labels. Multi-host console/boot-log through the managed bridge remains
+  `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
+  Without `--follow`, `table` prints the raw
   content and `json`/`yaml` emits the response as one machine document.
   `--follow` polls every `--interval` seconds (default `2`; `0` is rejected
   locally), prints appended content or the whole changed tail, prints a

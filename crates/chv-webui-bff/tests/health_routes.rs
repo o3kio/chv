@@ -27,10 +27,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chv_common::SystemClock;
 use chv_controlplane_store::{
-    AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
-    DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    AlertRepository, AlertRuleRepository, ApplyRunRepository, AuditLogFilter, AuditLogRepository,
+    BackupRepository, DesiredStateRepository, DriftReportRepository, EventRepository,
+    ImageRepository, NetworkRepository, NodeRepository, NotificationOutboxRepository,
+    ObservedStateRepository, OperationRepository, TopologyRepository,
 };
 use chv_webui_bff::console::{
     BootLogRequest, BootLogResponse, ConsoleAttachRequest, ConsoleSession, ConsoleTransport,
@@ -899,6 +899,115 @@ async fn remote_console_log_is_fetched_from_owning_agent_via_transport() {
     );
 }
 
+async fn audit_rows_for_vm_action(
+    state: &AppState,
+    action: &str,
+    vm_id: &str,
+) -> Vec<chv_controlplane_store::AuditLogRow> {
+    let filter = AuditLogFilter {
+        action: Some(action.to_string()),
+        resource_id: Some(vm_id.to_string()),
+        ..Default::default()
+    };
+    let (rows, _total) = AuditLogRepository::new(state.pool.clone())
+        .query(&filter, 100, 0)
+        .await
+        .expect("query console audit rows");
+    rows
+}
+
+#[tokio::test]
+async fn console_issue_and_boot_log_emit_body_free_audit_rows() {
+    const BOOT_LOG_SECRET: &str = "BOOT_LOG_CONTENT_MUST_NOT_BE_AUDITED";
+
+    let mut state = build_state().await;
+    let token = seed_jwt(&state).await;
+    let transport = Arc::new(FakeConsoleTransport {
+        boot_log: FakeBootLog::Ok(BootLogResponse {
+            vm_id: "abcdef".into(),
+            content: format!("{BOOT_LOG_SECRET}\n"),
+            lines: 1,
+            truncated_bytes: false,
+            truncated_lines: false,
+            log_present: true,
+        }),
+        requests: Mutex::new(Vec::new()),
+    });
+    enable_managed_console(&mut state, transport);
+    seed_node(&state, "remote", Some("healthy")).await;
+    advertise_console_rpc(&state, "remote").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Audited VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    let (status, issue_body) =
+        get_with_token(state.clone(), "/v1/vms/abcdef/console-url", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "body: {issue_body}");
+    let issued_ticket = issue_body["token"]
+        .as_str()
+        .expect("issued console ticket")
+        .to_string();
+    let issue_claims = hardened_signer()
+        .verifier("remote".to_string())
+        .expect("verifier")
+        .validate(&issued_ticket, chv_common::CONSOLE_AUDIENCE)
+        .expect("valid issued ticket");
+
+    let (status, boot_body) = post_with_token(
+        state.clone(),
+        "/v1/vms/console",
+        serde_json::json!({ "vm_id": "abcdef" }),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {boot_body}");
+    assert_eq!(boot_body["content"], format!("{BOOT_LOG_SECRET}\n"));
+
+    let issue_rows = audit_rows_for_vm_action(&state, "console.issue", "abcdef").await;
+    assert_eq!(issue_rows.len(), 1, "one issuance row");
+    let issue_row = &issue_rows[0];
+    assert_eq!(issue_row.method, "GET");
+    assert_eq!(issue_row.path, "/v1/vms/:vm_id/console-url");
+    assert_eq!(issue_row.resource_kind.as_deref(), Some("vm"));
+    assert_eq!(issue_row.outcome, "success");
+    assert_eq!(issue_row.status_code, 200);
+    let issue_meta: serde_json::Value =
+        serde_json::from_str(&issue_row.metadata).expect("issue metadata");
+    assert_eq!(
+        issue_meta["ticket_jti"].as_str(),
+        Some(issue_claims.jti.as_str()),
+        "metadata carries only the non-credential ticket jti"
+    );
+    assert_eq!(issue_meta["mode"], "proxied");
+    assert_eq!(issue_meta["node_id"], "remote");
+    assert_eq!(issue_meta["transport"], "bff-http");
+    assert_eq!(issue_meta["result"], "success");
+    assert!(
+        !issue_row.metadata.contains(&issued_ticket),
+        "ticket bytes must never enter audit metadata"
+    );
+
+    let boot_rows = audit_rows_for_vm_action(&state, "console.boot_log_read", "abcdef").await;
+    assert_eq!(boot_rows.len(), 1, "one boot-log read row");
+    let boot_row = &boot_rows[0];
+    assert_eq!(boot_row.method, "POST");
+    assert_eq!(boot_row.path, "/v1/vms/console");
+    assert_eq!(boot_row.resource_kind.as_deref(), Some("vm"));
+    assert_eq!(boot_row.outcome, "success");
+    assert_eq!(boot_row.status_code, 200);
+    let boot_meta: serde_json::Value =
+        serde_json::from_str(&boot_row.metadata).expect("boot-log metadata");
+    assert_eq!(boot_meta["node_id"], "remote");
+    assert_eq!(boot_meta["transport"], "bff-http");
+    assert_eq!(boot_meta["result"], "success");
+    assert!(!boot_row.metadata.contains(BOOT_LOG_SECRET));
+    assert!(!boot_row.metadata.contains(&issued_ticket));
+}
+
 #[tokio::test]
 async fn remote_console_log_sequential_requests_mint_unique_tickets() {
     let mut state = build_state().await;
@@ -1737,7 +1846,7 @@ async fn console_ws_bridges_binary_text_resize_and_close_and_forwards_original_t
         .await
         .expect("bind test BFF");
     let addr = listener.local_addr().expect("addr");
-    let app = chv_webui_bff::bff_router(state.clone()).with_state(state);
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -1856,6 +1965,46 @@ async fn console_ws_bridges_binary_text_resize_and_close_and_forwards_original_t
     assert!(saw_close, "bridge must close the browser socket");
     drop(ws);
     server.abort();
+
+    let attach_rows = audit_rows_for_vm_action(&state, "console.attach", "a00004").await;
+    assert_eq!(attach_rows.len(), 1, "one attach row");
+    let attach_row = &attach_rows[0];
+    assert_eq!(attach_row.method, "GET");
+    assert_eq!(attach_row.path, "/ws/vms/:node_id/:vm_id/console");
+    assert_eq!(attach_row.outcome, "success");
+    assert_eq!(attach_row.status_code, 101);
+    let attach_meta: serde_json::Value =
+        serde_json::from_str(&attach_row.metadata).expect("attach metadata");
+    assert_eq!(attach_meta["transport"], "bff-websocket");
+    assert_eq!(attach_meta["result"], "success");
+    assert_eq!(attach_meta["node_id"], "node-ws-04");
+    assert!(attach_meta["ticket_jti"]
+        .as_str()
+        .is_some_and(|jti| !jti.is_empty()));
+    assert!(!attach_row.metadata.contains(&ticket));
+    assert!(!attach_row.metadata.contains("guest output"));
+    assert!(!attach_row.metadata.contains("ls -la"));
+
+    let mut close_rows = Vec::new();
+    for _ in 0..50 {
+        close_rows = audit_rows_for_vm_action(&state, "console.close", "a00004").await;
+        if !close_rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(close_rows.len(), 1, "one close row");
+    let close_row = &close_rows[0];
+    assert_eq!(close_row.outcome, "success");
+    assert_eq!(close_row.status_code, 101);
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["transport"], "bff-websocket");
+    assert_eq!(close_meta["node_id"], "node-ws-04");
+    assert_eq!(close_meta["result"], "vm_stopped");
+    assert!(!close_row.metadata.contains(&ticket));
+    assert!(!close_row.metadata.contains("guest output"));
+    assert!(!close_row.metadata.contains("ls -la"));
 }
 
 #[tokio::test]

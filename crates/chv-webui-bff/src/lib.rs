@@ -2,6 +2,7 @@ pub mod audit;
 pub mod auth;
 pub mod cache;
 pub mod console;
+pub mod console_observability;
 pub mod correlation_middleware;
 pub mod csrf_middleware;
 pub mod error;

@@ -16,7 +16,14 @@ interceptor-rejection rows (`interceptor_denied`); those are denial
 evidence, not privileged mutations, and are scoped separately in the
 denial boundary below.
 
-All three emitters share the schema, retention, and admin read surface,
+A fourth, route-specific emitter,
+`crates/chv-webui-bff/src/console_observability.rs`, appends explicit console
+relay rows for ticket issuance, WebSocket attach/close, and boot-log reads
+(#1348). Those routes are GET/read-shaped-POST/WebSocket-upgrade surfaces the
+generic mutating-request middleware does not classify, so the handler records
+them at the console boundary, one row per operation outcome.
+
+All four emitters share the schema, retention, and admin read surface,
 but use different `action`/`method`/`path` vocabularies (documented in
 the Row contract).
 
@@ -56,6 +63,17 @@ Excluded:
   `POST /v1/cloud-init-templates/:id/render` (pure substitution, no
   write), and the guest-agent inventory list
   `POST /v1/monitoring/agents`.
+
+**Console relay exception (explicit rows, #1348).** The generic middleware
+does not record `GET /v1/vms/:vm_id/console-url`, the read-shaped
+`POST /v1/vms/console` boot-log read, or the ticket-authenticated
+`/ws/vms/:node_id/:vm_id/console` WebSocket upgrade. Instead,
+`crates/chv-webui-bff/src/console_observability.rs` emits dedicated rows from
+the console handlers: `console.issue`, `console.attach`, `console.close`, and
+`console.boot_log_read`. A denied or failed issuance/boot-log/attach attempt
+still records one row with its typed actor (verified session claims, verified
+ticket identity once the user lookup succeeds, or the explicit anonymous
+marker before authentication), outcome/status, and bounded result category.
 
 ### gRPC surfaces
 
@@ -213,7 +231,7 @@ Layer order (outermost first) and why:
 | `correlation_id` | Correlation id assigned by the correlation middleware (HTTP), capped at 128 chars. gRPC rows leave it NULL; `operation_id` is the join key for agent traffic. |
 | `operation_id` | Inbound `x-operation-id` when supplied (HTTP or gRPC metadata), capped at 128 chars. |
 | `source_ip` | Transport peer address (see below), or a validated forwarding hop. On gRPC this is always the direct TCP peer, never a metadata header. |
-| `metadata` | Allowlisted redacted JSON object. HTTP: `auth_source`. gRPC: `transport: "grpc"` and `auth_source` ∈ `mtls` \| `insecure` \| `bootstrap_token`, plus non-secret binding evidence when present: `peer_node_id` (verified mTLS identity), `certificate_serial`, and per-node credential `node_credential_id`, `node_credential_node`, `node_credential_audience`, `node_credential_epoch` derived server-side from the node's active `node_agent_credentials` row keyed by the transport-verified `PeerNodeId` (never copied from client `x-chv-node-credential-*` headers and never including the secret). Interceptor denials use `auth_source: "mtls_rejected"`, `reason` ∈ `missing_certificate` \| `unusable_serial` \| `revoked_serial`, and — only when the serial matched the operator-controlled revocation denylist, so the value is bounded by operator data rather than arbitrary client bytes — `certificate_serial` (capped at 256 chars). |
+| `metadata` | Allowlisted redacted JSON object. HTTP: `auth_source`. BFF console relay: `transport` (`bff-http` or `bff-websocket`), `result` (bounded category or close reason), optional safe `node_id`, optional non-credential `ticket_jti`, and optional `mode` (`proxied` or `legacy_direct`) for issuance. gRPC: `transport: "grpc"` and `auth_source` ∈ `mtls` \| `insecure` \| `bootstrap_token`, plus non-secret binding evidence when present: `peer_node_id` (verified mTLS identity), `certificate_serial`, and per-node credential `node_credential_id`, `node_credential_node`, `node_credential_audience`, `node_credential_epoch` derived server-side from the node's active `node_agent_credentials` row keyed by the transport-verified `PeerNodeId` (never copied from client `x-chv-node-credential-*` headers and never including the secret). Interceptor denials use `auth_source: "mtls_rejected"`, `reason` ∈ `missing_certificate` \| `unusable_serial` \| `revoked_serial`, and — only when the serial matched the operator-controlled revocation denylist, so the value is bounded by operator data rather than arbitrary client bytes — `certificate_serial` (capped at 256 chars). |
 
 Client-controlled identifier strings (`operation_id`,
 `correlation_id`) are capped at 128 characters so a hostile or buggy
@@ -237,6 +255,19 @@ with the `BearerToken` extractor through request extensions
 row's actor and the authorizer's identity cannot drift and an API
 token is decoded (and its `last_used_at` touched) once per mutating
 request instead of twice.
+
+**Console relay vocabulary (#1348).** Explicit console rows use the route
+templates as `path` (`/v1/vms/:vm_id/console-url`, `/v1/vms/console`,
+`/ws/vms/:node_id/:vm_id/console`), never the raw URI or query string;
+`method` is `GET` for issuance and the WebSocket routes and `POST` for
+boot-log reads. `action` is one of `console.issue`, `console.attach`,
+`console.close`, or `console.boot_log_read`; `resource_kind` is `vm` and
+`resource_id` is the validated VM id when available. Attach success uses
+status `101` with outcome `success`; close uses the bounded close-reason
+category as `metadata.result` (for example `browser_closed`, `vm_stopped`,
+`idle_timeout`, `agent_stream_error`) with status `101`. Ticket JWT bytes,
+console frames, boot-log content, raw handler error messages, and raw query
+strings never enter the row.
 
 There is no foreign key to `users`: an audit row must outlive the
 account it names, otherwise deleting a user would erase evidence of
@@ -310,6 +341,17 @@ the response is known, so a live insert failure cannot retract a
 mutation (there normally is none on those paths); a 500
 `AUDIT_LOG_WRITE_FAILED` tells the caller the trail is incomplete. For an
 adopted mutation, enqueue failure rolls the mutation back before commit.
+
+**Console relay explicit rows (#1348).** Issuance, attach, and boot-log
+reads fail closed: if their audit row cannot be persisted, the caller gets
+500 `AUDIT_LOG_WRITE_FAILED` and no ticket, boot-log content, or console
+stream is returned; the counter is incremented and the failure logged under
+target `audit`. A failed/denied console operation preserves its original
+typed error even if the denial row cannot be written. A `console.close` row
+is written after the browser socket terminates; there is nothing left to
+fail closed on the wire, so a write failure is counted/logged and the
+already-closed session is not resurrected. Console rows are direct evidence
+for non-mutating operations, not outbox-adopted state mutations.
 
 ### Adoption and residual status (#706, #1056)
 
@@ -1698,6 +1740,7 @@ The audit row never stores:
 | Emitter | Allowlisted `metadata` keys |
 |---|---|
 | HTTP (`crates/chv-webui-bff/src/audit.rs`) | `auth_source` |
+| BFF console relay (`crates/chv-webui-bff/src/console_observability.rs`) | `transport`, `result`, optional `node_id`, optional `ticket_jti`, optional `mode` |
 | gRPC handlers (`crates/chv-controlplane-service/src/server.rs`) | `transport`, `auth_source`, optional `peer_node_id`, optional `certificate_serial`, optional `node_credential_id`, `node_credential_node`, `node_credential_audience`, `node_credential_epoch` |
 | gRPC interceptor denials (`crates/chv-controlplane-service/src/denial_audit.rs`) | `transport`, `auth_source`, `reason`, optional `certificate_serial` |
 
@@ -1720,7 +1763,13 @@ A future field must be added deliberately to the relevant allowlist and
 must be safe to retain for the full retention period. No repository path
 exposes free-form metadata from request data. The gRPC emitters also cap
 every request-derived string before insert and never record a bootstrap
-token, credential secret, certificate, or handler error detail.
+token, credential secret, certificate, or handler error detail. The console
+emitter records only the server-minted non-credential `jti`, never the signed
+ticket itself, and never boots-log content or console frame bytes; its
+metrics (`chv_bff_console_operations_total`,
+`chv_bff_console_sessions_closed_total`, `chv_bff_console_frames_total`,
+`chv_bff_console_bytes_total`) carry only fixed operation/result/direction/
+reason labels and numeric counts.
 
 ## Admin API
 

@@ -202,6 +202,20 @@ impl ConsoleTicketSigner {
         node_id: &str,
         audience: &str,
     ) -> Result<String, ConsoleTicketError> {
+        self.mint_with_claims(vm_id, username, node_id, audience)
+            .map(|(token, _claims)| token)
+    }
+
+    /// Mint a 60-second ticket and return both the serialized token and the
+    /// claims that were signed. Callers that need the non-credential `jti`
+    /// for audit metadata use this without re-decoding the token.
+    pub fn mint_with_claims(
+        &self,
+        vm_id: &str,
+        username: &str,
+        node_id: &str,
+        audience: &str,
+    ) -> Result<(String, ConsoleTicketClaims), ConsoleTicketError> {
         if audience != crate::CONSOLE_AUDIENCE && audience != crate::CONSOLE_LOG_AUDIENCE {
             return Err(ConsoleTicketError::Invalid(format!(
                 "unsupported console ticket audience '{audience}'"
@@ -228,7 +242,8 @@ impl ConsoleTicketSigner {
             jti: crate::gen_resource_id(),
             node_id: node_id.to_string(),
         };
-        self.sign_claims(&claims)
+        let token = self.sign_claims(&claims)?;
+        Ok((token, claims))
     }
 }
 

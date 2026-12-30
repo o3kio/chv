@@ -140,144 +140,267 @@ struct ResizeMsg {
     rows: u32,
 }
 
+struct WsAuditContext {
+    actor: crate::console_observability::ConsoleAuditActor,
+    vm_id: Option<String>,
+    node_id: Option<String>,
+    ticket_jti: Option<String>,
+    result_override: Option<&'static str>,
+}
+
+struct BridgeAudit {
+    pool: chv_controlplane_store::StorePool,
+    actor: crate::console_observability::ConsoleAuditActor,
+    vm_id: String,
+    node_id: String,
+    ticket_jti: String,
+}
+
+fn map_agent_close_code(code: &str) -> &'static str {
+    match code {
+        "CLIENT_CLOSED" => crate::console_observability::CLOSE_CLIENT_CLOSED,
+        "VM_STOPPED" => crate::console_observability::CLOSE_VM_STOPPED,
+        "IDLE_TIMEOUT" => crate::console_observability::CLOSE_IDLE_TIMEOUT,
+        "PTY_UNAVAILABLE" => crate::console_observability::CLOSE_PTY_UNAVAILABLE,
+        _ => crate::console_observability::CLOSE_AGENT_CLOSED,
+    }
+}
+
 pub async fn console_ws(
     State(state): State<AppState>,
     Path((node_id, vm_id)): Path<(String, String)>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, BffError> {
-    if !chv_common::validate_id(&vm_id) {
-        return Err(BffError::BadRequest("invalid vm_id format".into()));
-    }
-    if chv_common::validate_safe_id(&node_id).is_err() {
-        return Err(BffError::BadRequest("invalid node_id format".into()));
-    }
+    let mut ctx = WsAuditContext {
+        actor: crate::console_observability::ConsoleAuditActor::anonymous(),
+        vm_id: chv_common::validate_id(&vm_id).then(|| vm_id.clone()),
+        node_id: chv_common::validate_safe_id(&node_id)
+            .is_ok()
+            .then(|| node_id.clone()),
+        ticket_jti: None,
+        result_override: None,
+    };
 
-    // Managed-only gate: require a hardened signer and a wired transport.
-    // There is deliberately no fallback to a node-local :8444 address.
-    let signer = state
-        .console_ticket_signer
-        .as_ref()
-        .filter(|signer| signer.is_hardened())
-        .ok_or_else(|| {
-            route_unavailable(
-                &node_id,
-                "managed relay requires hardened console ticket signing",
-            )
+    let prepared: Result<(ConsoleSession, BridgeLease, String, String, String), BffError> = async {
+        if !chv_common::validate_id(&vm_id) {
+            return Err(BffError::BadRequest("invalid vm_id format".into()));
+        }
+        if chv_common::validate_safe_id(&node_id).is_err() {
+            return Err(BffError::BadRequest("invalid node_id format".into()));
+        }
+
+        // Managed-only gate: require a hardened signer and a wired transport.
+        // There is deliberately no fallback to a node-local :8444 address.
+        let signer = state
+            .console_ticket_signer
+            .as_ref()
+            .filter(|signer| signer.is_hardened())
+            .ok_or_else(|| {
+                route_unavailable(
+                    &node_id,
+                    "managed relay requires hardened console ticket signing",
+                )
+            })?;
+        let transport = state
+            .console_transport
+            .clone()
+            .ok_or_else(|| route_unavailable(&node_id, "console transport is not configured"))?;
+
+        let token = ticket_from_headers(&headers)
+            .ok_or_else(|| ticket_error("missing Sec-WebSocket-Protocol ticket"))?;
+        let verifier = signer.verifier(node_id.clone()).map_err(|error| {
+            tracing::warn!(node_id = %node_id, error = ?error, "failed to build console verifier");
+            BffError::Internal("failed to verify console ticket".into())
         })?;
-    let transport = state
-        .console_transport
-        .clone()
-        .ok_or_else(|| route_unavailable(&node_id, "console transport is not configured"))?;
-
-    let token = ticket_from_headers(&headers)
-        .ok_or_else(|| ticket_error("missing Sec-WebSocket-Protocol ticket"))?;
-    let verifier = signer.verifier(node_id.clone()).map_err(|error| {
-        tracing::warn!(node_id = %node_id, error = ?error, "failed to build console verifier");
-        BffError::Internal("failed to verify console ticket".into())
-    })?;
-    let claims = verifier
-        .validate(&token, chv_common::CONSOLE_AUDIENCE)
-        .map_err(|error| {
-            tracing::warn!(vm_id = %vm_id, node_id = %node_id, error = ?error, "console ticket rejected");
-            ticket_error("invalid ticket")
-        })?;
-    if claims.sub != vm_id || claims.node_id != node_id {
-        tracing::warn!(
-            vm_id = %vm_id,
-            node_id = %node_id,
-            ticket_vm = %claims.sub,
-            ticket_node = %claims.node_id,
-            "console ticket binding mismatch"
-        );
-        return Err(ticket_error("ticket path binding mismatch"));
-    }
-
-    // Resolve the owning node from live_vms and authorize ownership using the
-    // ticket's authenticated username. The DB connection is released before
-    // any agent RPC.
-    {
-        let mut conn = state
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
-        let live_node: Option<Option<String>> =
-            sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up vm: {e}")))?;
-        let live_node =
-            live_node.ok_or_else(|| BffError::NotFound(format!("vm {vm_id} not found")))?;
-
-        // Authorize ownership before probing node routing so a different user
-        // cannot use this route to learn a VM's owning node or capabilities.
-        let user: Option<(String, String)> =
-            sqlx::query_as("SELECT user_id, role FROM users WHERE username = ?")
-                .bind(&claims.username)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|e| BffError::Internal(format!("failed to look up user: {e}")))?;
-        let (user_id, role) = user.ok_or_else(|| ticket_error("ticket user no longer exists"))?;
-        super::vms::require_vm_owner(&mut conn, &vm_id, &user_id, role == "admin").await?;
-
-        let live_node =
-            live_node.ok_or_else(|| route_unavailable(&node_id, "VM has no owning node"))?;
-        if live_node != node_id {
+        let claims = verifier
+            .validate(&token, chv_common::CONSOLE_AUDIENCE)
+            .map_err(|error| {
+                tracing::warn!(vm_id = %vm_id, node_id = %node_id, error = ?error, "console ticket rejected");
+                ticket_error("invalid ticket")
+            })?;
+        ctx.ticket_jti = Some(claims.jti.clone());
+        if claims.sub != vm_id || claims.node_id != node_id {
             tracing::warn!(
                 vm_id = %vm_id,
-                path_node_id = %node_id,
-                owning_node_id = %live_node,
-                "console WebSocket node path mismatch"
+                node_id = %node_id,
+                ticket_vm = %claims.sub,
+                ticket_node = %claims.node_id,
+                "console ticket binding mismatch"
             );
-            return Err(route_unavailable(
-                &node_id,
-                "VM is not hosted on the requested node",
-            ));
+            return Err(ticket_error("ticket path binding mismatch"));
         }
 
-        let node_row: Option<i64> = sqlx::query_scalar(
-            "SELECT CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END \
-             FROM nodes WHERE node_id = ?",
-        )
-        .bind(&node_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to look up node: {e}")))?;
-        let is_removed = node_row.ok_or_else(|| BffError::NotFound("node not found".into()))?;
-        if is_removed != 0 {
-            return Err(route_unavailable(&node_id, "node has been removed"));
+        // Resolve the owning node from live_vms and authorize ownership using
+        // the ticket's authenticated username. The DB connection is released
+        // before any agent RPC.
+        {
+            let mut conn = state
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
+            let live_node: Option<Option<String>> =
+                sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
+                    .bind(&vm_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| BffError::Internal(format!("failed to look up vm: {e}")))?;
+            let live_node =
+                live_node.ok_or_else(|| BffError::NotFound(format!("vm {vm_id} not found")))?;
+
+            // Authorize ownership before probing node routing so a different
+            // user cannot use this route to learn a VM's owning node or
+            // capabilities.
+            let user: Option<(String, String)> =
+                sqlx::query_as("SELECT user_id, role FROM users WHERE username = ?")
+                    .bind(&claims.username)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| BffError::Internal(format!("failed to look up user: {e}")))?;
+            let (user_id, role) =
+                user.ok_or_else(|| ticket_error("ticket user no longer exists"))?;
+            ctx.actor = crate::console_observability::ConsoleAuditActor {
+                id: user_id.clone(),
+                username: claims.username.clone(),
+                role: role.clone(),
+            };
+            super::vms::require_vm_owner(&mut conn, &vm_id, &user_id, role == "admin").await?;
+
+            let live_node =
+                live_node.ok_or_else(|| route_unavailable(&node_id, "VM has no owning node"))?;
+            if live_node != node_id {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    path_node_id = %node_id,
+                    owning_node_id = %live_node,
+                    "console WebSocket node path mismatch"
+                );
+                ctx.result_override = Some(crate::console_observability::RESULT_NODE_MISMATCH);
+                return Err(route_unavailable(
+                    &node_id,
+                    "VM is not hosted on the requested node",
+                ));
+            }
+
+            let node_row: Option<i64> = sqlx::query_scalar(
+                "SELECT CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END \
+                 FROM nodes WHERE node_id = ?",
+            )
+            .bind(&node_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to look up node: {e}")))?;
+            let is_removed = node_row.ok_or_else(|| BffError::NotFound("node not found".into()))?;
+            if is_removed != 0 {
+                return Err(route_unavailable(&node_id, "node has been removed"));
+            }
+
+            let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+                .map_err(|e| BffError::BadRequest(format!("invalid node_id: {e}")))?;
+            let advertised = chv_controlplane_store::NodeRepository::has_feature_capability_on(
+                &mut conn,
+                &node,
+                chv_common::console_ticket::CONSOLE_RPC_CAPABILITY,
+            )
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to read node features: {e}")))?;
+            if !advertised {
+                return Err(route_unavailable(
+                    &node_id,
+                    "does not advertise console.rpc-v1",
+                ));
+            }
         }
 
-        let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
-            .map_err(|e| BffError::BadRequest(format!("invalid node_id: {e}")))?;
-        let advertised = chv_controlplane_store::NodeRepository::has_feature_capability_on(
-            &mut conn,
-            &node,
-            chv_common::console_ticket::CONSOLE_RPC_CAPABILITY,
-        )
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to read node features: {e}")))?;
-        if !advertised {
-            return Err(route_unavailable(
-                &node_id,
-                "does not advertise console.rpc-v1",
-            ));
-        }
+        let lease = acquire_bridge_lease(&node_id, &vm_id, &claims.username)?;
+        let session = transport
+            .attach_console(ConsoleAttachRequest {
+                node_id: node_id.clone(),
+                vm_id: vm_id.clone(),
+                ticket: token.clone(),
+                cols: 0,
+                rows: 0,
+            })
+            .await?;
+
+        Ok((session, lease, token, claims.jti, claims.username))
     }
+    .await;
 
-    let lease = acquire_bridge_lease(&node_id, &vm_id, &claims.username)?;
-    let session = transport
-        .attach_console(ConsoleAttachRequest {
-            node_id: node_id.clone(),
-            vm_id: vm_id.clone(),
-            ticket: token.clone(),
-            cols: 0,
-            rows: 0,
-        })
-        .await?;
+    let (session, lease, token, ticket_jti, _username) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let status = crate::console_observability::console_error_status(&error);
+            let result = ctx
+                .result_override
+                .unwrap_or_else(|| crate::console_observability::console_error_result(&error));
+            let event = crate::console_observability::ConsoleAuditEvent::new(
+                ctx.actor,
+                crate::console_observability::ACTION_CONSOLE_ATTACH,
+                "GET",
+                crate::console_observability::CONSOLE_WS_ROUTE_PATH,
+                ctx.vm_id,
+            )
+            .with_outcome(
+                crate::console_observability::outcome_for_console_status(status),
+                status,
+                result,
+            )
+            .with_node_id(ctx.node_id)
+            .with_ticket_jti(ctx.ticket_jti);
+            crate::console_observability::record_console_operation(
+                crate::console_observability::OP_ATTACH,
+                result,
+            );
+            return Err(
+                crate::console_observability::audit_failure_preserving_error(
+                    &state.pool,
+                    event,
+                    error,
+                )
+                .await,
+            );
+        }
+    };
 
+    let attach_event = crate::console_observability::ConsoleAuditEvent::new(
+        ctx.actor.clone(),
+        crate::console_observability::ACTION_CONSOLE_ATTACH,
+        "GET",
+        crate::console_observability::CONSOLE_WS_ROUTE_PATH,
+        Some(vm_id.clone()),
+    )
+    .with_outcome(
+        chv_controlplane_store::AUDIT_OUTCOME_SUCCESS,
+        101,
+        crate::console_observability::RESULT_SUCCESS,
+    )
+    .with_node_id(Some(node_id.clone()))
+    .with_ticket_jti(Some(ticket_jti.clone()));
+    if let Err(error) =
+        crate::console_observability::record_console_event(&state.pool, attach_event).await
+    {
+        crate::console_observability::record_console_operation(
+            crate::console_observability::OP_ATTACH,
+            crate::console_observability::RESULT_AUDIT_FAILED,
+        );
+        drop(session);
+        drop(lease);
+        return Err(error);
+    }
+    crate::console_observability::record_console_operation(
+        crate::console_observability::OP_ATTACH,
+        crate::console_observability::RESULT_SUCCESS,
+    );
+
+    let bridge_audit = BridgeAudit {
+        pool: state.pool.clone(),
+        actor: ctx.actor,
+        vm_id: vm_id.clone(),
+        node_id: node_id.clone(),
+        ticket_jti,
+    };
     let node_for_bridge = node_id.clone();
     let vm_for_bridge = vm_id.clone();
     Ok(ws
@@ -287,7 +410,14 @@ pub async fn console_ws(
         .max_message_size(CONSOLE_MAX_FRAME_BYTES)
         .max_frame_size(CONSOLE_MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            bridge_socket(socket, session, lease, node_for_bridge, vm_for_bridge)
+            bridge_socket(
+                socket,
+                session,
+                lease,
+                bridge_audit,
+                node_for_bridge,
+                vm_for_bridge,
+            )
         })
         .into_response())
 }
@@ -296,6 +426,7 @@ async fn bridge_socket(
     socket: WebSocket,
     session: ConsoleSession,
     _lease: BridgeLease,
+    audit: BridgeAudit,
     node_id: String,
     vm_id: String,
 ) {
@@ -313,7 +444,10 @@ async fn bridge_socket(
         loop {
             let message = match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, ws_rx.next()).await {
                 Ok(Some(Ok(message))) => message,
-                Ok(Some(Err(_))) | Ok(None) => break,
+                Ok(Some(Err(_))) | Ok(None) => {
+                    tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser disconnected");
+                    break;
+                }
                 Err(_) => {
                     tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge input idle timeout");
                     break;
@@ -323,6 +457,7 @@ async fn bridge_socket(
                 Message::Text(text) => {
                     let bytes = text.as_bytes().to_vec();
                     if bytes.len() > CONSOLE_MAX_FRAME_BYTES {
+                        tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser frame exceeded limit");
                         break;
                     }
                     match serde_json::from_slice::<ResizeMsg>(&bytes) {
@@ -335,6 +470,7 @@ async fn bridge_socket(
                 }
                 Message::Binary(data) => {
                     if data.len() > CONSOLE_MAX_FRAME_BYTES {
+                        tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser frame exceeded limit");
                         break;
                     }
                     ConsoleClientFrame::Input(data.to_vec())
@@ -342,20 +478,33 @@ async fn bridge_socket(
                 Message::Close(_) => break,
                 _ => continue,
             };
+            let frame_bytes = match &frame {
+                ConsoleClientFrame::Input(data) => data.len(),
+                ConsoleClientFrame::Resize { .. } => 0,
+            };
             if sink.send(frame).await.is_err() {
+                tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge agent stream closed to input");
                 break;
             }
+            crate::console_observability::record_console_frames(
+                crate::console_observability::DIR_BROWSER_TO_AGENT,
+                frame_bytes,
+            );
         }
         // Dropping `sink` closes the agent's client stream; the agent maps
         // that to CLIENT_CLOSED and drains the session.
     });
 
     // Agent -> browser.
-    loop {
+    let close_reason = loop {
         match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, source.next()).await {
             Ok(Ok(Some(ConsoleServerFrame::Output(data)))) => {
+                crate::console_observability::record_console_frames(
+                    crate::console_observability::DIR_AGENT_TO_BROWSER,
+                    data.len(),
+                );
                 if ws_tx.send(Message::Binary(data)).await.is_err() {
-                    break;
+                    break crate::console_observability::CLOSE_BROWSER_ERROR;
                 }
             }
             Ok(Ok(Some(ConsoleServerFrame::Closed { code, message }))) => {
@@ -366,9 +515,9 @@ async fn bridge_socket(
                     summary = %message,
                     "console bridge agent closed session"
                 );
-                break;
+                break map_agent_close_code(&code);
             }
-            Ok(Ok(None)) => break,
+            Ok(Ok(None)) => break crate::console_observability::CLOSE_AGENT_STREAM_CLOSED,
             Ok(Err(error)) => {
                 tracing::warn!(
                     vm_id = %vm_id,
@@ -376,14 +525,36 @@ async fn bridge_socket(
                     error = ?error,
                     "console bridge agent stream failed"
                 );
-                break;
+                break crate::console_observability::CLOSE_AGENT_STREAM_ERROR;
             }
             Err(_) => {
                 tracing::debug!(vm_id = %vm_id, node_id = %node_id, "console bridge output idle timeout");
-                break;
+                break crate::console_observability::CLOSE_OUTPUT_IDLE_TIMEOUT;
             }
         }
-    }
+    };
     input_task.abort();
     let _ = ws_tx.send(Message::Close(None)).await;
+
+    crate::console_observability::record_console_session_closed(close_reason);
+    let outcome = if close_reason == crate::console_observability::CLOSE_AGENT_STREAM_ERROR {
+        chv_controlplane_store::AUDIT_OUTCOME_FAILED
+    } else {
+        chv_controlplane_store::AUDIT_OUTCOME_SUCCESS
+    };
+    let close_event = crate::console_observability::ConsoleAuditEvent::new(
+        audit.actor,
+        crate::console_observability::ACTION_CONSOLE_CLOSE,
+        "GET",
+        crate::console_observability::CONSOLE_WS_ROUTE_PATH,
+        Some(audit.vm_id),
+    )
+    .with_outcome(outcome, 101, close_reason)
+    .with_node_id(Some(audit.node_id))
+    .with_ticket_jti(Some(audit.ticket_jti));
+    if let Err(error) =
+        crate::console_observability::record_console_event(&audit.pool, close_event).await
+    {
+        tracing::warn!(error = ?error, "console close audit write failed after socket terminated");
+    }
 }

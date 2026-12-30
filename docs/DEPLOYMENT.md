@@ -1325,8 +1325,31 @@ Prerequisites for managed multi-host console/boot-log:
   a non-loopback console bind or add per-node nginx `IP:8444` map entries for
   the managed path.
 
+#### Audit and content-free metrics
+
+Console issuance, WebSocket attach/close, and boot-log reads emit explicit
+audit rows via the BFF console emitter: actions `console.issue`,
+`console.attach`, `console.close`, and `console.boot_log_read`. The
+allowlisted metadata is limited to the transport (`bff-http` or
+`bff-websocket`), bounded result/close reason, node id, legacy/proxied issue
+mode, and the server-minted non-credential ticket `jti`; ticket bytes,
+console frames, boot-log content, and raw error messages are never recorded.
+Metrics (`chv_bff_console_operations_total`,
+`chv_bff_console_sessions_closed_total`, `chv_bff_console_frames_total`,
+`chv_bff_console_bytes_total`) carry only fixed operation/result/direction/
+reason labels and numeric counts. A successful issuance, boot-log read, or
+attach whose audit row cannot be written fails closed with HTTP 500
+`AUDIT_LOG_WRITE_FAILED`; a close-row write failure is logged and counted
+after the socket has already terminated.
+
 Multi-host console/boot-log through the managed bridge is
 `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
+Required evidence before claiming production qualification: single-host UDS
+bridge and multi-host mTLS bridge runs; cross-node ticket rejection and replay;
+certificate/credential revocation and rotation; old-agent refusal;
+VM stop/delete drain; reconnect and backpressure; and firewall capture proving
+no `:8444` exposure and only management mTLS `:9443` reachable from the
+control plane. Do not claim `MULTI-HOST-VERIFIED` without that live evidence.
 
 ---
 

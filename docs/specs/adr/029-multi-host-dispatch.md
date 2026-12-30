@@ -398,9 +398,19 @@ is opened and the browser never talks to `chv-agent` directly (ADR-044).
   `CONSOLE_ROUTE_UNAVAILABLE` refusal, never a silent fallback to `:8444`.
 - The nginx edge remains the only browser-facing surface; `:9443` (or the
   single-host Unix socket) remains the existing management transport only and
-  must be restricted to the control-plane/management network. Qualification
-  evidence (separate-host revocation/rotation/cross-node refusal/drain/no-8444
-  firewall) is still pending Slice 5; do not claim `MULTI-HOST-VERIFIED`.
+  must be restricted to the control-plane/management network.
+- The BFF emits explicit allowlisted audit rows for `console.issue`,
+  `console.attach`, `console.close`, and `console.boot_log_read` (actor, VM,
+  node, bounded result/mode, non-credential ticket `jti`) and content-free
+  operation/session/frame/byte metrics. Tickets, console frames, boot-log
+  content, and raw error text are never recorded in audit metadata or metric
+  labels.
+- Live qualification evidence (single-host UDS bridge and multi-host mTLS
+  bridge: cross-node ticket rejection and replay, revocation, credential
+  rotation, old-agent refusal, VM stop/delete drain, reconnect/backpressure,
+  and no-`:8444` firewall evidence) has not been captured yet; the claim tier
+  remains `[CODE-SUPPORTED, UNQUALIFIED]` and must not be presented as
+  `MULTI-HOST-VERIFIED` until that evidence exists.
 - Nodes enrolled through the online add-host/join-token paths start with
   `console_enabled = false` and do not write or materialize
   `/etc/chv/jwt.secret`; hardened console access requires the configured

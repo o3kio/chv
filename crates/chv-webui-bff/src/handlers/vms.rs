@@ -4380,6 +4380,80 @@ pub async fn get_vm_console(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
+    let actor = crate::console_observability::ConsoleAuditActor::from_claims(&claims);
+    let audit_vm_id = payload
+        .get("vm_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| chv_common::validate_safe_id(id).is_ok())
+        .map(str::to_string);
+    match get_vm_console_inner(&state, &claims, payload).await {
+        Ok(result) => {
+            let event = crate::console_observability::ConsoleAuditEvent::new(
+                actor,
+                crate::console_observability::ACTION_CONSOLE_BOOT_LOG_READ,
+                "POST",
+                crate::console_observability::CONSOLE_BOOT_LOG_ROUTE_PATH,
+                audit_vm_id,
+            )
+            .with_node_id(Some(result.node_id))
+            .with_ticket_jti(Some(result.ticket_jti));
+            if let Err(error) =
+                crate::console_observability::record_console_event(&state.pool, event).await
+            {
+                crate::console_observability::record_console_operation(
+                    crate::console_observability::OP_BOOT_LOG,
+                    crate::console_observability::RESULT_AUDIT_FAILED,
+                );
+                return Err(error);
+            }
+            crate::console_observability::record_console_operation(
+                crate::console_observability::OP_BOOT_LOG,
+                crate::console_observability::RESULT_SUCCESS,
+            );
+            Ok(Json(result.body))
+        }
+        Err(error) => {
+            let status = crate::console_observability::console_error_status(&error);
+            let result = crate::console_observability::console_error_result(&error);
+            let event = crate::console_observability::ConsoleAuditEvent::new(
+                actor,
+                crate::console_observability::ACTION_CONSOLE_BOOT_LOG_READ,
+                "POST",
+                crate::console_observability::CONSOLE_BOOT_LOG_ROUTE_PATH,
+                audit_vm_id,
+            )
+            .with_outcome(
+                crate::console_observability::outcome_for_console_status(status),
+                status,
+                result,
+            );
+            crate::console_observability::record_console_operation(
+                crate::console_observability::OP_BOOT_LOG,
+                result,
+            );
+            Err(
+                crate::console_observability::audit_failure_preserving_error(
+                    &state.pool,
+                    event,
+                    error,
+                )
+                .await,
+            )
+        }
+    }
+}
+
+struct BootLogResult {
+    body: Value,
+    node_id: String,
+    ticket_jti: String,
+}
+
+async fn get_vm_console_inner(
+    state: &AppState,
+    claims: &crate::auth::Claims,
+    payload: Value,
+) -> Result<BootLogResult, BffError> {
     let vm_id = payload
         .get("vm_id")
         .and_then(|v| v.as_str())
@@ -4412,7 +4486,7 @@ pub async fn get_vm_console(
         console_route_unavailable(&node_id, "console transport is not configured")
     })?;
 
-    let token = generate_console_log_token(
+    let (token, ticket_claims) = generate_console_log_token_with_claims(
         vm_id,
         &claims.username,
         &node_id,
@@ -4443,13 +4517,33 @@ pub async fn get_vm_console(
         ));
     }
 
-    Ok(Json(json!({
-        "vm_id": vm_id,
-        "content": response.content,
-        "lines": response.lines,
-    })))
+    Ok(BootLogResult {
+        body: json!({
+            "vm_id": vm_id,
+            "content": response.content,
+            "lines": response.lines,
+        }),
+        node_id,
+        ticket_jti: ticket_claims.jti,
+    })
 }
 
+fn generate_console_token_for_audience_with_claims(
+    vm_id: &str,
+    username: &str,
+    node_id: &str,
+    audience: &str,
+    secret: &str,
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<(String, chv_common::ConsoleTicketClaims), chv_common::ConsoleTicketError> {
+    match signer {
+        Some(signer) => signer.mint_with_claims(vm_id, username, node_id, audience),
+        None => chv_common::ConsoleTicketSigner::legacy_hs256(secret)?
+            .mint_with_claims(vm_id, username, node_id, audience),
+    }
+}
+
+#[cfg(test)]
 fn generate_console_token_for_audience(
     vm_id: &str,
     username: &str,
@@ -4458,13 +4552,30 @@ fn generate_console_token_for_audience(
     secret: &str,
     signer: Option<&chv_common::ConsoleTicketSigner>,
 ) -> Result<String, chv_common::ConsoleTicketError> {
-    match signer {
-        Some(signer) => signer.mint(vm_id, username, node_id, audience),
-        None => chv_common::ConsoleTicketSigner::legacy_hs256(secret)?
-            .mint(vm_id, username, node_id, audience),
-    }
+    generate_console_token_for_audience_with_claims(
+        vm_id, username, node_id, audience, secret, signer,
+    )
+    .map(|(token, _claims)| token)
 }
 
+fn generate_console_token_with_claims(
+    vm_id: &str,
+    username: &str,
+    node_id: &str,
+    secret: &str,
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<(String, chv_common::ConsoleTicketClaims), chv_common::ConsoleTicketError> {
+    generate_console_token_for_audience_with_claims(
+        vm_id,
+        username,
+        node_id,
+        chv_common::CONSOLE_AUDIENCE,
+        secret,
+        signer,
+    )
+}
+
+#[cfg(test)]
 fn generate_console_token(
     vm_id: &str,
     username: &str,
@@ -4482,6 +4593,24 @@ fn generate_console_token(
     )
 }
 
+fn generate_console_log_token_with_claims(
+    vm_id: &str,
+    username: &str,
+    node_id: &str,
+    secret: &str,
+    signer: Option<&chv_common::ConsoleTicketSigner>,
+) -> Result<(String, chv_common::ConsoleTicketClaims), chv_common::ConsoleTicketError> {
+    generate_console_token_for_audience_with_claims(
+        vm_id,
+        username,
+        node_id,
+        chv_common::CONSOLE_LOG_AUDIENCE,
+        secret,
+        signer,
+    )
+}
+
+#[cfg(test)]
 fn generate_console_log_token(
     vm_id: &str,
     username: &str,
@@ -4504,6 +4633,13 @@ pub struct ConsoleUrlQuery {
     proxied: Option<bool>,
 }
 
+struct ConsoleUrlResult {
+    body: Value,
+    node_id: String,
+    ticket_jti: String,
+    mode: crate::console_observability::ConsoleIssueMode,
+}
+
 pub async fn get_vm_console_url(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -4511,7 +4647,74 @@ pub async fn get_vm_console_url(
     axum::extract::Path(vm_id): axum::extract::Path<String>,
     Query(query): Query<ConsoleUrlQuery>,
 ) -> Result<Json<Value>, BffError> {
-    if !chv_common::validate_id(&vm_id) {
+    let actor = crate::console_observability::ConsoleAuditActor::from_claims(&claims);
+    let audit_vm_id = chv_common::validate_id(&vm_id).then(|| vm_id.clone());
+    match get_vm_console_url_inner(&state, &claims, &headers, &vm_id, &query).await {
+        Ok(result) => {
+            let event = crate::console_observability::ConsoleAuditEvent::new(
+                actor,
+                crate::console_observability::ACTION_CONSOLE_ISSUE,
+                "GET",
+                crate::console_observability::CONSOLE_ISSUE_ROUTE_PATH,
+                audit_vm_id,
+            )
+            .with_node_id(Some(result.node_id))
+            .with_ticket_jti(Some(result.ticket_jti))
+            .with_mode(Some(result.mode));
+            if let Err(error) =
+                crate::console_observability::record_console_event(&state.pool, event).await
+            {
+                crate::console_observability::record_console_operation(
+                    crate::console_observability::OP_ISSUE,
+                    crate::console_observability::RESULT_AUDIT_FAILED,
+                );
+                return Err(error);
+            }
+            crate::console_observability::record_console_operation(
+                crate::console_observability::OP_ISSUE,
+                crate::console_observability::RESULT_SUCCESS,
+            );
+            Ok(Json(result.body))
+        }
+        Err(error) => {
+            let status = crate::console_observability::console_error_status(&error);
+            let result = crate::console_observability::console_error_result(&error);
+            let event = crate::console_observability::ConsoleAuditEvent::new(
+                actor,
+                crate::console_observability::ACTION_CONSOLE_ISSUE,
+                "GET",
+                crate::console_observability::CONSOLE_ISSUE_ROUTE_PATH,
+                audit_vm_id,
+            )
+            .with_outcome(
+                crate::console_observability::outcome_for_console_status(status),
+                status,
+                result,
+            );
+            crate::console_observability::record_console_operation(
+                crate::console_observability::OP_ISSUE,
+                result,
+            );
+            Err(
+                crate::console_observability::audit_failure_preserving_error(
+                    &state.pool,
+                    event,
+                    error,
+                )
+                .await,
+            )
+        }
+    }
+}
+
+async fn get_vm_console_url_inner(
+    state: &AppState,
+    claims: &crate::auth::Claims,
+    headers: &axum::http::HeaderMap,
+    vm_id: &str,
+    query: &ConsoleUrlQuery,
+) -> Result<ConsoleUrlResult, BffError> {
+    if !chv_common::validate_id(vm_id) {
         return Err(BffError::BadRequest("invalid vm_id format".into()));
     }
 
@@ -4521,11 +4724,11 @@ pub async fn get_vm_console_url(
             .acquire()
             .await
             .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
-        require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+        require_vm_owner(&mut conn, vm_id, &claims.sub, claims.role == "admin").await?;
 
         let node_id: Option<String> =
             sqlx::query_scalar("SELECT node_id FROM live_vms WHERE vm_id = ?")
-                .bind(&vm_id)
+                .bind(vm_id)
                 .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| BffError::Internal(format!("failed to look up vm: {}", e)))?;
@@ -4566,12 +4769,12 @@ pub async fn get_vm_console_url(
         (
             node_id,
             agent_ws_address,
-            managed_console_gate_open(&state) && capability_ok,
+            managed_console_gate_open(state) && capability_ok,
         )
     };
 
-    let token = generate_console_token(
-        &vm_id,
+    let (token, ticket_claims) = generate_console_token_with_claims(
+        vm_id,
         &claims.username,
         &node_id,
         &state.console_jwt_secret,
@@ -4618,7 +4821,7 @@ pub async fn get_vm_console_url(
         }
     };
 
-    let console_url = if managed_gate {
+    let (console_url, mode) = if managed_gate {
         match query.proxied {
             Some(false) => match direct_ws_address {
                 Some(addr) => {
@@ -4627,7 +4830,10 @@ pub async fn get_vm_console_url(
                         node_id = %node_id,
                         "explicit legacy direct console URL requested via ?proxied=false"
                     );
-                    direct_console_url(addr)?
+                    (
+                        direct_console_url(addr)?,
+                        crate::console_observability::ConsoleIssueMode::LegacyDirect,
+                    )
                 }
                 None => {
                     return Err(console_route_unavailable(
@@ -4636,23 +4842,43 @@ pub async fn get_vm_console_url(
                     ));
                 }
             },
-            _ => proxied_console_url,
+            _ => (
+                proxied_console_url,
+                crate::console_observability::ConsoleIssueMode::Proxied,
+            ),
         }
     } else {
         match (direct_ws_address, query.proxied == Some(true)) {
-            (Some(addr), false) => direct_console_url(addr).unwrap_or(proxied_console_url),
-            _ => proxied_console_url,
+            (Some(addr), false) => match direct_console_url(addr) {
+                Ok(url) => (
+                    url,
+                    crate::console_observability::ConsoleIssueMode::LegacyDirect,
+                ),
+                Err(_) => (
+                    proxied_console_url,
+                    crate::console_observability::ConsoleIssueMode::Proxied,
+                ),
+            },
+            _ => (
+                proxied_console_url,
+                crate::console_observability::ConsoleIssueMode::Proxied,
+            ),
         }
     };
     let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
 
-    Ok(Json(json!({
-        "vm_id": vm_id,
-        "node_id": node_id,
-        "url": console_url,
-        "token": token,
-        "expires_at": chv_common::datetime::format_rfc3339(expires_at),
-    })))
+    Ok(ConsoleUrlResult {
+        body: json!({
+            "vm_id": vm_id,
+            "node_id": node_id,
+            "url": console_url,
+            "token": token,
+            "expires_at": chv_common::datetime::format_rfc3339(expires_at),
+        }),
+        node_id,
+        ticket_jti: ticket_claims.jti,
+        mode,
+    })
 }
 
 struct BootV1Projection<'a> {
