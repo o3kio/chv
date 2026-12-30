@@ -424,20 +424,27 @@ for f in /sys/devices/system/memory/memory*/state; do printf '%s ' "${f%/*}"; ca
   journaling. (5) Issue two concurrent updates with the same observed
   `If-Match`; expect one accepted and one stale-412, with only one side
   effect. (6) On an approved core-managed gRPC route, verify
-  `ResizeVmRequest.expected_generation = 7`: missing/zero/stale refuses typed
-  (`LIVE_COMPUTE_UPDATE_CAS_REQUIRED` or stale precondition) before journal;
-  positive matching succeeds. If no approved gRPC live route exists, record
-  that sub-row BLOCKER rather than using direct legacy resize.
+  `ResizeVmRequest.expected_generation = 7`: `Some(0)` returns gRPC
+  `INVALID_ARGUMENT` (`expected_generation must be greater than zero`);
+  missing generation on a live resize returns `FAILED_PRECONDITION` with a
+  message containing `LIVE_COMPUTE_UPDATE_CAS_REQUIRED`; stale generation
+  returns `FAILED_PRECONDITION` with a stale-generation message and
+  `stale_generation` refusal metadata (not the CAS error code); all refuse
+  before journaling, while positive matching succeeds. If no approved gRPC
+  live route exists, record that sub-row BLOCKER rather than using direct
+  legacy resize.
 - **Expected observable outcome:** stale CAS has zero operation/event/config/
   VMM/guest side effect; malformed requests are HTTP 400; concurrency yields
   one winner; positive matching generation is enforced; no live update
-  without CAS.
+  without CAS; gRPC zero, missing, and stale generation cases produce the
+  distinct statuses/messages/metadata above before journaling.
 - **Forbidden outcomes:** stale accepted; live update admitted without
   generation; two side effects from one generation; CAS refusal after
   journaling; using legacy direct `resize_vm` to bypass.
 - **Required artifacts/recording:** HTTP statuses/bodies, version history,
-  operation/event counts, config/CH hashes, concurrency logs, gRPC status/code
-  if applicable. Record PASS/REFUSAL; mark gRPC-only gap BLOCKER.
+  operation/event counts, config/CH hashes, concurrency logs, gRPC
+  status/message/metadata if applicable. Record PASS/REFUSAL; mark gRPC-only
+  gap BLOCKER.
 
 ### S7 — Partial progress, bounded host memory pressure, and retry
 
@@ -518,9 +525,13 @@ for f in /sys/devices/system/memory/memory*/state; do printf '%s ' "${f%/*}"; ca
   record new CH PID/cmdline, `vm.info`, persisted config, and guest CPU/memory
   commands.
 - **Expected observable outcome:** explicit stop cleanly retires VMM; persisted
-  config keeps confirmed current `boot_vcpus`/memory `size` and immutable
-  `max_vcpus`/`max_memory_bytes` reservation (with positive ACPI `hotplug_size`
-  recalculated as ceiling minus current size); new start rebuilds CH with same
+  CH `vm-config.json` keeps confirmed current `cpus.boot_vcpus`/`memory.size`
+  and the immutable vCPU ceiling `cpus.max_vcpus`, with explicit ACPI
+  `memory.hotplug_method` and positive `memory.hotplug_size` recalculated as
+  the immutable memory ceiling minus current `memory.size`; the memory ceiling
+  is reconstructed as `memory.size + memory.hotplug_size` rather than stored
+  as a `max_memory_bytes` key (the durable definition/reservation model
+  carries `max_memory_bytes`); new start rebuilds CH with same
   reservation/current values and guest observes the grown CPU/memory; no
   reservation stripping or max reset to boot count. Refused/ambiguous updates
   in earlier rows did not trigger any implicit stop/start.
@@ -541,10 +552,17 @@ for f in /sys/devices/system/memory/memory*/state; do printf '%s ' "${f%/*}"; ca
   supported restore path exists and succeeds, verify restored config/CH
   `vm.info` preserves the reservation and method, and guest/VM state matches
   the snapshot's documented capability. (4) If a reviewed disposable
-  snapshot-fixture path exists, alter only a disposable copy to strip/alter
-  `max_vcpus`/`max_memory_bytes`/method and attempt restore; expect
-  `COMPUTE_RESERVATION_CONFIG_MISMATCH` before any side effect. Never alter
-  the canonical snapshot or production DB.
+  snapshot-fixture path exists, alter only a disposable copy to create a
+  coherent but different reservation (`cpus.max_vcpus` and/or positive ACPI
+  `memory.hotplug_size`, or the durable definition's `max_vcpus`/
+  `max_memory_bytes`/method where that is the fixture input) and attempt
+  restore; expect `COMPUTE_RESERVATION_CONFIG_MISMATCH` before any side
+  effect (a fixture that instead changes persisted method to `virtio-mem`
+  expects `COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED`). Note the persisted CH
+  config has no `max_memory_bytes` key: its ceiling is reconstructed as
+  `memory.size + memory.hotplug_size` and compared against the durable
+  definition's `max_memory_bytes`. Never alter the canonical snapshot or
+  production DB.
 - **Expected observable outcome:** matching restore preserves reservation or
   the supported path records its existing typed refusal; any mismatch refuses
   before side effects with `COMPUTE_RESERVATION_CONFIG_MISMATCH`; no silent
@@ -594,10 +612,17 @@ for f in /sys/devices/system/memory/memory*/state; do printf '%s ' "${f%/*}"; ca
   falls back to virtio-mem.
 - **Expected observable outcome:** current baseline rejects `virtio-mem` at
   create/`ComputeSpec` validation with
-  `COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED` and at live transition/observation
-  with `LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED` before side effects; ACPI
-  remains explicit-only; virtio-mem stays separate/unqualified and requires
-  its own future lane.
+  `COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED` and rejects a live `vm.info`
+  observation of `virtio-mem` with `LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED`
+  before side effects. A live ACPI-to-virtio-mem update is also refused before
+  side effects, with the exact code depending on the exercised path: the
+  production default-off gate refuses with
+  `LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN`, while with the reviewed live seam
+  enabled `validate_live_compute_transition` rejects the changed immutable
+  method as `LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH` before the virtio-mem
+  method check. Record the exact typed refusal for whichever path is
+  exercised; ACPI remains explicit-only; virtio-mem stays separate/unqualified
+  and requires its own future lane.
 - **Forbidden outcomes:** accept virtio-mem or silently normalize/fallback to
   ACPI; use `hotplugged_size`; any virtio-mem support/qualification claim.
 - **Required artifacts/recording:** request/refusal payloads, no-side-effect
