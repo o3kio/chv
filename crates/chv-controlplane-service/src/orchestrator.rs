@@ -8960,6 +8960,22 @@ impl Orchestrator {
                             ),
                         });
                     }
+                    // #1203: online resize identity must never be derived from
+                    // the volume id (ADR-053). Match the online-attach dispatch
+                    // guard and fail closed before any identity resolution or
+                    // agent RPC, even against an operation-backed offline
+                    // attachment whose resolver fallback is volume_id.
+                    if journaled_attachment_id == Some(row.resource_id.as_str()) {
+                        return Err(ChvError::Precondition {
+                            code: "RESIZE_ONLINE_FIELDS_INVALID".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} has derived online attachment_id \
+                                 {journaled_attachment_id:?} equal to volume_id {}; online \
+                                 resize attachment_id must not be derived from volume_id",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
                 }
                 let node_domain =
                     NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
@@ -9227,15 +9243,25 @@ impl Orchestrator {
                                     &row.resource_id,
                                 )
                                 .await
-                                .map_err(|e| {
-                                    ChvError::Precondition {
+                                .map_err(|e| match e {
+                                    chv_controlplane_store::StoreError::InvalidConfiguration {
+                                        reason,
+                                    } => ChvError::Precondition {
                                         code: "RESIZE_ATTACHMENT_MISMATCH".to_string(),
                                         reason: format!(
                                             "Core-managed ResizeVolume operation {} durable \
-                                         attachment identity for volume {} is invalid: {e}",
+                                             attachment identity for volume {} is invalid: \
+                                             {reason}",
                                             row.operation_id, row.resource_id
                                         ),
-                                    }
+                                    },
+                                    other => ChvError::Internal {
+                                        reason: format!(
+                                            "failed to resolve durable attachment identity for \
+                                             volume {} during ResizeVolume dispatch: {other}",
+                                            row.resource_id
+                                        ),
+                                    },
                                 })?;
                             let Some(resolved) = resolved else {
                                 return Err(ChvError::Precondition {
@@ -15406,6 +15432,21 @@ mod tests {
     /// existing test call sites readable while eliminating mirror drift.
     const CLAIM_ACCEPTED_SQL: &str = super::CLAIM_ACCEPTED_OPERATIONS_SQL;
     const CLAIM_RETRY_SQL: &str = super::CLAIM_RETRY_OPERATIONS_SQL;
+
+    type OnlineResizeStateRow = (
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    type OnlineResizeLegacyStateRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
 
     async fn seed_node(pool: &StorePool, node_id: &str) {
         sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
@@ -47338,6 +47379,450 @@ mod tests {
         );
     }
 
+    /// #1203 review: only `StoreError::InvalidConfiguration` is a
+    /// deterministic resize attachment mismatch. A transient/database failure
+    /// while resolving the durable attachment identity must stay non-terminal
+    /// under Core observation with the resize marker retained, never
+    /// terminalised as `RESIZE_ATTACHMENT_MISMATCH` and never dispatched.
+    #[tokio::test]
+    async fn core_online_resize_resolver_store_error_stays_observed_with_marker() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-resize-store-err";
+        let volume = "vol-orch-resize-store-err";
+        let vm = "vm-orch-resize-store-err";
+        seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+        let (attach_operation_id, operation_id) = seed_online_attach_then_accept_online_resize(
+            &pool,
+            node,
+            volume,
+            vm,
+            "op-orch-resize-store-err",
+            "attachment-store-err",
+        )
+        .await;
+        // Corrupt only the owning succeeded AttachVolume row's correlation_id
+        // with invalid UTF-8. The resize claim never decodes that row, but the
+        // durable identity resolver LEFT JOIN does, yielding a non-
+        // InvalidConfiguration StoreError::Database.
+        sqlx::query("UPDATE operations SET correlation_id = X'FF' WHERE operation_id = ?")
+            .bind(&attach_operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::NotFound,
+            ..Default::default()
+        });
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("resolver store error tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "a resolver read failure must not reach the resize RPC"
+        );
+        assert_eq!(
+            agent.operation_status_requests.lock().unwrap().len(),
+            1,
+            "the dispatch failure must enter Core observation"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(
+            status, "RetryPending",
+            "a non-InvalidConfiguration store error is transient and must stay observed"
+        );
+        assert_ne!(
+            error_code.as_deref(),
+            Some("RESIZE_ATTACHMENT_MISMATCH"),
+            "transient resolver failure must not terminalise as a typed mismatch"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0, "observation burns no retry budget");
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution state is unknown")
+                || error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("keeping its execution state observed"),
+            "unexpected observation message: {error_message:?}"
+        );
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "transient failure must not claim growth");
+        let (marker, marker_owner, attached, attach_owner, durable_id): OnlineResizeStateRow =
+            sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id, attached_vm_id, \
+                        attachment_operation_id, attachment_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker, Some(2048), "resize marker must be retained");
+        assert_eq!(marker_owner.as_deref(), Some(operation_id.as_str()));
+        assert_eq!(attached.as_deref(), Some(vm));
+        assert_eq!(attach_owner.as_deref(), Some(attach_operation_id.as_str()));
+        assert_eq!(durable_id.as_deref(), Some("attachment-store-err"));
+    }
+
+    /// #1203 review: an online ResizeVolume row whose journaled correlation
+    /// derives `attachment_id == volume_id` must be refused before identity
+    /// resolution or any agent RPC, even when the volume currently has an
+    /// operation-backed offline attachment whose resolver fallback is the
+    /// volume id.
+    #[tokio::test]
+    async fn core_online_resize_derived_correlation_against_offline_attachment_refuses_before_dispatch(
+    ) {
+        let pool = create_test_pool().await;
+        let node = "node-orch-resize-derived-offline";
+        let volume = "vol-orch-resize-derived-offline";
+        let vm = "vm-orch-resize-derived-offline";
+        seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+        let (_attach_operation_id, operation_id) = seed_online_attach_then_accept_online_resize(
+            &pool,
+            node,
+            volume,
+            vm,
+            "op-orch-resize-derived-offline",
+            "attachment-derived-offline",
+        )
+        .await;
+        let offline_attach_operation_id = "op-orch-resize-offline-attach";
+        let offline_correlation = format!("vm={vm}:prev=");
+        seed_volume_attachment_op(
+            &pool,
+            offline_attach_operation_id,
+            "AttachVolume",
+            volume,
+            "Succeeded",
+            1,
+            Some(node),
+            &offline_correlation,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attachment_operation_id = ?, attachment_id = NULL \
+             WHERE volume_id = ?",
+        )
+        .bind(offline_attach_operation_id)
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let tampered_correlation = format!(
+            "size=2048;volume-resize-authority=core-managed;attached_vm_id={vm};online=true;\
+             attachment_id={volume}"
+        );
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(&tampered_correlation)
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("derived online resize refusal tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "derived online correlation must refuse before any agent RPC"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("RESIZE_ONLINE_FIELDS_INVALID"),
+            "derived online resize identity must terminalise with the typed field refusal"
+        );
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("derived online attachment_id")
+                && message.contains("must not be derived from volume_id"),
+            "unexpected refusal message: {message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "refusal must not grow capacity");
+        let (marker, marker_owner, attached, attach_owner, durable_id): OnlineResizeStateRow =
+            sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id, attached_vm_id, \
+                        attachment_operation_id, attachment_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker, None, "owner-guarded resize marker released");
+        assert_eq!(marker_owner, None);
+        assert_eq!(attached.as_deref(), Some(vm));
+        assert_eq!(
+            attach_owner.as_deref(),
+            Some(offline_attach_operation_id),
+            "the operation-backed offline attachment must be preserved"
+        );
+        assert_eq!(durable_id, None);
+    }
+
+    /// #1203 review: a malformed or whitespace-only durable attachment_id is a
+    /// deterministic mismatch refusal before any resize RPC, releasing the
+    /// resize marker without growing capacity.
+    #[tokio::test]
+    async fn core_online_resize_malformed_or_whitespace_durable_attachment_id_refuses_terminal() {
+        for (label, bad_attachment_id) in [("ws", "   "), ("mal", "../disk")] {
+            let pool = create_test_pool().await;
+            let node = format!("node-rsz-bad-{label}");
+            let volume = format!("vol-rsz-bad-{label}");
+            let vm = format!("vm-rsz-bad-{label}");
+            let operation_prefix = format!("op-rsz-bad-{label}");
+            seed_core_orch_online_attach_volume(&pool, &node, &volume, &vm).await;
+            let (_attach_operation_id, operation_id) =
+                seed_online_attach_then_accept_online_resize(
+                    &pool,
+                    &node,
+                    &volume,
+                    &vm,
+                    &operation_prefix,
+                    "attachment-bad-id",
+                )
+                .await;
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA ignore_check_constraints = ON")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE volume_desired_state SET attachment_id = ? WHERE volume_id = ?")
+                .bind(bad_attachment_id)
+                .bind(&volume)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA ignore_check_constraints = OFF")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent {
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                ..MockLifecycleAgent::default()
+            };
+            spawn_mock_core_resize_services(
+                &pattern,
+                &node,
+                agent.clone(),
+                MockReconcileAgent::default(),
+            );
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("malformed durable id tick");
+            assert!(
+                agent.resize_calls.lock().unwrap().is_empty(),
+                "{label}: malformed durable id must refuse before the agent RPC"
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(status, "Failed", "{label}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("RESIZE_ATTACHMENT_MISMATCH"),
+                "{label}"
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("malformed durable attachment_id"),
+                "{label}: unexpected message: {error_message:?}"
+            );
+            assert_eq!(retry_count, 0, "{label}");
+            assert!(next_retry_at.is_none(), "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1, "{label}");
+            let capacity: i64 =
+                sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                    .bind(&volume)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(capacity, 1024, "{label}: refusal must not grow capacity");
+            let (marker, marker_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(&volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(marker, None, "{label}: resize marker released");
+            assert_eq!(marker_owner, None, "{label}");
+        }
+    }
+
+    /// #1203 review: a legacy pointer-only attachment row (NULL durable
+    /// attachment_id and no attachment operation marker) still admits online
+    /// resize and dispatches the caller's journaled attachment_id through the
+    /// historical fallback without inventing a durable identity.
+    #[tokio::test]
+    async fn core_online_resize_legacy_pointer_only_row_accepts_and_dispatches_caller_identity() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-resize-legacy-pointer";
+        let volume = "vol-orch-resize-legacy-pointer";
+        let vm = "vm-orch-resize-legacy-pointer";
+        seed_core_orch_online_resize_volume(&pool, node, volume, vm).await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            node,
+            volume,
+            "op-orch-resize-legacy-pointer",
+            1,
+            2048,
+            vm,
+            "attachment-legacy-caller",
+        )
+        .await;
+        let (attached, attach_owner, durable_id, marker, marker_owner): OnlineResizeLegacyStateRow =
+            sqlx::query_as(
+                "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                    resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attached.as_deref(), Some(vm));
+        assert_eq!(
+            attach_owner, None,
+            "legacy row has no attachment operation marker"
+        );
+        assert_eq!(durable_id, None, "legacy row keeps NULL durable identity");
+        assert_eq!(marker, Some(2048));
+        assert_eq!(marker_owner.as_deref(), Some(operation_id.as_str()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("legacy pointer-only resize tick");
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "legacy pointer-only resize dispatches once");
+        assert_eq!(calls[0].attachment_id, "attachment-legacy-caller");
+        assert!(calls[0].online);
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert!(completed_at.is_some());
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 2048);
+        let (attached, attach_owner, durable_id, marker, marker_owner): OnlineResizeLegacyStateRow =
+            sqlx::query_as(
+                "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                    resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attached.as_deref(), Some(vm));
+        assert_eq!(attach_owner, None);
+        assert_eq!(durable_id, None);
+        assert_eq!(marker, None);
+        assert_eq!(marker_owner, None);
+    }
+
     #[tokio::test]
     async fn core_online_resize_partial_ack_and_status_stay_nonterminal_with_marker() {
         let pool = create_test_pool().await;
@@ -50304,6 +50789,32 @@ mod tests {
         .expect("seed online attach vm observed");
     }
 
+    fn core_orch_online_attach_request(
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+        attachment_id: &str,
+        operation_id: &str,
+    ) -> proto::AttachVolumeRequest {
+        proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.into(),
+                requested_by: "test".into(),
+                target_node_id: node_id.into(),
+                desired_state_version: "1".into(),
+                request_unix_ms: 1000,
+            }),
+            node_id: node_id.into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: volume_id.into(),
+                vm_id: vm_id.into(),
+                volume_spec_json: vec![],
+            }),
+            attachment_id: attachment_id.into(),
+            online: true,
+        }
+    }
+
     async fn accept_core_orch_online_attach(
         pool: &StorePool,
         node_id: &str,
@@ -50323,23 +50834,13 @@ mod tests {
         .with_online_volume_attach_enabled(true);
         let ack = lifecycle
             .attach_volume(
-                proto::AttachVolumeRequest {
-                    meta: Some(proto::RequestMeta {
-                        operation_id: operation_id.into(),
-                        requested_by: "test".into(),
-                        target_node_id: node_id.into(),
-                        desired_state_version: "1".into(),
-                        request_unix_ms: 1000,
-                    }),
-                    node_id: node_id.into(),
-                    volume: Some(proto::VolumeMutationSpec {
-                        volume_id: volume_id.into(),
-                        vm_id: vm_id.into(),
-                        volume_spec_json: vec![],
-                    }),
-                    attachment_id: attachment_id.into(),
-                    online: true,
-                },
+                core_orch_online_attach_request(
+                    node_id,
+                    volume_id,
+                    vm_id,
+                    attachment_id,
+                    operation_id,
+                ),
                 None,
             )
             .await
@@ -50772,6 +51273,298 @@ mod tests {
                 1,
                 "{}",
                 case.name
+            );
+        }
+    }
+
+    /// #1203 review: once an online AttachVolume deterministically refuses and
+    /// the orchestrator reverts its optimistic desired state/durable identity,
+    /// an identical replay must return the recorded terminal failure truthfully
+    /// instead of re-materialising the attachment or claiming acceptance.
+    #[tokio::test]
+    async fn core_online_attach_failed_replay_after_deterministic_refusal_does_not_reapply_intent()
+    {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        let node = "node-orch-att-failed-replay";
+        let volume = "vol-orch-att-failed-replay";
+        let vm = "vm-orch-att-failed-replay";
+        seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+        let request = core_orch_online_attach_request(
+            node,
+            volume,
+            vm,
+            "attachment-failed-replay",
+            "req-orch-att-failed-replay",
+        );
+        let operation_id = accept_core_orch_online_attach(
+            &pool,
+            node,
+            volume,
+            "req-orch-att-failed-replay",
+            vm,
+            "attachment-failed-replay",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volume_desired_state SET attachment_id = 'attachment-wrong' \
+             WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (_dir, pattern, agent) = spawn_mock_online_attach_agent(&pool, node).await;
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("deterministic attach refusal tick");
+        assert!(
+            agent.attach_calls.lock().unwrap().is_empty(),
+            "deterministic refusal must not reach the online attach RPC"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("ATTACH_ATTACHMENT_CONFLICT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("does not match journaled attachment_id"),
+            "unexpected refusal message: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        type FailedReplayStateRow = (Option<String>, Option<String>, Option<String>, i64);
+        let state_after_failure: FailedReplayStateRow = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state_after_failure.0, None,
+            "optimistic attachment reverted"
+        );
+        assert_eq!(
+            state_after_failure.2, None,
+            "failed refusal clears durable attachment identity"
+        );
+        assert_eq!(
+            state_after_failure.1.as_deref(),
+            Some(operation_id.as_str()),
+            "failed operation keeps its repair ownership marker"
+        );
+
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_volume_attach_enabled(true);
+        let ack = lifecycle
+            .attach_volume(request, None)
+            .await
+            .expect("identical failed online attach replay returns the recorded outcome");
+        let result = ack.result.expect("replay ack result");
+        assert_eq!(result.operation_id, operation_id);
+        assert_eq!(
+            result.status, "Failed",
+            "failed replay must propagate the recorded terminal status"
+        );
+        assert_eq!(result.error_code, "ATTACH_ATTACHMENT_CONFLICT");
+        assert!(
+            result
+                .human_summary
+                .contains("replayed AttachVolume operation")
+                && result
+                    .human_summary
+                    .contains("already reached terminal status Failed")
+                && result
+                    .human_summary
+                    .contains("desired state was not reapplied"),
+            "unexpected replay summary: {:?}",
+            result.human_summary
+        );
+        assert!(
+            !result.human_summary.contains("attach volume accepted"),
+            "failed replay must not claim acceptance: {:?}",
+            result.human_summary
+        );
+        let state_after_replay: FailedReplayStateRow = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state_after_replay, state_after_failure,
+            "failed replay must not reapply the optimistic attachment intent or identity"
+        );
+        assert!(
+            agent.attach_calls.lock().unwrap().is_empty(),
+            "failed replay must not dispatch an agent RPC"
+        );
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ops, 1, "failed replay must not journal a second operation");
+        let (status_after, error_code_after, error_message_after, _, _, _) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status_after, "Failed");
+        assert_eq!(
+            error_code_after.as_deref(),
+            Some("ATTACH_ATTACHMENT_CONFLICT")
+        );
+        assert_eq!(error_message_after, error_message);
+    }
+
+    /// #1203 review: a terminal Succeeded online AttachVolume replay after its
+    /// durable identity was later cleared or replaced by a stale value must
+    /// return the recorded operation without rewriting desired state,
+    /// journaling a second attach, or dispatching any agent RPC.
+    #[tokio::test]
+    async fn core_online_attach_succeeded_replay_with_later_stale_or_cleared_identity_does_not_rewrite(
+    ) {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        for (label, later_attachment_id, expected_after) in [
+            ("stale", Some("attachment-stale"), Some("attachment-stale")),
+            ("cleared", None, None),
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-orch-att-succ-replay-{label}");
+            let volume = format!("vol-orch-att-succ-replay-{label}");
+            let vm = format!("vm-orch-att-succ-replay-{label}");
+            let request_key = format!("req-orch-att-succ-replay-{label}");
+            seed_core_orch_online_attach_volume(&pool, &node, &volume, &vm).await;
+            let request = core_orch_online_attach_request(
+                &node,
+                &volume,
+                &vm,
+                "attachment-succeeded-replay",
+                &request_key,
+            );
+            let operation_id = accept_core_orch_online_attach(
+                &pool,
+                &node,
+                &volume,
+                &request_key,
+                &vm,
+                "attachment-succeeded-replay",
+            )
+            .await;
+            sqlx::query(
+                "UPDATE operations SET status = 'Succeeded', completed_at = updated_at \
+                 WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE volume_desired_state SET attachment_id = ? WHERE volume_id = ?")
+                .bind(later_attachment_id)
+                .bind(&volume)
+                .execute(&pool)
+                .await
+                .unwrap();
+            type SucceededReplayStateRow = (Option<String>, Option<String>, Option<String>, i64);
+            let state_after_mutation: SucceededReplayStateRow = sqlx::query_as(
+                "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                        desired_generation \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(&volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                state_after_mutation.2.as_deref(),
+                expected_after,
+                "{label}: prepared later durable identity"
+            );
+
+            let (_dir, pattern, agent) = spawn_mock_online_attach_agent(&pool, &node).await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("pre-replay tick");
+            assert!(
+                agent.attach_calls.lock().unwrap().is_empty(),
+                "{label}: terminal Succeeded operation must not dispatch"
+            );
+            let ops_before = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let lifecycle = LifecycleServiceImplementation::new(
+                NodeRepository::new(pool.clone()),
+                OperationRepository::new(pool.clone()),
+                EventRepository::new(pool.clone()),
+                DesiredStateRepository::new(pool.clone()),
+            )
+            .with_online_volume_attach_enabled(true);
+            let ack = lifecycle
+                .attach_volume(request, None)
+                .await
+                .expect("succeeded online attach replay acknowledges");
+            let result = ack.result.expect("replay ack result");
+            assert_eq!(
+                result.operation_id, operation_id,
+                "{label}: replay must return the recorded operation"
+            );
+            assert_eq!(result.status, "OK", "{label}: recorded success semantics");
+            assert_eq!(result.human_summary, "attach volume accepted", "{label}");
+            let state_after_replay: SucceededReplayStateRow = sqlx::query_as(
+                "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                        desired_generation \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(&volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                state_after_replay, state_after_mutation,
+                "{label}: replay must not rewrite the later desired attachment state"
+            );
+            let ops_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                ops_after, ops_before,
+                "{label}: replay must not journal a second attach"
+            );
+            let (status, error_code, _, _, _, completed_at) = op_row(&pool, &operation_id).await;
+            assert_eq!(status, "Succeeded", "{label}");
+            assert_eq!(error_code, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+            assert_eq!(
+                dispatch_attempts(&pool, &operation_id).await,
+                0,
+                "{label}: neither terminal replay nor tick may dispatch"
+            );
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("post-replay tick");
+            assert!(
+                agent.attach_calls.lock().unwrap().is_empty(),
+                "{label}: post-replay tick must not dispatch an agent RPC"
             );
         }
     }

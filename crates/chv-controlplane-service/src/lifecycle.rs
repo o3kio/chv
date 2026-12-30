@@ -7937,6 +7937,45 @@ impl LifecycleServiceImplementation {
         })
     }
 
+    /// #1203: a replayed online `AttachVolume` already recorded terminal
+    /// `Failed` must return that recorded outcome without reapplying the
+    /// optimistic desired attachment state or durable identity that the
+    /// orchestrator already reverted. `NODE_REMOVED` keeps its dedicated
+    /// admission refusal.
+    async fn replay_failed_online_attach_ack(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let outcome = self
+            .operation_repo
+            .operation_outcome_details(operation_id)
+            .await?;
+        let Some((status, error_code, error_message)) = outcome else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "replayed AttachVolume operation {operation_id} disappeared from the journal"
+            )));
+        };
+        if status == "Failed" && error_code.as_deref() == Some("NODE_REMOVED") {
+            return Err(Self::node_removed_during_admission());
+        }
+        if status == "Succeeded" {
+            return Ok(Self::ok_ack(operation_id, "attach volume accepted"));
+        }
+        tracing::debug!(
+            operation_id = %operation_id,
+            status = %status,
+            error_code = ?error_code,
+            "replaying recorded terminal online volume-attach failure without reapplying intent"
+        );
+        Ok(Self::recorded_terminal_failure_ack(
+            operation_id,
+            "AttachVolume",
+            &status,
+            error_code.as_deref(),
+            error_message.as_deref(),
+        ))
+    }
+
     /// ADR-053 O2b: look up a durable online-attach replay row for the retried
     /// request. Returns `None` when no operation was journaled for this
     /// identity; a conflicting/ambiguous row is a typed conflict.
@@ -10915,17 +10954,19 @@ impl LifecycleService for LifecycleServiceImplementation {
                         );
                         return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
                     }
-                    OperationStatus::Failed
-                        if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
-                    {
-                        return Err(Self::node_removed_during_admission());
+                    OperationStatus::Failed => {
+                        if replay.error_code.as_deref() == Some("NODE_REMOVED") {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        return self
+                            .replay_failed_online_attach_ack(&replay.operation_id)
+                            .await;
                     }
                     OperationStatus::Pending
                     | OperationStatus::Accepted
                     | OperationStatus::Running
                     | OperationStatus::RetryPending
-                    | OperationStatus::AwaitingOperatorInput
-                    | OperationStatus::Failed => {
+                    | OperationStatus::AwaitingOperatorInput => {
                         tracing::debug!(
                             operation_id = %replay.operation_id,
                             volume_id = %volume_id,
@@ -11197,15 +11238,19 @@ impl LifecycleService for LifecycleServiceImplementation {
                     );
                     return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
                 }
-                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
-                    return Err(Self::node_removed_during_admission());
+                OperationStatus::Failed => {
+                    if replay.error_code.as_deref() == Some("NODE_REMOVED") {
+                        return Err(Self::node_removed_during_admission());
+                    }
+                    return self
+                        .replay_failed_online_attach_ack(&replay.operation_id)
+                        .await;
                 }
                 OperationStatus::Pending
                 | OperationStatus::Accepted
                 | OperationStatus::Running
                 | OperationStatus::RetryPending
-                | OperationStatus::AwaitingOperatorInput
-                | OperationStatus::Failed => {}
+                | OperationStatus::AwaitingOperatorInput => {}
                 status => {
                     return Err(ControlPlaneServiceError::Conflict(format!(
                         "operation {} is already terminal with status {}; a new volume attach \
