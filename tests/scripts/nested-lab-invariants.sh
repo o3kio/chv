@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# nested-lab-invariants.sh — offline guardrails for the #480 nested-lab harness.
+#
+# Deliberately offline: no root, /dev/kvm, network mutation, libvirt, or VM
+# launch. Every host command is either never invoked (render/provision refusal)
+# or a stubbed read-only probe (deprovision/cleanup dry-run plan) whose argv is
+# asserted below. Fails loudly if a safety guard is removed.
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HARNESS="${REPO_ROOT}/scripts/labs/nested-lab/nested_lab.py"
+TOPOLOGY="${REPO_ROOT}/scripts/labs/nested-lab/topology.json"
+MATRIX_DOC="${REPO_ROOT}/docs/labs/nested-lab-matrix.md"
+PYTHON="${PYTHON:-python3}"
+rc=0
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    rc=1
+}
+
+pass() {
+    printf 'ok: %s\n' "$*"
+}
+
+# ---------------------------------------------------------------------------
+# 1. Static guardrail and non-claim invariants
+# ---------------------------------------------------------------------------
+if [ -x "$HARNESS" ]; then
+    pass "nested-lab harness exists and is executable"
+else
+    fail "missing executable nested-lab harness: $HARNESS"
+fi
+
+if [ -f "$TOPOLOGY" ]; then
+    pass "topology definition exists"
+else
+    fail "missing topology definition: $TOPOLOGY"
+fi
+
+if [ -f "$MATRIX_DOC" ] \
+    && grep -qi 'No live' "$MATRIX_DOC" \
+    && grep -q 'declared — unrun' "$MATRIX_DOC" \
+    && grep -qi 'no qualification claim' "$MATRIX_DOC"; then
+    pass "scenario/failure matrix declares rows unrun with explicit non-claims"
+else
+    fail "matrix doc lost its unrun/no-live/non-claim disclosure"
+fi
+
+required_source_guards=(
+    'refusing to provision without --execute'
+    'nested=on,profile=host'
+    'refusing to remove lab root while owned resources remain'
+    'lab state topology does not match the shipped topology definition'
+    'planned lab link .* is a protected host interface'
+)
+for guard in "${required_source_guards[@]}"; do
+    if grep -Eq -- "$guard" "$HARNESS"; then
+        pass "harness keeps guard: ${guard}"
+    else
+        fail "harness lost guard: ${guard}"
+    fi
+done
+
+if grep -q 'sysctl -w' "$HARNESS"; then
+    fail "harness must not change host sysctl state (found sysctl -w)"
+else
+    pass "harness never writes host sysctl state"
+fi
+
+if grep -Eq '/etc/chv|/var/lib/chv' "$HARNESS"; then
+    fail "harness must not touch installed CHV host state (/etc/chv or /var/lib/chv)"
+else
+    pass "harness does not touch installed CHV host state"
+fi
+
+if "$PYTHON" -B - "$TOPOLOGY" <<'PY'
+import json
+import sys
+
+topology = json.load(open(sys.argv[1], encoding="utf-8"))
+assert topology["schema"] == "chv-nested-lab-topology-v1"
+assert topology["profiles"]["3-node"]["node_count"] == 3
+assert topology["profiles"]["5-node"]["node_count"] == 5
+assert "eth0" in topology["protected"]["interfaces"]
+assert "10.1.199.0/24" in topology["protected"]["cidrs"]
+assert topology["networks"]["management"]["host_cidr"] == "192.168.122.0/24"
+assert topology["networks"]["storage"]["host_cidr"] == "192.168.123.0/24"
+assert topology["networks"]["migration"]["host_cidr"] == "10.77.0.0/24"
+PY
+then
+    pass "topology JSON pins 3/5-node profiles and protected host boundaries"
+else
+    fail "topology JSON failed schema/protected-boundary validation"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Topology CLI is deterministic and 5-node is parameterization only
+# ---------------------------------------------------------------------------
+out3="$("$PYTHON" -B "$HARNESS" topology --profile 3-node 2>&1)"
+rc3=$?
+out5="$("$PYTHON" -B "$HARNESS" topology --profile 5-node 2>&1)"
+rc5=$?
+if [ "$rc3" -eq 0 ] \
+    && printf '%s' "$out3" | grep -q 'profile=3-node nodes=3 control_plane=node2 enrolled_agents=2 vcpus=18 memory_gb=24 disk_gb=36' \
+    && printf '%s' "$out3" | grep -q 'node1 role=agent mgmt=192.168.122.11/24 storage=192.168.123.11/24 migration=10.77.0.11/24' \
+    && printf '%s' "$out3" | grep -q 'node2 role=control-plane mgmt=192.168.122.12/24'; then
+    pass "3-node topology CLI matches the documented lab addresses/roles"
+else
+    fail "3-node topology CLI output changed (rc=${rc3})"
+fi
+if [ "$rc5" -eq 0 ] \
+    && printf '%s' "$out5" | grep -q 'profile=5-node nodes=5 control_plane=node2 enrolled_agents=4 vcpus=30 memory_gb=40 disk_gb=60' \
+    && printf '%s' "$out5" | grep -q 'node5 role=agent mgmt=192.168.122.15/24'; then
+    pass "5-node topology CLI is parameterized without implying live coverage"
+else
+    fail "5-node topology CLI output changed (rc=${rc5})"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Offline render/provision/cleanup behavior with stubbed host commands
+# ---------------------------------------------------------------------------
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/nested-lab-invariants.XXXXXX")"
+trap 'rm -rf -- "$tmp"' EXIT
+fake_bin="${tmp}/fake-bin"
+host_log="${tmp}/host-commands.log"
+mkdir -p "$fake_bin"
+: > "$host_log"
+cat > "${fake_bin}/ip" <<'EOF'
+#!/bin/sh
+printf 'ip %s\n' "$*" >> "${FAKE_HOST_LOG:?}"
+if [ "${1:-}" = link ] && [ "${2:-}" = show ]; then
+    exit 0
+fi
+exit 1
+EOF
+cat > "${fake_bin}/iptables" <<'EOF'
+#!/bin/sh
+printf 'iptables %s\n' "$*" >> "${FAKE_HOST_LOG:?}"
+if [ "${1:-}" = -t ] && [ "${2:-}" = nat ] && [ "${3:-}" = -C ]; then
+    exit 0
+fi
+exit 1
+EOF
+for command in qemu-img cloud-localds ssh ssh-keygen; do
+    cat > "${fake_bin}/${command}" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >> "${FAKE_HOST_LOG:?}"
+exit 1
+EOF
+    chmod +x "${fake_bin}/${command}"
+done
+chmod +x "${fake_bin}/ip" "${fake_bin}/iptables"
+export FAKE_HOST_LOG="$host_log"
+run_offline() {
+    PATH="${fake_bin}:${PATH}" "$PYTHON" -B "$HARNESS" "$@"
+}
+
+fixture="${tmp}/fixture"
+mkdir -p "$fixture"
+printf 'raw fixture\n' > "${fixture}/base.raw"
+printf 'kernel fixture\n' > "${fixture}/vmlinuz"
+printf 'initrd fixture\n' > "${fixture}/initrd.img"
+printf '#!/bin/sh\necho cloud-hypervisor v55.0\n' > "${fixture}/cloud-hypervisor"
+chmod +x "${fixture}/cloud-hypervisor"
+printf 'private fixture\n' > "${fixture}/id_lab"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIfixture fixture@example.invalid\n' > "${fixture}/id_lab.pub"
+
+lab_root="${tmp}/lab-three"
+if run_offline render --profile 3-node \
+    --lab-root "$lab_root" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img" >/dev/null 2>&1; then
+    pass "render completes without invoking any host command"
+else
+    fail "offline render failed"
+fi
+if [ ! -s "$host_log" ]; then
+    pass "render invoked zero host commands"
+else
+    fail "render invoked host commands: $(tr '\n' ';' < "$host_log")"
+fi
+
+if [ -f "${lab_root}/lab-state.json" ] \
+    && [ -f "${lab_root}/net-setup.sh" ] \
+    && [ -f "${lab_root}/launch-nodes.sh" ] \
+    && [ -f "${lab_root}/verify-nodes.sh" ] \
+    && [ -f "${lab_root}/node3/network-config" ]; then
+    pass "render produced state, scripts, and three node cloud-init dirs"
+else
+    fail "render output is incomplete"
+fi
+
+rendered_syntax=1
+for script in "${lab_root}"/*.sh; do
+    if ! bash -n "$script"; then
+        rendered_syntax=0
+    fi
+done
+if [ "$rendered_syntax" -eq 1 ]; then
+    pass "all rendered shell scripts pass bash -n"
+else
+    fail "a rendered shell script failed bash -n"
+fi
+
+if [ "$(grep -c 'nested=on,profile=host' "${lab_root}/launch-nodes.sh")" -eq 3 ] \
+    && [ "$(grep -c -- '^--net\|    --net' "${lab_root}/launch-nodes.sh")" -eq 9 ] \
+    && ! grep -q 'eth0' "${lab_root}/net-setup.sh" \
+    && ! grep -q 'sysctl -w' "${lab_root}/net-setup.sh" \
+    && grep -q 'iptables -t nat -A POSTROUTING -s 192.168.122.0/24 ! -d 192.168.122.0/24 -j MASQUERADE' "${lab_root}/net-setup.sh" \
+    && [ "$(grep -c 'KVM_CREATE_VM_OK' "${lab_root}/verify-nodes.sh")" -eq 1 ]; then
+    pass "rendered scripts keep nested flags, nine taps, scoped NAT, and no eth0/sysctl mutation"
+else
+    fail "rendered scripts lost a required network/nested-KVM guard"
+fi
+
+state_hash="$(sha256sum "${lab_root}/lab-state.json" | awk '{print $1}')"
+if run_offline render --profile 3-node \
+    --lab-root "$lab_root" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img" >/dev/null 2>&1; then
+    fail "render reused an existing lab root"
+elif [ "$(sha256sum "${lab_root}/lab-state.json" | awk '{print $1}')" = "$state_hash" ]; then
+    pass "render refuses to reuse an existing lab root without rewriting state"
+else
+    fail "failed render mutated existing lab state"
+fi
+
+real_dir="${tmp}/real-dir"
+mkdir -p "$real_dir"
+ln -s "$real_dir" "${tmp}/link-dir"
+if run_offline render --profile 3-node \
+    --lab-root "${tmp}/link-dir/nested-lab" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img" >/dev/null 2>&1 \
+    || [ -e "${real_dir}/nested-lab" ]; then
+    fail "render accepted a symlink component in the lab root"
+else
+    pass "render refuses a symlinked lab root and writes nothing through it"
+fi
+
+# Provision without --execute must fail before any host command/root creation.
+: > "$host_log"
+fresh_root="${tmp}/lab-never-created"
+if run_offline provision --profile 3-node \
+    --lab-root "$fresh_root" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img" >/dev/null 2>&1; then
+    fail "provision succeeded without --execute"
+elif [ -e "$fresh_root" ] || [ -s "$host_log" ]; then
+    fail "provision without --execute created a lab root or invoked host commands"
+else
+    pass "provision requires --execute and touches nothing without it"
+fi
+
+# Deprovision/cleanup dry-runs may only issue read-only probes (ip link show,
+# iptables -t nat -C) against the stubbed host commands.
+: > "$host_log"
+dry_out="${tmp}/deprovision-dry.out"
+if run_offline deprovision --lab-root "$lab_root" >"$dry_out" 2>&1; then
+    pass "deprovision dry-run prints a plan without --execute"
+else
+    fail "deprovision dry-run failed"
+fi
+if grep -q 'plan (no mutation; pass --execute to apply)' "$dry_out" \
+    && grep -q 'delete bridge br-lab-mgmt' "$dry_out" \
+    && [ -d "$lab_root" ]; then
+    pass "deprovision dry-run plan lists owned bridges and preserves the lab root"
+else
+    fail "deprovision dry-run plan is incomplete or removed the lab root"
+fi
+if awk '
+    /^ip link show / { next }
+    /^iptables -t nat -C / { next }
+    { bad = 1; print }
+    END { exit bad ? 1 : 0 }
+' "$host_log"; then
+    pass "deprovision dry-run issued only read-only host probes (no del/addr/tuntap/NAT mutation)"
+else
+    fail "deprovision dry-run issued a mutating or unexpected host command"
+fi
+
+: > "$host_log"
+cleanup_out="${tmp}/cleanup-dry.out"
+if run_offline cleanup --lab-root "$lab_root" >"$cleanup_out" 2>&1; then
+    pass "cleanup dry-run prints a plan without --execute"
+else
+    fail "cleanup dry-run failed"
+fi
+if grep -q "remove lab root ${lab_root}" "$cleanup_out" \
+    && [ -d "$lab_root" ] \
+    && [ "$(sha256sum "${lab_root}/lab-state.json" | awk '{print $1}')" = "$state_hash" ]; then
+    pass "cleanup dry-run preserves the lab root and ownership state"
+else
+    fail "cleanup dry-run removed or mutated the lab root"
+fi
+if awk '
+    /^ip link show / { next }
+    /^iptables -t nat -C / { next }
+    { bad = 1; print }
+    END { exit bad ? 1 : 0 }
+' "$host_log"; then
+    pass "cleanup dry-run issued only read-only host probes and no deletion"
+else
+    fail "cleanup dry-run issued a mutating or unexpected host command"
+fi
+
+# Missing/forged ownership state must fail closed and leave the directory.
+: > "$host_log"
+foreign_dir="${tmp}/not-a-lab"
+mkdir -p "$foreign_dir"
+printf 'keep me\n' > "${foreign_dir}/unrelated"
+if run_offline deprovision --lab-root "$foreign_dir" >/dev/null 2>&1; then
+    fail "deprovision accepted a directory without harness ownership state"
+elif [ ! -f "${foreign_dir}/unrelated" ] || [ -s "$host_log" ]; then
+    fail "deprovision touched a directory without ownership state"
+else
+    pass "deprovision refuses a directory without harness ownership state"
+fi
+if run_offline cleanup --lab-root "$foreign_dir" >/dev/null 2>&1; then
+    fail "cleanup accepted a directory without harness ownership state"
+elif [ ! -f "${foreign_dir}/unrelated" ]; then
+    fail "cleanup touched a directory without ownership state"
+else
+    pass "cleanup refuses a directory without harness ownership state"
+fi
+
+# The Python suite is the authoritative offline unit coverage; run it here so
+# the invariant script fails if the harness and tests drift apart.
+if (cd "$REPO_ROOT" && "$PYTHON" -B -m unittest -q tests/test_nested_lab_harness.py) >/dev/null; then
+    pass "nested-lab Python unit tests pass"
+else
+    fail "nested-lab Python unit tests failed"
+fi
+
+exit "$rc"

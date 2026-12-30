@@ -264,6 +264,12 @@ jobs:
         # surfaced as a red nightly hours later.
         run: ./tests/scripts/qual-harness-invariants.sh
 
+      - name: Nested-lab harness offline invariants (#480)
+        # Code/test-only harness slice: topology, render, host-safety guard
+        # evaluation, and state-scoped cleanup with stubbed host commands.
+        # No live lab, network mutation, or /dev/kvm access.
+        run: ./tests/scripts/nested-lab-invariants.sh
+
       - name: Install cargo-nextest
         # Nextest runs each test in its own process, isolates hangs, and
         # reports a per-test summary; it does not run doctests (see below).
@@ -480,6 +486,9 @@ jobs:
 
       - name: Check install-doc links and anchors
         run: python3 -B scripts/check-docs-links.py
+
+      - name: Check lab-doc links and anchors
+        run: python3 -B scripts/check-docs-links.py docs/labs
 
       - name: Check deployment architecture, release, and release evidence links
         run: python3 -B scripts/check-docs-links.py docs/DEPLOYMENT-ARCHITECTURE.md docs/release docs/evidence/production-readiness/v0.4.0-rc23

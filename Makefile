@@ -87,6 +87,7 @@ docs-check:
 	python3 -B scripts/check-release-status.py --check
 	python3 -B scripts/check-adr-identifiers.py
 	python3 -B scripts/check-docs-links.py
+	python3 -B scripts/check-docs-links.py docs/labs
 	python3 -B scripts/check-docs-links.py docs/DEPLOYMENT-ARCHITECTURE.md docs/release docs/evidence/production-readiness/v0.4.0-rc23
 	python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
 
