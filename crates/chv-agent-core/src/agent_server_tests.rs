@@ -25876,6 +25876,131 @@ async fn exercise_attach_bridge(
     assert_eq!(closed.code, "FRAME_TOO_LARGE");
 }
 
+async fn wait_console_cleanup(
+    server: &AgentServer,
+    live_tx: &tokio::sync::broadcast::Sender<Vec<u8>>,
+) {
+    let console = server.console_server().expect("console server").clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if console.active_session_count() == 0 && live_tx.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("console session tasks must stop and release their lease");
+    assert_eq!(console.active_session_count(), 0);
+    assert_eq!(live_tx.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn console_rpc_attach_stream_drop_cleans_up_tasks_and_releases_lease() {
+    let harness = console_attach_harness();
+    let server = harness.server.clone();
+    let console = server.console_server().expect("console server").clone();
+    let (_uds_dir, socket) = spawn_console_uds_server(server.clone()).await;
+    let mut client = connect_console_uds(&socket).await;
+    let signer = console_test_signer();
+    let ticket = signer
+        .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+        .expect("mint attach ticket");
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel::<proto::ConsoleClientFrame>(8);
+    input_tx
+        .send(attach_frame("vm-1", &ticket, 80, 24))
+        .await
+        .expect("queue attach frame");
+    let response = client
+        .attach_console(with_token(
+            tokio_stream::wrappers::ReceiverStream::new(input_rx),
+            TEST_AGENT_TOKEN,
+        ))
+        .await
+        .expect("attach stream must be accepted");
+    let stream = response.into_inner();
+    tokio::time::timeout(Duration::from_secs(5), harness.subscribed.notified())
+        .await
+        .expect("agent subscribed to live PTY feed");
+    assert_eq!(console.active_session_count(), 1);
+    assert_eq!(harness.live_tx.receiver_count(), 1);
+
+    // Drop the response stream mid-session (and the request half, as a
+    // vanished client does) so the server's response send fails; the agent
+    // must cancel the session and its inner read/write tasks plus the
+    // upstream input pump, then release the session lease.
+    drop(stream);
+    drop(input_tx);
+    wait_console_cleanup(&server, &harness.live_tx).await;
+}
+
+#[tokio::test]
+async fn console_rpc_rejects_invalid_resize_with_typed_code_without_cleanup_leak() {
+    for (cols, rows) in [
+        (0u32, 24u32),
+        (80u32, 0u32),
+        (1001u32, 24u32),
+        (80u32, 65_535u32),
+    ] {
+        let harness = console_attach_harness();
+        let server = harness.server.clone();
+        let console = server.console_server().expect("console server").clone();
+        let (_uds_dir, socket) = spawn_console_uds_server(server.clone()).await;
+        let mut client = connect_console_uds(&socket).await;
+        let signer = console_test_signer();
+        let ticket = signer
+            .mint("vm-1", "admin", "node-1", chv_common::CONSOLE_AUDIENCE)
+            .expect("mint attach ticket");
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel::<proto::ConsoleClientFrame>(8);
+        input_tx
+            .send(attach_frame("vm-1", &ticket, 80, 24))
+            .await
+            .expect("queue attach frame");
+        let mut stream = client
+            .attach_console(with_token(
+                tokio_stream::wrappers::ReceiverStream::new(input_rx),
+                TEST_AGENT_TOKEN,
+            ))
+            .await
+            .expect("attach stream must be accepted")
+            .into_inner();
+        tokio::time::timeout(Duration::from_secs(5), harness.subscribed.notified())
+            .await
+            .expect("agent subscribed to live PTY feed");
+        input_tx
+            .send(proto::ConsoleClientFrame {
+                frame: Some(proto::console_client_frame::Frame::Resize(
+                    proto::ConsoleResize { cols, rows },
+                )),
+            })
+            .await
+            .expect("queue invalid resize");
+        let status = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("timed out waiting for resize refusal")
+            .expect_err("invalid resize must terminate the stream with a typed status");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "cols={cols} rows={rows} status={status:?}"
+        );
+        assert_eq!(
+            refusal_code_of(&status),
+            Some("CONSOLE_INVALID_ARGUMENT"),
+            "cols={cols} rows={rows} status={status:?}"
+        );
+        assert!(
+            status
+                .message()
+                .contains("resize dimensions must be 1..=1000"),
+            "status={status:?}"
+        );
+        wait_console_cleanup(&server, &harness.live_tx).await;
+        assert_eq!(console.active_session_count(), 0);
+        drop(input_tx);
+    }
+}
+
 #[tokio::test]
 async fn console_rpc_attach_bridge_parity_over_uds_and_mtls() {
     let uds_harness = console_attach_harness();

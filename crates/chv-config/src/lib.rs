@@ -892,13 +892,13 @@ pub struct SecretsConfig {
     /// `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`.
     #[serde(default)]
     pub credential_encryption_file: Option<PathBuf>,
-    /// Control-plane-only Ed25519 PKCS#8 public/private key file (PEM) used
-    /// to sign short-lived console and boot-log tickets (#1348). When set,
-    /// the control plane mints `EdDSA` tickets bound to the owning node and
-    /// the managed remote console relay becomes eligible to enable; when
-    /// unset, single-host/loopback compatibility keeps using the legacy
-    /// shared HS256 `console_jwt` secret. Agents verify with
-    /// `console_ticket_verify_key_path` and hold no signing material.
+    /// Control-plane-only Ed25519 PKCS#8 private key file (PEM) used to sign
+    /// short-lived console and boot-log tickets (#1348). When set, the
+    /// control plane mints `EdDSA` tickets bound to the owning node and the
+    /// managed remote console relay becomes eligible to enable; when unset,
+    /// single-host/loopback compatibility keeps using the legacy shared HS256
+    /// `console_jwt` secret. Agents verify with `console_ticket_verify_key_path`
+    /// and hold only the public key, never signing material.
     #[serde(default)]
     pub console_ticket_signing_key_path: Option<PathBuf>,
     /// Agent-side Ed25519 public key file (PEM) used to verify console and
@@ -3485,6 +3485,17 @@ pub struct ControlPlaneConfig {
     /// and node-local free-space headroom in stord.
     #[serde(default)]
     pub image_storage: ImageStorageConfig,
+    /// Explicit default-off operator opt-in for legacy direct browser→agent
+    /// console URLs (`nodes.agent_ws_address` / `?proxied=false`, #1348).
+    /// The default is fail-closed: the BFF never selects a direct `:8444`
+    /// console URL unless this is enabled. When enabled, a direct URL is
+    /// returned only for an explicit `?proxied=false` request or when the
+    /// managed relay gate is unavailable, and only with a valid configured
+    /// `agent_ws_address`; invalid/missing addresses still fail closed with
+    /// typed `CONSOLE_ROUTE_UNAVAILABLE`. Managed same-origin BFF relay is
+    /// preferred and never requires this opt-in.
+    #[serde(default)]
+    pub console_legacy_direct_enabled: bool,
 }
 
 /// #1208: cluster-scoped image storage budget configuration.
@@ -3594,6 +3605,7 @@ impl Default for ControlPlaneConfig {
             backup: FeatureGate::default(),
             orchestrator: OrchestratorConfig::default(),
             image_storage: ImageStorageConfig::default(),
+            console_legacy_direct_enabled: false,
         }
     }
 }

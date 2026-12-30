@@ -52,6 +52,9 @@ bcrypt = { workspace = true }
 time = { workspace = true }
 metrics = { workspace = true }
 tokio-util = { version = "0.7.18", features = ["io"] }
+# Matches axum 0.7's `ws` tungstenite payload so the console bridge can
+# classify frame-capacity errors (64 KiB cap) without string matching.
+tungstenite = "0.24"
 moka = { workspace = true }
 # Notification test events carry a fresh uuid (PR-6).
 uuid = { workspace = true }

@@ -120,6 +120,12 @@ pub struct AppState {
     /// fails the managed WebSocket/boot-log paths closed; it never falls back
     /// to a node-local `:8444` listener or the CP-local runtime directory.
     pub console_transport: Option<Arc<dyn crate::console::ConsoleTransport>>,
+    /// Explicit default-off operator opt-in for legacy direct browser→agent
+    /// console URLs (`agent_ws_address` / `?proxied=false`). Never enabled by
+    /// default; when enabled, a valid configured `agent_ws_address` may be
+    /// selected for `?proxied=false` or as the explicit legacy fallback when
+    /// the managed relay gate is unavailable (#1348).
+    pub console_legacy_direct_enabled: bool,
     pub agent_runtime_dir: PathBuf,
     pub cache: BffCache,
     /// Native monitoring history store (ADR-027, #602). `None` ⇒

@@ -3973,8 +3973,9 @@ EOF
 #
 # Security (ADR-029): console_bind remains 127.0.0.1:8444 by default and must
 # never be exposed on untrusted networks. Legacy direct-agent routing requires
-# explicit operator firewall/TLS work and is discouraged; the managed path
-# uses only the existing management mTLS port (:9443, restricted to the
+# explicit default-off `console_legacy_direct_enabled = true` opt-in plus
+# operator firewall/TLS work and is discouraged; the managed path uses only
+# the existing management mTLS port (:9443, restricted to the
 # control-plane/management network) or the single-host Unix socket.
 map $request_uri $ws_backend {
     default 127.0.0.1:8444;

@@ -4308,15 +4308,21 @@ fn console_route_unavailable(node_id: &str, detail: impl AsRef<str>) -> BffError
     }
 }
 
-/// Managed relay gate: hardened ticket signing + a wired transport. Both are
-/// required; legacy shared-secret signing or a missing transport leaves the
-/// managed path gated off. Node capability is checked separately per route.
-fn managed_console_gate_open(state: &AppState) -> bool {
-    state
+/// Human-readable, body-free reason the managed relay gate is closed. Kept
+/// stable so tests and operators can distinguish missing hardened signing,
+/// missing transport, and a node without `console.rpc-v1`.
+fn managed_console_gate_unavailable_reason(state: &AppState) -> Option<&'static str> {
+    if !state
         .console_ticket_signer
         .as_deref()
         .is_some_and(chv_common::ConsoleTicketSigner::is_hardened)
-        && state.console_transport.is_some()
+    {
+        return Some("managed console relay requires hardened ticket signing");
+    }
+    if state.console_transport.is_none() {
+        return Some("console transport is not configured");
+    }
+    None
 }
 
 /// Resolve and authorize a VM's owning node for a console/boot-log request,
@@ -4718,7 +4724,7 @@ async fn get_vm_console_url_inner(
         return Err(BffError::BadRequest("invalid vm_id format".into()));
     }
 
-    let (node_id, agent_ws_address, managed_gate) = {
+    let (node_id, agent_ws_address, capability_ok) = {
         let mut conn = state
             .pool
             .acquire()
@@ -4766,21 +4772,12 @@ async fn get_vm_console_url_inner(
             })?,
             Err(_) => false,
         };
-        (
-            node_id,
-            agent_ws_address,
-            managed_console_gate_open(state) && capability_ok,
-        )
+        (node_id, agent_ws_address, capability_ok)
     };
 
-    let (token, ticket_claims) = generate_console_token_with_claims(
-        vm_id,
-        &claims.username,
-        &node_id,
-        &state.console_jwt_secret,
-        state.console_ticket_signer.as_deref(),
-    )
-    .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
+    let gate_unavailable_reason = managed_console_gate_unavailable_reason(state)
+        .or_else(|| (!capability_ok).then_some("does not advertise console.rpc-v1"));
+    let managed_gate = gate_unavailable_reason.is_none();
 
     let is_tls = headers
         .get("x-forwarded-proto")
@@ -4821,9 +4818,19 @@ async fn get_vm_console_url_inner(
         }
     };
 
+    let legacy_opt_in = state.console_legacy_direct_enabled;
+    let asks_legacy_direct = query.proxied == Some(false);
+
     let (console_url, mode) = if managed_gate {
-        match query.proxied {
-            Some(false) => match direct_ws_address {
+        if asks_legacy_direct {
+            if !legacy_opt_in {
+                return Err(console_route_unavailable(
+                    &node_id,
+                    "legacy direct console mode is disabled; configure \
+                     console_legacy_direct_enabled = true to opt in",
+                ));
+            }
+            match direct_ws_address {
                 Some(addr) => {
                     tracing::warn!(
                         vm_id = %vm_id,
@@ -4841,30 +4848,53 @@ async fn get_vm_console_url_inner(
                         "legacy direct console requested but node has no agent_ws_address",
                     ));
                 }
-            },
-            _ => (
+            }
+        } else {
+            (
                 proxied_console_url,
                 crate::console_observability::ConsoleIssueMode::Proxied,
-            ),
+            )
         }
+    } else if legacy_opt_in && query.proxied != Some(true) {
+        // Operator opted into legacy direct mode. When the managed relay gate
+        // is unavailable, only an explicit node agent_ws_address can serve the
+        // console; invalid/missing addresses fail closed with a typed error.
+        let addr = direct_ws_address.ok_or_else(|| {
+            console_route_unavailable(
+                &node_id,
+                "legacy direct console requested but node has no agent_ws_address",
+            )
+        })?;
+        tracing::warn!(
+            vm_id = %vm_id,
+            node_id = %node_id,
+            "legacy direct console URL selected by explicit operator opt-in"
+        );
+        (
+            direct_console_url(addr)?,
+            crate::console_observability::ConsoleIssueMode::LegacyDirect,
+        )
+    } else if asks_legacy_direct && !legacy_opt_in {
+        return Err(console_route_unavailable(
+            &node_id,
+            "legacy direct console mode is disabled; configure \
+             console_legacy_direct_enabled = true to opt in",
+        ));
     } else {
-        match (direct_ws_address, query.proxied == Some(true)) {
-            (Some(addr), false) => match direct_console_url(addr) {
-                Ok(url) => (
-                    url,
-                    crate::console_observability::ConsoleIssueMode::LegacyDirect,
-                ),
-                Err(_) => (
-                    proxied_console_url,
-                    crate::console_observability::ConsoleIssueMode::Proxied,
-                ),
-            },
-            _ => (
-                proxied_console_url,
-                crate::console_observability::ConsoleIssueMode::Proxied,
-            ),
-        }
+        return Err(console_route_unavailable(
+            &node_id,
+            gate_unavailable_reason.unwrap_or("is unavailable"),
+        ));
     };
+
+    let (token, ticket_claims) = generate_console_token_with_claims(
+        vm_id,
+        &claims.username,
+        &node_id,
+        &state.console_jwt_secret,
+        state.console_ticket_signer.as_deref(),
+    )
+    .map_err(|e| BffError::Internal(format!("failed to generate console token: {}", e)))?;
     let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
 
     Ok(ConsoleUrlResult {

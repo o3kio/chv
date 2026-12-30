@@ -104,13 +104,20 @@ limits, and forwards console frames over the agent's gRPC `ConsoleService`.
 The BFF mints a short-lived (60-second TTL), single-use, node-scoped console
 ticket with `aud = "chv:console"` and a unique `jti` nonce and returns it
 separately from the console URL; the UI offers it in the
-`Sec-WebSocket-Protocol` header, never in the URL. With hardened signing
-configured this is an Ed25519 (`EdDSA`) per-node-bound ticket; legacy HS256
-compatibility remains only behind the legacy gate. The agent revalidates the
-ticket audience, node binding, VM/PTY, replay/capacity/rate limits, and its
-mTLS/credential identity before bridging to the VM PTY. A boot-log read uses a
-separate `aud = "chv:console-log"` ticket so the interactive ticket `jti`
-stays single-use.
+`Sec-WebSocket-Protocol` header, never in the URL. The control plane signs it
+with a CP-only Ed25519 (`EdDSA`) keypair as node-bound claims (`node_id`,
+`aud`, `jti`, `vm_id`); each agent holds only the public verification key and
+no signing material. Legacy HS256 remains single-host/loopback compatibility
+only when no hardened keys are configured and is not accepted by a hardened
+agent or for the managed relay. Default installations do **not** generate or
+configure these keys; operators must provision the control-plane private key
+(`[secrets] console_ticket_signing_key_path`) and matching agent public key
+(`[secrets] console_ticket_verify_key_path`) before the managed
+console/boot-log path is available (see [`docs/OPERATIONS.md`](OPERATIONS.md)).
+The agent revalidates the ticket audience, exact node binding, VM/PTY,
+replay/capacity/rate limits, and its mTLS/credential identity before bridging
+to the VM PTY. A boot-log read uses a separate `aud = "chv:console-log"`
+ticket so the interactive ticket `jti` stays single-use.
 
 Boot logs take the separate BFF path `POST /v1/vms/console`: after the owner
 check, the BFF mints a `chv:console-log` ticket and calls the owning node's
@@ -124,14 +131,20 @@ match the requested VM.
 
 The managed relay is gated on hardened ticket signing plus a wired BFF
 transport and the node advertising the `console.rpc-v1` capability (reported
-in agent inventory). Old agents or nodes without that capability fail closed
-with typed `503 CONSOLE_ROUTE_UNAVAILABLE`; the BFF never falls back to direct
-`:8444`. While the gate is off, legacy URL selection remains.
+in agent inventory). In the default configuration (legacy direct mode off),
+missing signing/transport/capability, old agents, and boot-log reads all fail
+closed with typed `503 CONSOLE_ROUTE_UNAVAILABLE`; the default path never
+selects a direct `:8444` URL. Legacy direct mode is honored only when the
+operator explicitly enables `console_legacy_direct_enabled = true` (default
+`false`) and configures a valid `agent_ws_address`; `?proxied=false` explicitly
+requests that opt-in legacy URL. An invalid address is a typed refusal, not a
+fallback.
 
 `console_bind = "127.0.0.1:8444"` remains the loopback default on all-in-one
 and node roles and must **not** be exposed. Legacy/direct mode is opt-in only:
-an explicit `agent_ws_address` makes the BFF return a direct browser
-`ws(s)://.../vms/{vm_id}/console` URL, and legacy nginx
+with `console_legacy_direct_enabled = true`, an explicit `agent_ws_address`
+makes the BFF return a direct browser `ws(s)://.../vms/{vm_id}/console` URL
+(when `?proxied=false` is requested or the managed gate is off), and legacy nginx
 `/etc/nginx/conf.d/chv-console-backends.conf` `map $request_uri $ws_backend`
 entries route `/ws/vms/{node_id}/...` directly to per-node `IP:8444` backends.
 Both are preserved for compatibility, discouraged, not configured/required by

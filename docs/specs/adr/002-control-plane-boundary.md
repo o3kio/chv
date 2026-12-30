@@ -64,7 +64,7 @@ configurable under `[secrets]`:
 | Key | Purpose | Notes |
 |-----|---------|-------|
 | `user_jwt` | End-user session JWTs (BFF login) | Rejected for console/agent use |
-| `console_jwt` | Short-lived serial-console JWTs | Must match on control plane and agent; tokens carry `aud = "chv:console"` |
+| `console_jwt` | Legacy short-lived serial-console/boot-log HS256 JWTs | Single-host/loopback compatibility only when no hardened key is configured; must match on control plane and agent; tokens carry `aud = "chv:console"`/`"chv:console-log"`. Managed relay uses a CP-only Ed25519 keypair: CP `console_ticket_signing_key_path`, agent-only public `console_ticket_verify_key_path` (ADR-029 §6.1/I9) |
 | `agent_auth_token` | Legacy control-plane → agent shared bearer token | Single-host compatibility fallback only for nodes/agents without a per-node credential (#1054). One shared value: every such agent served by a control plane must use that control plane's token. New/multi-host paths use per-node credentials minted at enrollment and stored encrypted via the credential-encryption key; a revoked/rotated node credential never falls back to this token |
 | `credential_encryption` | Backup S3 / NetBox secrets and per-node agent credentials encryption at rest | Explicit key; takes precedence over the key file and environment |
 | `credential_encryption_file` | Path to a 0600 64-hex key file | Takes precedence over `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`; never derived from `jwt_secret` (#336) |

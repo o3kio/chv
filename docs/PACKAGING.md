@@ -68,9 +68,17 @@ and a VM without it is fully usable).
 > on multi-host and the existing Unix socket on single-host, bridged by the
 > BFF behind the TLS edge — **no new node port**. `console_bind =
 > "127.0.0.1:8444"` remains loopback-default and must never be exposed;
-> `agent_ws_address` and `/etc/nginx/conf.d/chv-console-backends.conf`
-> direct-to-agent mappings are legacy/direct mode, preserved only for explicit
-> compatibility and not required or configured by default. Restrict only the
+> `agent_ws_address`, `?proxied=false`, and
+> `/etc/nginx/conf.d/chv-console-backends.conf` direct-to-agent mappings are
+> legacy/direct mode, preserved only behind explicit default-off
+> `console_legacy_direct_enabled = true` opt-in and not required or configured
+> by default. Packages do **not** generate or configure console/boot-log
+> signing keys: operators must manually provision
+> `[secrets] console_ticket_signing_key_path` (CP-only Ed25519 private key) and
+> `[secrets] console_ticket_verify_key_path` (public key on each agent), as
+> documented in [OPERATIONS.md](OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348);
+> until then console/boot-log fail closed with typed `CONSOLE_ROUTE_UNAVAILABLE`.
+> Restrict only the
 > existing management mTLS `:9443` to the control-plane/management network;
 > never open `8444` remotely for this feature. The example
 > does not serve
@@ -267,8 +275,9 @@ first produces a failing deployment.
    `/etc/chv/webui.env`) or configure `[http_tls]` on the binary with
    `http_bind = "0.0.0.0:443"` and the same `/etc/chv/webui.env`. The BFF
    serves the same-origin `/ws/vms/...` console route on its existing listener;
-   the managed relay remains gated on hardened console-ticket signing keys and
-   the owning node advertising `console.rpc-v1`. Do not use `[http_tls]`
+   the managed relay remains gated on manually provisioned hardened
+   console-ticket signing keys (the package does not generate or configure
+   them) and the owning node advertising `console.rpc-v1`. Do not use `[http_tls]`
    behind nginx. Without either, the binary serves plaintext on its configured
    `http_bind` (loopback `:8080` by default) — an explicit opt-out. Follow
    [Serving the Web UI in package mode](DEPLOYMENT.md#serving-the-web-ui-in-package-mode).

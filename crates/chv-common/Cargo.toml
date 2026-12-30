@@ -17,5 +17,8 @@ time = { workspace = true }
 jsonwebtoken = { workspace = true }
 aws-lc-rs = "1"
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

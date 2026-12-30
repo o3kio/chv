@@ -765,6 +765,7 @@ pub async fn build_service(
                 agent_transport.clone(),
             ),
         )),
+        console_legacy_direct_enabled: config.console_legacy_direct_enabled,
         agent_runtime_dir: config.agent_runtime_dir.clone(),
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(chv_common::SystemClock),

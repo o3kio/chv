@@ -843,6 +843,71 @@ role_scripts_dir=/opt/chv/scripts
             for literal in expected_literals:
                 self.assertIn(literal, result.stdout)
 
+    def test_console_ticket_key_provisioning_is_manual_and_documented(self):
+        # #1348: default installers/packages must not generate or configure
+        # console/boot-log signing keys; operators provision a CP-only Ed25519
+        # keypair manually. Legacy direct mode is explicit default-off opt-in.
+        for relative in (
+            "scripts/install.sh",
+            "scripts/quick-install.sh",
+            "scripts/package/smoke-webui.sh",
+        ):
+            script = (ROOT / relative).read_text()
+            self.assertNotIn("genpkey -algorithm Ed25519", script, relative)
+            self.assertNotIn("console-ticket-signing.pem", script, relative)
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        for needle in (
+            "does NOT generate or configure those keys",
+            "console_ticket_signing_key_path",
+            "console_ticket_verify_key_path",
+            "console_legacy_direct_enabled = true",
+            "never expose :8444",
+        ):
+            self.assertIn(needle, quick)
+
+        operations = (ROOT / "docs/OPERATIONS.md").read_text()
+        for needle in (
+            "does **not** generate or configure console/boot-log signing",
+            "openssl genpkey -algorithm Ed25519",
+            "openssl pkey -in /etc/chv/console-ticket-signing.pem -pubout",
+            "root:chv",
+            "0640",
+            "console_legacy_direct_enabled = true",
+            "Rotation and rollback",
+            "Troubleshooting",
+        ):
+            self.assertIn(needle, operations)
+        deployment = (ROOT / "docs/DEPLOYMENT.md").read_text()
+        for needle in (
+            "does **not** generate or configure console/boot-log signing keys",
+            "openssl genpkey -algorithm Ed25519",
+            "console_ticket_signing_key_path",
+            "console_ticket_verify_key_path",
+            "console_legacy_direct_enabled = true",
+            "CONSOLE_ROUTE_UNAVAILABLE",
+        ):
+            self.assertIn(needle, deployment)
+        controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
+        self.assertIn("console_ticket_signing_key_path", controlplane_example)
+        self.assertIn("console_legacy_direct_enabled = false", controlplane_example)
+        agent_example = (ROOT / "docs/examples/agent.toml").read_text()
+        self.assertIn("console_ticket_verify_key_path", agent_example)
+        self.assertNotIn("console_ticket_signing_key_path =", agent_example)
+        changelog = (ROOT / "CHANGELOG.md").read_text().split(
+            "## [Unreleased]", 1
+        )[1].split("\n## ", 1)[0]
+        for needle in (
+            "console/boot-log",
+            "#1348",
+            "[CODE-SUPPORTED, UNQUALIFIED]",
+            "console_ticket_signing_key_path",
+            "console_ticket_verify_key_path",
+            "console_legacy_direct_enabled = true",
+            "no new node port",
+            "must never be exposed",
+        ):
+            self.assertIn(needle, changelog)
+
     def test_role_control_plane_trust_ca_banner_and_docs_align(self):
         installer = (ROOT / "scripts/install.sh").read_text()
         banner = installer.split("CHV Multi-Host Control Plane Ready", 1)[1].split(

@@ -105,6 +105,20 @@ fn validate_initial_size(cols: u32, rows: u32) -> Result<Option<(u16, u16)>, Sta
     Ok(Some((cols as u16, rows as u16)))
 }
 
+/// Every mid-session resize frame must carry bounded concrete dimensions on
+/// both axes. Unlike the initial attach frame, 0/0 is not a keep-current
+/// sentinel for a resize; saturation to u16::MAX or silently ignoring bad
+/// values is not acceptable.
+fn validate_resize_dimensions(cols: u32, rows: u32) -> Result<(u16, u16), Status> {
+    if cols == 0 || rows == 0 || cols > 1000 || rows > 1000 {
+        return Err(console_status(
+            "CONSOLE_INVALID_ARGUMENT",
+            "resize dimensions must be 1..=1000 on both axes",
+        ));
+    }
+    Ok((cols as u16, rows as u16))
+}
+
 fn output_frame(event: ConsoleOutputEvent) -> proto::ConsoleServerFrame {
     let frame = match event {
         ConsoleOutputEvent::Data(data) => {
@@ -197,6 +211,10 @@ impl proto::console_service_server::ConsoleService for AgentServer {
             tokio::sync::mpsc::channel::<ConsoleInput>(CONSOLE_INPUT_CHANNEL_CAPACITY);
         let (event_tx, event_rx) =
             tokio::sync::mpsc::channel::<ConsoleOutputEvent>(CONSOLE_EVENT_CHANNEL_CAPACITY);
+        let (failure_tx, failure_rx) = tokio::sync::mpsc::channel::<Status>(1);
+        let failure_keepalive = failure_tx.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let session_cancel = cancel.clone();
 
         let input_pump = tokio::spawn(async move {
             loop {
@@ -214,14 +232,20 @@ impl proto::console_service_server::ConsoleService for AgentServer {
                             }
                         }
                         Some(proto::console_client_frame::Frame::Resize(resize)) => {
-                            let cols = u16::try_from(resize.cols).unwrap_or(u16::MAX);
-                            let rows = u16::try_from(resize.rows).unwrap_or(u16::MAX);
-                            if input_tx
-                                .send(ConsoleInput::Resize { cols, rows })
-                                .await
-                                .is_err()
-                            {
-                                break;
+                            match validate_resize_dimensions(resize.cols, resize.rows) {
+                                Ok((cols, rows)) => {
+                                    if input_tx
+                                        .send(ConsoleInput::Resize { cols, rows })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(status) => {
+                                    let _ = failure_tx.send(status).await;
+                                    break;
+                                }
                             }
                         }
                         Some(proto::console_client_frame::Frame::Attach(_)) | None => {
@@ -239,9 +263,19 @@ impl proto::console_service_server::ConsoleService for AgentServer {
         });
 
         let session_task = tokio::spawn(async move {
-            crate::console_server::run_console_session(session, input_rx, event_tx, initial_size)
-                .await;
+            crate::console_server::run_console_session(
+                session,
+                input_rx,
+                event_tx,
+                initial_size,
+                session_cancel,
+            )
+            .await;
+            // Stop and join the upstream reader before releasing the session
+            // lease; `run_console_session` has already stopped and joined its
+            // read/write tasks before returning.
             input_pump.abort();
+            let _ = input_pump.await;
             drop(lease);
         });
 
@@ -250,12 +284,37 @@ impl proto::console_service_server::ConsoleService for AgentServer {
         >(CONSOLE_EVENT_CHANNEL_CAPACITY);
         tokio::spawn(async move {
             let mut event_rx = event_rx;
-            while let Some(event) = event_rx.recv().await {
-                if response_tx.send(Ok(output_frame(event))).await.is_err() {
-                    break;
+            let mut failure_rx = failure_rx;
+            let _failure_keepalive = failure_keepalive;
+            loop {
+                tokio::select! {
+                    biased;
+                    failure = failure_rx.recv() => {
+                        if let Some(status) = failure {
+                            let _ = response_tx.send(Err(status)).await;
+                        }
+                        break;
+                    }
+                    event = event_rx.recv() => {
+                        match event {
+                            Some(event) => {
+                                if response_tx.send(Ok(output_frame(event))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = response_tx.closed() => break,
                 }
             }
-            session_task.abort();
+            // Dropping the event receiver unblocks any in-flight session
+            // output send; cancelling then joining the session task guarantees
+            // upstream/read/write tasks have stopped before its lease drops.
+            drop(event_rx);
+            drop(_failure_keepalive);
+            cancel.cancel();
+            let _ = session_task.await;
         });
 
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(

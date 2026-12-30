@@ -93,10 +93,13 @@ firewall; never open `8444` remotely for this feature.
 Two legacy/direct mechanisms are preserved only for explicit operator
 compatibility and are **not** required or configured by default:
 
-- `agent_ws_address` on a node makes the BFF return a direct browser
-  `ws://`/`wss://` URL to that node's agent console listener. This is
-  legacy/opt-in and discouraged; it requires browser reachability and
-  operator-managed TLS/firewall protection for the plain agent listener.
+- `agent_ws_address` on a node lets the BFF return a direct browser
+  `ws://`/`wss://` URL to that node's agent console listener **only** when
+  the operator explicitly sets the default-off
+  `console_legacy_direct_enabled = true` in `controlplane.toml`. This is
+  legacy/opt-in and discouraged; an invalid address is a typed refusal, and
+  it requires browser reachability and operator-managed TLS/firewall
+  protection for the plain agent listener.
 - `/etc/nginx/conf.d/chv-console-backends.conf` (and inline
   `map $request_uri $ws_backend` blocks in older example configs) routed
   `/ws/vms/{node_id}/...` directly to per-node `IP:8444` agent backends.

@@ -189,6 +189,7 @@ async fn build_state() -> AppState {
         console_jwt_secret: "test-secret".to_string(),
         console_ticket_signer: None,
         console_transport: None,
+        console_legacy_direct_enabled: false,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
         agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),
@@ -815,9 +816,15 @@ async fn removed_node_console_url_is_typed_unavailable() {
 
 #[tokio::test]
 async fn proxied_console_url_defaults_for_node_without_ws_address() {
-    let state = build_state().await;
+    let mut state = build_state().await;
     let token = seed_jwt(&state).await;
+    let transport = Arc::new(FakeConsoleTransport {
+        boot_log: FakeBootLog::Err(503, "CONSOLE_ROUTE_UNAVAILABLE".into(), "unused".into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    enable_managed_console(&mut state, transport);
     seed_node(&state, "remote", Some("healthy")).await;
+    advertise_console_rpc(&state, "remote").await;
     sqlx::query(
         "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
          VALUES ('abcdef', 'remote', 'Proxied VM', 'u-ops')",
@@ -1398,6 +1405,17 @@ async fn managed_console_url_defaults_to_bff_and_direct_is_explicit_legacy() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["url"], "/ws/vms/remote/abcdef/console");
 
+    // Direct legacy URLs require the explicit default-off operator opt-in.
+    let (status, body) = get_with_token(
+        state.clone(),
+        "/v1/vms/abcdef/console-url?proxied=false",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+
+    state.console_legacy_direct_enabled = true;
     let (status, body) = get_with_token(
         state,
         "/v1/vms/abcdef/console-url?proxied=false",
@@ -1406,6 +1424,56 @@ async fn managed_console_url_defaults_to_bff_and_direct_is_explicit_legacy() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["url"], "wss://node.example:9444/vms/abcdef/console");
+}
+
+#[tokio::test]
+async fn invalid_legacy_agent_ws_address_is_typed_refusal_not_fallback() {
+    let mut state = build_state().await;
+    let token = seed_jwt(&state).await;
+    let transport = Arc::new(FakeConsoleTransport {
+        boot_log: FakeBootLog::Err(503, "CONSOLE_ROUTE_UNAVAILABLE".into(), "unused".into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    enable_managed_console(&mut state, transport);
+    state.console_legacy_direct_enabled = true;
+    seed_node(&state, "remote", Some("healthy")).await;
+    // No console.rpc-v1 capability: the managed gate is closed, so legacy
+    // direct mode is the only candidate and must refuse an invalid address.
+    sqlx::query(
+        "UPDATE nodes SET agent_ws_address = 'not a valid host:port' \
+         WHERE node_id = 'remote'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("set invalid legacy address");
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abcdef', 'remote', 'Remote VM', 'u-ops')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+
+    // An explicit legacy request and the default URL path both refuse an
+    // invalid configured address typed; neither silently falls back.
+    for path in [
+        "/v1/vms/abcdef/console-url?proxied=false",
+        "/v1/vms/abcdef/console-url",
+    ] {
+        let (status, body) = get_with_token(state.clone(), path, Some(&token)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path} body: {body}"
+        );
+        assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("invalid legacy agent_ws_address")),
+            "{path}: invalid legacy address must be a typed refusal: {body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1433,16 +1501,30 @@ async fn managed_console_url_requires_node_capability_gate() {
     .await
     .expect("seed vm");
 
-    // Without the advertised capability the managed gate is off; the legacy
-    // path selection is preserved instead of returning the BFF route.
-    let (status, body) = get_with_token(state, "/v1/vms/abcdef/console-url", Some(&token)).await;
+    // Without the advertised capability (old agent) the default path fails
+    // closed with a typed route error and never selects the direct :8444 URL.
+    let (status, body) =
+        get_with_token(state.clone(), "/v1/vms/abcdef/console-url", Some(&token)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert_eq!(body["code"], "CONSOLE_ROUTE_UNAVAILABLE");
+
+    // An explicit operator opt-in enables legacy direct mode; ?proxied=false
+    // selects the configured direct URL even though the managed gate is off.
+    state.console_legacy_direct_enabled = true;
+    let (status, body) = get_with_token(
+        state.clone(),
+        "/v1/vms/abcdef/console-url?proxied=false",
+        Some(&token),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["url"], "wss://node.example:9444/vms/abcdef/console");
 }
 
 #[tokio::test]
 async fn scheme_prefixed_agent_ws_address_console_url_is_normalized() {
-    let state = build_state().await;
+    let mut state = build_state().await;
+    state.console_legacy_direct_enabled = true;
     let token = seed_jwt(&state).await;
     seed_node(&state, "remote", Some("healthy")).await;
     sqlx::query(
@@ -1460,7 +1542,12 @@ async fn scheme_prefixed_agent_ws_address_console_url_is_normalized() {
     .await
     .expect("seed vm");
 
-    let (status, body) = get_with_token(state, "/v1/vms/abcdef/console-url", Some(&token)).await;
+    let (status, body) = get_with_token(
+        state,
+        "/v1/vms/abcdef/console-url?proxied=false",
+        Some(&token),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["url"], "wss://node.example:9444/vms/abcdef/console");
     let token = body["token"].as_str().expect("console token present");
@@ -2005,6 +2092,198 @@ async fn console_ws_bridges_binary_text_resize_and_close_and_forwards_original_t
     assert!(!close_row.metadata.contains(&ticket));
     assert!(!close_row.metadata.contains("guest output"));
     assert!(!close_row.metadata.contains("ls -la"));
+}
+
+async fn wait_console_close_row(
+    state: &AppState,
+    vm_id: &str,
+) -> chv_controlplane_store::AuditLogRow {
+    for _ in 0..100 {
+        let rows = audit_rows_for_vm_action(state, "console.close", vm_id).await;
+        if !rows.is_empty() {
+            assert_eq!(rows.len(), 1, "exactly one close row for {vm_id}");
+            return rows.into_iter().next().expect("close row");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for console.close audit row for {vm_id}");
+}
+
+async fn open_console_ws(
+    addr: std::net::SocketAddr,
+    node_id: &str,
+    vm_id: &str,
+    ticket: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let mut request = format!("ws://{addr}/ws/vms/{node_id}/{vm_id}/console")
+        .into_client_request()
+        .expect("client request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_str(ticket).expect("header value"),
+    );
+    let (ws, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("upgrade to managed console");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws
+}
+
+#[tokio::test]
+async fn console_ws_browser_close_records_browser_closed_audit_row() {
+    let mut state = build_state().await;
+    let (transport, _input_rx, _source_tx) = BridgeTransport::new();
+    enable_managed_console(&mut state, transport.clone());
+    seed_console_fixture(&state, "node-ws-06", "a00006", "u-ws6", "wsuser6", "u-ws6").await;
+    let ticket = mint_console_ticket("a00006", "wsuser6", "node-ws-06");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test BFF");
+    let addr = listener.local_addr().expect("addr");
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut ws = open_console_ws(addr, "node-ws-06", "a00006", &ticket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attach reached transport");
+
+    ws.close(None).await.expect("browser close handshake");
+    let close_row = wait_console_close_row(&state, "a00006").await;
+    assert_eq!(close_row.outcome, "success");
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["result"], "browser_closed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn console_ws_browser_disconnect_records_browser_disconnected_audit_row() {
+    let mut state = build_state().await;
+    let (transport, _input_rx, _source_tx) = BridgeTransport::new();
+    enable_managed_console(&mut state, transport.clone());
+    seed_console_fixture(&state, "node-ws-09", "a00009", "u-ws9", "wsuser9", "u-ws9").await;
+    let ticket = mint_console_ticket("a00009", "wsuser9", "node-ws-09");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test BFF");
+    let addr = listener.local_addr().expect("addr");
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws = open_console_ws(addr, "node-ws-09", "a00009", &ticket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attach reached transport");
+
+    // Drop TCP without a WebSocket close handshake.
+    drop(ws);
+    let close_row = wait_console_close_row(&state, "a00009").await;
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["result"], "browser_disconnected");
+    server.abort();
+}
+
+#[tokio::test]
+async fn console_ws_oversized_browser_frame_records_frame_limit_audit_row() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut state = build_state().await;
+    let (transport, _input_rx, _source_tx) = BridgeTransport::new();
+    enable_managed_console(&mut state, transport.clone());
+    seed_console_fixture(&state, "node-ws-07", "a00007", "u-ws7", "wsuser7", "u-ws7").await;
+    let ticket = mint_console_ticket("a00007", "wsuser7", "node-ws-07");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test BFF");
+    let addr = listener.local_addr().expect("addr");
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut ws = open_console_ws(addr, "node-ws-07", "a00007", &ticket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attach reached transport");
+
+    let _ = ws
+        .send(Message::Binary(vec![b'x'; 64 * 1024 + 1].into()))
+        .await;
+    let close_row = wait_console_close_row(&state, "a00007").await;
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["result"], "frame_limit");
+    server.abort();
+}
+
+#[tokio::test]
+async fn console_ws_agent_frame_too_large_maps_to_frame_limit_audit_row() {
+    use futures_util::StreamExt;
+
+    let mut state = build_state().await;
+    let (transport, _input_rx, source_tx) = BridgeTransport::new();
+    enable_managed_console(&mut state, transport.clone());
+    seed_console_fixture(&state, "node-ws-08", "a00008", "u-ws8", "wsuser8", "u-ws8").await;
+    let ticket = mint_console_ticket("a00008", "wsuser8", "node-ws-08");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test BFF");
+    let addr = listener.local_addr().expect("addr");
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut ws = open_console_ws(addr, "node-ws-08", "a00008", &ticket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attach reached transport");
+
+    source_tx
+        .send(ConsoleServerFrame::Closed {
+            code: "FRAME_TOO_LARGE".into(),
+            message: "console frame exceeds 64 KiB limit".into(),
+        })
+        .await
+        .expect("send agent frame-too-large close");
+    let close_row = wait_console_close_row(&state, "a00008").await;
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["result"], "frame_limit");
+
+    // Drain the browser close frame so the server task can finish cleanly.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
+    server.abort();
 }
 
 #[tokio::test]

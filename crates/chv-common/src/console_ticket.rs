@@ -739,6 +739,56 @@ MC4CAQAwBQYDK2VwBCIEIGXK1W0ww1H4cW/CAnTSHQl2teQGO4FDikpa5GtxTkrg\n\
     }
 
     #[test]
+    fn configured_key_paths_load_sign_with_public_key_only_and_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signing_path = dir.path().join("console-ticket-signing.pem");
+        let verify_path = dir.path().join("console-ticket-verify.pem");
+        std::fs::write(&signing_path, TEST_ED_PRIVATE_PEM).expect("write signing key");
+        std::fs::write(&verify_path, TEST_ED_PUBLIC_PEM).expect("write verify key");
+
+        let signer = ConsoleTicketSigner::from_ed25519_pem_file(&signing_path)
+            .expect("configured signing key path loads");
+        assert!(signer.is_hardened());
+        let verifier = ConsoleTicketVerifier::from_ed25519_pem_file(&verify_path, TEST_NODE)
+            .expect("configured verify key path loads");
+        assert!(verifier.is_hardened());
+
+        let token = signer
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .expect("sign with file-loaded key");
+        let claims = verifier
+            .validate(&token, crate::CONSOLE_AUDIENCE)
+            .expect("verify with file-loaded public key");
+        assert_eq!(claims.sub, "vm-1");
+        assert_eq!(claims.node_id, TEST_NODE);
+
+        // A node with a different identity refuses the same ticket.
+        let other_node = ConsoleTicketVerifier::from_ed25519_pem_file(&verify_path, "node-other")
+            .expect("verify key loads for other node");
+        assert!(other_node
+            .validate(&token, crate::CONSOLE_AUDIENCE)
+            .is_err());
+
+        // Missing paths, swapped key roles, and malformed files fail closed.
+        assert!(
+            ConsoleTicketSigner::from_ed25519_pem_file(&dir.path().join("missing.pem")).is_err()
+        );
+        assert!(ConsoleTicketVerifier::from_ed25519_pem_file(
+            &dir.path().join("missing.pem"),
+            TEST_NODE
+        )
+        .is_err());
+        assert!(
+            ConsoleTicketSigner::from_ed25519_pem_file(&verify_path).is_err(),
+            "public verification key must not load as a private signer"
+        );
+        assert!(
+            ConsoleTicketVerifier::from_ed25519_pem_file(&signing_path, TEST_NODE).is_err(),
+            "private signing key must not load as a public verifier"
+        );
+    }
+
+    #[test]
     fn consumed_set_retains_until_exp_plus_leeway() {
         let mut set = ConsumedTicketSet::new(8);
         let now = 1_000;

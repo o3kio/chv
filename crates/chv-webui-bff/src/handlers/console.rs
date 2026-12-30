@@ -162,7 +162,126 @@ fn map_agent_close_code(code: &str) -> &'static str {
         "VM_STOPPED" => crate::console_observability::CLOSE_VM_STOPPED,
         "IDLE_TIMEOUT" => crate::console_observability::CLOSE_IDLE_TIMEOUT,
         "PTY_UNAVAILABLE" => crate::console_observability::CLOSE_PTY_UNAVAILABLE,
+        "FRAME_TOO_LARGE" => crate::console_observability::CLOSE_FRAME_LIMIT,
         _ => crate::console_observability::CLOSE_AGENT_CLOSED,
+    }
+}
+
+/// Typed input-pump outcomes. Browser-side exits terminate the bridge with a
+/// bounded close reason; an agent-side sink failure lets the output loop
+/// drain the agent's terminal close frame (or clean stream end) instead of
+/// inventing a browser reason for an agent-side close.
+enum BrowserInputExit {
+    Close(&'static str),
+    AgentSinkClosed,
+}
+
+/// Classify a WebSocket read error. Frames above the bridge's 64 KiB cap
+/// surface from tungstenite as `Capacity(MessageTooLong)`; everything else
+/// is a browser disconnect/protocol error.
+fn ws_read_error_reason(error: axum::Error) -> &'static str {
+    let inner = error.into_inner();
+    if let Some(tungstenite::Error::Capacity(tungstenite::error::CapacityError::MessageTooLong {
+        ..
+    })) = inner.downcast_ref::<tungstenite::Error>()
+    {
+        return crate::console_observability::CLOSE_FRAME_LIMIT;
+    }
+    crate::console_observability::CLOSE_BROWSER_DISCONNECTED
+}
+
+async fn pump_browser_input<R>(
+    mut ws_rx: R,
+    mut sink: Box<dyn crate::console::ConsoleSink>,
+    vm_id: String,
+    node_id: String,
+    idle_timeout: Duration,
+) -> BrowserInputExit
+where
+    R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    loop {
+        let message = match tokio::time::timeout(idle_timeout, ws_rx.next()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(error))) => {
+                let reason = ws_read_error_reason(error);
+                tracing::debug!(
+                    vm_id = %vm_id,
+                    node_id = %node_id,
+                    reason,
+                    "console bridge browser read ended"
+                );
+                return BrowserInputExit::Close(reason);
+            }
+            Ok(None) => {
+                tracing::debug!(vm_id = %vm_id, node_id = %node_id, "console bridge browser disconnected");
+                return BrowserInputExit::Close(
+                    crate::console_observability::CLOSE_BROWSER_DISCONNECTED,
+                );
+            }
+            Err(_) => {
+                tracing::debug!(vm_id = %vm_id, node_id = %node_id, "console bridge input idle timeout");
+                return BrowserInputExit::Close(
+                    crate::console_observability::CLOSE_INPUT_IDLE_TIMEOUT,
+                );
+            }
+        };
+        let frame = match message {
+            Message::Text(text) => {
+                let bytes = text.as_bytes().to_vec();
+                if bytes.len() > CONSOLE_MAX_FRAME_BYTES {
+                    tracing::debug!(
+                        vm_id = %vm_id,
+                        node_id = %node_id,
+                        "console bridge browser frame exceeded limit"
+                    );
+                    return BrowserInputExit::Close(
+                        crate::console_observability::CLOSE_FRAME_LIMIT,
+                    );
+                }
+                match serde_json::from_slice::<ResizeMsg>(&bytes) {
+                    Ok(resize) if resize.msg_type == "resize" => ConsoleClientFrame::Resize {
+                        cols: resize.cols,
+                        rows: resize.rows,
+                    },
+                    _ => ConsoleClientFrame::Input(bytes),
+                }
+            }
+            Message::Binary(data) => {
+                if data.len() > CONSOLE_MAX_FRAME_BYTES {
+                    tracing::debug!(
+                        vm_id = %vm_id,
+                        node_id = %node_id,
+                        "console bridge browser frame exceeded limit"
+                    );
+                    return BrowserInputExit::Close(
+                        crate::console_observability::CLOSE_FRAME_LIMIT,
+                    );
+                }
+                ConsoleClientFrame::Input(data.to_vec())
+            }
+            Message::Close(_) => {
+                tracing::debug!(vm_id = %vm_id, node_id = %node_id, "console bridge browser closed");
+                return BrowserInputExit::Close(crate::console_observability::CLOSE_BROWSER_CLOSED);
+            }
+            _ => continue,
+        };
+        let frame_bytes = match &frame {
+            ConsoleClientFrame::Input(data) => data.len(),
+            ConsoleClientFrame::Resize { .. } => 0,
+        };
+        if sink.send(frame).await.is_err() {
+            tracing::debug!(
+                vm_id = %vm_id,
+                node_id = %node_id,
+                "console bridge agent stream closed to input"
+            );
+            return BrowserInputExit::AgentSinkClosed;
+        }
+        crate::console_observability::record_console_frames(
+            crate::console_observability::DIR_BROWSER_TO_AGENT,
+            frame_bytes,
+        );
     }
 }
 
@@ -430,74 +549,51 @@ async fn bridge_socket(
     node_id: String,
     vm_id: String,
 ) {
-    let ConsoleSession {
-        mut sink,
-        mut source,
-    } = session;
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let ConsoleSession { sink, mut source } = session;
+    let (mut ws_tx, ws_rx) = socket.split();
 
     // Browser -> agent. Bounded by the agent-side stream channel; each send
     // awaits capacity instead of buffering unbounded console input.
     let input_vm_id = vm_id.clone();
     let input_node_id = node_id.clone();
-    let input_task = tokio::spawn(async move {
-        loop {
-            let message = match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, ws_rx.next()).await {
-                Ok(Some(Ok(message))) => message,
-                Ok(Some(Err(_))) | Ok(None) => {
-                    tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser disconnected");
-                    break;
-                }
-                Err(_) => {
-                    tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge input idle timeout");
-                    break;
-                }
-            };
-            let frame = match message {
-                Message::Text(text) => {
-                    let bytes = text.as_bytes().to_vec();
-                    if bytes.len() > CONSOLE_MAX_FRAME_BYTES {
-                        tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser frame exceeded limit");
-                        break;
-                    }
-                    match serde_json::from_slice::<ResizeMsg>(&bytes) {
-                        Ok(resize) if resize.msg_type == "resize" => ConsoleClientFrame::Resize {
-                            cols: resize.cols,
-                            rows: resize.rows,
-                        },
-                        _ => ConsoleClientFrame::Input(bytes),
-                    }
-                }
-                Message::Binary(data) => {
-                    if data.len() > CONSOLE_MAX_FRAME_BYTES {
-                        tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge browser frame exceeded limit");
-                        break;
-                    }
-                    ConsoleClientFrame::Input(data.to_vec())
-                }
-                Message::Close(_) => break,
-                _ => continue,
-            };
-            let frame_bytes = match &frame {
-                ConsoleClientFrame::Input(data) => data.len(),
-                ConsoleClientFrame::Resize { .. } => 0,
-            };
-            if sink.send(frame).await.is_err() {
-                tracing::debug!(vm_id = %input_vm_id, node_id = %input_node_id, "console bridge agent stream closed to input");
-                break;
-            }
-            crate::console_observability::record_console_frames(
-                crate::console_observability::DIR_BROWSER_TO_AGENT,
-                frame_bytes,
-            );
-        }
-        // Dropping `sink` closes the agent's client stream; the agent maps
-        // that to CLIENT_CLOSED and drains the session.
-    });
+    let mut input_task = tokio::spawn(pump_browser_input(
+        ws_rx,
+        sink,
+        input_vm_id,
+        input_node_id,
+        CONSOLE_IDLE_TIMEOUT,
+    ));
+    let mut input_finished = false;
 
-    // Agent -> browser.
+    // Agent -> browser, racing the browser input task so browser-side close
+    // reasons reach the close audit/metric instead of waiting for the agent
+    // to echo CLIENT_CLOSED or the output idle timeout to fire.
     let close_reason = loop {
-        match tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, source.next()).await {
+        let output = if input_finished {
+            tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, source.next()).await
+        } else {
+            tokio::select! {
+                biased;
+                input = &mut input_task => {
+                    input_finished = true;
+                    match input {
+                        Ok(BrowserInputExit::Close(reason)) => break reason,
+                        Ok(BrowserInputExit::AgentSinkClosed) => continue,
+                        Err(error) => {
+                            tracing::warn!(
+                                vm_id = %vm_id,
+                                node_id = %node_id,
+                                error = ?error,
+                                "console bridge input task failed"
+                            );
+                            break crate::console_observability::CLOSE_BROWSER_ERROR;
+                        }
+                    }
+                }
+                output = tokio::time::timeout(CONSOLE_IDLE_TIMEOUT, source.next()) => output,
+            }
+        };
+        match output {
             Ok(Ok(Some(ConsoleServerFrame::Output(data)))) => {
                 crate::console_observability::record_console_frames(
                     crate::console_observability::DIR_AGENT_TO_BROWSER,
@@ -533,7 +629,10 @@ async fn bridge_socket(
             }
         }
     };
-    input_task.abort();
+    if !input_finished {
+        input_task.abort();
+        let _ = input_task.await;
+    }
     let _ = ws_tx.send(Message::Close(None)).await;
 
     crate::console_observability::record_console_session_closed(close_reason);
@@ -556,5 +655,71 @@ async fn bridge_socket(
         crate::console_observability::record_console_event(&audit.pool, close_event).await
     {
         tracing::warn!(error = ?error, "console close audit write failed after socket terminated");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::ConsoleSink;
+    use crate::BffError;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    struct NullSink;
+
+    #[async_trait::async_trait]
+    impl ConsoleSink for NullSink {
+        async fn send(&mut self, _frame: ConsoleClientFrame) -> Result<(), BffError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_input_idle_timeout_reports_typed_reason() {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Message, axum::Error>>(1);
+        let exit = pump_browser_input(
+            ReceiverStream::new(rx),
+            Box::new(NullSink),
+            "vm-1".into(),
+            "node-1".into(),
+            Duration::from_millis(10),
+        )
+        .await;
+        match exit {
+            BrowserInputExit::Close(reason) => {
+                assert_eq!(
+                    reason,
+                    crate::console_observability::CLOSE_INPUT_IDLE_TIMEOUT
+                )
+            }
+            BrowserInputExit::AgentSinkClosed => panic!("expected input idle timeout close"),
+        }
+    }
+
+    #[test]
+    fn agent_close_codes_map_to_declared_close_reasons() {
+        use crate::console_observability as obs;
+        assert_eq!(
+            map_agent_close_code("FRAME_TOO_LARGE"),
+            obs::CLOSE_FRAME_LIMIT
+        );
+        assert_eq!(
+            map_agent_close_code("CLIENT_CLOSED"),
+            obs::CLOSE_CLIENT_CLOSED
+        );
+        assert_eq!(map_agent_close_code("VM_STOPPED"), obs::CLOSE_VM_STOPPED);
+        assert_eq!(
+            map_agent_close_code("IDLE_TIMEOUT"),
+            obs::CLOSE_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            map_agent_close_code("PTY_UNAVAILABLE"),
+            obs::CLOSE_PTY_UNAVAILABLE
+        );
+        assert_eq!(
+            map_agent_close_code("CONSOLE_INVALID_ARGUMENT"),
+            obs::CLOSE_AGENT_CLOSED
+        );
+        assert_eq!(map_agent_close_code("UNKNOWN"), obs::CLOSE_AGENT_CLOSED);
     }
 }

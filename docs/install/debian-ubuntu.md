@@ -218,7 +218,18 @@ If you configure `[secrets]`, the control plane needs `user_jwt`, `console_jwt`,
 and `agent_auth_token`; the agent needs the same `console_jwt` and
 `agent_auth_token`. `agent_auth_token` is the legacy shared compatibility token;
 per-node agent credentials (#1054) are issued automatically at enrollment and
-persisted `0600` in the agent identity generation.
+persisted `0600` in the agent identity generation. For the managed serial
+console/boot-log relay (#1348), the default package install does **not**
+generate or configure signing keys: manually generate a CP-only Ed25519 private
+key on the control plane (`[secrets] console_ticket_signing_key_path`) and copy
+only its public verification key to each agent (`[secrets]
+console_ticket_verify_key_path`); see
+[OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348).
+Until then console/boot-log fail closed with typed
+`CONSOLE_ROUTE_UNAVAILABLE`; legacy HS256 `console_jwt` is single-host
+compatibility only, and legacy direct `:8444` mode requires explicit
+default-off `console_legacy_direct_enabled = true` opt-in and must never be
+exposed.
 
 #### 3. Agent control-plane address
 
@@ -278,12 +289,18 @@ exposed; only existing management mTLS `:9443` may be reachable from the
 control plane to nodes, restricted to the control-plane/management network;
 never open `8444` remotely for this feature. The managed relay is gated on
 hardened console-ticket signing keys and the owning node advertising
-`console.rpc-v1` (old agents fail closed with typed `CONSOLE_ROUTE_UNAVAILABLE`
-and never fall back to `:8444`); multi-host console/boot-log through it is
+`console.rpc-v1` (the installer does not generate or configure those keys;
+manually provision `console_ticket_signing_key_path` on the control plane and
+`console_ticket_verify_key_path` on the agent per
+[OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348);
+old agents fail closed with typed `CONSOLE_ROUTE_UNAVAILABLE` and never fall
+back to `:8444`); multi-host console/boot-log through it is
 `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
-`agent_ws_address` and `/etc/nginx/conf.d/chv-console-backends.conf`
-direct-to-agent mappings are legacy/direct mode, preserved only for explicit
-compatibility and not required or configured by default. If you keep legacy
+`agent_ws_address`, `?proxied=false`, and
+`/etc/nginx/conf.d/chv-console-backends.conf` direct-to-agent mappings are
+legacy/direct mode, preserved only behind explicit default-off
+`console_legacy_direct_enabled = true` opt-in, and not required or configured
+by default. If you keep legacy
 mappings, map values must be `IP:port` literals (no nginx resolver is
 configured; hostnames fail with 502 `no resolver defined`), and keys are PCRE
 regexes over raw `$request_uri` (escape `.` for installer-minted node ids or

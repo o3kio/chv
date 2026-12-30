@@ -197,6 +197,7 @@ async fn build_state() -> AppState {
         console_jwt_secret: "test-secret".to_string(),
         console_ticket_signer: None,
         console_transport: None,
+        console_legacy_direct_enabled: false,
         agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(SystemClock),

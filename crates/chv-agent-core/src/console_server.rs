@@ -461,6 +461,14 @@ impl ConsoleServer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_session_count(&self) -> usize {
+        self.session_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
+    }
+
     /// Resolve and attach to a VM's live PTY after authorization. Shared by
     /// the WebSocket listener and the gRPC `AttachConsole` stream.
     pub(crate) async fn prepare_session(
@@ -742,7 +750,7 @@ impl ConsoleServer {
         socket: axum::extract::ws::WebSocket,
         vm_id: String,
         state: ConsoleServer,
-        _lease: ConsoleSessionLease,
+        lease: ConsoleSessionLease,
     ) {
         let session = match state.prepare_session(&vm_id).await {
             Ok(session) => session,
@@ -812,8 +820,10 @@ impl ConsoleServer {
             }
         });
 
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let session_cancel = cancel.clone();
         let session_task = tokio::spawn(async move {
-            run_console_session(session, input_rx, output_tx, None).await;
+            run_console_session(session, input_rx, output_tx, None, session_cancel).await;
         });
 
         while let Some(event) = output_rx.recv().await {
@@ -832,7 +842,13 @@ impl ConsoleServer {
             }
         }
         input_task.abort();
-        session_task.abort();
+        let _ = input_task.await;
+        drop(output_rx);
+        cancel.cancel();
+        let _ = session_task.await;
+        // The admission slot is held until the session and input tasks have
+        // actually stopped, not merely been signalled to stop.
+        drop(lease);
     }
 
     /// Retry an async operation up to 10 times with 500 ms delays.
@@ -866,6 +882,7 @@ pub(crate) async fn run_console_session(
     mut input_rx: mpsc::Receiver<ConsoleInput>,
     output_tx: mpsc::Sender<ConsoleOutputEvent>,
     initial_size: Option<(u16, u16)>,
+    cancel: tokio_util::sync::CancellationToken,
 ) {
     let ConsoleSession {
         vm_id,
@@ -902,12 +919,13 @@ pub(crate) async fn run_console_session(
     // Send scrollback history so the client sees previous console output
     // immediately on connect.
     for chunk in scrollback.chunks(CONSOLE_SCROLLBACK_CHUNK_BYTES) {
-        if output_tx
-            .send(ConsoleOutputEvent::Data(chunk.to_vec()))
-            .await
-            .is_err()
-        {
-            return;
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            sent = output_tx.send(ConsoleOutputEvent::Data(chunk.to_vec())) => {
+                if sent.is_err() {
+                    return;
+                }
+            }
         }
     }
 
@@ -975,6 +993,15 @@ pub(crate) async fn run_console_session(
                 }
                 ConsoleInput::Resize { cols, rows } => {
                     if let Err(error) = set_pty_size(pty_writer.as_raw_fd(), cols, rows) {
+                        if error == nix::errno::Errno::EINVAL {
+                            tracing::warn!(
+                                vm_id = %write_vm_id,
+                                cols,
+                                rows,
+                                "console resize dimensions outside 1..=1000"
+                            );
+                            return "CONSOLE_INVALID_ARGUMENT";
+                        }
                         tracing::warn!(vm_id = %write_vm_id, error = %error, "failed to set pty size");
                     }
                 }
@@ -984,17 +1011,31 @@ pub(crate) async fn run_console_session(
     });
 
     let code = tokio::select! {
-        result = &mut read_task => result.unwrap_or("SESSION_ENDED"),
-        result = &mut write_task => result.unwrap_or("SESSION_ENDED"),
+        result = &mut read_task => {
+            write_task.abort();
+            let _ = write_task.await;
+            result.unwrap_or("SESSION_ENDED")
+        }
+        result = &mut write_task => {
+            read_task.abort();
+            let _ = read_task.await;
+            result.unwrap_or("SESSION_ENDED")
+        }
+        _ = cancel.cancelled() => {
+            read_task.abort();
+            write_task.abort();
+            let _ = read_task.await;
+            let _ = write_task.await;
+            "CLIENT_CLOSED"
+        }
     };
-    read_task.abort();
-    write_task.abort();
     let message = match code {
         "VM_STOPPED" => "VM stopped or console closed",
         "IDLE_TIMEOUT" => "console idle timeout",
         "CLIENT_CLOSED" => "client closed console",
         "FRAME_TOO_LARGE" => "console frame exceeds 64 KiB limit",
         "PTY_UNAVAILABLE" => "PTY unavailable",
+        "CONSOLE_INVALID_ARGUMENT" => "terminal size must be 1..=1000 on both axes",
         _ => "console session ended",
     };
     tracing::debug!(vm_id = %vm_id, code, "console session ended");
@@ -1008,8 +1049,7 @@ pub(crate) async fn run_console_session(
 
 fn set_pty_size(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> Result<(), nix::Error> {
     if cols == 0 || cols > MAX_PTY_DIM || rows == 0 || rows > MAX_PTY_DIM {
-        tracing::warn!(cols = cols, rows = rows, "invalid pty resize dimensions");
-        return Ok(());
+        return Err(nix::errno::Errno::EINVAL);
     }
     let ws = nix::libc::winsize {
         ws_row: rows,
@@ -2638,13 +2678,71 @@ MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
 
     #[test]
     fn pty_resize_bounds_reject_without_ioctl() {
-        // An invalid descriptor would fail with EBADF if the ioctl ran;
-        // out-of-range/zero dimensions must take the no-op validation path.
-        assert!(set_pty_size(-1, 0, 24).is_ok());
-        assert!(set_pty_size(-1, 80, 0).is_ok());
-        assert!(set_pty_size(-1, MAX_PTY_DIM + 1, 24).is_ok());
-        assert!(set_pty_size(-1, 80, MAX_PTY_DIM + 1).is_ok());
-        assert!(set_pty_size(-1, 80, 24).is_err());
+        // Invalid dimensions fail locally with EINVAL before touching the
+        // descriptor; a valid size with a bad fd reaches ioctl and returns EBADF.
+        assert_eq!(
+            set_pty_size(-1, 0, 24),
+            Err(nix::errno::Errno::EINVAL),
+            "zero cols must be rejected"
+        );
+        assert_eq!(
+            set_pty_size(-1, 80, 0),
+            Err(nix::errno::Errno::EINVAL),
+            "zero rows must be rejected"
+        );
+        assert_eq!(
+            set_pty_size(-1, MAX_PTY_DIM + 1, 24),
+            Err(nix::errno::Errno::EINVAL),
+            "cols above 1000 must be rejected"
+        );
+        assert_eq!(
+            set_pty_size(-1, 80, MAX_PTY_DIM + 1),
+            Err(nix::errno::Errno::EINVAL),
+            "rows above 1000 must be rejected"
+        );
+        assert_eq!(set_pty_size(-1, 80, 24), Err(nix::errno::Errno::EBADF));
+    }
+
+    #[tokio::test]
+    async fn run_console_session_closes_with_typed_error_on_invalid_resize() {
+        let (live_tx, live_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
+        let pty_fd: OwnedFd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null for pty stand-in")
+            .into();
+        let session = ConsoleSession {
+            vm_id: "vm-resize".to_string(),
+            pty_master: pty_fd,
+            pty_rx: live_rx,
+            scrollback: Vec::new(),
+        };
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel::<ConsoleInput>(4);
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<ConsoleOutputEvent>(4);
+        let task = tokio::spawn(run_console_session(
+            session,
+            input_rx,
+            output_tx,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        input_tx
+            .send(ConsoleInput::Resize { cols: 0, rows: 24 })
+            .await
+            .expect("send invalid resize");
+        let event = tokio::time::timeout(Duration::from_secs(5), output_rx.recv())
+            .await
+            .expect("timed out waiting for close event")
+            .expect("console session ended without close event");
+        match event {
+            ConsoleOutputEvent::Closed { code, .. } => {
+                assert_eq!(code, "CONSOLE_INVALID_ARGUMENT")
+            }
+            other => panic!("expected Closed CONSOLE_INVALID_ARGUMENT, got {other:?}"),
+        }
+        task.await.expect("console session task");
+        drop(live_tx);
     }
     #[tokio::test]
     async fn run_console_session_reports_vm_stopped_when_pty_feed_closes() {
@@ -2663,7 +2761,13 @@ MCowBQYDK2VwAyEAYV/ZeZtDQigC13EoxHxNXnXBsKz8atJjxuWy1Vz2e6U=\n\
         };
         let (_input_tx, input_rx) = tokio::sync::mpsc::channel::<ConsoleInput>(4);
         let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<ConsoleOutputEvent>(4);
-        let task = tokio::spawn(run_console_session(session, input_rx, output_tx, None));
+        let task = tokio::spawn(run_console_session(
+            session,
+            input_rx,
+            output_tx,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
 
         // Dropping the last PTY broadcast sender mirrors VM stop/delete drain.
         drop(live_tx);

@@ -128,11 +128,17 @@ it. At that point, the missing piece was the transport, not the model.
   into the control-plane and agent configs). #662 replaced that with separate
   `[secrets]` keys for user sessions, console tokens, the agent token, and
   credential encryption, derived from the legacy master only when omitted. A
-  fleet still shares the console key across the control plane and its agents,
-  so any node holding it can mint a console token accepted by another node
-  until the Console rules in §6.1 (per-node audience and asymmetric signing)
-  land. The per-node agent dispatch credential implemented in §6.2 does not
-  fix that separate console trust-root gap.
+  fleet originally still shared the console key across the control plane and
+  its agents, so any node holding it could mint a console token accepted by
+  another node. #1348 closes that trust-root gap for the managed relay with a
+  control-plane-only Ed25519 signing keypair and node-bound signed ticket
+  claims: the control plane signs `{sub, username, aud, exp, jti, node_id}`,
+  and agents hold only the public verification key. There are no per-node
+  signing keys; a compromised node holds no ticket-minting capability. The
+  per-node agent dispatch credential implemented in §6.2 addresses dispatch
+  authentication, not ticket minting. Legacy HS256 remains single-
+  host/loopback compatibility only when no hardened keys are configured and
+  is rejected by hardened agents and for the managed remote relay.
 
 ### 4. Why now
 
@@ -373,23 +379,46 @@ is opened and the browser never talks to `chv-agent` directly (ADR-044).
 - `console_bind` remains `127.0.0.1:8444` for all-in-one and node roles. It is
   never exposed automatically or required for remote console access. Direct
   non-loopback/TLS console bindings, `agent_ws_address` browser connections,
-  and nginx `$ws_backend`/`chv-console-backends.conf` mappings are
-  **legacy/direct mode** preserved only for explicit operator opt-in. The
+  `?proxied=false`, and nginx `$ws_backend`/`chv-console-backends.conf`
+  mappings are **legacy/direct mode** preserved only for explicit operator
+  opt-in (`console_legacy_direct_enabled = true`, default `false`). The
   managed installer/nginx route sends `/ws/vms/...` to the BFF at
   `127.0.0.1:8080` and never falls back to dialling `:8444`.
 - Console and boot-log RPCs are defense-in-depth authenticated in addition to
   the control-plane mTLS/per-node credential channel: the agent validates the
   short-lived ticket signature, expiry (5 s leeway), audience
   (`chv:console` vs `chv:console-log` domain separation), subject (`vm_id`),
-  required `jti`, and node binding. Ticket acceptance for the remote path uses
-  per-node signing material (derived from the node's per-node credential) or
-  a CP-only/asymmetric key with node verification; the fleet-wide shared
-  `jwt_secret`/`console_jwt` is not the cross-host trust root. The consumed
-  ticket set is keyed by `jti`, retained until expiry, and fails closed rather
-  than evicting unexpired tickets under pressure.
+  required `jti`, and exact node binding (`node_id` claim equals the local
+  agent's configured node id).
+- Ticket key model: the control plane holds a single CP-only Ed25519 signing
+  keypair (PKCS#8 PEM at `[secrets] console_ticket_signing_key_path`); each
+  agent holds only the matching SPKI public verification key (PEM at
+  `[secrets] console_ticket_verify_key_path`) and no signing material. The
+  signed claims bind `node_id`, `aud`, `sub` (VM), and a unique `jti`, so a
+  ticket minted for one node/VM/audience is refused everywhere else. There
+  are **no per-node signing keys**; a compromised node cannot mint tickets
+  accepted by itself or another node, and a stolen ticket is single-use and
+  expires within the 60 s TTL. The shared legacy `jwt_secret`/`console_jwt`
+  is not the cross-host trust root; a configured agent verification key
+  accepts only EdDSA tickets and rejects HS256. The consumed ticket set is
+  keyed by `jti`, retained until expiry, and fails closed rather than
+  evicting unexpired tickets under pressure.
+- Rotation and rollback implications: verification supports a single active
+  public key, with no online overlap/dual-key window. Rotating requires
+  generating a new CP signing keypair, installing the new private key on the
+  control plane and the matching public key on every agent, and restarting
+  both sides; until all sides match, new tickets fail closed with typed
+  authentication/`CONSOLE_ROUTE_UNAVAILABLE` refusals (plan a brief cutover
+  window). Rollback restores the previous private/public pair on both sides
+  and restarts them. If the CP private key is compromised, replace the
+  keypair on the control plane and every agent; agents never held signing
+  capability, so no node signing key needs revocation.
 - The agent applies per-VM connection rate limiting, bounded concurrency,
   64 KiB frames, resize validation `1..=1000`, 300 s idle timeout, bounded
   scrollback, lossy live lag, and VM stop/delete/shutdown drain semantics.
+  Initial attach accepts `0/0` to keep the current size; every mid-session
+  resize frame with zero or `>1000` dimensions is refused with typed
+  `CONSOLE_INVALID_ARGUMENT` instead of saturating or being ignored.
   Boot-log reads accept only `vm_id` plus bounded tail options, use shared id
   validation, reject path escape/symlink surprises, and cap output at 256 KiB
   / 500 lines with truncation metadata.
@@ -513,10 +542,13 @@ it refuses `[agent.grpc]` unless its own config declares
 8. **I8** — `deployment.topology = multi-host` refuses to start when any
    required listener, certificate, or advertised address is missing.
 9. **I9** — Console tokens are audience-scoped (`chv:console` vs
-   `chv:console-log`), node-bound, carry a required `jti`, and use per-node
-   signing material; no cross-host symmetric secret is accepted. Remote
-   console/boot-log traffic rides the existing agent mTLS gRPC listener/UDS
-   through the BFF, never a new node port or a `:8444` fallback.
+   `chv:console-log`), bound by signed claims to `node_id`/`vm_id`, carry a
+   required `jti`, and are signed by a CP-only Ed25519 keypair whose public
+   verification key is the only key material on agents; there are no per-node
+   signing keys and no cross-host symmetric secret is accepted for the managed
+   relay. Remote console/boot-log traffic rides the existing agent mTLS gRPC
+   listener/UDS through the BFF, never a new node port or a `:8444` fallback;
+   legacy direct mode is explicit default-off operator opt-in.
 10. **I10** — Every negative identity case has a test that fails closed
     (peer agent, wrong CN, expired cert, revoked serial, wrong CA).
 11. **I11** — The §3.1 listener table in `DEPLOYMENT-ARCHITECTURE.md` is
