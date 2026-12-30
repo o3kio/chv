@@ -178,12 +178,7 @@ fn collect_owner_definitions(conn: &Connection) -> Result<BTreeMap<String, VmDef
     for (definition, version, tombstoned) in parsed {
         if !tombstoned {
             let version = crate::resource_version(version)?;
-            let source_completed: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM migration_records r JOIN operations o ON o.operation_id=r.operation_id WHERE r.vm_id=?1 AND r.role='source' AND r.local_phase='completed' AND r.active=0 AND r.terminal_at IS NOT NULL AND r.send_invoked_at IS NOT NULL AND r.cutover_observed_at IS NOT NULL AND o.kind='migrate_vm' AND o.vm_id=r.vm_id AND CAST(json_extract(o.request_json,'$.expected_vm_version') AS INTEGER)=?2)",
-                params![definition.id.as_str(), version_i64(version.get())?],
-                |row| row.get(0),
-            )?;
-            if !source_completed {
+            if !crate::migration_source_completed_at_version(conn, &definition.id, version)? {
                 owners.insert(definition.id.as_str().to_owned(), definition);
             }
         } else {

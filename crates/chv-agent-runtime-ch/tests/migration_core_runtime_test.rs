@@ -1632,6 +1632,17 @@ async fn destination_standby_activation_success_proves_serial_off_standby_and_pr
         .await
         .unwrap()
         .is_none());
+    let promoted = h.authority.observe_vm_core_state(vm_id).await.unwrap();
+    assert_eq!(promoted.status, cellhv_core_store::VmCoreStateStatus::Found);
+    assert_eq!(promoted.resource_version, Some(version(2)));
+    assert_eq!(
+        promoted.requested_power_state,
+        Some(RequestedPowerState::Running)
+    );
+    assert_eq!(
+        promoted.observed_power_state,
+        Some(ObservedPowerState::Running)
+    );
 
     // Standby opened through the non-writable standby seam with the exact
     // operation id; no ordinary writable open ever occurred.
@@ -5663,12 +5674,13 @@ async fn destination_success_cancellation_consume_failure_surfaces_non_terminal_
     tokio::time::timeout(Duration::from_secs(5), reached.notified())
         .await
         .expect("destination success path should reach cancellation consumption after activation");
+    // Lifecycle activation promoted the live destination VM to version 2.
     h.authority
         .submit(cancel_submission(
             "m-dst-consume-fail",
             &vm_id,
             MigrationRole::Destination,
-            1,
+            2,
         ))
         .await
         .unwrap();
@@ -5856,12 +5868,13 @@ async fn completed_destination_replay_drains_pending_cancellation_and_returns_no
             .local_phase,
         MigrationPhase::Completed
     );
+    // Lifecycle activation promoted the live destination VM to version 2.
     h.authority
         .submit(cancel_submission(
             "m-dst-done-drain",
             &vm_id,
             MigrationRole::Destination,
-            1,
+            2,
         ))
         .await
         .unwrap();
@@ -5902,12 +5915,13 @@ async fn completed_destination_replay_drains_pending_cancellation_and_returns_no
         None
     );
     let drain_calls_before = h.migration_calls().len();
+    // Lifecycle activation promoted the live destination VM to version 2.
     h.authority
         .submit(cancel_submission(
             "m-dst-done-drain-fail",
             &drain_fail_vm,
             MigrationRole::Destination,
-            1,
+            2,
         ))
         .await
         .unwrap();
@@ -7663,8 +7677,19 @@ async fn staged_destination_absent_vm_succeeds_using_only_staged_definition() {
         .expect("activated staging provenance");
     assert_eq!(staging.state, "activated");
     assert!(staging.cleaned_vm_version.is_none());
-    assert!(staging.activated_vm_version.is_some());
+    assert_eq!(staging.activated_vm_version, Some(version(2)));
     assert!(staging.activated_at.is_some());
+    let promoted = h.authority.observe_vm_core_state(vm_id).await.unwrap();
+    assert_eq!(promoted.status, cellhv_core_store::VmCoreStateStatus::Found);
+    assert_eq!(promoted.resource_version, Some(version(2)));
+    assert_eq!(
+        promoted.requested_power_state,
+        Some(RequestedPowerState::Running)
+    );
+    assert_eq!(
+        promoted.observed_power_state,
+        Some(ObservedPowerState::Running)
+    );
 
     let opens = h.controller.standby_open_calls.lock().unwrap().clone();
     assert_eq!(
@@ -8222,7 +8247,7 @@ async fn staged_destination_forward_completion_verifies_and_promotes_exact_stagi
         .unwrap()
         .expect("promoted staging provenance");
     assert_eq!(staging.state, "activated");
-    assert_eq!(staging.activated_vm_version, Some(version(1)));
+    assert_eq!(staging.activated_vm_version, Some(version(2)));
     assert!(staging.activated_at.is_some());
     assert!(staging.cleaned_vm_version.is_none());
     assert!(h.migration_calls().is_empty());
@@ -8235,7 +8260,15 @@ async fn staged_destination_forward_completion_verifies_and_promotes_exact_stagi
     );
     let observed = h.authority.observe_vm_core_state(vm_id).await.unwrap();
     assert_eq!(observed.status, cellhv_core_store::VmCoreStateStatus::Found);
-    assert_eq!(observed.resource_version, Some(version(1)));
+    assert_eq!(observed.resource_version, Some(version(2)));
+    assert_eq!(
+        observed.requested_power_state,
+        Some(RequestedPowerState::Running)
+    );
+    assert_eq!(
+        observed.observed_power_state,
+        Some(ObservedPowerState::Running)
+    );
     h.finish().await;
 }
 

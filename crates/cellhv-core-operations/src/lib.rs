@@ -1822,6 +1822,18 @@ impl OperationService {
         Ok(self.store.list_vms()?)
     }
 
+    /// Live VMs to project into the compatibility NodeCache at startup. Omits
+    /// VMs durably completed as migration sources at their exact current row
+    /// version; [`Self::vms`] remains the full authority-known set.
+    pub fn vms_for_projection(&self) -> Result<Vec<VmDefinition>> {
+        Ok(self.store.list_vms_for_projection()?)
+    }
+
+    /// Durable per-VM lifecycle generations from the operation journal.
+    pub fn projection_generations(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        Ok(self.store.list_projection_generations()?)
+    }
+
     /// Ids of VM rows retained as delete tombstones (#792/#974). Their runtime
     /// directories and volume backing are retained by design and must not be
     /// treated as projection-less startup orphans (#1070).
@@ -10533,6 +10545,71 @@ mod tests {
             OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_PRECONDITION_FAILED"
         ));
         assert!(service.operation(&cancel_id).is_err());
+    }
+
+    #[test]
+    fn vms_for_projection_omits_completed_source_while_vms_retains_authority() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "proj-source");
+        let other_id = VmId::new("proj-other").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("proj-other"),
+                },
+                "create-proj-other",
+                "create-proj-other-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                migrate_command("m-proj-source", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-proj-source:source",
+                "migrate-proj-source",
+                vm_version,
+            ))
+            .unwrap();
+        let migration_id = MigrationId::new("m-proj-source").unwrap();
+        let operation_id = OperationId::new("migration:m-proj-source:source").unwrap();
+        let token = AttemptToken::new("attempt-proj-source").unwrap();
+        service.claim_attempt(&operation_id, &token).unwrap();
+        service
+            .record_migration_source_intent(&migration_id, &operation_id, Some(&token))
+            .unwrap();
+        service
+            .record_migration_send_invoked(&migration_id, &operation_id, Some(&token))
+            .unwrap();
+        service
+            .record_migration_cutover_observed(&migration_id, &operation_id, None)
+            .unwrap();
+        let completed = service
+            .record_migration_source_completed(&migration_id, &operation_id, None)
+            .unwrap();
+        assert_eq!(completed.local_phase, MigrationPhase::Completed);
+        assert!(completed.has_unresolved_source_intent());
+
+        let authority_ids: Vec<String> = service
+            .vms()
+            .unwrap()
+            .into_iter()
+            .map(|definition| definition.id.to_string())
+            .collect();
+        assert_eq!(authority_ids, vec!["proj-other", "proj-source"]);
+        let projected_ids: Vec<String> = service
+            .vms_for_projection()
+            .unwrap()
+            .into_iter()
+            .map(|definition| definition.id.to_string())
+            .collect();
+        assert_eq!(projected_ids, vec!["proj-other"]);
+        assert!(service.unresolved_source_migration_intent(&vm_id).unwrap());
+        let fence = service
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .expect("completed source retains no-resume fence");
+        assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
+        assert_eq!(service.vm(&other_id).unwrap().id, other_id);
     }
 
     #[test]

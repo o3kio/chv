@@ -7078,10 +7078,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }
         {
             let mut cache = self.cache.lock().await;
-            // A delete ends the VM, so its lease fence has nothing left to
-            // protect. `remove_vm_state` clears it for every delete path (this
-            // handler, legacy reconcile's delete pass, and the Core
-            // projection); no automatic start/recovery path calls it.
+            // A delete ends the VM, so its lease fence, migration intent,
+            // and pre-existing-volume markers have nothing left to protect.
+            // `remove_vm_state` clears them for every actual delete path (this
+            // handler, legacy reconcile's delete pass, and the Core `DeleteVm`
+            // projection); no automatic start/recovery path calls it. A
+            // successful source migration transfers the VM instead of deleting
+            // it and calls `forget_vm_projection`, preserving those markers.
             cache.remove_vm_state(&inner.vm_id);
             // Keep local proof of the delete: a retry after a lost ack finds
             // no fragment and no runtime dir, and must still converge.

@@ -1232,6 +1232,33 @@ pub(crate) struct ValidatedCoreMigrationRow {
     pub handoff_epoch: u64,
     pub source_observed_at_ms: i64,
     pub destination_observed_at_ms: i64,
+    /// Global control-plane lifecycle generation of the migration operation
+    /// (`operations.desired_generation`). Loaded durably by
+    /// [`load_validated_core_migration_row`]; `None` for the pure intrinsics
+    /// validator and for callers that never dispatch/observe/converge.
+    pub migration_generation: Option<u64>,
+}
+
+impl ValidatedCoreMigrationRow {
+    /// Require the migration operation's positive global desired generation.
+    ///
+    /// Core dispatch, observation identity, and completion convergence must
+    /// use this single global generation domain. Missing or non-positive
+    /// durable state fails closed rather than silently substituting the
+    /// placement generation (a different domain).
+    pub(crate) fn require_migration_generation(&self) -> Result<u64, ChvError> {
+        self.migration_generation
+            .filter(|generation| *generation > 0)
+            .ok_or_else(|| {
+                core_row_violation(
+                    "MIGRATION_CORE_FENCE_MISMATCH",
+                    format!(
+                        "Core migration operation for VM {} has no positive global desired_generation; refusing to mix generation domains",
+                        self.definition.id.as_str()
+                    ),
+                )
+            })
+    }
 }
 
 fn core_row_violation(code: &str, reason: impl Into<String>) -> ChvError {
@@ -1408,7 +1435,39 @@ pub(crate) fn validate_persisted_core_migration_row(
         handoff_epoch: handoff_epoch as u64,
         source_observed_at_ms,
         destination_observed_at_ms,
+        migration_generation: None,
     })
+}
+
+/// Validate a persisted Core migration row and load its migration operation's
+/// durable global `desired_generation`.
+///
+/// The placement generation and the lifecycle generation are distinct
+/// domains: `core_placement_generation` fences volume placement and handoff,
+/// while the migration operation's global generation is the one CP dispatch,
+/// Core observation identity, and observed-state convergence share.
+pub(crate) async fn load_validated_core_migration_row(
+    pool: &StorePool,
+    row: &MigrationRecord,
+) -> Result<ValidatedCoreMigrationRow, ChvError> {
+    let mut validated = validate_persisted_core_migration_row(row)?;
+    let raw: Option<i64> =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&row.operation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read desired_generation for Core migration operation {}: {e}",
+                    row.operation_id
+                ),
+            })?
+            .flatten();
+    validated.migration_generation = raw
+        .and_then(|generation| u64::try_from(generation).ok())
+        .filter(|generation| *generation > 0);
+    validated.require_migration_generation()?;
+    Ok(validated)
 }
 
 /// Expected identity/fence binding for a Core migration observation read.
@@ -1931,6 +1990,74 @@ pub(crate) mod tests {
             "migration:mig-MigrateVm-vm-core-validate:destination"
         );
         assert!(validated.report.destination_definition().is_ok());
+    }
+
+    #[tokio::test]
+    async fn persisted_core_row_generation_loader_requires_positive_operation_generation() {
+        let test_db = TestDb::new().await;
+        let row = core_migration_test_row("vm-core-load-generation");
+        let pure = validate_persisted_core_migration_row(&row).expect("pure validation");
+        assert_eq!(pure.migration_generation, None);
+        expect_core_code(
+            pure.require_migration_generation().unwrap_err(),
+            "MIGRATION_CORE_FENCE_MISMATCH",
+        );
+
+        // Missing operation row fails closed rather than falling back to the
+        // placement generation.
+        expect_core_code(
+            load_validated_core_migration_row(&test_db.pool, &row)
+                .await
+                .unwrap_err(),
+            "MIGRATION_CORE_FENCE_MISMATCH",
+        );
+
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, desired_generation, requested_at)
+               VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', NULL,
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .bind(&row.operation_id)
+        .bind(format!("idem-{}", row.operation_id))
+        .bind(&row.vm_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        expect_core_code(
+            load_validated_core_migration_row(&test_db.pool, &row)
+                .await
+                .unwrap_err(),
+            "MIGRATION_CORE_FENCE_MISMATCH",
+        );
+
+        for invalid in [0i64, -7] {
+            sqlx::query("UPDATE operations SET desired_generation = ? WHERE operation_id = ?")
+                .bind(invalid)
+                .bind(&row.operation_id)
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+            expect_core_code(
+                load_validated_core_migration_row(&test_db.pool, &row)
+                    .await
+                    .unwrap_err(),
+                "MIGRATION_CORE_FENCE_MISMATCH",
+            );
+        }
+
+        sqlx::query("UPDATE operations SET desired_generation = 9000 WHERE operation_id = ?")
+            .bind(&row.operation_id)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+        let loaded = load_validated_core_migration_row(&test_db.pool, &row)
+            .await
+            .expect("positive global generation loads");
+        assert_eq!(loaded.placement_generation, 7);
+        assert_eq!(loaded.migration_generation, Some(9000));
+        assert_eq!(loaded.require_migration_generation().unwrap(), 9000);
     }
 
     #[test]

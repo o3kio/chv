@@ -1096,6 +1096,7 @@ dependencies = [
  "cellhv-core-operations",
  "cellhv-core-runtime-owner",
  "cellhv-core-startup",
+ "cellhv-core-store",
  "cellhv-core-types",
  "chv-agent-core",
  "chv-agent-runtime-ch",

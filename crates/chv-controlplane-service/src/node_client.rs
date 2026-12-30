@@ -3801,15 +3801,33 @@ impl NodeClient {
         vm_id: &str,
         target_role: proto::MigrationRole,
         expected_placement_generation: u64,
+        migration_generation: u64,
         handoff_epoch: u64,
         expected_vm_version: u64,
     ) -> Result<proto::CancelMigrationResponse, ChvError> {
+        if expected_placement_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "expected_placement_generation".to_string(),
+                reason: "Core cancel requires a positive placement generation".to_string(),
+            });
+        }
+        if migration_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "desired_state_version".to_string(),
+                reason: "Core cancel requires the migration operation's positive global generation"
+                    .to_string(),
+            });
+        }
         let req = proto::CancelMigrationRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
                 requested_by: "control-plane".to_string(),
                 target_node_id: node_id.to_string(),
-                desired_state_version: expected_placement_generation.to_string(),
+                // Lifecycle metadata carries the migration operation's global
+                // generation (the same domain as Core dispatch/observation),
+                // never the placement generation. `expected_placement_generation`
+                // below remains the strictly placement-scoped fence field.
+                desired_state_version: migration_generation.to_string(),
                 request_unix_ms: now_unix_ms(),
             }),
             node_id: node_id.to_string(),
@@ -5273,6 +5291,113 @@ mod tests {
         assert!(
             matches!(err, chv_errors::ChvError::InvalidArgument { .. }),
             "a permanent refusal must not flatten to Internal: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_migration_core_keeps_placement_fence_and_stamps_migration_generation() {
+        use control_plane_node_api::control_plane_node_api as proto;
+        use std::sync::{Arc, Mutex};
+        use tonic::transport::Server;
+
+        #[derive(Clone)]
+        struct CaptureCancel {
+            captured: Arc<Mutex<Option<proto::CancelMigrationRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl proto::migration_control_service_server::MigrationControlService for CaptureCancel {
+            async fn cancel_migration(
+                &self,
+                request: tonic::Request<proto::CancelMigrationRequest>,
+            ) -> Result<tonic::Response<proto::CancelMigrationResponse>, tonic::Status>
+            {
+                *self.captured.lock().unwrap() = Some(request.into_inner());
+                Ok(tonic::Response::new(proto::CancelMigrationResponse {
+                    cancelled: false,
+                    outcome: "not_tracked".to_string(),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind agent uds");
+        let captured = Arc::new(Mutex::new(None));
+        let service = CaptureCancel {
+            captured: captured.clone(),
+        };
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    proto::migration_control_service_server::MigrationControlServiceServer::new(
+                        service,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await;
+        });
+
+        let mut client = super::NodeClient::connect(&socket)
+            .await
+            .expect("connect to mock agent");
+        let response = client
+            .cancel_migration_core(
+                "node-1",
+                "op-1",
+                "mig-1",
+                "vm-1",
+                proto::MigrationRole::Source,
+                7,
+                9000,
+                8,
+                11,
+            )
+            .await
+            .expect("Core cancel RPC succeeds");
+        assert!(!response.cancelled);
+        assert_eq!(response.outcome, "not_tracked");
+        let request = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("agent captured cancel request");
+        assert_eq!(
+            request
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("9000"),
+            "lifecycle metadata carries the migration global generation"
+        );
+        assert_eq!(request.expected_placement_generation, 7);
+        assert_eq!(request.handoff_epoch, 8);
+        assert_eq!(request.expected_vm_version, 11);
+
+        for (placement, migration) in [(0, 9000), (7, 0)] {
+            let err = client
+                .cancel_migration_core(
+                    "node-1",
+                    "op-1",
+                    "mig-1",
+                    "vm-1",
+                    proto::MigrationRole::Source,
+                    placement,
+                    migration,
+                    8,
+                    11,
+                )
+                .await
+                .expect_err("missing/non-positive generation must fail closed");
+            assert!(matches!(err, chv_errors::ChvError::InvalidArgument { .. }));
+        }
+        let last = captured.lock().unwrap().clone().expect("prior request");
+        assert_eq!(
+            last.meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("9000"),
+            "invalid requests must fail before reaching the agent"
         );
     }
 

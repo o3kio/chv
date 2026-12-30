@@ -118,6 +118,140 @@ WHERE EXISTS (
 AND vm_observed_state.observed_generation <= EXCLUDED.observed_generation
 "#;
 
+/// #1246: converge the migrated VM's observed state onto the destination in
+/// the same transaction that moves placement.
+///
+/// The destination activation promotes the live Core row to Running/Running,
+/// but the control plane's `vm_observed_state` row is a separate projection:
+/// a source-node report may still be the newest row (or may race in at an
+/// older global lifecycle generation). Completion stamps the destination node
+/// and Running/Running at `$2` (the global migration lifecycle generation for
+/// Core-managed migrations; the new placement generation only on the legacy
+/// lane) and fences every stale source report below it. The lifecycle guard
+/// compares superseding VM operations against `$4` (the same global migration
+/// lifecycle generation on Core, or the legacy lifecycle fence), never
+/// against the unrelated placement generation. The guards mirror
+/// StartVm/telemetry convergence: only a live VM whose desired state is still
+/// Running (not Deleting), with no newer superseding VM lifecycle operation,
+/// may be converged; source-cleared runtime details are dropped because they
+/// described the old node.
+const CONVERGE_MIGRATED_VM_OBSERVED_STATE_SQL: &str = r#"
+INSERT INTO vm_observed_state (
+    vm_id,
+    observed_generation,
+    runtime_status,
+    health_status,
+    node_id,
+    last_error,
+    observed_at,
+    updated_at,
+    observed_power_state
+)
+SELECT
+    $1,
+    $2,
+    'Running',
+    NULL,
+    $3,
+    NULL,
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    'Running'
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM vms v
+    WHERE v.vm_id = $1
+      AND NOT EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = v.vm_id)
+)
+AND EXISTS (
+    SELECT 1
+    FROM vm_desired_state vds
+    WHERE vds.vm_id = $1
+      AND vds.desired_power_state = 'Running'
+      AND vds.desired_status IS NOT 'Deleting'
+)
+AND NOT EXISTS (
+    SELECT 1
+    FROM operations o
+    WHERE o.resource_kind = 'vm'
+      AND o.resource_id = $1
+      AND o.desired_generation IS NOT NULL
+      AND o.desired_generation > $4
+      AND o.operation_type IN (
+          'StartVm',
+          'StopVm',
+          'ForceStopVm',
+          'RebootVm',
+          'DeleteVm',
+          'PauseVm',
+          'ResumeVm',
+          'PowerButtonVm'
+      )
+      AND (
+          o.status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+          OR (
+              o.status = 'Failed'
+              AND o.desired_generation <= (
+                  SELECT desired_generation
+                  FROM vm_desired_state
+                  WHERE vm_id = $1
+              )
+          )
+      )
+)
+ON CONFLICT (vm_id) DO UPDATE SET
+    observed_generation = EXCLUDED.observed_generation,
+    runtime_status = EXCLUDED.runtime_status,
+    health_status = NULL,
+    node_id = EXCLUDED.node_id,
+    cloud_hypervisor_pid = NULL,
+    api_socket_path = NULL,
+    last_transition_at = NULL,
+    last_error = NULL,
+    observed_at = EXCLUDED.observed_at,
+    updated_at = EXCLUDED.updated_at,
+    observed_power_state = EXCLUDED.observed_power_state,
+    memory_actual_bytes = NULL
+WHERE EXISTS (SELECT 1 FROM live_vms lv WHERE lv.vm_id = $1)
+  AND EXISTS (
+      SELECT 1
+      FROM vm_desired_state vds
+      WHERE vds.vm_id = $1
+        AND vds.desired_power_state = 'Running'
+        AND vds.desired_status IS NOT 'Deleting'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM operations o
+      WHERE o.resource_kind = 'vm'
+        AND o.resource_id = $1
+        AND o.desired_generation IS NOT NULL
+        AND o.desired_generation > $4
+        AND o.operation_type IN (
+            'StartVm',
+            'StopVm',
+            'ForceStopVm',
+            'RebootVm',
+            'DeleteVm',
+            'PauseVm',
+            'ResumeVm',
+            'PowerButtonVm'
+        )
+        AND (
+            o.status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+            OR (
+                o.status = 'Failed'
+                AND o.desired_generation <= (
+                    SELECT desired_generation
+                    FROM vm_desired_state
+                    WHERE vm_id = $1
+                )
+            )
+        )
+  )
+  AND vm_observed_state.observed_generation <= EXCLUDED.observed_generation
+"#;
+
 const UPSERT_VOLUME_ATTACHMENT_SOURCE_SQL: &str = r#"
 INSERT INTO volume_attachment_observed_state (
     volume_id,
@@ -1678,6 +1812,35 @@ impl ObservedStateRepository {
             }
             Err(e) => Err(StoreError::from(e)),
         }
+    }
+
+    /// #1246: converge a completed migration's VM observed state onto the
+    /// destination node in the migration's global lifecycle generation (or
+    /// the placement generation on the documented legacy lane).
+    ///
+    /// Runs inside the migration completion transaction, after placement has
+    /// moved and `vms.placement_generation` has advanced. A stale source
+    /// report below the convergence generation is fenced by the monotonic
+    /// upsert guard; a newer observation already present is never rewound.
+    /// `lifecycle_generation` is the global migration operation generation
+    /// used to fence newer VM lifecycle operations. Returns whether the
+    /// convergence row was written (the lifecycle/desired-state guards can
+    /// intentionally make it a no-op).
+    pub async fn converge_migrated_vm_observed_state_on(
+        conn: &mut sqlx::SqliteConnection,
+        vm_id: &str,
+        node_id: &str,
+        observed_generation: Generation,
+        lifecycle_generation: Generation,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(CONVERGE_MIGRATED_VM_OBSERVED_STATE_SQL)
+            .bind(vm_id)
+            .bind(generation_to_i64(observed_generation)?)
+            .bind(node_id)
+            .bind(generation_to_i64(lifecycle_generation)?)
+            .execute(&mut *conn)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// SQLite does not report which constraint an FK violation came from, so

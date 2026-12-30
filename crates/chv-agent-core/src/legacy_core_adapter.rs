@@ -1073,8 +1073,7 @@ pub fn adapt_core_cancel_migration(
     let target_operation_id = migration_operation_id(&migration_id, target_role)?;
     let operation_id = migration_cancel_operation_id(&migration_id, target_role)?;
 
-    let (generation_text, legacy_generation) =
-        migration_idempotency_generation(meta, input.expected_placement_generation)?;
+    let (generation_text, legacy_generation) = cancel_migration_idempotency_generation(meta)?;
     let correlation = if input.original_operation_id.is_empty() {
         meta.operation_id.as_str()
     } else {
@@ -1197,6 +1196,23 @@ fn migration_idempotency_generation(
 ) -> Result<(String, Option<u64>), ChvError> {
     if meta.desired_state_version.is_empty() {
         return Ok((expected_placement_generation.to_string(), None));
+    }
+    let generation = parse_generation(&meta.desired_state_version)?;
+    Ok((meta.desired_state_version.clone(), Some(generation)))
+}
+
+/// Core cancel lifecycle metadata must carry the migration operation's global
+/// generation; it never falls back to the placement generation, and a
+/// missing/non-positive value fails closed before journaling.
+fn cancel_migration_idempotency_generation(
+    meta: &LegacyRequestMeta,
+) -> Result<(String, Option<u64>), ChvError> {
+    if meta.desired_state_version.is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "desired_state_version".to_owned(),
+            reason: "Core cancel requires the migration operation's positive global generation"
+                .to_owned(),
+        });
     }
     let generation = parse_generation(&meta.desired_state_version)?;
     Ok((meta.desired_state_version.clone(), Some(generation)))
@@ -7223,6 +7239,45 @@ mod tests {
     }
 
     #[test]
+    fn cancel_migration_records_global_generation_separate_from_placement_fence() {
+        let input = CoreCancelMigrationInput {
+            migration_id: "mig-1".into(),
+            vm_id: "vm-1".into(),
+            target_role: proto::MigrationRole::Source as i32,
+            original_operation_id: "op-migrate-original".into(),
+            expected_placement_generation: 7,
+            handoff_epoch: 8,
+            expected_vm_version: 11,
+        };
+        let mut meta = meta();
+        meta.desired_state_version = "9000".into();
+        let intent = adapt_core_cancel_migration(&meta, "node-a", input)
+            .expect("cancel migration with global generation must adapt");
+        assert_eq!(
+            intent.submission.metadata.legacy_generation,
+            Some(9000),
+            "cancel lifecycle metadata carries migration generation 9000"
+        );
+        assert_eq!(intent.version.desired_generation, 9000);
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::CancelMigration {
+                migration_id: MigrationId::new("mig-1").unwrap(),
+                vm_id: VmId::new("vm-1").unwrap(),
+                target_role: MigrationRole::Source,
+                target_operation_id: migration_operation_id(
+                    &MigrationId::new("mig-1").unwrap(),
+                    MigrationRole::Source
+                )
+                .unwrap(),
+                expected_placement_generation: version(7),
+                handoff_epoch: version(8),
+            },
+            "placement generation 7 remains a placement-only fence"
+        );
+    }
+
+    #[test]
     fn proto_wrappers_extract_fields_and_reject_missing_meta() {
         let request = proto::MigrateVmRequest {
             meta: Some(proto::RequestMeta {
@@ -7268,7 +7323,7 @@ mod tests {
                 operation_id: "op-cancel".into(),
                 requested_by: "controller-a".into(),
                 target_node_id: "node-a".into(),
-                desired_state_version: String::new(),
+                desired_state_version: "9000".into(),
                 request_unix_ms: 1_700_000_000_000,
             }),
             node_id: "node-a".into(),
@@ -7289,6 +7344,43 @@ mod tests {
             cancel_intent.submission.metadata.external_operation_id,
             "op-migrate-original"
         );
+        assert_eq!(
+            cancel_intent.submission.metadata.legacy_generation,
+            Some(9000)
+        );
+        assert_eq!(cancel_intent.version.desired_generation, 9000);
+        assert_eq!(
+            cancel_intent.submission.command,
+            MutationCommand::CancelMigration {
+                migration_id: MigrationId::new("mig-1").unwrap(),
+                vm_id: VmId::new("vm-1").unwrap(),
+                target_role: MigrationRole::Destination,
+                target_operation_id: migration_operation_id(
+                    &MigrationId::new("mig-1").unwrap(),
+                    MigrationRole::Destination
+                )
+                .unwrap(),
+                expected_placement_generation: version(4),
+                handoff_epoch: version(5),
+            },
+            "placement fence stays separate from the global lifecycle generation"
+        );
+        let mut missing_generation = cancel.clone();
+        missing_generation
+            .meta
+            .as_mut()
+            .unwrap()
+            .desired_state_version = String::new();
+        assert!(matches!(
+            adapt_core_cancel_migration_request(&missing_generation),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "desired_state_version"
+        ));
+        let mut zero_generation = cancel;
+        zero_generation.meta.as_mut().unwrap().desired_state_version = "0".into();
+        assert!(matches!(
+            adapt_core_cancel_migration_request(&zero_generation),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "desired_state_version"
+        ));
     }
 
     fn valid_migration_destination_definition(vm_id: &str) -> VmDefinition {

@@ -14,8 +14,10 @@ use chv_common::migration_tuning::{
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
     InterruptedMigrationOutcome, InterruptedMigrationUpdate, MigrationRecord, MigrationRepository,
-    NodeRepository, PlacementError, PlacementRefusal, PlacementRepository, StorePool,
+    NodeRepository, ObservedStateRepository, PlacementError, PlacementRefusal, PlacementRepository,
+    StorePool,
 };
+use chv_controlplane_types::domain::Generation;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::collections::HashMap;
@@ -3722,7 +3724,7 @@ pub(crate) async fn complete_migration_atomically(
     // transaction, so `vms.node_id` and its generation never lag the
     // desired-state target. The generation bump is the fencing signal a
     // concurrent placement caller compares against.
-    match PlacementRepository::commit_placement_on(
+    let placement_generation = match PlacementRepository::commit_placement_on(
         &mut tx,
         &state.vm_id,
         &state.dest_node_id,
@@ -3730,7 +3732,7 @@ pub(crate) async fn complete_migration_atomically(
     )
     .await
     {
-        Ok(_) => {}
+        Ok(generation) => generation,
         Err(PlacementError::Refused(PlacementRefusal::StaleGeneration { expected, current })) => {
             // The transaction rolls back, including the desired-target update.
             return Err(ChvError::StaleGeneration {
@@ -3751,7 +3753,89 @@ pub(crate) async fn complete_migration_atomically(
                 reason: format!("failed to update durable VM placement: {error}"),
             });
         }
-    }
+    };
+
+    // #1246: move the CP observed-state projection to the destination in the
+    // same transaction as placement. Core lanes use one global generation
+    // domain end to end: the migration operation's durable
+    // `operations.desired_generation` is the generation dispatched to the
+    // agents, the identity observed in the Core journal, the converged
+    // observed row, and the lifecycle-conflict fence. The placement
+    // generation (`expected -> expected + 1`) remains strictly a placement
+    // fence and is never mixed into the lifecycle domain.
+    //
+    // Legacy lanes keep their historical documented safe path: they have no
+    // Core journal identity binding, so the converged row uses the newly
+    // minted placement generation and the lifecycle fence also includes the
+    // expected placement generation. Superseded/non-Running desired intent
+    // or a newer lifecycle operation makes the guarded convergence a no-op,
+    // never an error.
+    let lane: Option<String> =
+        sqlx::query_scalar("SELECT migration_lane FROM migrations WHERE migration_id = ?")
+            .bind(&state.migration_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read migration lane for {}: {e}",
+                    state.migration_id
+                ),
+            })?
+            .flatten();
+    let operation_generation: Option<i64> =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&state.operation_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read migration operation generation for {}: {e}",
+                    state.operation_id
+                ),
+            })?
+            .flatten();
+    let operation_generation = operation_generation
+        .and_then(|generation| u64::try_from(generation).ok())
+        .filter(|generation| *generation > 0);
+    let (observed_generation, lifecycle_generation) = match lane.as_deref() {
+        Some("core") => {
+            let migration_generation =
+                operation_generation.ok_or_else(|| ChvError::Precondition {
+                    code: "MIGRATION_CORE_FENCE_MISMATCH".to_string(),
+                    reason: format!(
+                    "Core migration {} operation {} has no positive durable desired_generation; \
+                     refusing completion convergence without a global lifecycle generation",
+                    state.migration_id, state.operation_id
+                ),
+                })?;
+            (
+                Generation::new(migration_generation),
+                Generation::new(migration_generation),
+            )
+        }
+        _ => (
+            Generation::new(placement_generation),
+            Generation::new(
+                operation_generation
+                    .unwrap_or(state.expected_placement_generation)
+                    .max(state.expected_placement_generation),
+            ),
+        ),
+    };
+    ObservedStateRepository::converge_migrated_vm_observed_state_on(
+        &mut tx,
+        &state.vm_id,
+        &state.dest_node_id,
+        observed_generation,
+        lifecycle_generation,
+    )
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!(
+            "failed to converge observed state for migrated VM {}: {e}",
+            state.vm_id
+        ),
+    })?;
 
     tx.commit().await.map_err(|e| ChvError::Internal {
         reason: format!("failed to commit migration completion transaction: {e}"),
@@ -4038,6 +4122,8 @@ pub(crate) async fn notify_overlay_after_migration(
 
 #[cfg(test)]
 mod tests {
+    use chv_controlplane_types::domain::{NodeId, ResourceId};
+
     #[test]
     fn terminal_migration_refusals_cover_every_contract_5_1_and_adr_056_tls_code() {
         // chv-live-migration-v1 §5.1 / §6.4: every deterministic preflight
@@ -6535,8 +6621,8 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO operations
                (operation_id, idempotency_key, resource_kind, resource_id,
-                operation_type, status, requested_at)
-           VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running',
+                operation_type, status, desired_generation, requested_at)
+           VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 9000,
                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
         )
         .bind(&fixture.operation_id)
@@ -7195,5 +7281,374 @@ mod tests {
         .unwrap();
         assert_eq!(phase, "Activating");
         assert_eq!(target, "node-a");
+    }
+
+    #[tokio::test]
+    async fn core_completion_converges_observed_state_in_global_generation_and_fences_stale_source()
+    {
+        for source_generation in [7000i64, 8000] {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let vm_id = format!("vm-core-complete-observed-{source_generation}");
+            let row = seed_ready_core_completion(&test_db.pool, &vm_id).await;
+            let placement_generation = row.core_placement_generation.unwrap();
+            assert_eq!(placement_generation, 7);
+            let migration_generation: i64 = sqlx::query_scalar(
+                "SELECT desired_generation FROM operations WHERE operation_id = ?",
+            )
+            .bind(&row.operation_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+            assert_eq!(migration_generation, 9000);
+            assert_ne!(
+                migration_generation, placement_generation,
+                "the migration lifecycle generation is a different domain than placement"
+            );
+
+            sqlx::query(
+                "UPDATE vm_desired_state \
+                 SET desired_generation = ?, desired_status = 'Active', \
+                     desired_power_state = 'Running' \
+                 WHERE vm_id = ?",
+            )
+            .bind(migration_generation)
+            .bind(&vm_id)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, node_id, \
+                  cloud_hypervisor_pid, api_socket_path, last_error, observed_power_state, \
+                  memory_actual_bytes) \
+                 VALUES (?, ?, 'Running', 'Unknown', 'node-a', 1234, '/run/source.sock', \
+                         'stale source error', 'Running', 1024)",
+            )
+            .bind(&vm_id)
+            .bind(source_generation)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+            let mut state = migration_state_for(&vm_id);
+            state.migration_id = row.migration_id.clone();
+            state.operation_id = row.operation_id.clone();
+            state.dest_node_id = row.destination_node_id.clone();
+            state.expected_placement_generation = placement_generation as u64;
+            complete_migration_atomically(&test_db.pool, &mut state)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "valid Core completion at source generation {source_generation} failed: {error:?}"
+                    )
+                });
+            assert_eq!(state.phase, MigrationPhase::Completed);
+
+            let (node_id, placement): (String, i64) =
+                sqlx::query_as("SELECT node_id, placement_generation FROM vms WHERE vm_id = ?")
+                    .bind(&vm_id)
+                    .fetch_one(&test_db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(node_id, "node-b");
+            assert_eq!(placement, placement_generation + 1);
+
+            type ConvergedObservedRow = (
+                i64,
+                String,
+                Option<String>,
+                String,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+            );
+            let select_observed = r#"SELECT observed_generation, runtime_status, health_status, node_id,
+                                           cloud_hypervisor_pid, api_socket_path, last_error,
+                                           observed_power_state, memory_actual_bytes
+                                    FROM vm_observed_state WHERE vm_id = ?"#;
+            let observed: ConvergedObservedRow = sqlx::query_as(select_observed)
+                .bind(&vm_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                observed,
+                (
+                    9000,
+                    "Running".into(),
+                    None,
+                    "node-b".into(),
+                    None,
+                    None,
+                    None,
+                    Some("Running".into()),
+                    None,
+                ),
+                "source observed_generation {source_generation} vs placement 7 must not no-op \
+                 convergence at the global migration generation 9000; stale source runtime \
+                 details are dropped"
+            );
+
+            // A stale source report at a global generation below the
+            // migration generation (even after convergence) must be rejected.
+            let observed_repo = ObservedStateRepository::new(test_db.pool.clone());
+            observed_repo
+                .upsert_vm(&chv_controlplane_store::VmObservedStateInput {
+                    vm_id: ResourceId::new(&vm_id).unwrap(),
+                    observed_generation: Generation::new(8000),
+                    runtime_status: "Running".into(),
+                    health_status: Some("healthy".into()),
+                    observed_power_state: Some("Running".into()),
+                    memory_actual_bytes: Some(2048),
+                    node_id: Some(NodeId::new("node-a").unwrap()),
+                    cloud_hypervisor_pid: Some(999),
+                    api_socket_path: Some("/run/stale-source.sock".into()),
+                    last_error: Some("stale source error".into()),
+                    last_transition_unix_ms: None,
+                    observed_unix_ms: 2_000,
+                })
+                .await
+                .unwrap();
+            let after_stale: ConvergedObservedRow = sqlx::query_as(select_observed)
+                .bind(&vm_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                after_stale, observed,
+                "a source report at global generation 8000 below migration generation 9000 \
+                 must not overwrite the converged destination observation"
+            );
+
+            // Destination telemetry at the same global migration generation
+            // refreshes the converged placeholder row with real node/memory/
+            // health data.
+            observed_repo
+                .upsert_vm(&chv_controlplane_store::VmObservedStateInput {
+                    vm_id: ResourceId::new(&vm_id).unwrap(),
+                    observed_generation: Generation::new(9000),
+                    runtime_status: "Running".into(),
+                    health_status: Some("healthy".into()),
+                    observed_power_state: Some("Running".into()),
+                    memory_actual_bytes: Some(4096),
+                    node_id: Some(NodeId::new("node-b").unwrap()),
+                    cloud_hypervisor_pid: Some(4321),
+                    api_socket_path: Some("/run/dest.sock".into()),
+                    last_error: None,
+                    last_transition_unix_ms: None,
+                    observed_unix_ms: 3_000,
+                })
+                .await
+                .unwrap();
+            let refreshed: ConvergedObservedRow = sqlx::query_as(select_observed)
+                .bind(&vm_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                refreshed,
+                (
+                    9000,
+                    "Running".into(),
+                    Some("healthy".into()),
+                    "node-b".into(),
+                    Some(4321),
+                    Some("/run/dest.sock".into()),
+                    None,
+                    Some("Running".into()),
+                    Some(4096),
+                ),
+                "destination telemetry at migration generation 9000 refreshes the converged row"
+            );
+
+            // A delayed source report still cannot overwrite after the
+            // destination telemetry refresh.
+            observed_repo
+                .upsert_vm(&chv_controlplane_store::VmObservedStateInput {
+                    vm_id: ResourceId::new(&vm_id).unwrap(),
+                    observed_generation: Generation::new(8000),
+                    runtime_status: "Paused".into(),
+                    health_status: Some("unhealthy".into()),
+                    observed_power_state: Some("Paused".into()),
+                    memory_actual_bytes: Some(512),
+                    node_id: Some(NodeId::new("node-a").unwrap()),
+                    cloud_hypervisor_pid: None,
+                    api_socket_path: None,
+                    last_error: Some("delayed source error".into()),
+                    last_transition_unix_ms: None,
+                    observed_unix_ms: 4_000,
+                })
+                .await
+                .unwrap();
+            let after_delayed: ConvergedObservedRow = sqlx::query_as(select_observed)
+                .bind(&vm_id)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                after_delayed, refreshed,
+                "delayed source telemetry cannot overwrite the destination after convergence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn core_completion_convergence_is_blocked_by_newer_lifecycle_operation() {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let vm_id = "vm-core-complete-newer-lifecycle";
+        let row = seed_ready_core_completion(&test_db.pool, vm_id).await;
+        let placement_generation = row.core_placement_generation.unwrap();
+        sqlx::query(
+            "UPDATE vm_desired_state \
+             SET desired_generation = 9000, desired_status = 'Active', \
+                 desired_power_state = 'Running' \
+             WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              last_error, observed_power_state, memory_actual_bytes) \
+             VALUES (?, 8000, 'Running', 'Unknown', 'node-a', 'stale source error', \
+                     'Running', 1024)",
+        )
+        .bind(vm_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, desired_generation, requested_at)
+               VALUES ('op-newer-lifecycle-9001', 'idem-newer-lifecycle-9001', 'vm', ?,
+                       'StartVm', 'Running', 9001,
+                       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
+        )
+        .bind(vm_id)
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+
+        let mut state = migration_state_for(vm_id);
+        state.migration_id = row.migration_id.clone();
+        state.operation_id = row.operation_id.clone();
+        state.dest_node_id = row.destination_node_id.clone();
+        state.expected_placement_generation = placement_generation as u64;
+        complete_migration_atomically(&test_db.pool, &mut state)
+            .await
+            .expect("migration itself completes even when convergence is superseded");
+        assert_eq!(state.phase, MigrationPhase::Completed);
+
+        let (phase, node_id, placement): (String, String, i64) = sqlx::query_as(
+            "SELECT m.phase, v.node_id, v.placement_generation \
+             FROM migrations m JOIN vms v ON v.vm_id = m.vm_id \
+             WHERE m.migration_id = ?",
+        )
+        .bind(&row.migration_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(phase, "Completed");
+        assert_eq!(node_id, "node-b");
+        assert_eq!(placement, placement_generation + 1);
+
+        let observed: (i64, String, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT observed_generation, node_id, last_error, memory_actual_bytes \
+             FROM vm_observed_state WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            observed,
+            (
+                8000,
+                "node-a".into(),
+                Some("stale source error".into()),
+                Some(1024)
+            ),
+            "a newer lifecycle operation at desired_generation 9001 blocks convergence at 9000"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_completion_fails_closed_without_positive_migration_generation() {
+        for invalid_generation in [None, Some(0i64)] {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let vm_id = format!("vm-core-complete-no-generation-{invalid_generation:?}");
+            let row = seed_ready_core_completion(&test_db.pool, &vm_id).await;
+            sqlx::query(
+                "UPDATE vm_desired_state \
+                 SET desired_generation = 9000, desired_status = 'Active', \
+                     desired_power_state = 'Running' \
+                 WHERE vm_id = ?",
+            )
+            .bind(&vm_id)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE operations SET desired_generation = ? WHERE operation_id = ?")
+                .bind(invalid_generation)
+                .bind(&row.operation_id)
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+
+            let mut state = migration_state_for(&vm_id);
+            state.migration_id = row.migration_id.clone();
+            state.operation_id = row.operation_id.clone();
+            state.dest_node_id = row.destination_node_id.clone();
+            state.expected_placement_generation = row.core_placement_generation.unwrap() as u64;
+            let err = complete_migration_atomically(&test_db.pool, &mut state)
+                .await
+                .expect_err("missing/non-positive migration generation must fail closed");
+            match err {
+                ChvError::Precondition { code, .. } => {
+                    assert_eq!(code, "MIGRATION_CORE_FENCE_MISMATCH")
+                }
+                other => panic!("expected MIGRATION_CORE_FENCE_MISMATCH, got {other:?}"),
+            }
+            assert_eq!(
+                state.phase,
+                MigrationPhase::Pending,
+                "failed completion must leave in-memory state untouched"
+            );
+
+            let (phase, node_id, placement): (String, String, i64) = sqlx::query_as(
+                "SELECT m.phase, v.node_id, v.placement_generation \
+                 FROM migrations m JOIN vms v ON v.vm_id = m.vm_id \
+                 WHERE m.migration_id = ?",
+            )
+            .bind(&row.migration_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+            assert_eq!(phase, "Activating");
+            assert_eq!(node_id, "node-a");
+            assert_eq!(placement, 7);
+            let target: String =
+                sqlx::query_scalar("SELECT target_node_id FROM vm_desired_state WHERE vm_id = ?")
+                    .bind(&vm_id)
+                    .fetch_one(&test_db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(target, "node-a");
+            let observed_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = ?")
+                    .bind(&vm_id)
+                    .fetch_one(&test_db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                observed_count, 0,
+                "the completion transaction must roll back convergence as well"
+            );
+        }
     }
 }
