@@ -2381,13 +2381,16 @@ pub async fn create_vm(
     // Insert volume desired state (attached to VM)
     sqlx::query(
         r#"
-        INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, device_name, read_only, requested_at, updated_at)
-        VALUES (?, 1, 'Pending', ?, ?, 'vda', 0, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, device_name, read_only, create_operation_id, requested_at, updated_at)
+        VALUES (?, 1, 'Pending', ?, ?, 'vda', 0, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
     .bind(&requested_by)
     .bind(&vm_id)
+    // #974: immutable marker tying the optimistic boot volume to the exact
+    // same-transaction CreateVm operation; rolled-back creates write none.
+    .bind(&operation_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume_desired_state: {}", e)))?;

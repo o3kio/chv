@@ -194,8 +194,19 @@ pub enum MutationCommand {
         /// fails closed unless this is a non-empty safe identifier.
         owner_id: String,
         /// Durable `volumes.volume_kind` provenance (#1080). Core-managed
-        /// deletion is delete-only for standalone `data` volumes.
+        /// deletion is delete-only for standalone `data` volumes unless the
+        /// narrow #974 create-reclaim identity pair is present.
         volume_kind: String,
+        /// #974: optional safe creating-operation id for the deterministic
+        /// never-materialised boot-volume create-reclaim DeleteVolume. Present
+        /// together with `create_reclaim_vm_id`; absent preserves historical
+        /// data-only delete behavior and serialized bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_reclaim_operation_id: Option<String>,
+        /// #974: optional safe creating-VM id paired with
+        /// `create_reclaim_operation_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_reclaim_vm_id: Option<String>,
     },
     /// Delete one named snapshot of a detached standalone volume.
     ///
@@ -1961,7 +1972,7 @@ impl OperationService {
 
     fn desired_state(&self, submission: &SubmitMutation) -> Result<Option<VmDefinition>> {
         if matches!(submission.command.subject(), OperationSubject::Volume(_)) {
-            validate_volume_command(&submission.command)?;
+            validate_volume_command(&submission.command, submission.operation_id.as_str())?;
             if let MutationCommand::ResizeVolume {
                 volume_id,
                 attached_vm_id,
@@ -3183,7 +3194,7 @@ fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_volume_command(command: &MutationCommand) -> Result<()> {
+fn validate_volume_command(command: &MutationCommand, operation_id: &str) -> Result<()> {
     match command {
         MutationCommand::SnapshotVolume {
             snapshot_name,
@@ -3288,12 +3299,53 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             migratable,
             owner_id,
             volume_kind,
+            create_reclaim_operation_id,
+            create_reclaim_vm_id,
         } => {
             cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
                 .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
             cellhv_core_types::require_safe_id(owner_id, "owner_id")
                 .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
-            if volume_kind != "data" {
+            let create_reclaim = match (
+                create_reclaim_operation_id.as_deref(),
+                create_reclaim_vm_id.as_deref(),
+            ) {
+                (None, None) => false,
+                (Some(create_operation_id), Some(create_vm_id)) => {
+                    cellhv_core_types::require_safe_id(
+                        create_operation_id,
+                        "create_reclaim_operation_id",
+                    )
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                    cellhv_core_types::require_safe_id(create_vm_id, "create_reclaim_vm_id")
+                        .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                    if create_operation_id == operation_id {
+                        return Err(OperationServiceError::Invalid(
+                            "create_reclaim_operation_id must not equal the delete operation_id"
+                                .to_owned(),
+                        ));
+                    }
+                    true
+                }
+                _ => {
+                    return Err(OperationServiceError::Invalid(
+                        "create_reclaim_operation_id and create_reclaim_vm_id must be provided together"
+                            .to_owned(),
+                    ))
+                }
+            };
+            if create_reclaim {
+                if !matches!(volume_kind.as_str(), "" | "boot") {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "volume_kind must be boot/NULL for core-managed create-reclaim delete_volume, got '{volume_kind}'"
+                    )));
+                }
+                if !matches!(backend_class.as_str(), "local" | "lvm" | "nfs") {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "backend_class must be one of local, lvm, nfs for core-managed create-reclaim delete_volume, got '{backend_class}'"
+                    )));
+                }
+            } else if volume_kind != "data" {
                 return Err(OperationServiceError::Invalid(format!(
                     "volume_kind must be 'data' for core-managed delete_volume, got '{volume_kind}'"
                 )));
@@ -3312,6 +3364,13 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
                 return Err(OperationServiceError::Invalid(format!(
                     "backend_class must be one of {}, got '{backend_class}'",
                     DELETE_VOLUME_BACKEND_CLASSES.join(", ")
+                )));
+            }
+            if create_reclaim && source_generation.get() <= expected_generation.get() {
+                return Err(OperationServiceError::Invalid(format!(
+                    "create-reclaim source_generation {} must be a fresh generation greater than expected_generation {}",
+                    source_generation.get(),
+                    expected_generation.get()
                 )));
             }
             let nfs = backend_class == "nfs";
@@ -4065,7 +4124,7 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                     "volume operations must not carry an expected VM resource version".to_owned(),
                 ));
             }
-            validate_volume_command(&submission.command)?;
+            validate_volume_command(&submission.command, submission.operation_id.as_str())?;
         }
     }
     Ok(())
@@ -7516,6 +7575,8 @@ mod tests {
             migratable: None,
             owner_id: owner_id.to_owned(),
             volume_kind: volume_kind.to_owned(),
+            create_reclaim_operation_id: None,
+            create_reclaim_vm_id: None,
         }
     }
 
@@ -7743,6 +7804,8 @@ mod tests {
                     migratable: Some(true),
                     owner_id: "u".to_owned(),
                     volume_kind: "data".to_owned(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -7762,6 +7825,8 @@ mod tests {
                     migratable: Some(true),
                     owner_id: "u".to_owned(),
                     volume_kind: "data".to_owned(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -7777,6 +7842,8 @@ mod tests {
                     migratable: Some(true),
                     owner_id: "u".to_owned(),
                     volume_kind: "data".to_owned(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -7792,6 +7859,8 @@ mod tests {
                     migratable: Some(true),
                     owner_id: "u".to_owned(),
                     volume_kind: "data".to_owned(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
         ];
@@ -7805,6 +7874,194 @@ mod tests {
                 "{label} must fail validation, got {error:?}"
             );
         }
+    }
+
+    fn create_reclaim_delete_command(
+        volume_kind: &str,
+        backend_class: &str,
+        source_generation: u64,
+        expected_generation: u64,
+        create_operation_id: Option<&str>,
+        create_vm_id: Option<&str>,
+    ) -> MutationCommand {
+        let (nfs_mount_path, nfs_fsid, image_type, migratable) = if backend_class == "nfs" {
+            (
+                Some("/mnt/chv-shared".to_owned()),
+                Some("0x1".to_owned()),
+                Some("raw".to_owned()),
+                Some(true),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        MutationCommand::DeleteVolume {
+            volume_id: VolumeId::new("vol-boot-974").unwrap(),
+            source_generation: version(source_generation),
+            expected_generation: version(expected_generation),
+            backend_class: backend_class.to_owned(),
+            nfs_mount_path,
+            nfs_fsid,
+            image_type,
+            migratable,
+            owner_id: "u-operator".to_owned(),
+            volume_kind: volume_kind.to_owned(),
+            create_reclaim_operation_id: create_operation_id.map(str::to_owned),
+            create_reclaim_vm_id: create_vm_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn delete_volume_create_reclaim_identity_is_narrow_and_safe() {
+        let (_dir, _path, mut service) = service();
+        // Accepted: boot/NULL lineage with safe matching identity, fresh
+        // tombstone generation, and a supported class.
+        for (index, (kind, class)) in [("boot", "local"), ("", "lvm"), ("boot", "nfs")]
+            .into_iter()
+            .enumerate()
+        {
+            let command = create_reclaim_delete_command(
+                kind,
+                class,
+                5,
+                4,
+                Some("op-create-974"),
+                Some("vm-974"),
+            );
+            service
+                .submit(volume_submission(
+                    command,
+                    &format!("op-del-reclaim-{index}"),
+                    &format!("del-reclaim-key-{index}"),
+                ))
+                .unwrap_or_else(|error| {
+                    panic!("valid create-reclaim delete for {class} must accept: {error:?}")
+                });
+        }
+
+        let invalid = [
+            (
+                "unmarked boot delete",
+                create_reclaim_delete_command("boot", "local", 5, 4, None, None),
+            ),
+            (
+                "half identity pair",
+                create_reclaim_delete_command("boot", "local", 5, 4, Some("op-create"), None),
+            ),
+            (
+                "unsafe create operation id",
+                create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    5,
+                    4,
+                    Some("../op-create"),
+                    Some("vm-974"),
+                ),
+            ),
+            (
+                "unsafe create vm id",
+                create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    5,
+                    4,
+                    Some("op-create"),
+                    Some("../vm-974"),
+                ),
+            ),
+            (
+                "identity on data kind",
+                create_reclaim_delete_command(
+                    "data",
+                    "local",
+                    5,
+                    4,
+                    Some("op-create"),
+                    Some("vm-974"),
+                ),
+            ),
+            (
+                "unsupported class",
+                create_reclaim_delete_command(
+                    "boot",
+                    "iscsi",
+                    5,
+                    4,
+                    Some("op-create"),
+                    Some("vm-974"),
+                ),
+            ),
+            (
+                "stale equal generation",
+                create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    4,
+                    4,
+                    Some("op-create"),
+                    Some("vm-974"),
+                ),
+            ),
+            (
+                "older source generation",
+                create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    3,
+                    4,
+                    Some("op-create"),
+                    Some("vm-974"),
+                ),
+            ),
+            ("unsafe owner", {
+                let mut command = create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    5,
+                    4,
+                    Some("op-create"),
+                    Some("vm-974"),
+                );
+                if let MutationCommand::DeleteVolume { owner_id, .. } = &mut command {
+                    *owner_id = "../owner".to_owned();
+                }
+                command
+            }),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let error = service
+                .submit(volume_submission(
+                    command,
+                    &format!("op-del-invalid-{index}"),
+                    &format!("del-invalid-key-{index}"),
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+        }
+
+        // Self-referential identity is rejected against the journal operation
+        // id, not only against the creating operation's own record.
+        let error = service
+            .submit(volume_submission(
+                create_reclaim_delete_command(
+                    "boot",
+                    "local",
+                    5,
+                    4,
+                    Some("op-self-reclaim"),
+                    Some("vm-974"),
+                ),
+                "op-self-reclaim",
+                "del-self-reclaim-key",
+            ))
+            .expect_err("self-referential create-reclaim identity");
+        assert!(
+            matches!(error, OperationServiceError::Invalid(_)),
+            "self-referential identity must fail validation, got {error:?}"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9404,6 +9661,8 @@ mod tests {
             migratable: nfs.get("migratable").and_then(|v| v.as_bool()),
             owner_id: "u-operator".to_owned(),
             volume_kind: "data".to_owned(),
+            create_reclaim_operation_id: None,
+            create_reclaim_vm_id: None,
         }
     }
 

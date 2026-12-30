@@ -10709,6 +10709,8 @@ fn delete_volume_command(volume_id: &str) -> MutationCommand {
         migratable: None,
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        create_reclaim_operation_id: None,
+        create_reclaim_vm_id: None,
     }
 }
 
@@ -10794,6 +10796,8 @@ async fn delete_volume_nfs_shapes_locator_and_export_options() {
         migratable: Some(true),
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        create_reclaim_operation_id: None,
+        create_reclaim_vm_id: None,
     };
     let result = execute_delete(&h, volume_id, command).await;
     assert!(
@@ -11035,6 +11039,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: "u-operator".to_string(),
                 volume_kind: "root".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11050,6 +11056,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: String::new(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11065,6 +11073,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: "../operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11080,6 +11090,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: "u-operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11095,6 +11107,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: "u-operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11110,6 +11124,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: Some(false),
                 owner_id: "u-operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11125,6 +11141,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: Some(false),
                 owner_id: "u-operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
         (
@@ -11140,6 +11158,8 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
                 migratable: None,
                 owner_id: "u-operator".to_string(),
                 volume_kind: "data".to_string(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         ),
     ];
@@ -20518,4 +20538,423 @@ async fn ordinary_storage_detach_updates_sidecar_and_start_succeeds() {
         ))
         .await
         .expect("start after ordinary storage detach must succeed");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// #974 narrow boot-reclaim identity on the Core runtime delete path.
+// ─────────────────────────────────────────────────────────────────────
+
+fn create_reclaim_delete_command(
+    volume_id: &str,
+    create_operation_id: &str,
+    create_vm_id: &str,
+) -> MutationCommand {
+    MutationCommand::DeleteVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(4).expect("version"),
+        expected_generation: ResourceVersion::new(3).expect("version"),
+        backend_class: "local".to_string(),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "boot".to_string(),
+        create_reclaim_operation_id: Some(create_operation_id.to_string()),
+        create_reclaim_vm_id: Some(create_vm_id.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn create_reclaim_boot_delete_uses_exact_embedded_vm_locator_existing_and_absent() {
+    let h = harness(None);
+    let vm_id = "vm-boot-reclaim-974";
+    let volume_id = "vol-boot-reclaim-974";
+    let vm_dir = h.runtime_dir.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("create vm runtime dir");
+    let artifact = vm_dir.join(format!("{volume_id}.img"));
+    std::fs::write(&artifact, b"partial-boot").expect("seed partial boot artifact");
+    let expected = std::fs::canonicalize(&artifact)
+        .expect("canonical artifact")
+        .to_string_lossy()
+        .into_owned();
+
+    let result = execute_delete(
+        &h,
+        volume_id,
+        create_reclaim_delete_command(volume_id, "op-create-974", vm_id),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "marked boot reclaim with proven embedded locator must succeed: {result:?}"
+    );
+    let calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, volume_id);
+    assert_eq!(calls[0].1, "local");
+    assert_eq!(
+        calls[0].2, expected,
+        "destroy must name the exact canonical {{runtime_dir}}/vms/{{vm_id}}/{{volume_id}}.img locator"
+    );
+
+    // Missing artifact (idempotent destroy) is valid at the same exact shape.
+    let h = harness(None);
+    std::fs::create_dir_all(h.runtime_dir.join("vms").join(vm_id)).expect("create vm dir");
+    let absent_id = "vol-boot-reclaim-absent";
+    let result = execute_delete(
+        &h,
+        absent_id,
+        create_reclaim_delete_command(absent_id, "op-create-absent", vm_id),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "absent boot artifact remains idempotent success: {result:?}"
+    );
+    let expected_absent = std::fs::canonicalize(h.runtime_dir.join("vms").join(vm_id))
+        .expect("canonical vm dir")
+        .join(format!("{absent_id}.img"))
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        h.controller.destroy_calls.lock().unwrap()[0].2,
+        expected_absent
+    );
+}
+
+#[tokio::test]
+async fn create_reclaim_boot_delete_preserves_lvm_and_nfs_locator_parity() {
+    let h = harness_with_lvm("vg-boot");
+    let volume_id = "vol-boot-lvm-974";
+    let mut command = create_reclaim_delete_command(volume_id, "op-create-lvm", "vm-boot-lvm");
+    if let MutationCommand::DeleteVolume {
+        backend_class,
+        image_type,
+        ..
+    } = &mut command
+    {
+        *backend_class = "lvm".to_string();
+        *image_type = Some("qcow2".to_string());
+    }
+    let result = execute_delete(&h, volume_id, command).await;
+    assert!(result.is_ok(), "LVM boot reclaim must succeed: {result:?}");
+    let calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(calls[0].1, "lvm");
+    assert_eq!(calls[0].2, "/dev/mapper/vg-boot-vol-boot-lvm-974");
+    assert_eq!(
+        calls[0].3.get("image_type").map(String::as_str),
+        Some("qcow2")
+    );
+
+    let h = harness(None);
+    let volume_id = "vol-boot-nfs-974";
+    let command = MutationCommand::DeleteVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(4).expect("version"),
+        expected_generation: ResourceVersion::new(3).expect("version"),
+        backend_class: "nfs".to_string(),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        owner_id: "u-operator".to_string(),
+        volume_kind: "boot".to_string(),
+        create_reclaim_operation_id: Some("op-create-nfs".to_string()),
+        create_reclaim_vm_id: Some("vm-boot-nfs".to_string()),
+    };
+    let result = execute_delete(&h, volume_id, command).await;
+    assert!(result.is_ok(), "NFS boot reclaim must succeed: {result:?}");
+    let calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(calls[0].1, "nfs");
+    assert_eq!(calls[0].2, "/mnt/chv-shared/vol-boot-nfs-974.img");
+    assert_eq!(
+        calls[0].3.get("nfs_fsid").map(String::as_str),
+        Some("0x5f3a1c2b0000000a")
+    );
+    assert_eq!(
+        calls[0].3.get("image_type").map(String::as_str),
+        Some("raw")
+    );
+    assert_eq!(
+        calls[0].3.get("migratable").map(String::as_str),
+        Some("true")
+    );
+}
+
+#[tokio::test]
+async fn create_reclaim_boot_delete_rejects_identity_provenance_and_escape() {
+    let h = harness(None);
+    std::fs::create_dir_all(h.runtime_dir.join("vms").join("vm-boot-bad")).expect("create vm dir");
+
+    let mut commands: Vec<(String, MutationCommand)> = Vec::new();
+    // Missing/paired identity on a boot delete keeps historical refusal.
+    let mut missing = delete_volume_command("vol-bad-974");
+    if let MutationCommand::DeleteVolume {
+        volume_kind,
+        create_reclaim_operation_id,
+        create_reclaim_vm_id,
+        ..
+    } = &mut missing
+    {
+        *volume_kind = "boot".to_string();
+        *create_reclaim_operation_id = None;
+        *create_reclaim_vm_id = None;
+    }
+    commands.push(("normal boot delete refused".to_string(), missing));
+
+    // Half-pair is typed identity invalid.
+    let mut half = create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume {
+        create_reclaim_vm_id,
+        ..
+    } = &mut half
+    {
+        *create_reclaim_vm_id = None;
+    }
+    commands.push(("half identity pair".to_string(), half));
+
+    // Identity on non-boot kind.
+    let mut wrong_kind =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume { volume_kind, .. } = &mut wrong_kind {
+        *volume_kind = "data".to_string();
+    }
+    commands.push(("identity on data kind".to_string(), wrong_kind));
+
+    // Unsafe identity id.
+    commands.push((
+        "unsafe create operation id".to_string(),
+        create_reclaim_delete_command("vol-bad-974", "../op-create-bad", "vm-boot-bad"),
+    ));
+
+    // Identity must not name the delete operation itself.
+    commands.push((
+        "self-referential identity".to_string(),
+        create_reclaim_delete_command("vol-bad-974", "op-delete-1080", "vm-boot-bad"),
+    ));
+
+    // A create-reclaim tombstone generation must be strictly fresher than the
+    // caller's expected generation.
+    let mut stale_generation =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume {
+        source_generation,
+        expected_generation,
+        ..
+    } = &mut stale_generation
+    {
+        *source_generation = ResourceVersion::new(3).expect("version");
+        *expected_generation = ResourceVersion::new(3).expect("version");
+    }
+    commands.push(("stale generation pair".to_string(), stale_generation));
+
+    let mut older_generation =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume {
+        source_generation,
+        expected_generation,
+        ..
+    } = &mut older_generation
+    {
+        *source_generation = ResourceVersion::new(2).expect("version");
+        *expected_generation = ResourceVersion::new(3).expect("version");
+    }
+    commands.push(("older generation pair".to_string(), older_generation));
+
+    // Unknown backend has typed locator refusal under identity.
+    let mut unsupported =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume { backend_class, .. } = &mut unsupported {
+        *backend_class = "bogus".to_string();
+    }
+    commands.push(("unsupported backend".to_string(), unsupported));
+
+    // Local with NFS fields cannot prove the create locator.
+    let mut local_nfs =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume {
+        nfs_mount_path,
+        nfs_fsid,
+        image_type,
+        migratable,
+        ..
+    } = &mut local_nfs
+    {
+        *nfs_mount_path = Some("/mnt/chv-shared".to_string());
+        *nfs_fsid = Some("0x1".to_string());
+        *image_type = Some("raw".to_string());
+        *migratable = Some(true);
+    }
+    commands.push(("local with nfs identity".to_string(), local_nfs));
+
+    // NFS identity with missing facts cannot prove locator.
+    let mut nfs_missing =
+        create_reclaim_delete_command("vol-bad-974", "op-create-bad", "vm-boot-bad");
+    if let MutationCommand::DeleteVolume { backend_class, .. } = &mut nfs_missing {
+        *backend_class = "nfs".to_string();
+    }
+    commands.push(("nfs missing export identity".to_string(), nfs_missing));
+
+    for (label, command) in commands {
+        let result = execute_delete(&h, "vol-bad-974", command).await;
+        let expected = if label == "normal boot delete refused" {
+            matches!(result, Err(RuntimeFailure::InvalidRequest))
+        } else if label == "unsupported backend"
+            || label == "local with nfs identity"
+            || label == "nfs missing export identity"
+        {
+            matches!(result, Err(RuntimeFailure::CreateReclaimLocatorUnproven))
+        } else if label == "stale generation pair" || label == "older generation pair" {
+            matches!(result, Err(RuntimeFailure::CreateReclaimGenerationInvalid))
+        } else {
+            matches!(result, Err(RuntimeFailure::CreateReclaimIdentityInvalid))
+        };
+        assert!(expected, "{label}: unexpected runtime result {result:?}");
+        assert!(
+            h.controller.destroy_calls.lock().unwrap().is_empty(),
+            "{label}: refusal must not reach destroy"
+        );
+    }
+
+    // Historical error preservation: unmarked malformed requests keep the
+    // existing InvalidRequest/mapped-validation shape.
+    let mut normal_bad_backend = delete_volume_command("vol-bad-974");
+    if let MutationCommand::DeleteVolume { backend_class, .. } = &mut normal_bad_backend {
+        *backend_class = "bogus".to_string();
+    }
+    let result = execute_delete(&h, "vol-bad-974", normal_bad_backend).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "unmarked unknown backend keeps historical InvalidRequest: {result:?}"
+    );
+
+    // Symlinked VM directory escaping the runtime base is unproven.
+    let escaped = harness(None);
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::create_dir_all(escaped.runtime_dir.join("vms")).expect("create vms root");
+    std::os::unix::fs::symlink(
+        outside.path(),
+        escaped.runtime_dir.join("vms").join("vm-escape"),
+    )
+    .expect("symlink escape");
+    let result = execute_delete(
+        &escaped,
+        "vol-escape-974",
+        create_reclaim_delete_command("vol-escape-974", "op-create-escape", "vm-escape"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::CreateReclaimLocatorUnproven)),
+        "symlink escape must fail closed: {result:?}"
+    );
+    assert!(escaped.controller.destroy_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_reclaim_boot_delete_refuses_symlinks_to_sibling_vm_or_artifact() {
+    // A VM directory symlink to a sibling VM inside `vms` must not authorize
+    // deleting that sibling's boot artifact.
+    let h = harness(None);
+    let vms = h.runtime_dir.join("vms");
+    let sibling_vm = vms.join("vm-sibling");
+    std::fs::create_dir_all(&sibling_vm).expect("create sibling vm dir");
+    let sibling_artifact = sibling_vm.join("vol-vm-link.img");
+    std::fs::write(&sibling_artifact, b"sibling-vm-boot").expect("seed sibling artifact");
+    std::os::unix::fs::symlink("vm-sibling", vms.join("vm-target")).expect("link vm dir");
+    let result = execute_delete(
+        &h,
+        "vol-vm-link",
+        create_reclaim_delete_command("vol-vm-link", "op-create-vm-link", "vm-target"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::CreateReclaimLocatorUnproven)),
+        "VM directory symlink to a sibling VM must fail closed: {result:?}"
+    );
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(&sibling_artifact).expect("sibling artifact survives"),
+        b"sibling-vm-boot"
+    );
+
+    // An artifact symlink resolving into another VM directory under the same
+    // `vms` tree must also fail closed.
+    let h = harness(None);
+    let vms = h.runtime_dir.join("vms");
+    let target_dir = vms.join("vm-artifact-target");
+    let other_dir = vms.join("vm-artifact-other");
+    std::fs::create_dir_all(&target_dir).expect("create target vm dir");
+    std::fs::create_dir_all(&other_dir).expect("create other vm dir");
+    let other_artifact = other_dir.join("vol-other.img");
+    std::fs::write(&other_artifact, b"other-vm-boot").expect("seed other artifact");
+    std::os::unix::fs::symlink(
+        "../vm-artifact-other/vol-other.img",
+        target_dir.join("vol-link.img"),
+    )
+    .expect("link artifact to sibling vm");
+    let result = execute_delete(
+        &h,
+        "vol-link",
+        create_reclaim_delete_command("vol-link", "op-create-art-link", "vm-artifact-target"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::CreateReclaimLocatorUnproven)),
+        "artifact symlink to a sibling VM file must fail closed: {result:?}"
+    );
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(&other_artifact).expect("other artifact survives"),
+        b"other-vm-boot"
+    );
+
+    // Even a symlink to another file in the same VM directory is not the
+    // exact create locator and must fail closed.
+    let h = harness(None);
+    let vm_dir = h.runtime_dir.join("vms").join("vm-same-artifact-dir");
+    std::fs::create_dir_all(&vm_dir).expect("create same vm dir");
+    let other_file = vm_dir.join("other.img");
+    std::fs::write(&other_file, b"same-dir-other").expect("seed same-dir file");
+    std::os::unix::fs::symlink("other.img", vm_dir.join("vol-same-link.img"))
+        .expect("link artifact within vm dir");
+    let result = execute_delete(
+        &h,
+        "vol-same-link",
+        create_reclaim_delete_command(
+            "vol-same-link",
+            "op-create-same-art-link",
+            "vm-same-artifact-dir",
+        ),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::CreateReclaimLocatorUnproven)),
+        "artifact symlink off the exact filename must fail closed: {result:?}"
+    );
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(&other_file).expect("same-dir file survives"),
+        b"same-dir-other"
+    );
+}
+
+#[tokio::test]
+async fn create_reclaim_boot_delete_keeps_attachment_gate() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-failed-974".to_string())))
+    });
+    std::fs::create_dir_all(h.runtime_dir.join("vms").join("vm-failed-974"))
+        .expect("create vm runtime dir");
+    let result = execute_delete(
+        &h,
+        "vol-attached-boot-974",
+        create_reclaim_delete_command("vol-attached-boot-974", "op-create-att", "vm-failed-974"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "attachment/handle gate still refuses boot reclaim before destroy: {result:?}"
+    );
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
 }
