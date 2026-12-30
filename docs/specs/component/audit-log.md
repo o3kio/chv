@@ -270,9 +270,12 @@ EOF/error), `browser_error` (bridge browser-channel failure),
 `input_idle_timeout` (browser input idle timeout), `output_idle_timeout`
 (agent output idle timeout), `frame_limit` (browser frame over 64 KiB or agent
 `FRAME_TOO_LARGE`), `agent_stream_closed` (agent stream ended without a close
-frame), `agent_stream_error` (agent transport error),
-`agent_closed` (other agent close code, including `CONSOLE_INVALID_ARGUMENT`),
-`client_closed` (`CLIENT_CLOSED`), `vm_stopped` (`VM_STOPPED`),
+frame), `agent_stream_error` (agent transport error or typed gRPC stream error;
+a managed-relay invalid resize rejected by the agent with
+`CONSOLE_INVALID_ARGUMENT` closes here), `agent_closed` (other agent
+`Closed`-frame code, including `CONSOLE_INVALID_ARGUMENT` if delivered as a
+close frame, or any unlisted code), `client_closed` (`CLIENT_CLOSED`),
+`vm_stopped` (`VM_STOPPED`),
 `idle_timeout` (agent `IDLE_TIMEOUT`), and `pty_unavailable`
 (`PTY_UNAVAILABLE`). Ticket JWT bytes, console frames, boot-log content, raw
 handler error messages, and raw query strings never enter the row.

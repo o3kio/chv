@@ -5246,6 +5246,33 @@ nonsense = true
     }
 
     #[test]
+    fn console_legacy_direct_opt_in_is_top_level_only() {
+        let top_level: ControlPlaneConfig =
+            toml::from_str(&minimal_cp_toml("console_legacy_direct_enabled = true"))
+                .expect("top-level console_legacy_direct_enabled must parse");
+        assert!(
+            top_level.console_legacy_direct_enabled,
+            "top-level key must enable legacy direct mode"
+        );
+
+        let nested: ControlPlaneConfig = toml::from_str(&minimal_cp_toml(
+            "[secrets]\nconsole_legacy_direct_enabled = true\n",
+        ))
+        .expect("nested placement is ignored rather than failing unrelated config");
+        assert!(
+            !nested.console_legacy_direct_enabled,
+            "console_legacy_direct_enabled is a top-level key and must not be enabled from [secrets]"
+        );
+
+        let example = load_controlplane_config(Some(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/examples/controlplane.toml"
+        ))))
+        .expect("docs/examples/controlplane.toml must parse");
+        assert!(!example.console_legacy_direct_enabled);
+    }
+
+    #[test]
     fn secrets_and_security_sections_parse_from_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = dir.path().join("controlplane.toml");

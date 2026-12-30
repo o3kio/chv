@@ -1573,7 +1573,7 @@ use chv_webui_bff::console::{ConsoleClientFrame, ConsoleServerFrame, ConsoleSink
 struct BridgeTransport {
     requests: Mutex<Vec<ConsoleAttachRequest>>,
     input_tx: Mutex<Option<tokio::sync::mpsc::Sender<ConsoleClientFrame>>>,
-    source_rx: Mutex<Option<tokio::sync::mpsc::Receiver<ConsoleServerFrame>>>,
+    source_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Result<ConsoleServerFrame, BffError>>>>,
 }
 
 struct BridgeSink {
@@ -1592,13 +1592,16 @@ impl ConsoleSink for BridgeSink {
 }
 
 struct BridgeSource {
-    rx: tokio::sync::mpsc::Receiver<ConsoleServerFrame>,
+    rx: tokio::sync::mpsc::Receiver<Result<ConsoleServerFrame, BffError>>,
 }
 
 #[async_trait]
 impl ConsoleSource for BridgeSource {
     async fn next(&mut self) -> Result<Option<ConsoleServerFrame>, BffError> {
-        Ok(self.rx.recv().await)
+        match self.rx.recv().await {
+            Some(item) => item.map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1606,7 +1609,7 @@ impl BridgeTransport {
     fn new() -> (
         Arc<Self>,
         tokio::sync::mpsc::Receiver<ConsoleClientFrame>,
-        tokio::sync::mpsc::Sender<ConsoleServerFrame>,
+        tokio::sync::mpsc::Sender<Result<ConsoleServerFrame, BffError>>,
     ) {
         let (input_tx, input_rx) = tokio::sync::mpsc::channel(16);
         let (source_tx, source_rx) = tokio::sync::mpsc::channel(16);
@@ -2014,7 +2017,7 @@ async fn console_ws_bridges_binary_text_resize_and_close_and_forwards_original_t
 
     // Agent output -> browser binary frame.
     source_tx
-        .send(ConsoleServerFrame::Output(b"guest output\n".to_vec()))
+        .send(Ok(ConsoleServerFrame::Output(b"guest output\n".to_vec())))
         .await
         .expect("send output");
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -2029,10 +2032,10 @@ async fn console_ws_bridges_binary_text_resize_and_close_and_forwards_original_t
 
     // Agent close frame terminates the browser socket with a close frame.
     source_tx
-        .send(ConsoleServerFrame::Closed {
+        .send(Ok(ConsoleServerFrame::Closed {
             code: "VM_STOPPED".into(),
             message: "VM stopped or console closed".into(),
-        })
+        }))
         .await
         .expect("send close");
     let mut saw_close = false;
@@ -2270,10 +2273,10 @@ async fn console_ws_agent_frame_too_large_maps_to_frame_limit_audit_row() {
     .expect("attach reached transport");
 
     source_tx
-        .send(ConsoleServerFrame::Closed {
+        .send(Ok(ConsoleServerFrame::Closed {
             code: "FRAME_TOO_LARGE".into(),
             message: "console frame exceeds 64 KiB limit".into(),
-        })
+        }))
         .await
         .expect("send agent frame-too-large close");
     let close_row = wait_console_close_row(&state, "a00008").await;
@@ -2282,6 +2285,76 @@ async fn console_ws_agent_frame_too_large_maps_to_frame_limit_audit_row() {
     assert_eq!(close_meta["result"], "frame_limit");
 
     // Drain the browser close frame so the server task can finish cleanly.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn console_ws_managed_invalid_resize_records_agent_stream_error_audit_row() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut state = build_state().await;
+    let (transport, mut input_rx, source_tx) = BridgeTransport::new();
+    enable_managed_console(&mut state, transport.clone());
+    seed_console_fixture(
+        &state,
+        "node-ws-10",
+        "a00010",
+        "u-ws10",
+        "wsuser10",
+        "u-ws10",
+    )
+    .await;
+    let ticket = mint_console_ticket("a00010", "wsuser10", "node-ws-10");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test BFF");
+    let addr = listener.local_addr().expect("addr");
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut ws = open_console_ws(addr, "node-ws-10", "a00010", &ticket).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while transport.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attach reached transport");
+
+    // The bridge forwards the resize to the agent stream; the agent's gRPC
+    // boundary rejects zero dimensions with a typed CONSOLE_INVALID_ARGUMENT
+    // status, which surfaces to the BFF source as a stream error.
+    ws.send(Message::Text(
+        r#"{"type":"resize","cols":0,"rows":40}"#.to_string().into(),
+    ))
+    .await
+    .expect("send invalid resize");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), input_rx.recv())
+        .await
+        .expect("invalid resize forwarded")
+        .expect("resize channel");
+    assert_eq!(frame, ConsoleClientFrame::Resize { cols: 0, rows: 40 });
+    source_tx
+        .send(Err(BffError::ClusterApi {
+            status: 400,
+            code: "CONSOLE_INVALID_ARGUMENT".into(),
+            message: "CONSOLE_INVALID_ARGUMENT: resize dimensions must be 1..=1000 on both axes"
+                .into(),
+        }))
+        .await
+        .expect("send typed agent stream error");
+
+    let close_row = wait_console_close_row(&state, "a00010").await;
+    assert_eq!(close_row.outcome, "failed");
+    let close_meta: serde_json::Value =
+        serde_json::from_str(&close_row.metadata).expect("close metadata");
+    assert_eq!(close_meta["result"], "agent_stream_error");
+
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
     server.abort();
 }
@@ -2341,10 +2414,10 @@ async fn console_ws_per_vm_cap_refuses_second_session_before_consuming_ticket() 
 
     // Close the active session so the lease is released.
     let _ = source_tx
-        .send(ConsoleServerFrame::Closed {
+        .send(Ok(ConsoleServerFrame::Closed {
             code: "CLIENT_CLOSED".into(),
             message: "test done".into(),
-        })
+        }))
         .await;
     let _ = ws.close(None).await;
     server.abort();

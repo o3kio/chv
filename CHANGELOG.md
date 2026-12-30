@@ -53,7 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `503 CONSOLE_ROUTE_UNAVAILABLE`, old/missing-capability agents fail closed
   the same way, and there is no silent `:8444` fallback. Legacy direct mode
   (`agent_ws_address`, `?proxied=false`, legacy nginx map) requires explicit
-  default-off `console_legacy_direct_enabled = true` opt-in. The managed
+  default-off top-level `console_legacy_direct_enabled = true` opt-in (not
+  under `[secrets]`). The managed
   multi-host console/boot-log relay remains **`[CODE-SUPPORTED, UNQUALIFIED]`**:
   live single-host UDS and multi-host mTLS bridge evidence, cross-node ticket
   rejection/replay, revocation/rotation, old-agent refusal, VM stop/delete

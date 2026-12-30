@@ -3235,9 +3235,9 @@ through the agent, not a control-plane-local filesystem read.
 `console_bind = "127.0.0.1:8444"` remains loopback-default and must not be
 exposed; legacy `agent_ws_address`, `?proxied=false`, and
 `/etc/nginx/conf.d/chv-console-backends.conf` direct-agent mappings require the
-explicit default-off `console_legacy_direct_enabled = true` opt-in, are
-preserved only for explicit compatibility, and are not required or configured
-by default. Multi-host console/boot-log via the managed bridge is
+explicit default-off top-level `console_legacy_direct_enabled = true` opt-in
+(not under `[secrets]`), are preserved only for explicit compatibility, and
+are not required or configured by default. Multi-host console/boot-log via the managed bridge is
 `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists;
 only the existing management mTLS `:9443` may be reachable from the control
 plane to nodes, restricted to the control-plane/management network; never
@@ -3282,10 +3282,12 @@ sudo chmod 0644 /etc/chv/console-ticket-verify.pem
 Control plane `/etc/chv/controlplane.toml`:
 
 ```toml
+# Top-level key (NOT under [secrets]): leave false unless explicitly opting
+# into legacy direct browser->agent mode.
+# console_legacy_direct_enabled = false
+
 [secrets]
 console_ticket_signing_key_path = "/etc/chv/console-ticket-signing.pem"
-# Leave false unless explicitly opting into legacy direct browser->agent mode.
-# console_legacy_direct_enabled = false
 ```
 
 Each agent `/etc/chv/agent.toml`:
@@ -3348,7 +3350,7 @@ tickets are rejected when signer and verifier keys disagree.
 | Agent exits at startup with `invalid console ticket verification key` | Verify `console_ticket_verify_key_path` points to the SPKI public PEM (`BEGIN PUBLIC KEY`), is readable by user `chv`, and matches the control-plane private key. Never place the private key on a node. |
 | Console URL or boot-log returns `503 CONSOLE_ROUTE_UNAVAILABLE` | Confirm hardened signer is configured (not legacy), the owning node advertises `console.rpc-v1` (old agents fail closed), the VM has a live node, and the existing mTLS `:9443`/UDS transport is reachable. Do not expose `:8444`. |
 | Console attach returns `401 CONSOLE_TICKET_INVALID` | Keys disagree between control plane and agent (rotation not complete), agent `node_id` does not match the ticket claim, ticket is for the wrong audience/VM/node, or clock skew exceeds 5 seconds. Confirm the key pair with the `openssl pkey ... | cmp` command above and restart both sides. |
-| Legacy `?proxied=false`/direct mode returns `503 CONSOLE_ROUTE_UNAVAILABLE` | `console_legacy_direct_enabled` is `false` (default fail-closed), the node has no valid `agent_ws_address`, or managed relay is not configured. Leave legacy mode off unless explicitly required. |
+| Legacy `?proxied=false`/direct mode returns `503 CONSOLE_ROUTE_UNAVAILABLE` | `console_legacy_direct_enabled` is `false` (default fail-closed), is configured under `[secrets]` instead of as a top-level key, the node has no valid `agent_ws_address`, or managed relay is not configured. Leave legacy mode off unless explicitly required. |
 
 ---
 

@@ -890,6 +890,29 @@ role_scripts_dir=/opt/chv/scripts
         controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
         self.assertIn("console_ticket_signing_key_path", controlplane_example)
         self.assertIn("console_legacy_direct_enabled = false", controlplane_example)
+
+        def assert_top_level_opt_in(label, snippet):
+            opt_in = snippet.index("console_legacy_direct_enabled")
+            first_table = re.search(r"^\[", snippet, re.MULTILINE)
+            self.assertIsNotNone(first_table, f"{label}: expected table header")
+            self.assertLess(
+                opt_in,
+                first_table.start(),
+                f"{label}: console_legacy_direct_enabled must be top-level "
+                "before the first TOML table header, not under [secrets]",
+            )
+
+        assert_top_level_opt_in("docs/examples/controlplane.toml", controlplane_example)
+
+        deployment_block = deployment.split(
+            "**`/etc/chv/controlplane.toml`**", 1
+        )[1].split("```toml", 1)[1].split("```", 1)[0]
+        assert_top_level_opt_in("docs/DEPLOYMENT.md config block", deployment_block)
+
+        operations_block = operations.split(
+            "Control plane `/etc/chv/controlplane.toml`:", 1
+        )[1].split("```toml", 1)[1].split("```", 1)[0]
+        assert_top_level_opt_in("docs/OPERATIONS.md config block", operations_block)
         agent_example = (ROOT / "docs/examples/agent.toml").read_text()
         self.assertIn("console_ticket_verify_key_path", agent_example)
         self.assertNotIn("console_ticket_signing_key_path =", agent_example)
