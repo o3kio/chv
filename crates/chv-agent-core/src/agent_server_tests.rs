@@ -23435,6 +23435,97 @@ async fn core_managed_cancel_migration_journals_control_without_legacy_registry(
 }
 
 #[tokio::test]
+async fn core_destination_absent_cancel_reports_not_tracked_without_journaling() {
+    let (server, authority, _dir, join) = shim_server().await;
+    let vm_id = "vm-core-dest-absent-cancel";
+    let request = core_cancel_request(
+        "op-cancel-dest-absent",
+        "op-orig-dest-absent",
+        "mig-core-dest-absent",
+        vm_id,
+        proto::MigrationRole::Destination,
+        1,
+    );
+    let response =
+        proto::migration_control_service_server::MigrationControlService::cancel_migration(
+            &server,
+            Request::new(request.clone()),
+        )
+        .await
+        .expect("absent destination cancel must return a truthful outcome")
+        .into_inner();
+    assert!(!response.cancelled);
+    assert_eq!(response.outcome, "not_tracked");
+
+    // No operation, marker, migration record, or VM row was created.
+    let cancel_id =
+        cellhv_core_types::OperationId::new("migration:mig-core-dest-absent:cancel:destination")
+            .unwrap();
+    let operation = authority
+        .operation(cancel_id.clone())
+        .await
+        .expect_err("absent destination cancel must not journal an operation");
+    assert!(
+        matches!(
+            operation,
+            cellhv_core_operations::AuthorityActorError::Service(ref error)
+                if error.class() == cellhv_core_operations::ErrorClass::NotFound
+        ),
+        "{operation:?}"
+    );
+    assert!(authority
+        .migration_cancellation(cancel_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(authority.migration_records().await.unwrap().is_empty());
+    let vm = authority
+        .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+        .await
+        .expect_err("absent destination cancel must not create a VM");
+    assert!(matches!(
+        vm,
+        cellhv_core_operations::AuthorityActorError::Service(ref error)
+            if error.class() == cellhv_core_operations::ErrorClass::NotFound
+    ));
+
+    // Retry remains no-side-effect not_tracked.
+    let replay =
+        proto::migration_control_service_server::MigrationControlService::cancel_migration(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect("absent destination cancel retry")
+        .into_inner();
+    assert!(!replay.cancelled);
+    assert_eq!(replay.outcome, "not_tracked");
+    assert!(authority.operation(cancel_id).await.is_err());
+
+    // Source-absent cancellation is still refused as not found, never
+    // converted into a not_tracked success.
+    let source_request = core_cancel_request(
+        "op-cancel-source-absent",
+        "op-orig-source-absent",
+        "mig-core-source-absent",
+        vm_id,
+        proto::MigrationRole::Source,
+        1,
+    );
+    let source_err =
+        proto::migration_control_service_server::MigrationControlService::cancel_migration(
+            &server,
+            Request::new(source_request),
+        )
+        .await
+        .expect_err("source-absent cancel must be refused");
+    assert_eq!(source_err.code(), tonic::Code::NotFound);
+
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn core_managed_cancel_migration_refusal_carries_code_metadata() {
     let (server, authority, _dir, join) = shim_server().await;
     let vm_version = ensure_status_vm(&authority, "vm-core-cancel-refuse", true)
@@ -24637,7 +24728,25 @@ fn observe_core_state_request(
         meta: Some(meta),
         node_id: node_id.to_owned(),
         vm_id: vm_id.to_owned(),
+        staging_migration_id: String::new(),
+        staging_operation_id: String::new(),
+        staging_role: proto::MigrationRole::Unspecified as i32,
     }
+}
+
+fn observe_core_state_scoped_request(
+    node_id: &str,
+    vm_id: &str,
+    target_node_id: &str,
+    migration_id: &str,
+    operation_id: &str,
+    role: proto::MigrationRole,
+) -> proto::ObserveVmCoreStateRequest {
+    let mut request = observe_core_state_request(node_id, vm_id, target_node_id);
+    request.staging_migration_id = migration_id.to_owned();
+    request.staging_operation_id = operation_id.to_owned();
+    request.staging_role = role as i32;
+    request
 }
 
 async fn observe_core_state(
@@ -24810,20 +24919,116 @@ async fn observe_vm_core_state_is_identity_bound_read_only_and_reports_typed_sta
         .unwrap();
     let _token = claim_status_row(&authority, &op_id, "attempt-observe-tomb").await;
     authority
-        .cleanup_migration_destination_staging(migration_id, op_id)
+        .cleanup_migration_destination_staging(migration_id.clone(), op_id.clone())
         .await
         .unwrap();
-    let tombstone = observe_core_state(
+    let unscoped_tombstone = observe_core_state(
         &server,
         observe_core_state_request("node-1", tomb_vm, "node-1"),
     )
     .await
     .unwrap();
     assert_eq!(
-        tombstone.status,
+        unscoped_tombstone.status,
+        proto::ObserveVmCoreStateStatus::Found as i32,
+        "missing tombstone provenance must never certify a clean staging tombstone"
+    );
+    assert!(unscoped_tombstone.staging_migration_id.is_empty());
+    assert!(unscoped_tombstone.staging_operation_id.is_empty());
+    assert_eq!(
+        unscoped_tombstone.staging_role,
+        proto::MigrationRole::Unspecified as i32
+    );
+
+    let exact = observe_core_state(
+        &server,
+        observe_core_state_scoped_request(
+            "node-1",
+            tomb_vm,
+            "node-1",
+            migration_id.as_str(),
+            op_id.as_str(),
+            proto::MigrationRole::Destination,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exact.status,
         proto::ObserveVmCoreStateStatus::CleanStagingTombstone as i32
     );
-    assert_eq!(tombstone.resource_version, 2);
+    assert_eq!(exact.resource_version, 2);
+    assert_eq!(exact.staging_migration_id, migration_id.as_str());
+    assert_eq!(exact.staging_operation_id, op_id.as_str());
+    assert_eq!(exact.staging_role, proto::MigrationRole::Destination as i32);
+
+    let foreign_migration =
+        cellhv_core_types::MigrationId::new("mig-observe-tomb-foreign").unwrap();
+    let foreign_op = cellhv_core_types::migration_operation_id(
+        &foreign_migration,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    let foreign = observe_core_state(
+        &server,
+        observe_core_state_scoped_request(
+            "node-1",
+            tomb_vm,
+            "node-1",
+            foreign_migration.as_str(),
+            foreign_op.as_str(),
+            proto::MigrationRole::Destination,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        foreign.status,
+        proto::ObserveVmCoreStateStatus::Found as i32,
+        "a tombstone owned by another migration must be reported as ordinary Found"
+    );
+    assert!(foreign.staging_migration_id.is_empty());
+    assert!(foreign.staging_operation_id.is_empty());
+
+    let wrong_operation = cellhv_core_types::migration_operation_id(
+        &migration_id,
+        cellhv_core_types::MigrationRole::Source,
+    )
+    .unwrap();
+    let mismatched_operation = observe_core_state(
+        &server,
+        observe_core_state_scoped_request(
+            "node-1",
+            tomb_vm,
+            "node-1",
+            migration_id.as_str(),
+            wrong_operation.as_str(),
+            proto::MigrationRole::Destination,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mismatched_operation.status,
+        proto::ObserveVmCoreStateStatus::Found as i32
+    );
+    let mismatched_role = observe_core_state(
+        &server,
+        observe_core_state_scoped_request(
+            "node-1",
+            tomb_vm,
+            "node-1",
+            migration_id.as_str(),
+            op_id.as_str(),
+            proto::MigrationRole::Source,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mismatched_role.status,
+        proto::ObserveVmCoreStateStatus::Found as i32
+    );
 
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();

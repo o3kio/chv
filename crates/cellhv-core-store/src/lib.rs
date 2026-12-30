@@ -146,6 +146,16 @@ pub enum Acceptance {
     Replay,
 }
 
+/// Outcome of accepting a migration-related operation. Migration role
+/// operations always journal an operation (`Accepted`), while a
+/// dispatch-scoped cancellation control for an absent destination with no
+/// durable target record is a truthful no-side-effect `NotTracked` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationAcceptance {
+    Accepted(AcceptedOperation),
+    NotTracked,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationDisposition {
     Imported,
@@ -312,6 +322,18 @@ pub struct VmCoreStateObservation {
     pub resource_version: Option<ResourceVersion>,
     pub requested_power_state: Option<RequestedPowerState>,
     pub observed_power_state: Option<ObservedPowerState>,
+    /// Exact cleaned destination staging provenance bound to this observation.
+    /// Present only when `status` is `CleanStagingTombstone`.
+    pub staging_provenance: Option<VmCoreStateStagingProvenance>,
+}
+
+/// Provenance proving that a clean staging tombstone belongs to one exact
+/// migration destination operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmCoreStateStagingProvenance {
+    pub migration_id: MigrationId,
+    pub operation_id: OperationId,
+    pub role: MigrationRole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1499,6 +1521,30 @@ impl CoreStore {
         request: &AcceptMigration<'_>,
         snapshot: Option<&HugePageHostSnapshot>,
     ) -> Result<AcceptedOperation> {
+        match self.accept_migration_operation_outcome_with_hugepage_admission(request, snapshot)? {
+            MigrationAcceptance::Accepted(accepted) => Ok(accepted),
+            MigrationAcceptance::NotTracked => Err(StoreError::InvalidDomain(
+                "migration cancellation target is not tracked".to_owned(),
+            )),
+        }
+    }
+
+    /// Outcome-preserving migration acceptance for callers that can report a
+    /// no-side-effect `not_tracked` cancellation.
+    pub fn accept_migration_operation_outcome(
+        &mut self,
+        request: &AcceptMigration<'_>,
+    ) -> Result<MigrationAcceptance> {
+        self.accept_migration_operation_outcome_with_hugepage_admission(request, None)
+    }
+
+    /// Outcome-preserving variant of
+    /// [`Self::accept_migration_operation_with_hugepage_admission`].
+    pub fn accept_migration_operation_outcome_with_hugepage_admission(
+        &mut self,
+        request: &AcceptMigration<'_>,
+        snapshot: Option<&HugePageHostSnapshot>,
+    ) -> Result<MigrationAcceptance> {
         if request.idempotency_scope.trim().is_empty() {
             return Err(StoreError::InvalidDomain(
                 "idempotency scope must not be empty".to_owned(),
@@ -1551,11 +1597,11 @@ impl CoreStore {
                 )));
             }
             tx.commit()?;
-            return Ok(AcceptedOperation {
+            return Ok(MigrationAcceptance::Accepted(AcceptedOperation {
                 disposition: Acceptance::Replay,
                 operation: existing.operation,
                 accepted_resource_version: resource_version(accepted_version)?,
-            });
+            }));
         }
 
         validate_operation_for_acceptance(operation)?;
@@ -1820,13 +1866,12 @@ impl CoreStore {
                         "cancel target_operation_id must equal migration:{id}:{role}".to_owned(),
                     ));
                 }
-                let current = vm_version(&tx, vm_id)?;
-                if current != expected {
-                    return Err(vm_version_error(&tx, vm_id, expected)?);
-                }
-                if let Some(existing) =
-                    read_migration_record_by_key(&tx, migration_id, target_role)?
-                {
+                // Validate command identity/authority fences before requiring
+                // VM existence or version. A durable target record is
+                // authoritative even when the destination VM is absent or a
+                // cleaned staging tombstone.
+                let existing_record = read_migration_record_by_key(&tx, migration_id, target_role)?;
+                if let Some(existing) = &existing_record {
                     if existing.operation_id != *target_operation_id
                         || existing.vm_id != *vm_id
                         || existing.placement_generation != placement_generation
@@ -1835,6 +1880,76 @@ impl CoreStore {
                         return Err(StoreError::InvalidDomain(
                             "MIGRATION_PRECONDITION_FAILED: cancellation target identity or authority fence differs from the durable migration record".to_owned(),
                         ));
+                    }
+                }
+                let vm_row: Option<(i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT resource_version,deleted_at FROM vms WHERE vm_id=?1",
+                        [vm_id.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                match vm_row {
+                    None => {
+                        if target_role != MigrationRole::Destination {
+                            return Err(StoreError::NotFound {
+                                kind: "vm",
+                                id: vm_id.to_string(),
+                            });
+                        }
+                        if expected.get() != 1 {
+                            return Err(StoreError::InvalidDomain(
+                                "MIGRATION_PRECONDITION_FAILED: absent destination cancellation requires expected_vm_version=1".to_owned(),
+                            ));
+                        }
+                        if existing_record.is_none() {
+                            // No VM and no durable target migration record:
+                            // pre-send destination cancellation is a truthful
+                            // no-side-effect not_tracked result. No operation,
+                            // marker, idempotency, or event is journaled.
+                            tx.commit()?;
+                            return Ok(MigrationAcceptance::NotTracked);
+                        }
+                        // Matching durable record: fall through to the
+                        // durable marker path without creating a VM row.
+                    }
+                    Some((version_raw, None)) => {
+                        let current = resource_version(version_raw)?;
+                        if current != expected {
+                            return Err(StoreError::StaleVersion {
+                                kind: "vm",
+                                id: vm_id.to_string(),
+                                expected: expected.get(),
+                                actual: current.get(),
+                            });
+                        }
+                    }
+                    Some((version_raw, Some(_))) => {
+                        let current = resource_version(version_raw)?;
+                        if target_role != MigrationRole::Destination {
+                            return Err(StoreError::NotFound {
+                                kind: "vm",
+                                id: vm_id.to_string(),
+                            });
+                        }
+                        if existing_record.is_none()
+                            || !staging_tombstone_is_exact_cleaned_row_for(
+                                &tx,
+                                migration_id,
+                                target_operation_id,
+                                vm_id,
+                                current,
+                            )?
+                        {
+                            return Err(StoreError::InvalidDomain(
+                                "MIGRATION_PRECONDITION_FAILED: cancellation target tombstone is not the exact cleaned destination staging tombstone for this migration".to_owned(),
+                            ));
+                        }
+                        if expected > current {
+                            return Err(StoreError::InvalidDomain(
+                                "MIGRATION_PRECONDITION_FAILED: cancellation expected_vm_version exceeds the cleaned destination staging tombstone version".to_owned(),
+                            ));
+                        }
                     }
                 }
                 enforce_legacy_generation_fence(&tx, operation, request.metadata)?;
@@ -1867,40 +1982,35 @@ impl CoreStore {
         }
         let accepted = read_operation(&tx, operation.id.as_str())?;
         tx.commit()?;
-        Ok(AcceptedOperation {
+        Ok(MigrationAcceptance::Accepted(AcceptedOperation {
             disposition: Acceptance::Accepted,
             operation: accepted,
             accepted_resource_version: expected,
-        })
+        }))
     }
 
     /// Read-only Core VM state observation. Never mutates any journal, VM,
     /// runtime, or lease state; the returned version is positive only when a
     /// row exists.
     pub fn observe_vm_core_state(&self, vm_id: &VmId) -> Result<VmCoreStateObservation> {
-        let row: Option<(i64, String, String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT resource_version,requested_power_state,observed_power_state,deleted_at FROM vms WHERE vm_id=?1",
-                [vm_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        let Some((version, requested_raw, observed_raw, deleted_at)) = row else {
+        let Some((version, requested, observed, deleted_at)) =
+            self.read_vm_core_state_row(vm_id)?
+        else {
             return Ok(VmCoreStateObservation {
                 vm_id: vm_id.clone(),
                 status: VmCoreStateStatus::Absent,
                 resource_version: None,
                 requested_power_state: None,
                 observed_power_state: None,
+                staging_provenance: None,
             });
         };
-        let version = resource_version(version)?;
-        let requested = parse_requested_power_state(&requested_raw)?;
-        let observed = parse_observed_power_state(&observed_raw)?;
-        let status = if deleted_at.is_some()
-            && staging_tombstone_is_exact_cleaned_row(&self.conn, vm_id, version)?
-        {
+        let staging_provenance = if deleted_at {
+            staging_tombstone_exact_cleaned_provenance(&self.conn, vm_id, version)?
+        } else {
+            None
+        };
+        let status = if staging_provenance.is_some() {
             VmCoreStateStatus::CleanStagingTombstone
         } else {
             VmCoreStateStatus::Found
@@ -1911,7 +2021,95 @@ impl CoreStore {
             resource_version: Some(version),
             requested_power_state: Some(requested),
             observed_power_state: Some(observed),
+            staging_provenance,
         })
+    }
+
+    /// Read-only Core VM state observation scoped to one exact migration
+    /// destination operation. A deleted row is reported as
+    /// `CleanStagingTombstone` only when its provenance proves it is the exact
+    /// cleaned staging tombstone for this `(migration_id, operation_id,
+    /// Destination role, vm_id, version)`. Foreign or mismatched tombstones
+    /// are reported as ordinary `Found` rows and never carry provenance.
+    pub fn observe_vm_core_state_for_migration(
+        &self,
+        vm_id: &VmId,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        role: MigrationRole,
+    ) -> Result<VmCoreStateObservation> {
+        let Some((version, requested, observed, deleted_at)) =
+            self.read_vm_core_state_row(vm_id)?
+        else {
+            return Ok(VmCoreStateObservation {
+                vm_id: vm_id.clone(),
+                status: VmCoreStateStatus::Absent,
+                resource_version: None,
+                requested_power_state: None,
+                observed_power_state: None,
+                staging_provenance: None,
+            });
+        };
+        let staging_provenance = if deleted_at
+            && role == MigrationRole::Destination
+            && staging_tombstone_is_exact_cleaned_row_for(
+                &self.conn,
+                migration_id,
+                operation_id,
+                vm_id,
+                version,
+            )? {
+            Some(VmCoreStateStagingProvenance {
+                migration_id: migration_id.clone(),
+                operation_id: operation_id.clone(),
+                role: MigrationRole::Destination,
+            })
+        } else {
+            None
+        };
+        let status = if staging_provenance.is_some() {
+            VmCoreStateStatus::CleanStagingTombstone
+        } else {
+            VmCoreStateStatus::Found
+        };
+        Ok(VmCoreStateObservation {
+            vm_id: vm_id.clone(),
+            status,
+            resource_version: Some(version),
+            requested_power_state: Some(requested),
+            observed_power_state: Some(observed),
+            staging_provenance,
+        })
+    }
+
+    fn read_vm_core_state_row(
+        &self,
+        vm_id: &VmId,
+    ) -> Result<
+        Option<(
+            ResourceVersion,
+            RequestedPowerState,
+            ObservedPowerState,
+            bool,
+        )>,
+    > {
+        let row: Option<(i64, String, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT resource_version,requested_power_state,observed_power_state,deleted_at FROM vms WHERE vm_id=?1",
+                [vm_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((version, requested_raw, observed_raw, deleted_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            resource_version(version)?,
+            parse_requested_power_state(&requested_raw)?,
+            parse_observed_power_state(&observed_raw)?,
+            deleted_at.is_some(),
+        )))
     }
 
     pub fn migration_destination_staging(
@@ -1920,6 +2118,40 @@ impl CoreStore {
         vm_id: &VmId,
     ) -> Result<Option<MigrationDestinationStaging>> {
         read_destination_staging_row(&self.conn, migration_id, vm_id)
+    }
+
+    /// Return the tombstone resource version when the `vms` row for `vm_id`
+    /// is the exact cleaned destination staging tombstone bound to
+    /// `(migration_id, operation_id)`. Read-only and fail-closed.
+    pub fn exact_cleaned_destination_staging_tombstone_version(
+        &self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        vm_id: &VmId,
+    ) -> Result<Option<ResourceVersion>> {
+        let raw: Option<(i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT resource_version,deleted_at FROM vms WHERE vm_id=?1",
+                [vm_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((version_raw, Some(_))) = raw else {
+            return Ok(None);
+        };
+        let version = resource_version(version_raw)?;
+        if staging_tombstone_is_exact_cleaned_row_for(
+            &self.conn,
+            migration_id,
+            operation_id,
+            vm_id,
+            version,
+        )? {
+            Ok(Some(version))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Controlled pre-send cleanup of a staging-owned destination definition.
@@ -8632,66 +8864,104 @@ fn staging_conflict(migration_id: &MigrationId, detail: impl Into<String>) -> St
 /// migration request. Read-only and fail-closed: any missing or inconsistent
 /// provenance returns `false` so observation reports a normal `FOUND`
 /// tombstone and acceptance refuses to revive an unrelated row.
+fn staging_tombstone_is_exact_cleaned_row_for(
+    conn: &Connection,
+    migration_id: &MigrationId,
+    operation_id: &OperationId,
+    vm_id: &VmId,
+    cleaned_version: ResourceVersion,
+) -> Result<bool> {
+    let Some(staging) = read_destination_staging_row(conn, migration_id, vm_id)? else {
+        return Ok(false);
+    };
+    if staging.state != "cleaned"
+        || staging.cleaned_vm_version != Some(cleaned_version)
+        || staging.activated_vm_version.is_some()
+        || staging.activated_at.is_some()
+        || staging.operation_id != *operation_id
+    {
+        return Ok(false);
+    }
+    let expected_operation = match migration_operation_id(migration_id, MigrationRole::Destination)
+    {
+        Ok(operation) => operation,
+        Err(_) => return Ok(false),
+    };
+    if staging.operation_id != expected_operation {
+        return Ok(false);
+    }
+    let record_matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM migration_records WHERE migration_id=?1 AND role='destination' AND operation_id=?2 AND vm_id=?3)",
+        params![
+            migration_id.as_str(),
+            staging.operation_id.as_str(),
+            vm_id.as_str()
+        ],
+        |row| row.get(0),
+    )?;
+    if !record_matches {
+        return Ok(false);
+    }
+    let Ok(Some(expected_request)) =
+        destination_staging_request_definition(conn, &staging.operation_id)
+    else {
+        return Ok(false);
+    };
+    let Ok(staged) = verify_destination_staging_definition(
+        conn,
+        migration_id,
+        &staging,
+        Some(&expected_request),
+    ) else {
+        return Ok(false);
+    };
+    Ok(verify_cleaned_destination_staging_tombstone(conn, migration_id, &staging, &staged).is_ok())
+}
+
+fn staging_tombstone_exact_cleaned_provenance(
+    conn: &Connection,
+    vm_id: &VmId,
+    cleaned_version: ResourceVersion,
+) -> Result<Option<VmCoreStateStagingProvenance>> {
+    let mut statement = conn.prepare(
+        "SELECT migration_id,operation_id FROM migration_destination_staging WHERE vm_id=?1 AND state='cleaned' AND cleaned_vm_version=?2 ORDER BY cleaned_at DESC",
+    )?;
+    let candidates = statement
+        .query_map(
+            params![vm_id.as_str(), version_i64(cleaned_version)?],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<(String, String)>, _>>()?;
+    for (migration_id_raw, operation_id_raw) in candidates {
+        let (Ok(migration_id), Ok(operation_id)) = (
+            MigrationId::new(migration_id_raw),
+            OperationId::new(operation_id_raw),
+        ) else {
+            continue;
+        };
+        if staging_tombstone_is_exact_cleaned_row_for(
+            conn,
+            &migration_id,
+            &operation_id,
+            vm_id,
+            cleaned_version,
+        )? {
+            return Ok(Some(VmCoreStateStagingProvenance {
+                migration_id,
+                operation_id,
+                role: MigrationRole::Destination,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn staging_tombstone_is_exact_cleaned_row(
     conn: &Connection,
     vm_id: &VmId,
     cleaned_version: ResourceVersion,
 ) -> Result<bool> {
-    let mut statement = conn.prepare(
-        "SELECT migration_id FROM migration_destination_staging WHERE vm_id=?1 AND state='cleaned' AND cleaned_vm_version=?2 ORDER BY cleaned_at DESC",
-    )?;
-    let migration_ids = statement
-        .query_map(
-            params![vm_id.as_str(), version_i64(cleaned_version)?],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<std::result::Result<Vec<String>, _>>()?;
-    for migration_id_raw in migration_ids {
-        let migration_id = match MigrationId::new(migration_id_raw) {
-            Ok(migration_id) => migration_id,
-            Err(_) => continue,
-        };
-        let Some(staging) = read_destination_staging_row(conn, &migration_id, vm_id)? else {
-            continue;
-        };
-        if staging.state != "cleaned"
-            || staging.cleaned_vm_version != Some(cleaned_version)
-            || staging.activated_vm_version.is_some()
-        {
-            continue;
-        }
-        let record_matches: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM migration_records WHERE migration_id=?1 AND role='destination' AND operation_id=?2 AND vm_id=?3)",
-            params![
-                migration_id.as_str(),
-                staging.operation_id.as_str(),
-                vm_id.as_str()
-            ],
-            |row| row.get(0),
-        )?;
-        if !record_matches {
-            continue;
-        }
-        let Ok(Some(expected_request)) =
-            destination_staging_request_definition(conn, &staging.operation_id)
-        else {
-            continue;
-        };
-        let Ok(staged) = verify_destination_staging_definition(
-            conn,
-            &migration_id,
-            &staging,
-            Some(&expected_request),
-        ) else {
-            continue;
-        };
-        if verify_cleaned_destination_staging_tombstone(conn, &migration_id, &staging, &staged)
-            .is_ok()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(staging_tombstone_exact_cleaned_provenance(conn, vm_id, cleaned_version)?.is_some())
 }
 
 /// Parse the canonical migrate_vm request definition, if one was accepted.
@@ -17594,7 +17864,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn accept_cancel_migration(
+    fn accept_cancel_migration_outcome(
         store: &mut CoreStore,
         migration_id: &str,
         vm_id: &str,
@@ -17604,7 +17874,7 @@ mod tests {
         expected_vm_version: u64,
         placement_generation: u64,
         handoff_epoch: u64,
-    ) -> Result<AcceptedOperation> {
+    ) -> Result<MigrationAcceptance> {
         let cancel_id =
             migration_cancel_operation_id(&MigrationId::new(migration_id).unwrap(), target_role)
                 .unwrap();
@@ -17620,7 +17890,7 @@ mod tests {
         let vm_id = VmId::new(vm_id).unwrap();
         let idempotency_key = IdempotencyKey::new(key).unwrap();
         let metadata = migration_metadata(None);
-        store.accept_migration_operation(&AcceptMigration {
+        store.accept_migration_operation_outcome(&AcceptMigration {
             operation: &operation,
             request,
             metadata: &metadata,
@@ -17636,6 +17906,36 @@ mod tests {
                 handoff_epoch: version(handoff_epoch),
             },
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_cancel_migration(
+        store: &mut CoreStore,
+        migration_id: &str,
+        vm_id: &str,
+        target_role: MigrationRole,
+        key: &str,
+        request: &serde_json::Value,
+        expected_vm_version: u64,
+        placement_generation: u64,
+        handoff_epoch: u64,
+    ) -> Result<AcceptedOperation> {
+        match accept_cancel_migration_outcome(
+            store,
+            migration_id,
+            vm_id,
+            target_role,
+            key,
+            request,
+            expected_vm_version,
+            placement_generation,
+            handoff_epoch,
+        )? {
+            MigrationAcceptance::Accepted(accepted) => Ok(accepted),
+            MigrationAcceptance::NotTracked => Err(StoreError::InvalidDomain(
+                "migration cancellation target is not tracked".to_owned(),
+            )),
+        }
     }
 
     #[test]
@@ -25751,6 +26051,632 @@ mod tests {
             .unwrap();
         assert_eq!(old_staging.state, "cleaned");
         assert_eq!(old_staging.cleaned_vm_version, Some(version(2)));
+    }
+
+    #[test]
+    fn migration_destination_staging_observation_requires_exact_owned_tombstone_provenance() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let vm_id = VmId::new("vm-staged-observation-provenance").unwrap();
+        let definition = migration_vm("vm-staged-observation-provenance");
+        accept_staged_destination_migration(
+            &mut store,
+            "m-staged-observation-owner",
+            "vm-staged-observation-provenance",
+            &definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-staged-observation-owner").unwrap();
+        let op_id = OperationId::new("migration:m-staged-observation-owner:destination").unwrap();
+        store
+            .claim_operation(&op_id, "attempt-observe-tombstone")
+            .unwrap();
+        store
+            .cleanup_migration_destination_staging(&migration_id, &op_id)
+            .unwrap();
+
+        let exact = store
+            .observe_vm_core_state_for_migration(
+                &vm_id,
+                &migration_id,
+                &op_id,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(exact.status, VmCoreStateStatus::CleanStagingTombstone);
+        assert_eq!(exact.resource_version, Some(version(2)));
+        assert_eq!(
+            exact.staging_provenance,
+            Some(VmCoreStateStagingProvenance {
+                migration_id: migration_id.clone(),
+                operation_id: op_id.clone(),
+                role: MigrationRole::Destination,
+            })
+        );
+
+        let foreign_migration = MigrationId::new("m-staged-observation-foreign").unwrap();
+        let foreign_op =
+            OperationId::new("migration:m-staged-observation-foreign:destination").unwrap();
+        let foreign = store
+            .observe_vm_core_state_for_migration(
+                &vm_id,
+                &foreign_migration,
+                &foreign_op,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(
+            foreign.status,
+            VmCoreStateStatus::Found,
+            "a tombstone cleaned by another migration must never be reported as clean for this migration"
+        );
+        assert_eq!(foreign.staging_provenance, None);
+
+        let wrong_operation =
+            OperationId::new("migration:m-staged-observation-owner:source").unwrap();
+        let mismatch = store
+            .observe_vm_core_state_for_migration(
+                &vm_id,
+                &migration_id,
+                &wrong_operation,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(mismatch.status, VmCoreStateStatus::Found);
+        assert_eq!(mismatch.staging_provenance, None);
+
+        let wrong_role = store
+            .observe_vm_core_state_for_migration(
+                &vm_id,
+                &migration_id,
+                &op_id,
+                MigrationRole::Source,
+            )
+            .unwrap();
+        assert_eq!(wrong_role.status, VmCoreStateStatus::Found);
+        assert_eq!(wrong_role.staging_provenance, None);
+
+        // Normal FOUND/ABSENT behavior remains unchanged.
+        let absent_vm = VmId::new("vm-staged-observation-absent").unwrap();
+        let absent = store
+            .observe_vm_core_state_for_migration(
+                &absent_vm,
+                &migration_id,
+                &op_id,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(absent.status, VmCoreStateStatus::Absent);
+        assert_eq!(absent.resource_version, None);
+        assert_eq!(absent.staging_provenance, None);
+    }
+
+    #[test]
+    fn migration_destination_absent_cancellation_is_not_tracked_without_side_effects() {
+        let (_directory, _path, mut store) = new_store();
+        let request = serde_json::json!({"cancel": "m-absent-not-tracked"});
+        let counts = |store: &CoreStore| -> (i64, i64, i64, i64, i64, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM vms), (SELECT count(*) FROM operations), (SELECT count(*) FROM idempotency_keys), (SELECT count(*) FROM events), (SELECT count(*) FROM migration_records), (SELECT count(*) FROM migration_cancellations)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+
+        let outcome = accept_cancel_migration_outcome(
+            &mut store,
+            "m-absent-not-tracked",
+            "vm-absent-not-tracked",
+            MigrationRole::Destination,
+            "key-absent-not-tracked",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        assert_eq!(outcome, MigrationAcceptance::NotTracked);
+
+        // Repeating the dispatch-scoped cancellation is still a no-side-effect
+        // not_tracked result: no operation, idempotency, event, marker, or VM
+        // row was created.
+        let replay = accept_cancel_migration_outcome(
+            &mut store,
+            "m-absent-not-tracked",
+            "vm-absent-not-tracked",
+            MigrationRole::Destination,
+            "key-absent-not-tracked",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        assert_eq!(replay, MigrationAcceptance::NotTracked);
+        assert_eq!(counts(&store), (0, 0, 0, 0, 0, 0));
+
+        // Source-absent cancellation remains a VM not-found refusal.
+        let source_absent = accept_cancel_migration_outcome(
+            &mut store,
+            "m-source-absent",
+            "vm-source-absent",
+            MigrationRole::Source,
+            "key-source-absent",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                source_absent,
+                StoreError::NotFound { kind: "vm", ref id } if id == "vm-source-absent"
+            ),
+            "{source_absent:?}"
+        );
+
+        // Destination-absent cancellation is only valid for the first
+        // creation attempt (expected_vm_version=1).
+        let wrong_version = accept_cancel_migration_outcome(
+            &mut store,
+            "m-dest-absent-version",
+            "vm-dest-absent-version",
+            MigrationRole::Destination,
+            "key-dest-absent-version",
+            &request,
+            2,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(wrong_version, StoreError::InvalidDomain(ref message) if message.contains("MIGRATION_PRECONDITION_FAILED")),
+            "{wrong_version:?}"
+        );
+        assert_eq!(counts(&store), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn migration_destination_cleaned_tombstone_cancellation_is_fenced_and_marker_only() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let vm_id = VmId::new("vm-cancel-tombstone").unwrap();
+        let definition = migration_vm("vm-cancel-tombstone");
+        accept_staged_destination_migration(
+            &mut store,
+            "m-cancel-tombstone",
+            "vm-cancel-tombstone",
+            &definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-cancel-tombstone").unwrap();
+        let op_id = OperationId::new("migration:m-cancel-tombstone:destination").unwrap();
+        store
+            .claim_operation(&op_id, "attempt-cancel-tombstone")
+            .unwrap();
+        store
+            .cleanup_migration_destination_staging(&migration_id, &op_id)
+            .unwrap();
+        assert_eq!(
+            store
+                .exact_cleaned_destination_staging_tombstone_version(&migration_id, &op_id, &vm_id)
+                .unwrap(),
+            Some(version(2))
+        );
+
+        let request = serde_json::json!({"cancel": "m-cancel-tombstone"});
+        // CP still holds destination_expected_vm_version=1 from staging
+        // acceptance; the cleaned tombstone is at version 2. Cancellation must
+        // journal only the durable marker and never create or revive the VM.
+        let accepted = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-tombstone",
+            "vm-cancel-tombstone",
+            MigrationRole::Destination,
+            "key-cancel-tombstone",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        let accepted = match accepted {
+            MigrationAcceptance::Accepted(accepted) => accepted,
+            MigrationAcceptance::NotTracked => panic!("durable record must be tracked"),
+        };
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.accepted_resource_version, version(1));
+        assert_eq!(
+            accepted.operation.id,
+            OperationId::new("migration:m-cancel-tombstone:cancel:destination").unwrap()
+        );
+        let marker = store
+            .migration_cancellation(
+                &OperationId::new("migration:m-cancel-tombstone:cancel:destination").unwrap(),
+            )
+            .unwrap()
+            .expect("durable cancellation marker");
+        assert_eq!(marker.target_operation_id, op_id);
+        assert_eq!(marker.placement_generation, version(3));
+        assert_eq!(marker.handoff_epoch, version(4));
+        assert!(matches!(
+            store.get_vm(&vm_id),
+            Err(StoreError::NotFound { kind: "vm", .. })
+        ));
+        let observed = store.observe_vm_core_state(&vm_id).unwrap();
+        assert_eq!(observed.status, VmCoreStateStatus::CleanStagingTombstone);
+        assert_eq!(observed.resource_version, Some(version(2)));
+        let attachments: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM attachments WHERE vm_id=?1",
+                [vm_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attachments, 0);
+
+        let replay = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-tombstone",
+            "vm-cancel-tombstone",
+            MigrationRole::Destination,
+            "key-cancel-tombstone",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        let replay = match replay {
+            MigrationAcceptance::Accepted(accepted) => accepted,
+            MigrationAcceptance::NotTracked => panic!("replay must remain tracked"),
+        };
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(
+            replay.operation.id,
+            OperationId::new("migration:m-cancel-tombstone:cancel:destination").unwrap()
+        );
+
+        // A version beyond the exact tombstone version is refused without a
+        // marker.
+        let beyond = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-tombstone",
+            "vm-cancel-tombstone",
+            MigrationRole::Destination,
+            "key-cancel-tombstone-beyond",
+            &request,
+            3,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(beyond, StoreError::InvalidDomain(ref message) if message.contains("exceeds the cleaned destination staging tombstone version")),
+            "{beyond:?}"
+        );
+
+        // Another migration cannot consume this tombstone as its own exact
+        // staging provenance, and a source-role cancellation is refused.
+        let wrong_migration = accept_cancel_migration_outcome(
+            &mut store,
+            "m-other-tombstone",
+            "vm-cancel-tombstone",
+            MigrationRole::Destination,
+            "key-other-tombstone",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(wrong_migration, StoreError::InvalidDomain(ref message) if message.contains("not the exact cleaned destination staging tombstone")),
+            "{wrong_migration:?}"
+        );
+        let wrong_role = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-tombstone",
+            "vm-cancel-tombstone",
+            MigrationRole::Source,
+            "key-cancel-tombstone-source",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(wrong_role, StoreError::NotFound { kind: "vm", .. }),
+            "{wrong_role:?}"
+        );
+        assert!(store
+            .migration_cancellation(
+                &OperationId::new("migration:m-other-tombstone:cancel:destination").unwrap()
+            )
+            .unwrap()
+            .is_none());
+
+        let consumed = store
+            .consume_migration_cancellation(
+                &OperationId::new("migration:m-cancel-tombstone:cancel:destination").unwrap(),
+                &op_id,
+                MigrationCancellationOutcome::PreSendRollback,
+            )
+            .unwrap();
+        assert_eq!(
+            consumed.outcome,
+            Some(MigrationCancellationOutcome::PreSendRollback)
+        );
+    }
+
+    #[test]
+    fn migration_destination_cancellation_refuses_ordinary_corrupt_and_mismatched_targets() {
+        let (_directory, _path, mut store) = new_store();
+        let request = serde_json::json!({"cancel": "m-refuse"});
+
+        // An ordinary (non-staging) VM tombstone is never accepted.
+        let ordinary = VmId::new("vm-ordinary-cancel-tombstone").unwrap();
+        store
+            .create_vm(&vm("vm-ordinary-cancel-tombstone", 1))
+            .unwrap();
+        store.delete_vm(&ordinary, version(1)).unwrap();
+        let ordinary_error = accept_cancel_migration_outcome(
+            &mut store,
+            "m-ordinary-cancel",
+            "vm-ordinary-cancel-tombstone",
+            MigrationRole::Destination,
+            "key-ordinary-cancel",
+            &request,
+            2,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(ordinary_error, StoreError::InvalidDomain(ref message) if message.contains("not the exact cleaned destination staging tombstone")),
+            "{ordinary_error:?}"
+        );
+
+        // A corrupted cleaned staging tombstone is refused as well.
+        let metadata = migration_metadata(None);
+        accept_staged_destination_migration(
+            &mut store,
+            "m-corrupt-cancel",
+            "vm-corrupt-cancel",
+            &migration_vm("vm-corrupt-cancel"),
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let corrupt_migration = MigrationId::new("m-corrupt-cancel").unwrap();
+        let corrupt_op = OperationId::new("migration:m-corrupt-cancel:destination").unwrap();
+        store
+            .claim_operation(&corrupt_op, "attempt-corrupt-cancel")
+            .unwrap();
+        store
+            .cleanup_migration_destination_staging(&corrupt_migration, &corrupt_op)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET definition_json=json_set(definition_json,'$.name','tampered') WHERE vm_id=?1",
+                ["vm-corrupt-cancel"],
+            )
+            .unwrap();
+        let corrupt_error = accept_cancel_migration_outcome(
+            &mut store,
+            "m-corrupt-cancel",
+            "vm-corrupt-cancel",
+            MigrationRole::Destination,
+            "key-corrupt-cancel",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(corrupt_error, StoreError::InvalidDomain(ref message) if message.contains("not the exact cleaned destination staging tombstone")),
+            "{corrupt_error:?}"
+        );
+
+        // Live VM cancellation keeps exact expected-version CAS and refuses a
+        // stale version with no durable marker.
+        store.create_vm(&vm("vm-cancel-live-stale", 1)).unwrap();
+        let stale = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-live-stale",
+            "vm-cancel-live-stale",
+            MigrationRole::Source,
+            "key-cancel-live-stale",
+            &request,
+            2,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                }
+            ),
+            "{stale:?}"
+        );
+        assert!(store
+            .migration_cancellation(
+                &OperationId::new("migration:m-cancel-live-stale:cancel:source").unwrap()
+            )
+            .unwrap()
+            .is_none());
+
+        // Durable record identity and authority fences are checked before
+        // accepting a live cancellation.
+        store.create_vm(&vm("vm-cancel-fence", 1)).unwrap();
+        store.create_vm(&vm("vm-cancel-fence-other", 1)).unwrap();
+        let fence_request = serde_json::json!({"migration": "m-cancel-fence"});
+        store
+            .accept_migration_operation(&AcceptMigration {
+                operation: &migration_operation(
+                    "migration:m-cancel-fence:destination",
+                    OperationKind::MigrateVm,
+                    "vm-cancel-fence",
+                    &fence_request,
+                ),
+                request: &fence_request,
+                metadata: &metadata,
+                idempotency_scope: "migration-tests",
+                idempotency_key: &IdempotencyKey::new("key-m-cancel-fence").unwrap(),
+                expected_vm_version: Some(version(1)),
+                migration: MigrationAccept::Migrate {
+                    migration_id: &MigrationId::new("m-cancel-fence").unwrap(),
+                    vm_id: &VmId::new("vm-cancel-fence").unwrap(),
+                    role: MigrationRole::Destination,
+                    peer_node_id: &HostId::new("peer-node-1").unwrap(),
+                    mode: MigrationMode::SharedStorageMemory,
+                    placement_generation: version(3),
+                    handoff_epoch: version(4),
+                    receiver_url: "tcp://10.0.0.1:49200",
+                    destination_definition: None,
+                },
+            })
+            .unwrap();
+        for (key, vm_id, pg, epoch) in [
+            ("key-fence-pg", "vm-cancel-fence", 9, 4),
+            ("key-fence-epoch", "vm-cancel-fence", 3, 9),
+            ("key-fence-vm", "vm-cancel-fence-other", 3, 4),
+        ] {
+            let refused = accept_cancel_migration_outcome(
+                &mut store,
+                "m-cancel-fence",
+                vm_id,
+                MigrationRole::Destination,
+                key,
+                &request,
+                1,
+                pg,
+                epoch,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(refused, StoreError::InvalidDomain(ref message) if message.contains("cancellation target identity or authority fence differs")),
+                "{key}: {refused:?}"
+            );
+        }
+        assert!(store
+            .migration_cancellation(
+                &OperationId::new("migration:m-cancel-fence:cancel:destination").unwrap()
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn migration_destination_cancel_race_between_service_precheck_and_txn_fails_closed() {
+        let (_directory, _path, mut store) = new_store();
+        let request = serde_json::json!({"cancel": "m-cancel-race"});
+
+        // The service precheck observed a live VM at version 1, then a
+        // concurrent mutation advanced the VM before the store transaction.
+        let live_vm = VmId::new("vm-cancel-race-live").unwrap();
+        store.create_vm(&vm("vm-cancel-race-live", 1)).unwrap();
+        let precheck = store.observe_vm_core_state(&live_vm).unwrap();
+        assert_eq!(precheck.status, VmCoreStateStatus::Found);
+        assert_eq!(precheck.resource_version, Some(version(1)));
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET resource_version=2, \
+                 definition_json=json_set(definition_json,'$.resource_version',2), \
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?1",
+                ["vm-cancel-race-live"],
+            )
+            .unwrap();
+        let stale = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-race-live",
+            "vm-cancel-race-live",
+            MigrationRole::Destination,
+            "key-cancel-race-live",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{stale:?}"
+        );
+        let cancel_id =
+            OperationId::new("migration:m-cancel-race-live:cancel:destination").unwrap();
+        assert!(store.migration_cancellation(&cancel_id).unwrap().is_none());
+        assert!(store.operation(&cancel_id).is_err());
+
+        // The service precheck observed the destination as absent, then an
+        // ordinary VM/tombstone appeared before the store transaction. The
+        // transaction must revalidate provenance and refuse the tombstone.
+        let race_vm = VmId::new("vm-cancel-race-tombstone").unwrap();
+        assert_eq!(
+            store.observe_vm_core_state(&race_vm).unwrap().status,
+            VmCoreStateStatus::Absent
+        );
+        store.create_vm(&vm("vm-cancel-race-tombstone", 1)).unwrap();
+        store.delete_vm(&race_vm, version(1)).unwrap();
+        let ordinary = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-race-tombstone",
+            "vm-cancel-race-tombstone",
+            MigrationRole::Destination,
+            "key-cancel-race-tombstone",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(ordinary, StoreError::InvalidDomain(ref message) if message.contains("not the exact cleaned destination staging tombstone")),
+            "{ordinary:?}"
+        );
+        let race_cancel =
+            OperationId::new("migration:m-cancel-race-tombstone:cancel:destination").unwrap();
+        assert!(store
+            .migration_cancellation(&race_cancel)
+            .unwrap()
+            .is_none());
+        assert!(store.operation(&race_cancel).is_err());
     }
 
     #[test]

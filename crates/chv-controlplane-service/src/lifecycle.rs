@@ -9064,6 +9064,7 @@ impl LifecycleServiceImplementation {
         node_id: &str,
         vm_id: &str,
         operation_id: &str,
+        staging_scope: Option<(&str, &str)>,
     ) -> Result<proto::ObserveVmCoreStateResponse, ControlPlaneServiceError> {
         let egress = self.node_egress.as_ref().ok_or_else(|| {
             Self::map_core_migration_preflight_error(ChvError::Precondition {
@@ -9094,15 +9095,31 @@ impl LifecycleServiceImplementation {
                     reason: format!("cannot reach node {node_id} for Core VM observation: {error}"),
                 })
             })?;
-        client
-            .observe_vm_core_state(node_id, vm_id, operation_id, Some("control-plane"))
-            .await
-            .map_err(|error| {
-                Self::map_core_migration_preflight_error(ChvError::Precondition {
-                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                    reason: format!("Core VM observation on node {node_id} failed: {error}"),
-                })
+        let observation = match staging_scope {
+            Some((migration_id, destination_operation_id)) => {
+                client
+                    .observe_vm_core_state_for_destination_migration(
+                        node_id,
+                        vm_id,
+                        operation_id,
+                        Some("control-plane"),
+                        migration_id,
+                        destination_operation_id,
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .observe_vm_core_state(node_id, vm_id, operation_id, Some("control-plane"))
+                    .await
+            }
+        };
+        observation.map_err(|error| {
+            Self::map_core_migration_preflight_error(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!("Core VM observation on node {node_id} failed: {error}"),
             })
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9336,13 +9353,19 @@ impl LifecycleServiceImplementation {
             chv_common::gen_resource_id()
         );
         let source_observation = self
-            .observe_core_vm_state_preflight(source_node_id, vm_id.as_str(), &source_observe_id)
+            .observe_core_vm_state_preflight(
+                source_node_id,
+                vm_id.as_str(),
+                &source_observe_id,
+                None,
+            )
             .await?;
         let destination_observation = self
             .observe_core_vm_state_preflight(
                 destination_node_id,
                 vm_id.as_str(),
                 &destination_observe_id,
+                Some((&migration_id, operation_ids.destination.as_str())),
             )
             .await?;
         let now_ms = Self::now_ms();
@@ -9359,6 +9382,7 @@ impl LifecycleServiceImplementation {
             &destination_observe_id,
             destination_node_id,
             vm_id.as_str(),
+            &migration_id,
             now_ms,
         )
         .map_err(Self::map_core_migration_preflight_error)?;
