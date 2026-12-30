@@ -17,6 +17,7 @@ use crate::node_agent_credentials::{
     issue_or_rotate_node_agent_credential_on, IssuedNodeAgentCredential,
     PreparedNodeAgentCredential,
 };
+use crate::node_enrollment::{JoinTokenValidation, NodeEnrollmentRepository};
 use crate::nodes::{NodeInventoryInput, NodeRepository, NodeUpsertInput, NodeVersionInput};
 use crate::vtep::VtepRepository;
 use crate::StoreError;
@@ -51,6 +52,20 @@ pub struct EnrollmentCommit<'a> {
     /// enrollment (serials + fingerprints + validity windows + server IP SAN).
     /// Recorded in the same transaction as the node row and token consumption.
     pub migration_tls: Option<&'a IssuedMigrationTlsMetadata>,
+    /// Optional invitation being consumed. When set, the bootstrap token must
+    /// belong to this pending invitation and the presented bootstrap serial
+    /// must match; the invitation is marked consumed and its bootstrap serial
+    /// retired in this transaction.
+    pub invitation_id: Option<&'a str>,
+    /// Bootstrap-certificate serial presented by the enrolling node (bound to
+    /// the invitation when one is supplied).
+    pub bootstrap_serial: Option<&'a str>,
+    /// When set, authenticate with a shared CLI join token instead of a
+    /// bootstrap token; `token` is ignored for authentication.
+    pub join_token: Option<&'a str>,
+    /// Enforce the active/tombstone guard for a `new` node identity before
+    /// consuming any token or upserting the node row.
+    pub enforce_new_node: bool,
 }
 
 /// Result of [`commit_enrollment`]: either enrollment committed, or the
@@ -61,6 +76,9 @@ pub enum EnrollmentCommitOutcome {
         node_credential: Option<IssuedNodeAgentCredential>,
     },
     TokenRejected(BootstrapTokenValidation),
+    JoinTokenRejected(JoinTokenValidation),
+    NodeExists,
+    Tombstoned,
 }
 
 const LEGACY_VTEP_PORT: i32 = 4789;
@@ -103,15 +121,72 @@ pub async fn commit_enrollment(
         }
     }
 
-    let validation = token_repo
-        .validate_and_consume_on(&mut tx, input.token, input.node_id)
+    if input.enforce_new_node || input.invitation_id.is_some() || input.join_token.is_some() {
+        let state: Option<Option<String>> =
+            sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+                .bind(input.node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match state {
+            Some(None) => {
+                tx.rollback().await?;
+                return Ok(EnrollmentCommitOutcome::NodeExists);
+            }
+            Some(Some(_)) => {
+                tx.rollback().await?;
+                return Ok(EnrollmentCommitOutcome::Tombstoned);
+            }
+            None => {}
+        }
+    }
+
+    if let Some(join_token) = input.join_token {
+        let validation =
+            NodeEnrollmentRepository::consume_join_token_on(&mut tx, join_token, input.node_id)
+                .await?;
+        if !matches!(validation, JoinTokenValidation::Valid { .. }) {
+            tx.rollback().await?;
+            return Ok(EnrollmentCommitOutcome::JoinTokenRejected(validation));
+        }
+    } else {
+        let validation = token_repo
+            .validate_and_consume_on(&mut tx, input.token, input.node_id)
+            .await?;
+        if validation != BootstrapTokenValidation::Valid {
+            tx.rollback().await?;
+            return Ok(EnrollmentCommitOutcome::TokenRejected(validation));
+        }
+    }
+
+    if let Some(invitation_id) = input.invitation_id {
+        let token_hash = crate::node_enrollment::sha256(input.token);
+        let validation = NodeEnrollmentRepository::consume_invitation_on(
+            &mut tx,
+            invitation_id,
+            &token_hash,
+            input.node_id,
+            input.bootstrap_serial,
+        )
         .await?;
-    if validation != BootstrapTokenValidation::Valid {
-        tx.rollback().await?;
-        return Ok(EnrollmentCommitOutcome::TokenRejected(validation));
+        if validation != BootstrapTokenValidation::Valid {
+            tx.rollback().await?;
+            return Ok(EnrollmentCommitOutcome::TokenRejected(validation));
+        }
     }
 
     node_repo.upsert_node_on(&mut tx, input.node).await?;
+    if let Some(serial) = input.bootstrap_serial {
+        if input.invitation_id.is_some() {
+            NodeEnrollmentRepository::retire_bootstrap_serial_on(
+                &mut tx,
+                serial,
+                input.node_id,
+                "enrollment_invitation_consumed",
+                None,
+            )
+            .await?;
+        }
+    }
     if let Some(metadata) = input.migration_tls {
         record_issued_migration_tls_on(&mut tx, metadata).await?;
     }

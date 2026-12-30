@@ -23937,13 +23937,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0116");
+        .expect("clean populated pre-0105 database must upgrade through 0117");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        116
+        117
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24145,13 +24145,13 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0115 database must upgrade through 0116");
+        .expect("pre-0115 database must upgrade through 0117");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        116
+        117
     );
     type LegacySnapshotRow = (
         String,
@@ -24349,13 +24349,13 @@ async fn migration_0116_is_additive_and_constrains_media_and_boot_order() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0116 database must upgrade through 0116");
+        .expect("pre-0116 database must upgrade through 0117");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        116
+        117
     );
     let presaved: (i64, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, boot_order_json \
@@ -24826,6 +24826,10 @@ async fn enrollment_commit_records_migration_serials_atomically() {
         vtep_ip: None,
         fabric_identity: None,
         migration_tls: Some(&invalid_metadata),
+        invitation_id: None,
+        bootstrap_serial: None,
+        join_token: None,
+        enforce_new_node: false,
     };
     let error = commit_enrollment(
         &node_repo,
@@ -24855,6 +24859,10 @@ async fn enrollment_commit_records_migration_serials_atomically() {
         vtep_ip: None,
         fabric_identity: None,
         migration_tls: Some(&failing_metadata),
+        invitation_id: None,
+        bootstrap_serial: None,
+        join_token: None,
+        enforce_new_node: false,
     };
     let error = commit_enrollment(
         &node_repo,
@@ -24936,6 +24944,10 @@ async fn enrollment_commit_records_migration_serials_atomically() {
         vtep_ip: None,
         fabric_identity: None,
         migration_tls: Some(&success_metadata),
+        invitation_id: None,
+        bootstrap_serial: None,
+        join_token: None,
+        enforce_new_node: false,
     };
     let outcome = commit_enrollment(&node_repo, &token_repo, &vtep_repo, &success, Some(&audit))
         .await

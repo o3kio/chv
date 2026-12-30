@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod health;
 pub mod leases;
 pub mod migrations;
+pub mod node_enrollment;
 pub mod nodes;
 pub mod operations;
 pub mod router;

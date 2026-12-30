@@ -917,6 +917,9 @@ install_artifacts_tarball() {
     install -m 0755 "${extract_dir}/bin/chv-stord" /usr/bin/
     install -m 0755 "${extract_dir}/bin/chv-nwd" /usr/bin/
     install -m 0755 "${extract_dir}/bin/chvctl" /usr/bin/
+    if [ -f "${extract_dir}/bin/chv-node-join" ]; then
+        install -m 0755 "${extract_dir}/bin/chv-node-join" /usr/bin/
+    fi
 
     rm -rf "${CHV_UI_DIR:?}"
     mkdir -p "$CHV_UI_DIR"
@@ -2878,7 +2881,7 @@ uninstall() {
     # a silent fallback: package-manager failures above already warned).
     info "Removing binaries, units, and shared trees..."
     rm -f /usr/bin/chv-controlplane /usr/bin/chv-agent \
-          /usr/bin/chv-stord /usr/bin/chv-nwd /usr/bin/chvctl
+          /usr/bin/chv-stord /usr/bin/chv-nwd /usr/bin/chvctl /usr/bin/chv-node-join
     # Remove tarball-owned vendor units and pristine legacy /etc copies.
     # Operator-modified /etc units are local configuration and survive.
     if chv_load_systemd_unit_layout; then

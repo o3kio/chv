@@ -78,6 +78,7 @@ mod network_exposures;
 mod networks;
 mod nfs_mounts;
 mod node_agent_credentials;
+mod node_enrollment;
 mod nodes;
 mod notification_outbox;
 mod observed_state;
@@ -187,6 +188,13 @@ pub use nfs_mounts::{
 pub use node_agent_credentials::{
     IssuedNodeAgentCredential, NodeAgentCredentialRepository, NodeAgentCredentialRow,
     PreparedNodeAgentCredential,
+};
+pub use node_enrollment::{
+    CancelInvitationOutcome, CreateInvitationInput, CreateInvitationOutcome, CreateJoinTokenInput,
+    CreateJoinTokenOutcome, EnrollmentInvitation, EnrollmentInvitationView, EnrollmentNodeState,
+    JoinTokenValidation, NodeEnrollmentRepository, NodeJoinToken, NodeJoinTokenView,
+    INTENT_KIND_NEW, INTENT_KIND_REENROLL, INVITATION_STATUS_CANCELLED, INVITATION_STATUS_CONSUMED,
+    INVITATION_STATUS_EXPIRED, INVITATION_STATUS_PENDING,
 };
 pub use nodes::{
     inject_nmi_authority_from_key, inject_nmi_key_with_authority, volume_copy_authority_from_key,

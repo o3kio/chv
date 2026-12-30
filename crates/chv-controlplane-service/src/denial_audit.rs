@@ -54,6 +54,7 @@ pub enum DenialReason {
     MissingCertificate,
     UnusableSerial,
     RevokedSerial,
+    ForbiddenCertificateClass,
 }
 
 impl DenialReason {
@@ -62,6 +63,7 @@ impl DenialReason {
             Self::MissingCertificate => "missing_certificate",
             Self::UnusableSerial => "unusable_serial",
             Self::RevokedSerial => "revoked_serial",
+            Self::ForbiddenCertificateClass => "forbidden_certificate_class",
         }
     }
 }

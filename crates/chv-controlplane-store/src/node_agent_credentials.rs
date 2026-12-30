@@ -256,6 +256,12 @@ impl NodeAgentCredentialRepository {
         &self.pool
     }
 
+    /// Whether a usable credential-encryption key is configured. Read-only
+    /// capability probe; never logs or returns key material.
+    pub fn encryption_available(&self) -> bool {
+        self.crypto.key_source() != crate::CredentialKeySource::NotConfigured
+    }
+
     /// Validate and encrypt a fresh credential without writing anything.
     /// Callers run this before consuming a bootstrap token or minting
     /// certificates so an unavailable key fails closed with no side effects.

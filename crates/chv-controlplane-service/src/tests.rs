@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use crate::lifecycle::LifecycleService;
 
+mod node_enrollment_flow;
+mod node_enrollment_http;
+
 // Mock CertificateIssuer for enrollment tests
 struct MockCertIssuer;
 #[async_trait::async_trait]

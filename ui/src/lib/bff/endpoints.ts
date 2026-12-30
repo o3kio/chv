@@ -18,12 +18,19 @@ export function nodeRehomeEndpoint(nodeId: string, limit?: number): string {
 	return `/v1/nodes/${encoded}/rehome${query}`;
 }
 
+export function nodeEnrollmentInvitationEndpoint(invitationId: string): string {
+	return `/v1/nodes/enrollment-invitations/${encodeURIComponent(invitationId)}`;
+}
+
 export const BFFEndpoints = {
 	overview: '/v1/overview',
 	listNodes: '/v1/nodes',
 	getNode: '/v1/nodes/get',
 	mutateNode: '/v1/nodes/mutate',
 	enrollNode: '/v1/nodes/enroll',
+	enrollmentCapabilities: '/v1/nodes/enrollment-capabilities',
+	enrollmentInvitations: '/v1/nodes/enrollment-invitations',
+	cancelEnrollmentInvitation: '/v1/nodes/enrollment-invitations/cancel',
 	listVms: '/v1/vms',
 	getVm: '/v1/vms/get',
 	createVm: '/v1/vms/create',

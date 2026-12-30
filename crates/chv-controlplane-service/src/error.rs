@@ -166,6 +166,7 @@ impl From<ControlPlaneServiceError> for tonic::Status {
                 403 => Status::permission_denied(format!("{code}: {message}")),
                 404 => Status::not_found(format!("{code}: {message}")),
                 409 => Status::failed_precondition(format!("{code}: {message}")),
+                429 => Status::resource_exhausted(format!("{code}: {message}")),
                 501 => Status::unimplemented(format!("{code}: {message}")),
                 503 => Status::unavailable(format!("{code}: {message}")),
                 _ => Status::internal(format!("{code}: {message}")),
@@ -213,6 +214,17 @@ mod tests {
     /// Node-scoped operator RPCs (e.g. resolve_inspect_required_operation)
     /// fail closed on the control plane and must surface as gRPC
     /// `Unimplemented`, never as an internal error.
+    #[test]
+    fn rate_limit_cluster_api_maps_to_resource_exhausted() {
+        let status = tonic::Status::from(ControlPlaneServiceError::ClusterApi {
+            status: 429,
+            code: "ENROLLMENT_RATE_LIMITED".into(),
+            message: "too many enrollment attempts".into(),
+        });
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(status.message().contains("ENROLLMENT_RATE_LIMITED"));
+    }
+
     #[test]
     fn unsupported_maps_to_tonic_unimplemented() {
         let status = tonic::Status::from(ControlPlaneServiceError::Unsupported(

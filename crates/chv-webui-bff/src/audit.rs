@@ -865,6 +865,16 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/nodes/mutate" => ("node.mutate", "node"),
         "/v1/nodes/enroll" => ("node.enroll", "node"),
         "/v1/nodes/revoke-certificate" => ("node.revoke_certificate", "node"),
+        "/v1/nodes/enrollment-invitations" => (
+            "node.enrollment_invitation_create",
+            "node_enrollment_invitation",
+        ),
+        "/v1/nodes/enrollment-invitations/cancel" => (
+            "node.enrollment_invitation_cancel",
+            "node_enrollment_invitation",
+        ),
+        "/v1/nodes/join-tokens" => ("node.join_token_create", "node_join_token"),
+        "/v1/nodes/join-tokens/revoke" => ("node.join_token_revoke", "node_join_token"),
         "/v1/maintenance/windows/create" => ("maintenance_window.create", "maintenance_window"),
         "/v1/maintenance/windows/cancel" => ("maintenance_window.cancel", "maintenance_window"),
         "/v1/monitoring/alert-rules/create" => ("alert_rule.create", "alert_rule"),
@@ -1175,6 +1185,31 @@ fn resource_id_from_path(path: &str) -> Option<String> {
             // the id; cancel sets window_id via ticket.set_resource).
             None
         }
+        "nodes" => {
+            if third == "enrollment-invitations" {
+                match segments.get(3) {
+                    Some(id)
+                        if !id.is_empty() && *id != "cancel" && !PATH_ACTION_WORDS.contains(id) =>
+                    {
+                        Some((*id).to_string())
+                    }
+                    _ => None,
+                }
+            } else if third == "join-tokens" {
+                match segments.get(3) {
+                    Some(id)
+                        if !id.is_empty() && *id != "revoke" && !PATH_ACTION_WORDS.contains(id) =>
+                    {
+                        Some((*id).to_string())
+                    }
+                    _ => None,
+                }
+            } else if PATH_ACTION_WORDS.contains(&third) {
+                None
+            } else {
+                Some(third.to_string())
+            }
+        }
         _ => {
             if PATH_ACTION_WORDS.contains(&third) {
                 None
@@ -1237,6 +1272,48 @@ mod tests {
         assert_eq!(class.action, "node.revoke_certificate");
         assert_eq!(class.resource_kind.as_deref(), Some("node"));
         assert_eq!(class.resource_id, None);
+    }
+
+    #[test]
+    fn node_enrollment_mutations_are_audited_with_non_secret_resources() {
+        let class = classify_mutation(&Method::POST, "/v1/nodes/enrollment-invitations")
+            .expect("invitation create mutation");
+        assert_eq!(class.action, "node.enrollment_invitation_create");
+        assert_eq!(
+            class.resource_kind.as_deref(),
+            Some("node_enrollment_invitation")
+        );
+        assert_eq!(class.resource_id, None);
+
+        let class = classify_mutation(&Method::POST, "/v1/nodes/enrollment-invitations/cancel")
+            .expect("invitation cancel mutation");
+        assert_eq!(class.action, "node.enrollment_invitation_cancel");
+        assert_eq!(
+            class.resource_kind.as_deref(),
+            Some("node_enrollment_invitation")
+        );
+        assert_eq!(class.resource_id, None);
+
+        let class = classify_mutation(&Method::POST, "/v1/nodes/join-tokens")
+            .expect("join token create mutation");
+        assert_eq!(class.action, "node.join_token_create");
+        assert_eq!(class.resource_kind.as_deref(), Some("node_join_token"));
+
+        let class = classify_mutation(&Method::POST, "/v1/nodes/join-tokens/revoke")
+            .expect("join token revoke mutation");
+        assert_eq!(class.action, "node.join_token_revoke");
+        assert_eq!(class.resource_kind.as_deref(), Some("node_join_token"));
+
+        assert!(classify_mutation(&Method::GET, "/v1/nodes/enrollment-invitations").is_none());
+        assert!(classify_mutation(&Method::GET, "/v1/nodes/enrollment-capabilities").is_none());
+        assert_eq!(
+            resource_id_from_path("/v1/nodes/enrollment-invitations/inv-1").as_deref(),
+            Some("inv-1")
+        );
+        assert_eq!(
+            resource_id_from_path("/v1/nodes/join-tokens/tok-1").as_deref(),
+            Some("tok-1")
+        );
     }
 
     #[test]

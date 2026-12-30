@@ -2,7 +2,9 @@ use crate::audit_coupling::AdoptedAudit;
 use crate::enrollment::EnrollmentService;
 use crate::inventory::InventoryService;
 use crate::lifecycle::LifecycleService;
-use crate::peer_identity::{verify_peer_matches, InsecurePeer, PeerCertificateSerial, PeerNodeId};
+use crate::peer_identity::{
+    verify_peer_matches, InsecurePeer, PeerCertificateClass, PeerCertificateSerial, PeerNodeId,
+};
 use crate::reconcile::ReconcileService;
 use crate::revocation::RevocationSnapshot;
 use crate::telemetry::TelemetryService;
@@ -787,12 +789,38 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         // must not be able to enroll a *different* node id. Running before
         // the service call means a mismatched attempt cannot consume the
         // one-time bootstrap token.
+        let insecure = request.extensions().get::<InsecurePeer>().is_some();
+        let mut requested_node_id: Option<NodeId> = None;
         if let Some(asserted) = inventory_node_id.as_deref() {
             let requested = NodeId::new(asserted.to_string())
                 .map_err(|e| Status::invalid_argument(format!("invalid node_id: {}", e)))?;
             verify_peer_matches(request.extensions(), &requested, "enroll_node")
                 .map_err(Status::from)?;
+            requested_node_id = Some(requested);
         }
+        let (presented_serial, peer_class) = if insecure {
+            (None, None)
+        } else {
+            if request.extensions().get::<PeerNodeId>().is_none() {
+                return Err(Status::unauthenticated("peer mTLS certificate required"));
+            }
+            let class = request
+                .extensions()
+                .get::<PeerCertificateClass>()
+                .copied()
+                .unwrap_or(PeerCertificateClass::LegacyUnmarked);
+            let serial = request
+                .extensions()
+                .get::<PeerCertificateSerial>()
+                .and_then(|serial| serial.0.clone());
+            if let Some(requested) = requested_node_id.as_ref() {
+                self.service
+                    .authorize_enroll_peer(requested, serial.as_deref(), class)
+                    .await
+                    .map_err(Status::from)?;
+            }
+            (serial, Some(class))
+        };
         let mut context = GrpcAuditContext::new(
             self.audit.as_ref(),
             &request,
@@ -821,7 +849,67 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         let peer_addr = request.remote_addr();
         let result = self
             .service
-            .enroll_node(request.into_inner(), peer_addr, coupling.as_ref())
+            .enroll_node_with_peer(
+                request.into_inner(),
+                peer_addr,
+                coupling.as_ref(),
+                presented_serial,
+                peer_class,
+            )
+            .instrument(_span)
+            .await
+            .map_err(tonic::Status::from)
+            .map(Response::new);
+        if let Ok(response) = &result {
+            if let Some(issued_node_id) = non_empty(&response.get_ref().issued_node_id) {
+                context.resource_id = Some(issued_node_id);
+            }
+        }
+        finish_audited(
+            self.audit.as_ref(),
+            &context,
+            ticket.as_ref(),
+            coupling.as_ref(),
+            result,
+        )
+        .await
+    }
+
+    async fn get_enrollment_trust(
+        &self,
+        _request: Request<proto::EnrollmentTrustRequest>,
+    ) -> Result<Response<proto::EnrollmentTrustResponse>, Status> {
+        self.service
+            .enrollment_trust()
+            .await
+            .map(Response::new)
+            .map_err(Status::from)
+    }
+
+    async fn join_node(
+        &self,
+        request: Request<proto::JoinNodeRequest>,
+    ) -> Result<Response<proto::JoinNodeResponse>, Status> {
+        let asserted_node_id = non_empty(&request.get_ref().node_id);
+        let mut context = GrpcAuditContext::new(
+            self.audit.as_ref(),
+            &request,
+            "JoinNode",
+            ENROLLMENT_SERVICE_PATH,
+            Some("node"),
+            asserted_node_id,
+            Some("join_token"),
+        )
+        .await;
+        let op_id = extract_op_id(&request).unwrap_or_default();
+        let _span = tracing::info_span!("join_node", %op_id);
+        let ticket = self.audit.as_ref().map(|_| GrpcAuditTicket::mint());
+        let outbox_insert = ticket.as_ref().map(|ticket| ticket.outbox_insert(&context));
+        let coupling = adopted_coupling(ticket.as_ref(), outbox_insert.as_ref());
+        let peer_addr = request.remote_addr();
+        let result = self
+            .service
+            .join_node(request.into_inner(), peer_addr, coupling.as_ref())
             .instrument(_span)
             .await
             .map_err(tonic::Status::from)
@@ -862,6 +950,17 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         let outbox_insert = ticket.as_ref().map(|ticket| ticket.outbox_insert(&context));
         let coupling = adopted_coupling(ticket.as_ref(), outbox_insert.as_ref());
         let result = async {
+            if request.extensions().get::<InsecurePeer>().is_none() {
+                let class = request
+                    .extensions()
+                    .get::<PeerCertificateClass>()
+                    .copied()
+                    .unwrap_or(PeerCertificateClass::LegacyUnmarked);
+                self.service
+                    .authorize_managed_peer(class)
+                    .await
+                    .map_err(Status::from)?;
+            }
             enforce_peer_node_id(
                 &request,
                 &request.get_ref().node_id,
@@ -929,6 +1028,17 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         let outbox_insert = ticket.as_ref().map(|ticket| ticket.outbox_insert(&context));
         let coupling = adopted_coupling(ticket.as_ref(), outbox_insert.as_ref());
         let result = async {
+            if request.extensions().get::<InsecurePeer>().is_none() {
+                let class = request
+                    .extensions()
+                    .get::<PeerCertificateClass>()
+                    .copied()
+                    .unwrap_or(PeerCertificateClass::LegacyUnmarked);
+                self.service
+                    .authorize_managed_peer(class)
+                    .await
+                    .map_err(Status::from)?;
+            }
             enforce_peer_node_id(
                 &request,
                 &request.get_ref().node_id,

@@ -75,6 +75,32 @@ Get/detail routes are not cached and observe the new state immediately; the
 next list read after the TTL is current. This is bounded eventual consistency,
 not a correctness claim of immediate list convergence.
 
+### Add Host Enrollment Flow (#1350)
+
+The `/nodes` inventory exposes an admin-only **Add host** action backed by the
+BFF enrollment routes. The action is enabled only when the stored role is
+`admin` and `GET /v1/nodes/enrollment-capabilities` reports ready; otherwise it
+renders disabled with an explicit role or capability/unavailable-reason hint
+(server-side authorization still enforces admin, CSRF, and
+`must_change_password=false`).
+
+The modal is staged: identity (`node_id`, optional display name, required
+canonical unicast management IP) -> explicit issue confirmation -> one-time
+join bundle download -> pending verification/waiting. The bundle is held only
+in memory, never rendered as key/token fields, never persisted to
+localStorage/sessionStorage/logs/toasts/URLs, and cleared on close, unmount,
+route navigation, or session reset; Blob object URLs are revoked immediately
+after download. Pending invitations are listed separately from enrolled node
+counts and detail routes, poll their non-secret status with backoff, stop on
+terminal/close/unmount/error, and invalidate `nodes:` caches through
+`mutateWithRefresh()` when consumed or cancelled. Administrative cancellation
+requires a confirmation dialog and is admin-only.
+
+CLI enrollment (`chvctl node join-token create|list|revoke`) shares the same
+BFF service contracts. Joined nodes start with the console explicitly
+unavailable (`console_enabled = false`) and no `jwt.secret`; per-node console
+trust remains ADR-029 §6.1 work.
+
 ## State Architecture
 
 ### Single Source of Truth

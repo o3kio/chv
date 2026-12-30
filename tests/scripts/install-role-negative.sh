@@ -551,6 +551,180 @@ else
     echo "SKIP: openssl is not installed; node cert/token/JWT ordering cases need a bootstrap cert." >&2
 fi
 
+# ---------------------------------------------------------------------------
+# Online join input contracts (#1350). Parse-only validation must never open a
+# bundle or token path; join is a fresh-host-only mode mutually exclusive with
+# legacy node credentials and --wipe.
+# ---------------------------------------------------------------------------
+ca_fp="$(printf 'a%.0s' {1..64})"
+join_token_base=(
+    --role=node
+    --join-token-env CHV_JOIN_TOKEN
+    --control-plane-url https://192.0.2.12:8443
+    --ca-fingerprint "${ca_fp}"
+    --node-id node-a
+    --advertise-addr 192.0.2.11
+)
+
+expect_validation_ok node --role=node --join-bundle /nonexistent/chv-join-node-a.chvjoin
+expect_validation_ok node --role=node --join-bundle /nonexistent/chv-join-node-a.chvjoin \
+    --advertise-addr 192.0.2.11
+expect_validation_ok node "${join_token_base[@]}"
+expect_validation_ok node --role=node --join-token-stdin \
+    --control-plane-url https://192.0.2.12:8443 --ca-fingerprint "${ca_fp}" \
+    --node-id node-a --advertise-addr 192.0.2.11
+expect_validation_ok node "${join_token_base[@]}" --agent-bind 127.0.0.1:9444
+
+expect_refusal "requires --role=control-plane or --role=node" --join-bundle /tmp/x
+expect_refusal "not valid with --role=control-plane" --role=control-plane \
+    --control-plane-address 192.0.2.12 --join-bundle /tmp/x
+expect_refusal "does not support --wipe" --role=node --wipe --join-bundle /tmp/x
+expect_refusal "mutually exclusive with --join-token" --role=node --join-bundle /tmp/x \
+    --join-token-env CHV_JOIN_TOKEN
+expect_refusal "not valid with --join-bundle" --role=node --join-bundle /tmp/x --node-id node-a
+expect_refusal "not valid with --join-bundle" --role=node --join-bundle /tmp/x \
+    --control-plane-url https://192.0.2.12:8443
+expect_refusal "mutually exclusive with --join-token" --role=node --join-bundle /tmp/x --join-token-stdin
+expect_refusal "IP literal" --role=node --join-bundle /tmp/x --advertise-addr node-a.lab
+expect_refusal "unicast management address" --role=node --join-bundle /tmp/x \
+    --advertise-addr 127.0.0.1
+expect_refusal "mutually exclusive with join mode" --role=node --join-bundle /tmp/x \
+    --bootstrap-token deadbeef
+expect_refusal "mutually exclusive with join mode" "${join_token_base[@]}" \
+    --jwt-secret-file /nonexistent/jwt.secret
+expect_refusal "not valid with join mode" "${join_token_base[@]}" --confirm-clean-pki
+expect_refusal "exactly one of --join-token-env" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --ca-fingerprint "${ca_fp}" \
+    --node-id node-a --advertise-addr 192.0.2.11
+expect_refusal "exactly one of --join-token-env" "${join_token_base[@]}" \
+    --join-token-file /tmp/token
+expect_refusal "requires --control-plane-url" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --ca-fingerprint "${ca_fp}" --node-id node-a --advertise-addr 192.0.2.11
+expect_refusal "requires --node-id" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --control-plane-url https://192.0.2.12:8443 --ca-fingerprint "${ca_fp}" \
+    --advertise-addr 192.0.2.11
+expect_refusal "invalid --node-id" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --control-plane-url https://192.0.2.12:8443 --ca-fingerprint "${ca_fp}" \
+    --node-id 'bad/id' --advertise-addr 192.0.2.11
+expect_refusal "https:// URL" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --control-plane-url http://192.0.2.12:8443 --ca-fingerprint "${ca_fp}" \
+    --node-id node-a --advertise-addr 192.0.2.11
+expect_refusal "requires --ca-fingerprint" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a --advertise-addr 192.0.2.11
+expect_refusal "64-character SHA-256" --role=node --join-token-env CHV_JOIN_TOKEN \
+    --control-plane-url https://192.0.2.12:8443 --ca-fingerprint abc --node-id node-a \
+    --advertise-addr 192.0.2.11
+expect_refusal "unicast management address" "${join_token_base[@]}" --advertise-addr 127.0.0.1
+# Parse-only validation of a bundle path must not open the path: a directory
+# with mode 000 (root cannot be blocked by mode, but unprivileged test can)
+# and a nonexistent path both validate. The positive cases above already prove
+# the nonexistent path works; check that no read was attempted under strace-
+# free means by using a FIFO path that would block if opened.
+fifo_path="${guard_tmp}/join-bundle.fifo"
+mkfifo "${fifo_path}"
+if ! timeout 5 env CHV_INSTALL_ROLE_VALIDATE_ONLY=1 bash "${INSTALL}" \
+    --role=node --join-bundle "${fifo_path}" >/dev/null 2>&1; then
+    FAIL "parse-only validation opened the join bundle path"
+fi
+
+# Fresh-host preflight refuses existing CHV config/state and active services
+# before any mutation. Exercise the sourced helper directly.
+fresh_case() {
+    local label="$1" expect="$2" setup="$3"
+    local case_root="${guard_tmp}/join-${label}"
+    mkdir -p "${case_root}/etc" "${case_root}/data"
+    local case_out case_status
+    set +e
+    case_out="$(
+        set --
+        # shellcheck source=/dev/null
+        source "${INSTALL}" >/dev/null 2>&1
+        CHV_CONFIG_DIR="${case_root}/etc"
+        CHV_DATA_DIR="${case_root}/data"
+        CHV_DB_PATH="${case_root}/data/controlplane.db"
+        systemctl() { return 1; }
+        list_chv_runtime_processes() { :; }
+        eval "${setup}"
+        node_join_fresh_host_preflight 2>&1
+    )"
+    case_status=$?
+    set -e
+    if [ "${expect}" = "refuse" ]; then
+        if [ "${case_status}" -eq 0 ] || [[ "${case_out}" != *"fresh host"* ]]; then
+            FAIL "join preflight (${label}) did not refuse existing host; status=${case_status} output=${case_out}"
+        fi
+    elif [ "${case_status}" -ne 0 ]; then
+        FAIL "join preflight (${label}) refused a fresh host; status=${case_status} output=${case_out}"
+    fi
+}
+fresh_case clean allow :
+fresh_case config refuse 'printf "node_id = \"x\"\n" > "${CHV_CONFIG_DIR}/agent.toml"'
+fresh_case shared-secret refuse ': > "${CHV_CONFIG_DIR}/jwt_secret"'
+fresh_case db refuse 'printf "x\n" > "${CHV_DB_PATH}"'
+fresh_case identity refuse 'mkdir -p "${CHV_DATA_DIR}/agent/identity/g1"; : > "${CHV_DATA_DIR}/agent/identity/g1/client.crt"'
+fresh_case service refuse 'systemctl() { [ "$1" = "is-active" ]; }'
+
+# The token helper is invoked with the environment variable NAME (never the
+# token value), and public metadata is revalidated before use.
+stage_case="${guard_tmp}/join-stage"
+mkdir -p "${stage_case}/release/bin" "${stage_case}/run"
+cat > "${stage_case}/release/bin/chv-node-join" <<'HELPER'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" > "${JOIN_ARGV_LOG:?}"
+mode="$1"; shift
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --out-dir) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out"
+printf 'node-a\n' > "$out/node_id"
+printf 'https://192.0.2.12:8443\n' > "$out/control_plane_url"
+printf '192.0.2.11\n' > "$out/advertise_addr"
+printf '9443\n' > "$out/agent_grpc_port"
+HELPER
+chmod +x "${stage_case}/release/bin/chv-node-join"
+token_value="chv_jtok_$(printf 'b%.0s' {1..64})"
+set +e
+stage_out="$(
+    set --
+    # shellcheck source=/dev/null
+    source "${INSTALL}" >/dev/null 2>&1
+    INSTALL_CHV_ROLE=node
+    INSTALL_CHV_JOIN_BUNDLE=""
+    INSTALL_CHV_JOIN_TOKEN_ENV=CHV_JOIN_TOKEN
+    INSTALL_CHV_JOIN_TOKEN_FILE=""
+    INSTALL_CHV_JOIN_TOKEN_STDIN=0
+    INSTALL_CHV_CONTROL_PLANE_URL=https://192.0.2.12:8443
+    INSTALL_CHV_CA_FINGERPRINT="${ca_fp}"
+    INSTALL_CHV_NODE_ID=node-a
+    INSTALL_CHV_ADVERTISE_ADDR=192.0.2.11
+    INSTALL_CHV_AGENT_BIND=0.0.0.0:9443
+    EXTRACT_DIR="${stage_case}/release"
+    ROLE_STAGE_DIR="${stage_case}/run"
+    JOIN_ARGV_LOG="${stage_case}/argv"
+    export JOIN_ARGV_LOG
+    CHV_JOIN_TOKEN="${token_value}"
+    export CHV_JOIN_TOKEN
+    stage_node_join_inputs 2>&1
+)"
+stage_status=$?
+set -e
+if [ "${stage_status}" -ne 0 ]; then
+    FAIL "join token staging failed with fake helper; status=${stage_status} output=${stage_out}"
+elif [ "$(cat "${stage_case}/argv")" = "" ]; then
+    FAIL "fake join helper was not invoked"
+elif grep -Fq "${token_value}" "${stage_case}/argv"; then
+    FAIL "join token value was passed in helper argv"
+elif [[ "$(cat "${stage_case}/argv")" != *"--token-env CHV_JOIN_TOKEN"* ]]; then
+    FAIL "join helper did not receive --token-env NAME; argv=$(cat "${stage_case}/argv")"
+elif [[ ! -s "${stage_case}/run/join/node_id" ]]; then
+    FAIL "join staging did not preserve helper metadata"
+fi
+
 if [ "${failures}" -ne 0 ]; then
     echo "install role negative test FAILED (${failures} failure(s))." >&2
     exit 1

@@ -217,6 +217,27 @@ The existing `/etc/chv/certs/agent-client.{crt,key}` (`CN=<node_id>` with
 credential, not the steady-state `node-client` identity. The two MUST NOT be
 conflated; the bootstrap certificate is retired once enrollment completes.
 
+**Certificate classes (implemented, #1350).** To enforce that separation,
+issued node leaves carry an explicit OU marker: `chv-cert-class=managed` for
+steady-state/rotation identities and `chv-cert-class=bootstrap` for short-lived
+enrollment identities (clientAuth only, no serverAuth). `EnrollNode` accepts
+bootstrap-class leaves (and unmarked legacy leaves only under the explicit
+compatibility gate); steady-state, rotation, and reporting RPCs accept only
+managed-class leaves (plus unmarked legacy while the gate is open). Setting
+`CHV_STRICT_NODE_CERT_CLASS=1` closes the legacy window and rejects unmarked
+leaves everywhere. The class is derived from the presented X.509 leaf, never
+from wire fields or tokens. Invitation and cancellation paths synchronously
+retire bootstrap serials on consume/cancel/expiry.
+
+**Token-only CSR enrollment (implemented, #1350).** `EnrollmentService` also
+exposes unauthenticated-at-TLS-level `GetEnrollmentTrust` (public CA PEMs only)
+and bearer-token `JoinNode`: the agent generates keypairs locally, submits
+CSRs, and receives managed-class client/server leaves plus the one-time
+per-node credential, with node private keys never leaving the host. The gRPC
+listener admits missing client certificates only for these methods; all
+enrollment admin/read BFF routes remain authenticated, CSRF-protected, and
+role-gated over the existing WebUI edge.
+
 The control plane has its own client identity for dispatch:
 
 | Identity | Issued by | EKU | Used for |
@@ -349,6 +370,11 @@ Console is not multiplexed onto the gRPC listener.
 - Console token signing is still pending the P2 work described above; the
   per-node dispatch credential below is separate and does not change console
   authentication.
+- Nodes enrolled through the online add-host/join-token paths start with
+  `console_enabled = false`, do not write or materialize `/etc/chv/jwt.secret`,
+  and explicitly report the console as unavailable until this per-node console
+  trust model is implemented. Skipping the console secret materialization is
+  deliberate; it is not a silent fallback to the shared symmetric secret.
 
 #### 6.2 Per-node agent dispatch credential (implemented, #1054)
 

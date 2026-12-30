@@ -4012,32 +4012,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let console_bind = config.console_bind.clone();
-    let console_listener = match ConsoleServer::try_bind(&console_bind).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            tracing::error!(
-                bind = %console_bind,
-                error = %e,
-                "FATAL: console server cannot bind"
-            );
-            // Adoption above already attached live consoles: exit via the
-            // same clean-close discipline as the graceful paths so an
-            // early-startup failure cannot freeze a running guest.
-            process_adapter.drain_and_close_consoles().await;
-            return Err(e.into());
-        }
-    };
-    let console_server = ConsoleServer::new(
-        vm_runtime.clone(),
-        config.effective_console_jwt_secret(),
-        config.runtime_dir.clone(),
-    );
-    tokio::spawn(async move {
-        if let Err(e) = console_server.run(console_listener).await {
-            warn!(error = %e, bind = %console_bind, "console server exited");
-        }
-    });
+    if config.console_enabled {
+        let console_bind = config.console_bind.clone();
+        let console_listener = match ConsoleServer::try_bind(&console_bind).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                tracing::error!(
+                    bind = %console_bind,
+                    error = %e,
+                    "FATAL: console server cannot bind"
+                );
+                // Adoption above already attached live consoles: exit via the
+                // same clean-close discipline as the graceful paths so an
+                // early-startup failure cannot freeze a running guest.
+                process_adapter.drain_and_close_consoles().await;
+                return Err(e.into());
+            }
+        };
+        let console_server = ConsoleServer::new(
+            vm_runtime.clone(),
+            config.effective_console_jwt_secret(),
+            config.runtime_dir.clone(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = console_server.run(console_listener).await {
+                warn!(error = %e, bind = %console_bind, "console server exited");
+            }
+        });
+    } else {
+        info!(
+            "serial console is explicitly disabled for this node (console_enabled = false); \
+             console access is unavailable until per-node console trust is configured"
+        );
+    }
 
     // Metrics HTTP server for Prometheus scraping
     let metrics_bind_addr = resolve_metrics_bind(config.metrics_bind.as_deref());
@@ -7178,6 +7185,20 @@ mod tests {
             &self,
             _request: Request<proto::RotateNodeCertificateRequest>,
         ) -> Result<Response<proto::RotateNodeCertificateResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn get_enrollment_trust(
+            &self,
+            _request: Request<proto::EnrollmentTrustRequest>,
+        ) -> Result<Response<proto::EnrollmentTrustResponse>, Status> {
+            Err(Status::unimplemented("not used by this test"))
+        }
+
+        async fn join_node(
+            &self,
+            _request: Request<proto::JoinNodeRequest>,
+        ) -> Result<Response<proto::JoinNodeResponse>, Status> {
             Err(Status::unimplemented("not used by this test"))
         }
 

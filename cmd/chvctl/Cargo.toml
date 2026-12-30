@@ -65,7 +65,7 @@ bcrypt = { workspace = true }
 sqlx = { workspace = true }
 axum = { workspace = true }
 chv-config = { path = "../../crates/chv-config" }
-chv-controlplane-store = { path = "../../crates/chv-controlplane-store" }
+chv-controlplane-store = { path = "../../crates/chv-controlplane-store", features = ["test-util"] }
 chv-controlplane-service = { path = "../../crates/chv-controlplane-service" }
 chv-webui-bff = { path = "../../crates/chv-webui-bff" }
 chv-webui-bff-api = { path = "../../gen/rust/chv-webui-bff-api" }

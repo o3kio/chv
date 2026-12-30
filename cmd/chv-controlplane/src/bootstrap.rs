@@ -872,15 +872,120 @@ pub async fn build_service(
         }
     };
 
+    let cert_issuer = if let (Some(ca_cert_path), Some(ca_key_path)) =
+        (&config.tls.ca_cert_path, &config.tls.ca_key_path)
+    {
+        let ca_cert_pem = tokio::fs::read_to_string(ca_cert_path).await.map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("failed to read CA certificate: {}", e))
+        })?;
+        let ca_key_pem = tokio::fs::read_to_string(ca_key_path).await.map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("failed to read CA key: {}", e))
+        })?;
+
+        Some(
+            Arc::new(chv_controlplane_service::CaBackedCertificateIssuer::new(
+                &ca_cert_pem,
+                &ca_key_pem,
+            )?) as Arc<dyn chv_controlplane_service::CertificateIssuer>,
+        )
+    } else {
+        None
+    };
+
+    // Online node enrollment (#1350). Public trust anchors are read from the
+    // configured public CA paths; missing files leave the capability honestly
+    // unavailable rather than failing control-plane startup (add-host must
+    // never interrupt an existing cluster).
+    let node_enrollment_public_url = match config.node_enrollment.public_url.as_deref() {
+        Some(raw) => match chv_controlplane_service::validate_public_url(raw) {
+            Ok(url) => Some(url),
+            Err(error) => {
+                tracing::warn!(%error, "invalid [node_enrollment].public_url; online enrollment disabled");
+                None
+            }
+        },
+        None => None,
+    };
+    let node_enrollment_installer_base_url = match config
+        .node_enrollment
+        .installer_base_url
+        .as_deref()
+    {
+        Some(raw) => match chv_controlplane_service::validate_public_url(raw) {
+            Ok(url) => Some(url),
+            Err(error) => {
+                tracing::warn!(%error, "invalid [node_enrollment].installer_base_url; using public_url");
+                None
+            }
+        },
+        None => node_enrollment_public_url.clone(),
+    };
+    async fn read_optional_pem(path: Option<&std::path::PathBuf>, label: &str) -> Option<String> {
+        let path = path?;
+        match tokio::fs::read_to_string(path).await {
+            Ok(contents) if !contents.trim().is_empty() => Some(contents),
+            Ok(_) => {
+                tracing::warn!(%label, "public CA file is empty; online enrollment stays unavailable");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%label, %error, "failed to read public CA file; online enrollment stays unavailable");
+                None
+            }
+        }
+    }
+    let cp_server_ca_pem = read_optional_pem(
+        config.node_enrollment.cp_server_ca_cert_path.as_ref(),
+        "cp_server_ca_cert_path",
+    )
+    .await;
+    let cp_client_ca_pem = read_optional_pem(
+        config.node_enrollment.cp_client_ca_cert_path.as_ref(),
+        "cp_client_ca_cert_path",
+    )
+    .await;
+    let node_ca_pem = read_optional_pem(config.tls.ca_cert_path.as_ref(), "tls.ca_cert_path").await;
+    let node_enrollment_service = Arc::new(
+        chv_controlplane_service::NodeEnrollmentService::new(
+            chv_controlplane_store::NodeEnrollmentRepository::new(pool.clone()),
+            node_repo.clone(),
+            cert_issuer.clone(),
+            Some(chv_controlplane_store::CertificateRevocationRepository::new(pool.clone())),
+            Some(node_agent_credential_repo.clone()),
+            config.deployment.topology,
+        )
+        .with_public_url(node_enrollment_public_url)
+        .with_installer_base_url(node_enrollment_installer_base_url)
+        .with_public_trust(
+            cp_server_ca_pem.clone(),
+            cp_client_ca_pem.clone(),
+            node_ca_pem.clone(),
+        ),
+    );
+    let node_enrollment_state = Arc::new(
+        chv_controlplane_service::api::node_enrollment::NodeEnrollmentAdminState {
+            service: node_enrollment_service,
+        },
+    );
+    let node_enrollment_browser = Some((
+        chv_controlplane_service::api::node_enrollment::node_enrollment_viewer_router(
+            node_enrollment_state.clone(),
+        ),
+        chv_controlplane_service::api::node_enrollment::node_enrollment_admin_router(
+            node_enrollment_state,
+        ),
+    ));
+
     // #1208: keep a clone for the durable image upload/delete recovery worker;
     // it only needs the shared pool + mutation service and cache handle.
     let image_recovery_state = bff_state.clone();
-    let router = chv_controlplane_service::api::router::admin_router_with_guest_agents_and_tls(
+    let router = chv_controlplane_service::api::router::admin_router_with_invitations_and_tls(
         bff_state,
         convergence_metrics.clone(),
         config.webui.clone(),
         agent_browser,
         agent_ingest_router,
+        node_enrollment_browser,
         chv_common::build_info::BuildInfo::new(
             env!("CHV_VERSION"),
             env!("CHV_GIT_SHA"),
@@ -982,26 +1087,6 @@ pub async fn build_service(
         }
     });
 
-    let cert_issuer = if let (Some(ca_cert_path), Some(ca_key_path)) =
-        (&config.tls.ca_cert_path, &config.tls.ca_key_path)
-    {
-        let ca_cert_pem = tokio::fs::read_to_string(ca_cert_path).await.map_err(|e| {
-            ControlPlaneServiceError::Internal(format!("failed to read CA certificate: {}", e))
-        })?;
-        let ca_key_pem = tokio::fs::read_to_string(ca_key_path).await.map_err(|e| {
-            ControlPlaneServiceError::Internal(format!("failed to read CA key: {}", e))
-        })?;
-
-        Some(
-            Arc::new(chv_controlplane_service::CaBackedCertificateIssuer::new(
-                &ca_cert_pem,
-                &ca_key_pem,
-            )?) as Arc<dyn chv_controlplane_service::CertificateIssuer>,
-        )
-    } else {
-        None
-    };
-
     let mut enrollment_service = EnrollmentServiceImplementation::new(
         node_repo.clone(),
         token_repo.clone(),
@@ -1012,7 +1097,11 @@ pub async fn build_service(
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
     )
-    .with_node_agent_credentials(node_agent_credential_repo.clone());
+    .with_node_agent_credentials(node_agent_credential_repo.clone())
+    .with_node_enrollment_repository(chv_controlplane_store::NodeEnrollmentRepository::new(
+        pool.clone(),
+    ))
+    .with_public_trust(cp_server_ca_pem, cp_client_ca_pem, node_ca_pem);
     if let Some(issuer) = migration_tls_issuer.as_ref() {
         enrollment_service =
             enrollment_service.with_migration_tls_issuer(issuer.clone(), migrations_network_cidr);
@@ -1103,8 +1192,16 @@ pub async fn build_service(
                     e
                 ))
             })?;
-            server_tls =
-                server_tls.client_ca_root(tonic::transport::Certificate::from_pem(client_ca_pem));
+            // #1350: the TLS listener must admit handshakes that present no
+            // client certificate so the token-only `JoinNode` and public
+            // `GetEnrollmentTrust` RPCs can be reached before a node owns an
+            // identity. Every steady-state service (and the mTLS-only
+            // enrollment RPCs) still rejects a missing/mismatched peer
+            // certificate in its interceptor/handler; see
+            // `PeerIdentityInterceptor::allow_missing_peer_certificate`.
+            server_tls = server_tls
+                .client_ca_root(tonic::transport::Certificate::from_pem(client_ca_pem))
+                .client_auth_optional(true);
         }
         tls_config = Some(server_tls);
     }

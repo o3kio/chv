@@ -75,6 +75,33 @@ fn generated_control_plane_config_passes_the_multi_host_gates() {
         "role install must configure the ADR-056 migration CA key on the control plane: {:?}",
         migration.ca_key_path
     );
+    let enrollment = cfg.node_enrollment;
+    assert_eq!(
+        enrollment.public_url.as_deref(),
+        Some("https://192.0.2.12:8443"),
+        "role install must configure the node-enrollment gRPC endpoint"
+    );
+    assert_eq!(
+        enrollment.installer_base_url.as_deref(),
+        Some("https://192.0.2.12"),
+        "role install must configure the edge URL that serves /install-node.sh"
+    );
+    assert!(
+        enrollment
+            .cp_server_ca_cert_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("cp-server-ca.crt")),
+        "node enrollment must expose the CP server CA path: {:?}",
+        enrollment.cp_server_ca_cert_path
+    );
+    assert!(
+        enrollment
+            .cp_client_ca_cert_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("cp-client-ca.crt")),
+        "node enrollment must expose the CP client CA path: {:?}",
+        enrollment.cp_client_ca_cert_path
+    );
 }
 
 #[test]
@@ -106,6 +133,52 @@ fn generated_agent_config_passes_the_multi_host_gates() {
         cfg.effective_console_jwt_secret().len() >= 32,
         "the shared secret must satisfy the agent's minimum length"
     );
+}
+
+#[test]
+fn generated_join_agent_configs_disable_console_and_never_write_jwt_secret() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    render(tmp.path());
+
+    for name in ["agent-join-bundle.toml", "agent-join-token.toml"] {
+        let path = tmp.path().join(name);
+        let text = std::fs::read_to_string(&path).expect("read join agent config");
+        assert!(
+            !text.contains("jwt_secret"),
+            "{name} must not contain jwt_secret"
+        );
+        let cfg = load_agent_config(Some(&path))
+            .unwrap_or_else(|error| panic!("{name} must load: {error}"));
+        assert_eq!(cfg.deployment.topology, DeploymentTopology::MultiHost);
+        assert!(
+            !cfg.console_enabled,
+            "{name} must explicitly disable the console"
+        );
+        assert_eq!(cfg.node_id, "node-a");
+        assert!(cfg
+            .control_plane_ca_cert_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("cp-server-ca.crt")));
+        let grpc = cfg.agent.grpc.as_ref().expect("[agent.grpc] is required");
+        assert_eq!(grpc.port, 9443);
+        assert_eq!(grpc.advertise_addr.to_string(), "192.0.2.11");
+    }
+
+    let bundle = load_agent_config(Some(&tmp.path().join("agent-join-bundle.toml")))
+        .expect("load bundle join config");
+    assert!(
+        bundle.bootstrap_token_path.is_some(),
+        "bundle join must point at the installed one-time bootstrap token"
+    );
+    assert!(bundle.tls_cert_path.is_some() && bundle.tls_key_path.is_some());
+
+    let token = load_agent_config(Some(&tmp.path().join("agent-join-token.toml")))
+        .expect("load token join config");
+    assert!(
+        token.bootstrap_token_path.is_none(),
+        "token join is already enrolled and must not carry bootstrap paths"
+    );
+    assert!(token.tls_cert_path.is_none() && token.tls_key_path.is_none());
 }
 
 #[test]

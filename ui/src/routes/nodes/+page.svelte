@@ -2,6 +2,8 @@
 	import type { PageData } from './$types';
 	import { onMount } from 'svelte';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
+	import AddHostControl from '#lib/components/nodes/AddHostControl.svelte';
+	import NodeEnrollmentSidebar from '#lib/components/nodes/NodeEnrollmentSidebar.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import {
@@ -25,6 +27,7 @@
 	let { data }: { data: PageData } = $props();
 
 	const model = $derived(data.nodes);
+	const enrollment = $derived(data.enrollment);
 	const items = $derived(model.items);
 	const receivedAtMs = $derived(model.metadata_received_at_ms ?? null);
 	let nowMs = $state(Date.now());
@@ -154,7 +157,7 @@
 	stale={model.stale ?? false}
 	emptyTitle="No hosts found"
 	emptyDescription="Adjust your search criteria or enroll a new host."
-	emptyHint="New hosts must be enrolled via the control-plane CLI."
+	emptyHint="Use Add host to issue a one-time enrollment invitation for a fresh compute node."
 	{columns}
 	rows={tableRows}
 	rowHref={(row) => `/nodes/${row.node_id}`}
@@ -163,7 +166,16 @@
 	pagination={model.page}
 	onPageChange={handlePageChange}
 >
+	{#snippet headerActions()}
+		<AddHostControl
+			loadState={enrollment.state}
+			capabilities={enrollment.capabilities}
+			error={enrollment.error}
+		/>
+	{/snippet}
+
 	{#snippet sidebar()}
+		<NodeEnrollmentSidebar overview={enrollment} />
 		<SectionCard title="Host health" icon={AlertCircle} badgeLabel={String(attentionNodes.length)}>
 			{#if attentionNodes.length === 0}
 				<p class="empty-hint">No host on this page reports degradation or active alerts.</p>

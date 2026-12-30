@@ -6,9 +6,10 @@
 		title: string;
 		description: string;
 		hint: string;
+		action?: import('svelte').Snippet;
 	}
 
-	let { variant, title, description, hint }: Props = $props();
+	let { variant, title, description, hint, action }: Props = $props();
 
 	const Icon = $derived(
 		variant === 'loading' ? LoaderCircle : variant === 'error' ? AlertTriangle : Inbox
@@ -23,6 +24,9 @@
 		<div class="text-(length:--chv-text-base) font-bold text-(--content-text) uppercase tracking-wider">{title}</div>
 		<p class="mt-2 text-(length:--chv-text-sm) text-(--content-muted) max-w-[400px]">{description}</p>
 		<p class="mt-3 text-(length:--chv-text-xs) text-(--content-muted) italic">{hint}</p>
+		{#if action}
+			<div class="mt-4">{@render action()}</div>
+		{/if}
 		{#if variant === 'loading'}
 			<div class="grid gap-2 mt-4 w-full max-w-[300px]" aria-hidden="true">
 				<span class="block h-1 rounded-xs bg-(--content-border) relative overflow-hidden skeleton-bar"></span>

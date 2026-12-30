@@ -16,7 +16,7 @@ verify_install_state() {
     local pkg_type="${1:-}"
 
     info "Checking installed binaries..."
-    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd; do
+    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd chv-node-join; do
         if [[ -x "/usr/bin/${bin}" ]]; then
             info "  Found: /usr/bin/${bin}"
         else
@@ -159,7 +159,7 @@ verify_remove_state() {
     info "Checking post-removal state..."
 
     info "Checking binaries were removed..."
-    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd; do
+    for bin in chvctl chv-controlplane chv-agent chv-stord chv-nwd chv-node-join; do
         if [[ -e "/usr/bin/${bin}" ]]; then
             error "Binary still present after remove: /usr/bin/${bin}"
         else

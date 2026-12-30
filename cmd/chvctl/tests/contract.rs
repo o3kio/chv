@@ -842,10 +842,74 @@ impl Harness {
         // UI stays disabled (the [webui] fail-closed default): these
         // rows drive the API surface only.
         let metrics = chv_controlplane_service::convergence_metrics::new_shared();
-        let app = chv_controlplane_service::api::router::admin_router(
+
+        // #1350: mount the online node-enrollment routes on the same router so
+        // `chvctl node join-token create|list|revoke` runs against the real BFF
+        // handlers, not a mock. The test CAs are throwaway rcgen roots.
+        fn test_ca(common_name: &str) -> (String, String) {
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let key = rcgen::KeyPair::generate().expect("generate test CA key");
+            let cert = params.self_signed(&key).expect("self-sign test CA");
+            (cert.pem(), key.serialize_pem())
+        }
+        let (node_ca_pem, node_ca_key_pem) = test_ca("Contract Node Enrollment CA");
+        let (cp_server_ca_pem, _) = test_ca("Contract CP Server CA");
+        let (cp_client_ca_pem, _) = test_ca("Contract CP Client CA");
+        let issuer = Arc::new(
+            chv_controlplane_service::CaBackedCertificateIssuer::new(
+                &node_ca_pem,
+                &node_ca_key_pem,
+            )
+            .expect("CA-backed issuer"),
+        );
+        let enrollment_service = Arc::new(
+            chv_controlplane_service::NodeEnrollmentService::new(
+                chv_controlplane_store::NodeEnrollmentRepository::new(pool.clone()),
+                NodeRepository::new(pool.clone()),
+                Some(issuer),
+                Some(chv_controlplane_store::CertificateRevocationRepository::new(pool.clone())),
+                Some(
+                    chv_controlplane_store::NodeAgentCredentialRepository::with_crypto(
+                        pool.clone(),
+                        chv_controlplane_store::test_util::test_credential_encryption(),
+                    ),
+                ),
+                chv_config::DeploymentTopology::MultiHost,
+            )
+            .with_public_url(Some("https://cp.example.test:8443".to_string()))
+            .with_public_trust(
+                Some(cp_server_ca_pem),
+                Some(cp_client_ca_pem),
+                Some(node_ca_pem),
+            ),
+        );
+        let enrollment_state = Arc::new(
+            chv_controlplane_service::api::node_enrollment::NodeEnrollmentAdminState {
+                service: enrollment_service,
+            },
+        );
+        let enrollment_browser = Some((
+            chv_controlplane_service::api::node_enrollment::node_enrollment_viewer_router(
+                enrollment_state.clone(),
+            ),
+            chv_controlplane_service::api::node_enrollment::node_enrollment_admin_router(
+                enrollment_state,
+            ),
+        ));
+        let app = chv_controlplane_service::api::router::admin_router_with_invitations_and_tls(
             state,
             metrics,
             chv_config::WebUiConfig::default(),
+            None,
+            None,
+            enrollment_browser,
+            chv_common::build_info::BuildInfo::unknown(),
+            false,
         );
 
         let request_count = Arc::new(AtomicUsize::new(0));
@@ -4975,6 +5039,153 @@ async fn node_revoke_certificate_row() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].certificate_serial, "0a3f7b2c");
     assert_eq!(rows[0].reason, "host compromise");
+}
+
+/// `chvctl node join-token create|list|revoke` — #1350. Admin-only enrollment
+/// token flow against the real BFF handlers: one-time secret output, non-secret
+/// list, and revoke future joins without touching enrolled nodes.
+#[tokio::test]
+async fn node_join_token_create_list_revoke_row() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("admin").await;
+
+    async fn run_chvctl_ok(url: &str, token: &str, args: &[&str]) -> String {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-join-token-output-test",
+            )
+            .args([
+                "--server",
+                url,
+                "--token",
+                token,
+                "--allow-version-mismatch",
+            ])
+            .args(args)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("run chvctl {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "{args:?}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    let created = run_chvctl_ok(
+        &h.url,
+        &token,
+        &[
+            "node",
+            "join-token",
+            "create",
+            "--label",
+            "rack-a",
+            "--ttl",
+            "30m",
+            "--max-uses",
+            "2",
+            "--intended-node-id",
+            "hv-02",
+        ],
+    )
+    .await;
+    assert!(created.contains("shown once"), "{created}");
+    assert!(created.contains("chv_jtok_"), "{created}");
+    assert!(created.contains("CP server CA SHA-256:"), "{created}");
+    assert!(created.contains("One-liner"), "{created}");
+    assert!(created.contains("--node-id 'hv-02'"), "{created}");
+    let plaintext = created
+        .lines()
+        .find_map(|line| line.strip_prefix("Join token (shown once; store securely): "))
+        .expect("create output token line")
+        .trim()
+        .to_string();
+    assert!(plaintext.starts_with("chv_jtok_"));
+    assert_eq!(plaintext.len(), "chv_jtok_".len() + 64);
+
+    let (token_id, stored_hash): (String, String) = sqlx::query_as(
+        "SELECT token_id, token_hash FROM node_join_tokens WHERE intended_node_id = 'hv-02'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("read join token row");
+    assert_eq!(stored_hash, chv_common::sha256_hex(&plaintext));
+    assert_ne!(stored_hash, plaintext);
+
+    let listed = run_chvctl_ok(
+        &h.url,
+        &token,
+        &["node", "join-token", "list", "--output", "json"],
+    )
+    .await;
+    let list_json: serde_json::Value = serde_json::from_str(listed.trim()).expect("list JSON");
+    let rows = list_json.as_array().expect("join token list array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("token_id").and_then(|v| v.as_str()),
+        Some(token_id.as_str())
+    );
+    assert_eq!(
+        rows[0].get("label").and_then(|v| v.as_str()),
+        Some("rack-a")
+    );
+    assert!(!listed.contains(&plaintext), "list leaked token material");
+    assert!(rows[0].get("token").is_none());
+    assert!(rows[0].get("token_hash").is_none());
+
+    let revoked = run_chvctl_ok(
+        &h.url,
+        &token,
+        &[
+            "node",
+            "join-token",
+            "revoke",
+            &token_id,
+            "--reason",
+            "lot changed",
+        ],
+    )
+    .await;
+    assert!(revoked.contains("revoked"), "{revoked}");
+    let revoked_at: Option<String> =
+        sqlx::query_scalar("SELECT revoked_at FROM node_join_tokens WHERE token_id = ?")
+            .bind(&token_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("read token");
+    assert!(revoked_at.is_some());
+
+    // Non-admin attempts fail at the server role gate.
+    let viewer_token = h.seed_jwt_as("viewer").await;
+    let denied = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env(
+            "XDG_CONFIG_HOME",
+            "/nonexistent/chvctl-join-token-output-test",
+        )
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &viewer_token,
+            "--allow-version-mismatch",
+            "node",
+            "join-token",
+            "list",
+        ])
+        .output()
+        .await
+        .expect("run viewer chvctl");
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("403")
+            || String::from_utf8_lossy(&denied.stdout).contains("403"),
+        "viewer must receive 403: {} {}",
+        String::from_utf8_lossy(&denied.stdout),
+        String::from_utf8_lossy(&denied.stderr)
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -5,9 +5,10 @@
 		title: string;
 		description: string;
 		hint?: string;
+		action?: import('svelte').Snippet;
 	}
 
-	let { title, description, hint = '' }: Props = $props();
+	let { title, description, hint = '', action }: Props = $props();
 </script>
 
-<InfrastructureState variant="empty" {title} {description} {hint} />
+<InfrastructureState variant="empty" {title} {description} {hint} {action} />

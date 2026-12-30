@@ -121,6 +121,15 @@ INSTALL_CHV_JWT_SECRET_FILE="${INSTALL_CHV_JWT_SECRET_FILE:-}"
 # confirms (or wipes) so an agent user cannot inherit control-plane authority.
 INSTALL_CHV_ROTATE_JWT_SECRET="${INSTALL_CHV_ROTATE_JWT_SECRET:-0}"
 INSTALL_CHV_CONFIRM_CLEAN_PKI="${INSTALL_CHV_CONFIRM_CLEAN_PKI:-0}"
+# Online node join inputs (#1350). Join modes are fresh-host-only alternate
+# node input contracts; they never reuse the legacy credential flags or the
+# role reinstall path. `--agent-bind` and `--advertise-addr` (bundle mode) are
+# the only safe overrides.
+INSTALL_CHV_JOIN_BUNDLE="${INSTALL_CHV_JOIN_BUNDLE:-}"
+INSTALL_CHV_JOIN_TOKEN_ENV="${INSTALL_CHV_JOIN_TOKEN_ENV:-}"
+INSTALL_CHV_JOIN_TOKEN_FILE="${INSTALL_CHV_JOIN_TOKEN_FILE:-}"
+INSTALL_CHV_JOIN_TOKEN_STDIN="${INSTALL_CHV_JOIN_TOKEN_STDIN:-0}"
+INSTALL_CHV_CA_FINGERPRINT="${INSTALL_CHV_CA_FINGERPRINT:-}"
 
 # Parse CLI flags
 while [ "$#" -gt 0 ]; do
@@ -209,6 +218,27 @@ while [ "$#" -gt 0 ]; do
         --jwt-secret-file=*) INSTALL_CHV_JWT_SECRET_FILE="${1#*=}" ;;
         --rotate-jwt-secret) INSTALL_CHV_ROTATE_JWT_SECRET=1 ;;
         --confirm-clean-pki) INSTALL_CHV_CONFIRM_CLEAN_PKI=1 ;;
+        --join-bundle)
+            INSTALL_CHV_JOIN_BUNDLE="${2:?--join-bundle requires a value}"
+            shift
+            ;;
+        --join-bundle=*) INSTALL_CHV_JOIN_BUNDLE="${1#*=}" ;;
+        --join-token-env)
+            INSTALL_CHV_JOIN_TOKEN_ENV="${2:?--join-token-env requires a value}"
+            shift
+            ;;
+        --join-token-env=*) INSTALL_CHV_JOIN_TOKEN_ENV="${1#*=}" ;;
+        --join-token-file)
+            INSTALL_CHV_JOIN_TOKEN_FILE="${2:?--join-token-file requires a value}"
+            shift
+            ;;
+        --join-token-file=*) INSTALL_CHV_JOIN_TOKEN_FILE="${1#*=}" ;;
+        --join-token-stdin) INSTALL_CHV_JOIN_TOKEN_STDIN=1 ;;
+        --ca-fingerprint)
+            INSTALL_CHV_CA_FINGERPRINT="${2:?--ca-fingerprint requires a value}"
+            shift
+            ;;
+        --ca-fingerprint=*) INSTALL_CHV_CA_FINGERPRINT="${1#*=}" ;;
         --)
             shift
             break
@@ -290,11 +320,16 @@ case "$INSTALL_CHV_ROLE" in
             INSTALL_CHV_BOOTSTRAP_CERT INSTALL_CHV_BOOTSTRAP_KEY \
             INSTALL_CHV_CONTROL_PLANE_CA_CERT INSTALL_CHV_CLIENT_CA_CERT \
             INSTALL_CHV_ADVERTISE_ADDR INSTALL_CHV_CONTROL_PLANE_ADDRESS \
-            INSTALL_CHV_CONTROL_PLANE_DNS INSTALL_CHV_JWT_SECRET_FILE; do
+            INSTALL_CHV_CONTROL_PLANE_DNS INSTALL_CHV_JWT_SECRET_FILE \
+            INSTALL_CHV_JOIN_BUNDLE INSTALL_CHV_JOIN_TOKEN_ENV \
+            INSTALL_CHV_JOIN_TOKEN_FILE INSTALL_CHV_CA_FINGERPRINT; do
             if [ -n "${!role_flag:-}" ]; then
                 role_usage_error "role option ${role_flag} requires --role=control-plane or --role=node (all-in-one was selected)"
             fi
         done
+        if [ "$INSTALL_CHV_JOIN_TOKEN_STDIN" = "1" ]; then
+            role_usage_error "join options require --role=node (all-in-one was selected)"
+        fi
         if [ "$INSTALL_CHV_GRPC_BIND_WAS_SET" = "1" ] || [ "$INSTALL_CHV_AGENT_BIND_WAS_SET" = "1" ]; then
             role_usage_error "--grpc-bind/--agent-bind require --role=control-plane or --role=node (all-in-one was selected)"
         fi
@@ -307,11 +342,16 @@ case "$INSTALL_CHV_ROLE" in
             INSTALL_CHV_CONTROL_PLANE_URL INSTALL_CHV_NODE_ID \
             INSTALL_CHV_BOOTSTRAP_TOKEN INSTALL_CHV_BOOTSTRAP_TOKEN_FILE \
             INSTALL_CHV_BOOTSTRAP_CERT INSTALL_CHV_BOOTSTRAP_KEY \
-            INSTALL_CHV_ADVERTISE_ADDR INSTALL_CHV_JWT_SECRET_FILE; do
+            INSTALL_CHV_ADVERTISE_ADDR INSTALL_CHV_JWT_SECRET_FILE \
+            INSTALL_CHV_JOIN_BUNDLE INSTALL_CHV_JOIN_TOKEN_ENV \
+            INSTALL_CHV_JOIN_TOKEN_FILE INSTALL_CHV_CA_FINGERPRINT; do
             if [ -n "${!node_flag:-}" ]; then
                 role_usage_error "node option ${node_flag} is not valid with --role=control-plane"
             fi
         done
+        if [ "$INSTALL_CHV_JOIN_TOKEN_STDIN" = "1" ]; then
+            role_usage_error "join options require --role=node (control-plane was selected)"
+        fi
         if [ "$INSTALL_CHV_AGENT_BIND_WAS_SET" = "1" ]; then
             role_usage_error "--agent-bind is a node option and is not valid with --role=control-plane"
         fi
@@ -345,42 +385,137 @@ case "$INSTALL_CHV_ROLE" in
                 role_usage_error "control-plane option ${cp_flag} is not valid with --role=node"
             fi
         done
-        [ -n "$INSTALL_CHV_CONTROL_PLANE_URL" ] \
-            || role_usage_error "--role=node requires --control-plane-url (the CP HTTPS endpoint, e.g. https://192.168.122.12:8443)"
-        [ -n "$INSTALL_CHV_NODE_ID" ] \
-            || role_usage_error "--role=node requires --node-id"
-        if [ "${#INSTALL_CHV_NODE_ID}" -gt 253 ] \
-            || [[ ! "$INSTALL_CHV_NODE_ID" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
-            role_usage_error "invalid --node-id '${INSTALL_CHV_NODE_ID}': expected 1-253 characters matching [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"
+
+        join_bundle_set=0
+        [ -n "$INSTALL_CHV_JOIN_BUNDLE" ] && join_bundle_set=1
+        join_token_sources=0
+        [ -n "$INSTALL_CHV_JOIN_TOKEN_ENV" ] && join_token_sources=$((join_token_sources + 1))
+        [ -n "$INSTALL_CHV_JOIN_TOKEN_FILE" ] && join_token_sources=$((join_token_sources + 1))
+        [ "$INSTALL_CHV_JOIN_TOKEN_STDIN" = "1" ] && join_token_sources=$((join_token_sources + 1))
+        join_token_requested=0
+        if [ "$join_token_sources" -gt 0 ] || [ -n "$INSTALL_CHV_CA_FINGERPRINT" ]; then
+            join_token_requested=1
         fi
-        case "$INSTALL_CHV_CONTROL_PLANE_URL" in
-            https://?*) ;;
-            *) role_usage_error "--control-plane-url must be an https:// URL (got '${INSTALL_CHV_CONTROL_PLANE_URL}')" ;;
-        esac
-        [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ] \
-            || role_usage_error "--role=node requires --advertise-addr (the unicast management address the control plane dials)"
-        is_ip_literal "$INSTALL_CHV_ADVERTISE_ADDR" \
-            || role_usage_error "--advertise-addr must be an IP literal (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
-        case "$INSTALL_CHV_ADVERTISE_ADDR" in
-            127.*|0.0.0.0|::1|::|fe80:*|ff*)
-                role_usage_error "--advertise-addr must be a unicast management address, not loopback/unspecified/link-local/multicast (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
-                ;;
-        esac
-        is_bind_spec "$INSTALL_CHV_AGENT_BIND" \
-            || role_usage_error "--agent-bind must be an IP:port socket address (got '${INSTALL_CHV_AGENT_BIND}')"
-        if [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN" ] \
-            && [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ] \
-            && [ -z "${CHV_BOOTSTRAP_TOKEN:-}" ]; then
-            role_usage_error "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
+        if [ "$join_bundle_set" = "1" ] && [ "$join_token_requested" = "1" ]; then
+            role_usage_error "--join-bundle is mutually exclusive with --join-token-env/--join-token-file/--join-token-stdin/--ca-fingerprint"
         fi
-        [ -n "$INSTALL_CHV_BOOTSTRAP_CERT" ] \
-            || role_usage_error "--role=node requires --bootstrap-cert (minted on the control plane by scripts/mint-node-bootstrap.sh)"
-        [ -n "$INSTALL_CHV_BOOTSTRAP_KEY" ] \
-            || role_usage_error "--role=node requires --bootstrap-key"
-        [ -n "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" ] \
-            || role_usage_error "--role=node requires --control-plane-ca-cert (cp-server-ca.crt from the control plane)"
-        [ -n "$INSTALL_CHV_CLIENT_CA_CERT" ] \
-            || role_usage_error "--role=node requires --client-ca-cert (cp-client-ca.crt from the control plane)"
+
+        if [ "$join_bundle_set" = "1" ] || [ "$join_token_requested" = "1" ]; then
+            if [ "$INSTALL_CHV_WIPE" = "1" ]; then
+                role_usage_error "join mode does not support --wipe/--fresh; it installs only onto a fresh host"
+            fi
+            if [ "$INSTALL_CHV_CONFIRM_CLEAN_PKI" = "1" ]; then
+                role_usage_error "--confirm-clean-pki is not valid with join mode"
+            fi
+            for legacy_flag in \
+                INSTALL_CHV_BOOTSTRAP_TOKEN INSTALL_CHV_BOOTSTRAP_TOKEN_FILE \
+                INSTALL_CHV_BOOTSTRAP_CERT INSTALL_CHV_BOOTSTRAP_KEY \
+                INSTALL_CHV_CONTROL_PLANE_CA_CERT INSTALL_CHV_CLIENT_CA_CERT \
+                INSTALL_CHV_JWT_SECRET_FILE; do
+                if [ -n "${!legacy_flag:-}" ]; then
+                    role_usage_error "legacy node option ${legacy_flag} is mutually exclusive with join mode"
+                fi
+            done
+            if [ -n "${CHV_BOOTSTRAP_TOKEN:-}" ] || [ -n "${CHV_JWT_SECRET:-}" ]; then
+                role_usage_error "legacy node secrets (CHV_BOOTSTRAP_TOKEN/CHV_JWT_SECRET) are mutually exclusive with join mode"
+            fi
+            is_bind_spec "$INSTALL_CHV_AGENT_BIND" \
+                || role_usage_error "--agent-bind must be an IP:port socket address (got '${INSTALL_CHV_AGENT_BIND}')"
+
+            if [ "$join_bundle_set" = "1" ]; then
+                for bundle_forbidden in \
+                    INSTALL_CHV_CONTROL_PLANE_URL INSTALL_CHV_NODE_ID \
+                    INSTALL_CHV_JOIN_TOKEN_ENV INSTALL_CHV_JOIN_TOKEN_FILE \
+                    INSTALL_CHV_CA_FINGERPRINT; do
+                    if [ -n "${!bundle_forbidden:-}" ]; then
+                        role_usage_error "${bundle_forbidden} is not valid with --join-bundle (the bundle carries the node id and control-plane URL)"
+                    fi
+                done
+                if [ "$INSTALL_CHV_JOIN_TOKEN_STDIN" = "1" ]; then
+                    role_usage_error "--join-token-stdin is not valid with --join-bundle"
+                fi
+                if [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ]; then
+                    is_ip_literal "$INSTALL_CHV_ADVERTISE_ADDR" \
+                        || role_usage_error "--advertise-addr must be an IP literal (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                    case "$INSTALL_CHV_ADVERTISE_ADDR" in
+                        127.*|0.0.0.0|::1|::|fe80:*|ff*)
+                            role_usage_error "--advertise-addr must be a unicast management address, not loopback/unspecified/link-local/multicast (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                            ;;
+                    esac
+                fi
+            else
+                if [ "$join_token_sources" -ne 1 ]; then
+                    role_usage_error "--role=node token join requires exactly one of --join-token-env, --join-token-file, or --join-token-stdin"
+                fi
+                if [ -n "$INSTALL_CHV_JOIN_TOKEN_ENV" ] \
+                    && [[ ! "$INSTALL_CHV_JOIN_TOKEN_ENV" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                    role_usage_error "--join-token-env must be a shell environment variable name (got '${INSTALL_CHV_JOIN_TOKEN_ENV}')"
+                fi
+                [ -n "$INSTALL_CHV_CONTROL_PLANE_URL" ] \
+                    || role_usage_error "--role=node token join requires --control-plane-url (the CP HTTPS endpoint, e.g. https://192.168.122.12:8443)"
+                [ -n "$INSTALL_CHV_NODE_ID" ] \
+                    || role_usage_error "--role=node token join requires --node-id"
+                if [ "${#INSTALL_CHV_NODE_ID}" -gt 253 ] \
+                    || [[ ! "$INSTALL_CHV_NODE_ID" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+                    role_usage_error "invalid --node-id '${INSTALL_CHV_NODE_ID}': expected 1-253 characters matching [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"
+                fi
+                case "$INSTALL_CHV_CONTROL_PLANE_URL" in
+                    https://?*) ;;
+                    *) role_usage_error "--control-plane-url must be an https:// URL (got '${INSTALL_CHV_CONTROL_PLANE_URL}')" ;;
+                esac
+                [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ] \
+                    || role_usage_error "--role=node token join requires --advertise-addr (the unicast management address the control plane dials)"
+                is_ip_literal "$INSTALL_CHV_ADVERTISE_ADDR" \
+                    || role_usage_error "--advertise-addr must be an IP literal (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                case "$INSTALL_CHV_ADVERTISE_ADDR" in
+                    127.*|0.0.0.0|::1|::|fe80:*|ff*)
+                        role_usage_error "--advertise-addr must be a unicast management address, not loopback/unspecified/link-local/multicast (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                        ;;
+                esac
+                [ -n "$INSTALL_CHV_CA_FINGERPRINT" ] \
+                    || role_usage_error "--role=node token join requires --ca-fingerprint (the CP server CA SHA-256 from chvctl node join-token create)"
+                if [[ ! "$INSTALL_CHV_CA_FINGERPRINT" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+                    role_usage_error "--ca-fingerprint must be a 64-character SHA-256 hex digest"
+                fi
+            fi
+        else
+            [ -n "$INSTALL_CHV_CONTROL_PLANE_URL" ] \
+                || role_usage_error "--role=node requires --control-plane-url (the CP HTTPS endpoint, e.g. https://192.168.122.12:8443)"
+            [ -n "$INSTALL_CHV_NODE_ID" ] \
+                || role_usage_error "--role=node requires --node-id"
+            if [ "${#INSTALL_CHV_NODE_ID}" -gt 253 ] \
+                || [[ ! "$INSTALL_CHV_NODE_ID" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+                role_usage_error "invalid --node-id '${INSTALL_CHV_NODE_ID}': expected 1-253 characters matching [A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"
+            fi
+            case "$INSTALL_CHV_CONTROL_PLANE_URL" in
+                https://?*) ;;
+                *) role_usage_error "--control-plane-url must be an https:// URL (got '${INSTALL_CHV_CONTROL_PLANE_URL}')" ;;
+            esac
+            [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ] \
+                || role_usage_error "--role=node requires --advertise-addr (the unicast management address the control plane dials)"
+            is_ip_literal "$INSTALL_CHV_ADVERTISE_ADDR" \
+                || role_usage_error "--advertise-addr must be an IP literal (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+            case "$INSTALL_CHV_ADVERTISE_ADDR" in
+                127.*|0.0.0.0|::1|::|fe80:*|ff*)
+                    role_usage_error "--advertise-addr must be a unicast management address, not loopback/unspecified/link-local/multicast (got '${INSTALL_CHV_ADVERTISE_ADDR}')"
+                    ;;
+            esac
+            is_bind_spec "$INSTALL_CHV_AGENT_BIND" \
+                || role_usage_error "--agent-bind must be an IP:port socket address (got '${INSTALL_CHV_AGENT_BIND}')"
+            if [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN" ] \
+                && [ -z "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ] \
+                && [ -z "${CHV_BOOTSTRAP_TOKEN:-}" ]; then
+                role_usage_error "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
+            fi
+            [ -n "$INSTALL_CHV_BOOTSTRAP_CERT" ] \
+                || role_usage_error "--role=node requires --bootstrap-cert (minted on the control plane by scripts/mint-node-bootstrap.sh)"
+            [ -n "$INSTALL_CHV_BOOTSTRAP_KEY" ] \
+                || role_usage_error "--role=node requires --bootstrap-key"
+            [ -n "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" ] \
+                || role_usage_error "--role=node requires --control-plane-ca-cert (cp-server-ca.crt from the control plane)"
+            [ -n "$INSTALL_CHV_CLIENT_CA_CERT" ] \
+                || role_usage_error "--role=node requires --client-ca-cert (cp-client-ca.crt from the control plane)"
+        fi
         ;;
     *)
         role_usage_error "invalid --role value: ${INSTALL_CHV_ROLE} (expected all-in-one, control-plane, or node)"
@@ -454,6 +589,15 @@ NODE_BOOTSTRAP_KEY_STAGED=""
 NODE_BOOTSTRAP_TOKEN_STAGED=""
 NODE_CP_CA_STAGED=""
 NODE_CLIENT_CA_STAGED=""
+# Populated only by join-mode preflight/staging.
+JOIN_MODE_KIND=""
+JOIN_STAGE_DIR=""
+JOIN_NODE_ID=""
+JOIN_CONTROL_PLANE_URL=""
+JOIN_ADVERTISE_ADDR=""
+JOIN_AGENT_GRPC_PORT=""
+JOIN_IDENTITY_GENERATION=""
+ROLE_RELEASE_PREPARED=0
 # Set only when this run temporarily clears the bootstrap admin's
 # must_change_password flag. cleanup() must not mutate an existing deployment
 # when a re-run refuses at the persistent-data guard.
@@ -1634,6 +1778,13 @@ install_binaries_and_assets() {
         install -m 755 "${EXTRACT_DIR}/bin/chvctl" /usr/bin/
     else
         warn "Release tarball carries no bin/chvctl; any existing /usr/bin/chvctl was left untouched."
+    fi
+    # Enrollment helper used by the add-host / join-token flow. Older
+    # tarballs predate it; keep installing without failing.
+    if [ -f "${EXTRACT_DIR}/bin/chv-node-join" ]; then
+        install -m 755 "${EXTRACT_DIR}/bin/chv-node-join" /usr/bin/
+    else
+        warn "Release tarball carries no bin/chv-node-join; online node join is unavailable until upgraded."
     fi
 
     info "Installing Web UI assets..."
@@ -4334,7 +4485,7 @@ wipe_deployment() {
     rm -rf "${CHV_MIGRATIONS_DIR}" "${CHV_MONITORING_MIGRATIONS_DIR}"
     # Remove binaries
     rm -f /usr/bin/chv-controlplane /usr/bin/chv-agent \
-          /usr/bin/chv-stord /usr/bin/chv-nwd
+          /usr/bin/chv-stord /usr/bin/chv-nwd /usr/bin/chv-node-join
     # Remove nginx config, websocket/console maps, and installer-managed Web UI TLS flags
     rm -f "${CHV_NGINX_DIR}/sites-available/chv" "${CHV_NGINX_DIR}/sites-enabled/chv" \
           "${CHV_NGINX_DIR}/conf.d/chv-websocket-map.conf" \
@@ -4412,7 +4563,27 @@ cleanup() {
 # where the database, migrations and PKI live.
 render_controlplane_multihost_config() {
     local out="$1" grpc_bind="$2" jwt_secret="$3"
+    local cp_address="${4:-${CP_ADDRESS:-}}"
     local pki_dir="${CHV_CONFIG_DIR}/pki"
+    local enrollment_block=""
+    if [ -n "$cp_address" ]; then
+        local grpc_port="${grpc_bind##*:}"
+        local url_host="$cp_address"
+        case "$cp_address" in
+            *:*) [[ "$cp_address" == \[* ]] || url_host="[${cp_address}]" ;;
+        esac
+        enrollment_block="
+[node_enrollment]
+public_url = \"https://${url_host}:${grpc_port}\"
+"
+        if edge_tls_enabled; then
+            enrollment_block+="installer_base_url = \"https://${url_host}\"
+"
+        fi
+        enrollment_block+="cp_server_ca_cert_path = \"${pki_dir}/cp-server-ca.crt\"
+cp_client_ca_cert_path = \"${pki_dir}/cp-client-ca.crt\"
+"
+    fi
 
     mkdir -p "$(dirname "$out")"
     write_role_config "$out" 0640 "$CHV_USER" <<EOF
@@ -4456,7 +4627,7 @@ ca_cert_path     = "${pki_dir}/node-ca.crt"
 [migration]
 ca_cert_path = "${pki_dir}/migration-ca.crt"
 ca_key_path  = "${pki_dir}/migration-ca.key"
-
+${enrollment_block}
 [webui]
 enabled = true
 dir = "${CHV_UI_DIR}"
@@ -4513,6 +4684,63 @@ allowed_client_identity = "chv-controlplane-client"
 EOF
 }
 
+# Render the multi-host agent TOML for a joined node. Joined nodes never
+# receive the fleet-wide jwt.secret; the console is explicitly disabled until
+# per-node console trust exists (ADR-029 section 6.1). Bundle joins carry the
+# one-time bootstrap cert/key/token paths; token joins are already enrolled and
+# start from the staged managed identity generation (bootstrap paths omitted).
+render_agent_join_config() {
+    local out="$1" cp_url="$2" node_id="$3"
+    local agent_bind="$4" advertise_addr="$5"
+    local bootstrap_crt="${6:-}" bootstrap_key="${7:-}"
+    local pki_dir="${CHV_CONFIG_DIR}/pki"
+    local agent_port="${agent_bind##*:}"
+    local bootstrap_block=""
+    if [ -n "$bootstrap_crt" ]; then
+        bootstrap_block="bootstrap_token_path = \"${CHV_CONFIG_DIR}/bootstrap.token\"
+tls_cert_path = \"${bootstrap_crt}\"
+tls_key_path = \"${bootstrap_key}\"
+"
+    fi
+
+    mkdir -p "$(dirname "$out")"
+    write_role_config "$out" 0640 "$CHV_USER" <<EOF
+deployment.topology = "multi-host"
+
+socket_path = "/run/chv/agent/api.sock"
+runtime_dir = "${CHV_DATA_DIR}/agent"
+log_level = "info"
+control_plane_addr = "${cp_url}"
+control_plane_ca_cert_path = "${pki_dir}/cp-server-ca.crt"
+node_id = "${node_id}"
+metrics_bind = "127.0.0.1:9901"
+stord_socket = "/run/chv/stord/api.sock"
+nwd_socket = "/run/chv/nwd/api.sock"
+chv_binary_path = "/usr/bin/cloud-hypervisor"
+stord_binary_path = "/usr/bin/chv-stord"
+nwd_binary_path = "/usr/bin/chv-nwd"
+cache_path = "${CHV_DATA_DIR}/cache/agent-cache.json"
+authority_mode = "core-managed"
+core_store_path = "${CHV_DATA_DIR}/agent/core.db"
+core_api_socket_path = "/run/chv/core/core-v1.sock"
+core_archive_path = "${CHV_DATA_DIR}/agent/node-cache-v1.archive"
+storage_base_dir = "${CHV_DATA_DIR}/storage"
+console_enabled = false
+${bootstrap_block}
+stord_path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
+stord_config_path = "${CHV_CONFIG_DIR}/stord.toml"
+nwd_config_path = "${CHV_CONFIG_DIR}/nwd.toml"
+
+[agent.grpc]
+bind = "${agent_bind}"
+allow_wildcard_bind = true
+advertise_addr = "${advertise_addr}"
+port = ${agent_port}
+client_ca_path = "${pki_dir}/cp-client-ca.crt"
+allowed_client_identity = "chv-controlplane-client"
+EOF
+}
+
 # Install only the payload the role runs. A control-plane-only host has no
 # agent/stord/nwd; a node has no control plane, UI, or migrations.
 install_role_binaries() {
@@ -4542,6 +4770,11 @@ install_role_binaries() {
             install -m 755 "${EXTRACT_DIR}/bin/chv-agent" /usr/bin/
             install -m 755 "${EXTRACT_DIR}/bin/chv-stord" /usr/bin/
             install -m 755 "${EXTRACT_DIR}/bin/chv-nwd"   /usr/bin/
+            if [ -f "${EXTRACT_DIR}/bin/chv-node-join" ]; then
+                install -m 755 "${EXTRACT_DIR}/bin/chv-node-join" /usr/bin/
+            elif is_node_join_mode; then
+                fatal "release tarball is missing bin/chv-node-join, required for node join"
+            fi
             ;;
         *)
             fatal "install_role_binaries called with role ${INSTALL_CHV_ROLE}"
@@ -4853,7 +5086,7 @@ install_control_plane_role() {
 
     render_controlplane_multihost_config \
         "${CHV_CONFIG_DIR}/controlplane.toml" \
-        "$INSTALL_CHV_GRPC_BIND" "$JWT_SECRET"
+        "$INSTALL_CHV_GRPC_BIND" "$JWT_SECRET" "$cp_address"
 
     create_encryption_env
     install_systemd_services
@@ -4996,6 +5229,309 @@ refuse_control_plane_keys_on_node() {
     warn "Deleting control-plane/all-in-one private keys before the node install: ${found[*]}"
     rm -f "${found[@]}"
     rm -f "${CHV_CONFIG_DIR}/pki/cp-server.crt" "${CHV_CONFIG_DIR}/pki/cp-client.crt"
+}
+
+# True when --role=node selected one of the online join input contracts.
+is_node_join_mode() {
+    [ "$INSTALL_CHV_ROLE" = "node" ] || return 1
+    [ -n "$INSTALL_CHV_JOIN_BUNDLE" ] \
+        || [ -n "$INSTALL_CHV_JOIN_TOKEN_ENV" ] \
+        || [ -n "$INSTALL_CHV_JOIN_TOKEN_FILE" ] \
+        || [ "$INSTALL_CHV_JOIN_TOKEN_STDIN" = "1" ]
+}
+
+# Online join is new-host-only: refuse to touch a host that already runs CHV,
+# carries CHV identity/config/database/workload state, or has CHV processes.
+# This runs before any download, package install, config write, service stop,
+# or network change so a refusal is completely side-effect-free.
+node_join_fresh_host_preflight() {
+    local active=() existing=() svc procs
+    for svc in chv-controlplane chv-agent chv-stord chv-nwd; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            active+=("$svc")
+        fi
+    done
+    if [ "${#active[@]}" -gt 0 ]; then
+        fatal "node join requires a fresh host: CHV service(s) already active: ${active[*]}. Decommission the existing deployment before joining this host."
+    fi
+
+    procs="$(list_chv_runtime_processes)"
+    if [ -n "$procs" ]; then
+        fatal "node join requires a fresh host: CHV runtime process(es) already running:
+${procs}"
+    fi
+
+    # Same persistent-state contract as persistent_data_present(), inlined
+    # because this preflight runs before main() reaches the nested helper
+    # definitions later in the file.
+    if { [ -d "${CHV_DATA_DIR}/agent/vms" ] \
+            && [ -n "$(ls -A "${CHV_DATA_DIR}/agent/vms" 2>/dev/null)" ]; } \
+        || { [ -d "${CHV_DATA_DIR}/storage/localdisk" ] \
+            && [ -n "$(ls -A "${CHV_DATA_DIR}/storage/localdisk" 2>/dev/null)" ]; } \
+        || { [ -d "${CHV_DATA_DIR}/images" ] \
+            && [ -n "$(find "${CHV_DATA_DIR}/images" -mindepth 1 -maxdepth 1 \
+                ! -name "ubuntu-noble-${CHV_ARCH}.img" \
+                ! -name "ubuntu-noble-${CHV_ARCH}.img.tmp" -print -quit 2>/dev/null)" ]; } \
+        || [ -f "$CHV_DB_PATH" ] \
+        || ls "${CHV_DATA_DIR}/agent/"*.img >/dev/null 2>&1; then
+        fatal "node join requires a fresh host: existing CHV workload or database state was found under ${CHV_DATA_DIR} or ${CHV_DB_PATH}. Decommission or wipe the existing deployment explicitly before joining this host."
+    fi
+
+    for f in \
+        "${CHV_CONFIG_DIR}/agent.toml" "${CHV_CONFIG_DIR}/controlplane.toml" \
+        "${CHV_CONFIG_DIR}/stord.toml" "${CHV_CONFIG_DIR}/nwd.toml" \
+        "${CHV_CONFIG_DIR}/jwt.secret" "${CHV_CONFIG_DIR}/jwt_secret" \
+        "${CHV_CONFIG_DIR}/bootstrap.token" \
+        "${CHV_CONFIG_DIR}/pki/node-ca.key" "${CHV_CONFIG_DIR}/pki/cp-server.key" \
+        "${CHV_CONFIG_DIR}/pki/cp-client.key"; do
+        [ -e "$f" ] && existing+=("$f")
+    done
+    for d in "${CHV_CONFIG_DIR}/pki" "${CHV_CONFIG_DIR}/certs"; do
+        if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
+            existing+=("$d")
+        fi
+    done
+    if [ -d "${CHV_DATA_DIR}/agent/identity" ] \
+        && [ -n "$(ls -A "${CHV_DATA_DIR}/agent/identity" 2>/dev/null)" ]; then
+        existing+=("${CHV_DATA_DIR}/agent/identity")
+    fi
+    if [ "${#existing[@]}" -gt 0 ]; then
+        fatal "node join requires a fresh host: existing CHV configuration, keys, or identity found: ${existing[*]}. Decommission the existing deployment before joining this host."
+    fi
+}
+
+# Run the compiled helper to strictly validate and stage the bundle or perform
+# token-only CSR enrollment into a root-only tmpfs directory. This happens
+# before any package install, config write, service change, or network change.
+# The helper prints only safe error text and writes all secrets to 0600 files.
+stage_node_join_inputs() {
+    local join_stage="${ROLE_STAGE_DIR}/join"
+    local helper="${EXTRACT_DIR}/bin/chv-node-join"
+    local agent_port="${INSTALL_CHV_AGENT_BIND##*:}"
+    local join_err=""
+
+    [ -x "$helper" ] \
+        || fatal "release tarball is missing executable bin/chv-node-join, required for node join"
+
+    if [ -n "$INSTALL_CHV_JOIN_BUNDLE" ]; then
+        JOIN_MODE_KIND="bundle"
+        local bundle_cmd=("$helper" bundle --bundle "$INSTALL_CHV_JOIN_BUNDLE" --out-dir "$join_stage")
+        if [ -n "$INSTALL_CHV_ADVERTISE_ADDR" ]; then
+            bundle_cmd+=(--advertise-addr "$INSTALL_CHV_ADVERTISE_ADDR")
+        fi
+        if join_err="$("${bundle_cmd[@]}" 2>&1)"; then
+            :
+        else
+            fatal "join bundle validation failed before any host change: ${join_err}"
+        fi
+    else
+        JOIN_MODE_KIND="token"
+        local token_args=()
+        if [ -n "$INSTALL_CHV_JOIN_TOKEN_ENV" ]; then
+            token_args=(--token-env "$INSTALL_CHV_JOIN_TOKEN_ENV")
+        elif [ -n "$INSTALL_CHV_JOIN_TOKEN_FILE" ]; then
+            token_args=(--token-file "$INSTALL_CHV_JOIN_TOKEN_FILE")
+        else
+            token_args=(--token-stdin)
+        fi
+        local token_cmd=("$helper" token
+            --control-plane-url "$INSTALL_CHV_CONTROL_PLANE_URL"
+            --ca-fingerprint "$INSTALL_CHV_CA_FINGERPRINT"
+            --node-id "$INSTALL_CHV_NODE_ID"
+            --advertise-addr "$INSTALL_CHV_ADVERTISE_ADDR"
+            --agent-grpc-port "$agent_port"
+            "${token_args[@]}"
+            --out-dir "$join_stage")
+        if join_err="$("${token_cmd[@]}" 2>&1)"; then
+            :
+        else
+            fatal "join token enrollment failed before any host change: ${join_err}"
+        fi
+    fi
+    JOIN_STAGE_DIR="$join_stage"
+
+    # Read only the helper's public metadata outputs (never secrets) and
+    # re-validate them before they are interpolated into TOML or messages.
+    local staged_node_id staged_url staged_advertise staged_port
+    staged_node_id="$(tr -d '\r\n' < "${join_stage}/node_id" 2>/dev/null)" \
+        || fatal "join staging did not produce node_id metadata"
+    staged_url="$(tr -d '\r\n' < "${join_stage}/control_plane_url" 2>/dev/null)" \
+        || fatal "join staging did not produce control_plane_url metadata"
+    staged_advertise="$(tr -d '\r\n' < "${join_stage}/advertise_addr" 2>/dev/null)" \
+        || fatal "join staging did not produce advertise_addr metadata"
+    staged_port="$(tr -d '\r\n' < "${join_stage}/agent_grpc_port" 2>/dev/null)" \
+        || fatal "join staging did not produce agent_grpc_port metadata"
+
+    valid_node_id "$staged_node_id" \
+        || fatal "join staging produced an invalid node_id"
+    case "$staged_url" in
+        https://?*) ;;
+        *) fatal "join staging produced a non-HTTPS control_plane_url" ;;
+    esac
+    is_ip_literal "$staged_advertise" \
+        || fatal "join staging produced an invalid advertise_addr"
+    is_loopback_or_unspecified "$staged_advertise" \
+        && fatal "join staging produced a loopback/unspecified advertise_addr"
+    [[ "$staged_port" =~ ^[0-9]+$ ]] && [ "$staged_port" -ge 1 ] && [ "$staged_port" -le 65535 ] \
+        || fatal "join staging produced an invalid agent_grpc_port"
+
+    JOIN_NODE_ID="$staged_node_id"
+    JOIN_CONTROL_PLANE_URL="$staged_url"
+    JOIN_ADVERTISE_ADDR="$staged_advertise"
+    JOIN_AGENT_GRPC_PORT="$staged_port"
+    CHV_NODE_ID="$JOIN_NODE_ID"
+    INSTALL_CHV_NODE_ID="$JOIN_NODE_ID"
+    INSTALL_CHV_CONTROL_PLANE_URL="$JOIN_CONTROL_PLANE_URL"
+    INSTALL_CHV_ADVERTISE_ADDR="$JOIN_ADVERTISE_ADDR"
+    info "Join inputs validated for node ${JOIN_NODE_ID} (${JOIN_MODE_KIND}); staged before any host change."
+}
+
+prepare_node_join_role() {
+    node_join_fresh_host_preflight
+    resolve_version
+    download_release
+    ROLE_RELEASE_PREPARED=1
+    ensure_role_stage_dir
+    stage_node_join_inputs
+}
+
+# Copy the helper-staged managed identity generation plus its durable enrollment
+# marker into the agent runtime dir, owned by the unprivileged agent user.
+install_join_token_identity() {
+    local src="${JOIN_STAGE_DIR}/identity"
+    local dst="${CHV_DATA_DIR}/agent/identity"
+    local gen_count=0 gen_dir gen_name file mode
+
+    [ -d "$src" ] && [ ! -L "$src" ] \
+        || fatal "token join staging is missing the identity directory"
+    [ -f "${src}/.enrollment-in-progress" ] && [ ! -L "${src}/.enrollment-in-progress" ] \
+        || fatal "token join staging is missing the enrollment marker"
+
+    install -d -m 0700 -o "$CHV_USER" -g "$CHV_USER" "$dst"
+    for gen_dir in "$src"/g*; do
+        [ -d "$gen_dir" ] && [ ! -L "$gen_dir" ] \
+            || fatal "token join staging contains an invalid identity generation entry"
+        gen_name="${gen_dir##*/}"
+        [[ "$gen_name" =~ ^g[0-9]{13}-[0-9a-f]{12}$ ]] \
+            || fatal "token join staging contains a malformed identity generation name"
+        gen_count=$((gen_count + 1))
+        install -d -m 0700 -o "$CHV_USER" -g "$CHV_USER" "${dst}/${gen_name}"
+        for spec in \
+            client.crt:0644 client.key:0600 ca.crt:0644 \
+            server.crt:0644 server.key:0600 \
+            enrollment.json:0644 node-credential.json:0600; do
+            file="${spec%%:*}"
+            mode="${spec##*:}"
+            [ -f "${gen_dir}/${file}" ] && [ ! -L "${gen_dir}/${file}" ] \
+                || fatal "token join staging identity generation is missing ${file}"
+            install -m "$mode" -o "$CHV_USER" -g "$CHV_USER" \
+                "${gen_dir}/${file}" "${dst}/${gen_name}/${file}"
+        done
+    done
+    [ "$gen_count" -eq 1 ] \
+        || fatal "token join staging must contain exactly one identity generation"
+    install -m 0600 -o "$CHV_USER" -g "$CHV_USER" \
+        "${src}/.enrollment-in-progress" "${dst}/.enrollment-in-progress"
+    JOIN_IDENTITY_GENERATION="${gen_name}"
+}
+
+install_node_join_role() {
+    local node_id="$JOIN_NODE_ID"
+    local pki_dir="${CHV_CONFIG_DIR}/pki"
+    local bootstrap_crt="" bootstrap_key=""
+
+    info "Installing joined multi-host node ${node_id} (${JOIN_MODE_KIND})..."
+    mkdir -p "$pki_dir"
+    chmod 0750 "$pki_dir"
+    chown root:"$CHV_USER" "$pki_dir" 2>/dev/null || true
+
+    write_role_config "${pki_dir}/cp-server-ca.crt" 0644 "$CHV_USER" < "${JOIN_STAGE_DIR}/cp-server-ca.pem"
+    write_role_config "${pki_dir}/cp-client-ca.crt" 0644 "$CHV_USER" < "${JOIN_STAGE_DIR}/cp-client-ca.pem"
+    write_role_config "${pki_dir}/node-ca.crt" 0644 "$CHV_USER" < "${JOIN_STAGE_DIR}/node-ca.pem"
+
+    if [ "$JOIN_MODE_KIND" = "bundle" ]; then
+        bootstrap_crt="${pki_dir}/bootstrap-${node_id}.crt"
+        bootstrap_key="${pki_dir}/bootstrap-${node_id}.key"
+        write_role_config "$bootstrap_crt" 0644 "$CHV_USER" < "${JOIN_STAGE_DIR}/bootstrap.crt"
+        write_role_config "$bootstrap_key" 0640 "$CHV_USER" < "${JOIN_STAGE_DIR}/bootstrap.key"
+        write_role_config "${CHV_CONFIG_DIR}/bootstrap.token" 0640 "$CHV_USER" < "${JOIN_STAGE_DIR}/bootstrap.token"
+    else
+        install_join_token_identity
+    fi
+
+    # Joined nodes never receive the fleet-wide jwt.secret. The console is
+    # explicitly disabled until per-node console trust exists (ADR-029 6.1).
+    render_agent_join_config \
+        "${CHV_CONFIG_DIR}/agent.toml" \
+        "$JOIN_CONTROL_PLANE_URL" "$node_id" \
+        "$INSTALL_CHV_AGENT_BIND" "$JOIN_ADVERTISE_ADDR" \
+        "$bootstrap_crt" "$bootstrap_key"
+
+    write_role_config "${CHV_CONFIG_DIR}/stord.toml" 0640 chv-stord <<EOF
+socket_path = "/run/chv/stord/api.sock"
+runtime_dir = "${CHV_DATA_DIR}/storage/localdisk"
+log_level = "info"
+metrics_bind = "127.0.0.1:9101"
+path_allowlist = ["${CHV_DATA_DIR}/storage/localdisk", "${CHV_DATA_DIR}/storage/lvm", "${CHV_DATA_DIR}/agent/vms"]
+device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
+EOF
+
+    write_role_config "${CHV_CONFIG_DIR}/nwd.toml" 0640 "$CHV_USER" <<EOF
+socket_path = "/run/chv/nwd/api.sock"
+runtime_dir = "/run/chv/nwd"
+log_level = "info"
+metrics_bind = "127.0.0.1:9102"
+EOF
+
+    install_systemd_services
+
+    if [ -d "$CHV_DATA_DIR/storage" ]; then
+        chown -R "$CHV_USER:chv-stord" "$CHV_DATA_DIR/storage" 2>/dev/null || true
+        chmod 770 "$CHV_DATA_DIR/storage" "$CHV_DATA_DIR/storage/localdisk" "$CHV_DATA_DIR/storage/lvm" 2>/dev/null || true
+    fi
+    mkdir -p "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+    chown "$CHV_USER:$CHV_USER" "$CHV_DATA_DIR/agent" 2>/dev/null || true
+    chown -R "$CHV_USER:chv-stord" "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+    chmod 700 "$CHV_DATA_DIR/agent" 2>/dev/null || true
+    chmod 775 "$CHV_DATA_DIR/agent/vms" 2>/dev/null || true
+
+    # New host only: start the compute-node services; never nginx or chv-controlplane.
+    systemctl enable --now chv-stord chv-nwd
+    systemctl enable --now chv-agent
+
+    cat <<EOF
+
+===============================================
+  CHV Joined Node Ready (${JOIN_MODE_KIND})
+===============================================
+
+Version:        ${INSTALL_CHV_VERSION}
+Node ID:        ${node_id}
+Control plane:  ${JOIN_CONTROL_PLANE_URL}
+Advertise:      ${JOIN_ADVERTISE_ADDR}:${JOIN_AGENT_GRPC_PORT}
+Console:        disabled/unavailable (no per-node console trust; no /etc/chv/jwt.secret written)
+$(if [ "$JOIN_MODE_KIND" = "bundle" ]; then
+    printf 'Bootstrap files: %s / %s / %s\n' "$bootstrap_crt" "$bootstrap_key" "${CHV_CONFIG_DIR}/bootstrap.token"
+    printf 'Join bundle:     %s\n' "$INSTALL_CHV_JOIN_BUNDLE"
+else
+    printf 'Enrollment:      completed via token-only CSR; staged generation %s\n' "$JOIN_IDENTITY_GENERATION"
+fi)
+
+Verify on the control plane (no existing service was restarted):
+
+  chvctl node list
+  # or the Hosts page in the Web UI (status Ready/TenantReady before placement)
+
+Watch this node:
+
+  journalctl -u chv-agent -f
+$(if [ "$JOIN_MODE_KIND" = "bundle" ]; then
+    printf '\nAfter the node is Ready, remove the join bundle and the bootstrap files above.\n'
+fi)
+
+Docs: docs/runbooks/multi-host-pki.md
+
+EOF
 }
 
 prepare_node_role() {
@@ -5258,7 +5794,11 @@ main() {
     case "$INSTALL_CHV_ROLE" in
         node)
             CHV_NODE_ID="$INSTALL_CHV_NODE_ID"
-            prepare_node_role
+            if is_node_join_mode; then
+                prepare_node_join_role
+            else
+                prepare_node_role
+            fi
             ;;
         control-plane)
             preflight_control_plane_role
@@ -5391,8 +5931,20 @@ if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
         *) fatal "unhandled role ${INSTALL_CHV_ROLE}" ;;
     esac
 
-    resolve_version
-    download_release
+    if [ "$ROLE_RELEASE_PREPARED" != "1" ]; then
+        resolve_version
+        download_release
+    fi
+    if is_node_join_mode; then
+        # Online join is new-host-only and already passed its fresh-host
+        # preflight. Never call the legacy reinstall/teardown path.
+        install_role_binaries
+        install_cloud_hypervisor
+        copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
+        download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
+        install_node_join_role
+        return 0
+    fi
     # Key removal is destructive but is the explicit conversion contract; check
     # the workload guard first so a refused re-run cannot cost the old keys.
     if [ "$INSTALL_CHV_ROLE" = "node" ]; then

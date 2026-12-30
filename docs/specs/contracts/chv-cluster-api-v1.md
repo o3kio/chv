@@ -115,14 +115,60 @@ load-bearing across the orchestrator, the reaper, and the BFF.
 
 | Operation | Shape | Semantics |
 |---|---|---|
-| `POST /v1/cluster/nodes/enroll` | `EnrollmentRequest{bootstrap_token, inventory, versions}` | Single-use bootstrap token. Returns `node_id`, `node-client` and `node-server` material, and the node CA. |
-| `POST /v1/nodes/{id}/rotate-certificate` | `RotateNodeCertificateRequest` | Issues both identities, bumps `agent_endpoint_generation`, evicts the pooled client. |
-| `POST /v1/nodes/{id}/revoke-certificate` | `{serial, reason}` | Adds the serial to `node_certificate_revocations`; a revoked serial cannot re-enroll without a new bootstrap token. |
+| `POST /v1/cluster/nodes/enroll` | `EnrollmentRequest{bootstrap_token, inventory, versions}` | Single-use bootstrap token presented over mTLS with a bootstrap-class certificate. Returns `node_id`, `node-client` and `node-server` material, and the node CA. |
+| `GET /v1/nodes/enrollment-capabilities` | — | Viewer-tier BFF JSON read. Reports whether online enrollment is available, its reason when unavailable, topology, TTL/use bounds, control-plane URL, and CP server CA SHA-256 fingerprint. Never returns secret material. |
+| `GET /v1/nodes/enrollment-invitations` | `?limit=` | Viewer-tier BFF JSON read of non-secret invitation rows (status, bindings, timestamps, actor). |
+| `GET /v1/nodes/enrollment-invitations/{invitation_id}` | — | Viewer-tier BFF JSON read of one invitation; `404 NODE_ENROLLMENT_INVITATION_NOT_FOUND` when absent. Never returns the bundle, token, or private key. |
+| `POST /v1/nodes/enrollment-invitations` | `{node_id, display_name?, expected_advertise_addr, expires_in_seconds?}` | Admin-only BFF JSON mutation (also requires `must_change_password=false` and CSRF-safe JSON). Mints a pending node-bound invitation plus a bootstrap-class certificate (clientAuth only) and returns the one-time `join_bundle` with `bundle_filename` exactly once. The bundle is never persisted or logged in plaintext. |
+| `POST /v1/nodes/enrollment-invitations/cancel` | `{invitation_id, reason?}` | Admin-only BFF JSON mutation. Synchronously cancels the invitation, revokes its token, and retires its bootstrap certificate serial. Refuses consumed invitations with `NODE_ENROLLMENT_ALREADY_CONSUMED`. |
+| `POST /v1/nodes/join-tokens` | `{label, intended_node_id?, ttl_seconds?, max_uses?}` | Admin-only BFF JSON mutation. Returns the one-time `chv_jtok_…` token, prompt-only one-liner, expiry/use bounds, and is also exposed as `chvctl node join-token create`. |
+| `GET /v1/nodes/join-tokens` | — | Admin-only BFF JSON read of non-secret join-token metadata (never token material). |
+| `POST /v1/nodes/join-tokens/revoke` | `{token_id, reason?}` | Admin-only BFF JSON mutation; revokes future joins only, leaving already-enrolled nodes unaffected. |
+| `JoinNode` (gRPC `EnrollmentService`) | `JoinNodeRequest{join_token, node_id, advertise_addr, inventory, versions, client_csr_pem, server_csr_pem, migration_tls?}` | Token-only CSR enrollment over a TLS channel pinned to the CP server CA (no client certificate required). Verifies CP TLS/SAN/EKU, consumes the join token transactionally, rejects existing/tombstoned identities, signs CSRs into managed class certificates, issues the per-node credential once, and returns no private keys. |
+| `GetEnrollmentTrust` (gRPC `EnrollmentService`) | `EnrollmentTrustRequest{}` | Public first-contact trust discovery returning only the three public CA PEMs (`cp_server_ca_pem`, `cp_client_ca_pem`, `node_ca_pem`); no secrets. |
+| `POST /v1/nodes/{id}/rotate-certificate` | `RotateNodeCertificateRequest` | Managed-class certificates only; issues both identities, bumps `agent_endpoint_generation`, evicts the pooled client. |
+| `POST /v1/nodes/{id}/revoke-certificate` | `{serial, reason}` | Adds the serial to `node_certificate_revocations`; a revoked serial cannot re-enroll without a new invitation or join token. |
 | `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Removes the node from placement, fails every queued operation it owns with `NODE_REMOVED`, and tombstones the identity. Refuses (`NODE_REMOVAL_UNSAFE`) while any non-stop operation it owns is still `Running`, because that work may already be on the wire. With running VMs it stops them only when `allow_workload_stop=true` and tombstones only after `Stopped` is observed. Every unreachable node is refused until a confirmed hard power-off/fence exists (D-CL5; no BMC-based automatic VM restart is proposed after ADR-051 superseded ADR-034); certificate revocation is never the fence. Volume-lease release is E07's addition. Idempotent; a replay returns the recorded removal operation. |
 
-Enrollment MUST be idempotent on the bootstrap-token id: replaying the same
-token with the same identity returns the same `node_id`; a consumed token with
-a different identity is a refusal, not a new node.
+**Replay decision (fail-closed).** Enrollment is **not** idempotent on token
+replay. A bootstrap token, invitation token, or join token that has already
+been consumed or revoked is refused before any node, certificate, credential,
+or token state is written. For `EnrollNode`, a replay of a consumed token is
+refused (`ENROLLMENT_TOKEN_INVALID`; `ENROLLMENT_TOKEN_REUSED` where a legacy
+same-node replay is detected) and leaves the existing node untouched. For
+`JoinNode`, every reject path returns the non-enumerating
+`ENROLLMENT_TOKEN_INVALID` before token consumption, CSR signing, or issuance.
+A fresh token/invitation is required to retry a failed or completed enrollment;
+re-enrollment is an explicit new workflow and never reuses a tombstoned node id
+(`NODE_ENROLLMENT_TOMBSTONED`). Concurrent `JoinNode` attempts consume at most
+`max_uses` in the transactional commit.
+
+Refusal codes include `ENROLLMENT_TOKEN_INVALID`, `ENROLLMENT_TOKEN_REUSED`,
+`ENROLLMENT_TOKEN_NODE_MISMATCH`, `ENROLLMENT_CERT_CLASS_INVALID`,
+`ENROLLMENT_BOOTSTRAP_CERT_RETIRED`, `NODE_ENROLLMENT_ADVERTISE_MISMATCH`,
+`NODE_ENROLLMENT_ADVERTISE_ADDR_REQUIRED`,
+`NODE_ENROLLMENT_ADVERTISE_ADDR_INVALID`, `NODE_ENROLLMENT_NODE_EXISTS`,
+`NODE_ENROLLMENT_TOMBSTONED`, `NODE_ENROLLMENT_UNAVAILABLE`,
+`NODE_ENROLLMENT_CREDENTIALS_UNAVAILABLE`, `NODE_ENROLLMENT_TTL_INVALID`,
+`NODE_ENROLLMENT_PENDING_LIMIT`, `NODE_ENROLLMENT_PENDING_EXISTS`,
+`NODE_ENROLLMENT_ALREADY_CONSUMED`, `NODE_ENROLLMENT_INVITATION_NOT_FOUND`,
+`NODE_ENROLLMENT_ID_INVALID`, `NODE_ENROLLMENT_RATE_LIMITED`,
+`ENROLLMENT_RATE_LIMITED`, `PASSWORD_CHANGE_REQUIRED`, and `CSRF_REJECTED`.
+Expected advertise addresses must be canonical unicast IP literals and are
+verified before token consumption or certificate issuance; a mismatch leaves
+the invitation pending. Invitation and join-token mutations are rate-limited
+per actor (30/min) and enrollment attempts per source IP (60/min).
+
+**Certificate classes and legacy gate.** Node leaves carry an explicit
+organizational-unit marker: `chv-cert-class=managed` for steady-state/rotation
+identities and `chv-cert-class=bootstrap` (short-lived, clientAuth only) for
+enrollment. Bootstrap-class leaves are accepted only by `EnrollNode`; managed
+certificates are accepted by steady-state, rotation, and report paths.
+Unmarked legacy certificates remain accepted only while the explicit
+compatibility gate is open (`CHV_STRICT_NODE_CERT_CLASS` unset/false); setting
+it closes the window. Newly joined nodes do not write or materialize
+`/etc/chv/jwt.secret`, and their serial console is explicitly disabled until
+per-node console trust is implemented (ADR-029 §6.1).
 
 Removal is not a certificate operation. Revoking the certificate does not stop
 vCPUs or release a volume lease, so it MUST NOT be used as the removal fence.
