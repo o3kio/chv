@@ -493,6 +493,20 @@ impl ExecutionHandle {
         AuthorityHandle::send(&self.sender, Request::Operation(id, reply), receive).await
     }
 
+    /// Lists one operation's durable events. Read-only execution capability
+    /// helper: the executor uses the operation's prior live-compute history to
+    /// keep a retry with durable partial progress non-terminal when the live
+    /// gate/support or a deterministic preflight currently refuses it.
+    pub async fn list_operation_events(&self, id: OperationId) -> Result<Vec<OperationEvent>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ListOperationEvents(id, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn claim_attempt(
         &self,
         id: OperationId,

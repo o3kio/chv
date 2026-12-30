@@ -892,6 +892,7 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED",
     "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
     "LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS",
+    "LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -1151,12 +1152,17 @@ impl OperationService {
                 }
             }
             if replay.operation.kind == cellhv_core_types::OperationKind::UpdateVm {
-                if let Some(rearmed) = self.store.rearm_partial_live_compute_update_operation(
-                    &replay.operation.id,
-                    &submission.idempotency_scope,
-                    &submission.idempotency_key,
-                    &fingerprint,
-                )? {
+                if let Some(rearmed) = self
+                    .store
+                    .rearm_partial_live_compute_update_operation_with_support(
+                        &replay.operation.id,
+                        &submission.idempotency_scope,
+                        &submission.idempotency_key,
+                        &fingerprint,
+                        self.live_compute_update_support,
+                    )
+                    .map_err(map_migration_store_error)?
+                {
                     return Ok(rearmed);
                 }
             }
@@ -1939,9 +1945,10 @@ impl OperationService {
         } else {
             Some(serde_json::json!({"code": "OPERATOR_RESOLUTION", "note": note}))
         };
-        let completed =
-            self.store
-                .resolve_interrupted_operation(id, status, payload.as_ref(), &evidence)?;
+        let completed = self
+            .store
+            .resolve_interrupted_operation(id, status, payload.as_ref(), &evidence)
+            .map_err(map_migration_store_error)?;
         Ok(CompletionResult {
             disposition: match completed.disposition {
                 cellhv_core_store::CompletionDisposition::Applied => CompletionDisposition::Applied,
@@ -14221,6 +14228,331 @@ mod tests {
                 .unwrap()
                 .update_vm_effect,
             Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+    }
+
+    #[test]
+    fn b4_2_partial_live_compute_resolution_gate_historical_and_retry_semantics() {
+        let (_dir, _path, mut service) = service();
+        service.set_compute_reservation_support(true);
+        service.set_live_compute_update_support(true);
+        let vm_id = VmId::new("live-recovery-vm").unwrap();
+        let mut definition = vm("live-recovery-vm");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "create-live-recovery",
+                "create-live-recovery",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "start-live-recovery",
+                "start-live-recovery",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&vm_id).unwrap();
+        let current_version = current.resource_version.get();
+        let mut growth = current.clone();
+        growth.resource_version = version(current_version + 1);
+        growth.compute = reserved_compute(4, 2048, Some(8), Some(4096));
+        let op = OperationId::new("update-live-recovery").unwrap();
+        let live_submission = submission(
+            MutationCommand::UpdateVm { definition: growth },
+            op.as_str(),
+            "update-live-recovery",
+            current_version,
+        );
+        service.submit(live_submission.clone()).unwrap();
+        let token1 = AttemptToken::new("attempt-live-recovery-1").unwrap();
+        service.claim_attempt(&op, &token1).unwrap();
+        let targets = cellhv_core_types::LiveComputeResultTargets {
+            cpu: Some(4),
+            memory: Some(2048),
+        };
+        let partial_id = cellhv_core_types::live_compute_result_event_id(
+            op.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Partial,
+            &[cellhv_core_types::LiveComputeDimension::Cpu],
+            &targets,
+            1,
+        );
+        service
+            .append_operation_event(
+                &op,
+                &partial_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "partial",
+                    "confirmed_dimensions": ["cpu"],
+                    "targets": {"cpu": 4, "memory": 2048},
+                    "attempt": 1,
+                    "error_code": "LIVE_COMPUTE_UPDATE_PARTIAL",
+                }),
+            )
+            .unwrap();
+        service
+            .mark_operation_abandoned(&op, "RUNTIME_LIVE_COMPUTE_PARTIAL")
+            .unwrap();
+        let inspected = service.restart_operations().unwrap();
+        let inspected = inspected
+            .iter()
+            .find(|restart| restart.entry.operation.id == op)
+            .expect("partial operation must be inspect-required");
+        assert_eq!(inspected.disposition, RestartDisposition::InspectRequired);
+        assert_eq!(
+            inspected
+                .recovery_assessment
+                .as_ref()
+                .map(|assessment| assessment.revision),
+            Some(1)
+        );
+        assert!(!inspected.rearmed);
+
+        // Both operator resolution dispositions must fail closed while the
+        // partial live-compute result is non-converged; no false terminal
+        // success/failure and no permanent mutation.
+        for succeeded in [true, false] {
+            let rejected = service
+                .resolve_inspect_required(&op, succeeded, "operator inspected partial retry")
+                .unwrap_err();
+            assert!(
+                matches!(
+                    rejected,
+                    OperationServiceError::Refused { ref code, .. }
+                        if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+                ),
+                "resolution disposition succeeded={succeeded} must refuse: {rejected:?}"
+            );
+            let entry = service.operation(&op).unwrap();
+            assert_eq!(entry.operation.status, OperationStatus::Running);
+            assert!(entry.result.is_none());
+            assert!(entry.error.is_none());
+            assert_eq!(
+                entry
+                    .recovery_assessment
+                    .as_ref()
+                    .map(|assessment| assessment.revision),
+                Some(1)
+            );
+        }
+        assert!(!service
+            .list_operation_events(&op)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "operation.succeeded" || event.kind == "operation.failed"));
+
+        // Withdrawing the live gate must refuse same-operation rearm rather
+        // than re-arm into a terminal claim-time Unsupported that would strand
+        // the durable partial result forever.
+        service.set_live_compute_update_support(false);
+        let gate_refused = service.submit(live_submission.clone()).unwrap_err();
+        assert!(
+            matches!(
+                gate_refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+            ),
+            "{gate_refused:?}"
+        );
+        assert_eq!(
+            service.operation(&op).unwrap().operation.status,
+            OperationStatus::Running
+        );
+        assert!(!service
+            .list_operation_events(&op)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "operation.rearmed"));
+
+        // Explicit retry with support restored re-arms the same operation; the
+        // pre-rearm assessment must not project as current InspectRequired on
+        // the accepted/running retry or support historical-marker resolution.
+        service.set_live_compute_update_support(true);
+        let rearmed = service.submit(live_submission.clone()).unwrap();
+        assert_eq!(rearmed.disposition, Acceptance::Replay);
+        assert_eq!(rearmed.operation.id, op);
+        assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+        assert_eq!(rearmed.operation.attempt_count, 0);
+        let rearmed_entry = service.operation(&op).unwrap();
+        assert!(
+            rearmed_entry.recovery_assessment.is_none(),
+            "historical revision-1 marker must not remain current after rearm"
+        );
+        let rearmed_restarts = service.restart_operations().unwrap();
+        let rearmed_restart = rearmed_restarts
+            .iter()
+            .find(|restart| restart.entry.operation.id == op)
+            .expect("rearmed operation must be restart-visible");
+        assert_eq!(rearmed_restart.disposition, RestartDisposition::Ready);
+        assert!(rearmed_restart.rearmed);
+        assert!(rearmed_restart.recovery_assessment.is_none());
+        assert!(rearmed_restart.entry.recovery_assessment.is_none());
+        let token2 = AttemptToken::new("attempt-live-recovery-2").unwrap();
+        service.claim_attempt(&op, &token2).unwrap();
+        let retry_entry = service.operation(&op).unwrap();
+        assert_eq!(retry_entry.operation.status, OperationStatus::Running);
+        assert!(
+            retry_entry.recovery_assessment.is_none(),
+            "fresh running retry must not inherit the historical marker"
+        );
+        let retry_restarts = service.restart_operations().unwrap();
+        assert!(
+            retry_restarts
+                .iter()
+                .all(|restart| restart.entry.operation.id != op),
+            "a freshly claimed retry is in-flight in this process, not InspectRequired"
+        );
+        for succeeded in [true, false] {
+            let rejected = service
+                .resolve_inspect_required(&op, succeeded, "historical marker rejected")
+                .unwrap_err();
+            assert!(
+                matches!(
+                    rejected,
+                    OperationServiceError::Store(StoreError::Conflict {
+                        kind: "operation",
+                        ..
+                    })
+                ),
+                "historical/token-mismatched marker must not resolve retry: {rejected:?}"
+            );
+            assert_eq!(
+                service.operation(&op).unwrap().operation.status,
+                OperationStatus::Running
+            );
+        }
+
+        // A fresh post-rearm assessment on the current attempt is visible and
+        // rearmable again, but still cannot operator-resolve non-converged
+        // partial live-compute progress.
+        let fresh = service
+            .record_recovery_assessment(
+                &op,
+                &token2,
+                RecoveryAssessment {
+                    expected_assessment_revision: 1,
+                    classification: RecoveryClassification::ExitedOwned,
+                    disposition: RecoveryDisposition::ExitedPendingPolicy,
+                    evidence: serde_json::json!({"source": "fresh-post-rearm-abandonment"}),
+                },
+            )
+            .unwrap();
+        assert_eq!(fresh.record.revision, 2);
+        let current_restart = service
+            .restart_operations()
+            .unwrap()
+            .into_iter()
+            .find(|restart| restart.entry.operation.id == op)
+            .expect("current abandonment marker must be inspect-required");
+        assert_eq!(
+            current_restart.disposition,
+            RestartDisposition::InspectRequired
+        );
+        assert_eq!(
+            current_restart
+                .recovery_assessment
+                .as_ref()
+                .map(|assessment| assessment.revision),
+            Some(2)
+        );
+        let still_refused = service
+            .resolve_inspect_required(&op, true, "partial progress still pending")
+            .unwrap_err();
+        assert!(
+            matches!(
+                still_refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+            ),
+            "{still_refused:?}"
+        );
+
+        // Retrying the same operation after the fresh marker converges the
+        // remaining durable live-compute result and releases admission.
+        let second_rearm = service.submit(live_submission).unwrap();
+        assert_eq!(second_rearm.disposition, Acceptance::Replay);
+        assert_eq!(second_rearm.operation.status, OperationStatus::Accepted);
+        assert_eq!(second_rearm.operation.attempt_count, 0);
+        let token3 = AttemptToken::new("attempt-live-recovery-3").unwrap();
+        service.claim_attempt(&op, &token3).unwrap();
+        let attempt = service
+            .operation(&op)
+            .unwrap()
+            .operation
+            .attempt_count
+            .max(1);
+        let converged_id = cellhv_core_types::live_compute_result_event_id(
+            op.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &targets,
+            attempt,
+        );
+        service
+            .append_operation_event(
+                &op,
+                &converged_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "converged",
+                    "confirmed_dimensions": ["cpu", "memory"],
+                    "targets": {"cpu": 4, "memory": 2048},
+                    "attempt": attempt,
+                }),
+            )
+            .unwrap();
+        service
+            .finish(
+                &op,
+                &token3,
+                TerminalOutcome::Succeeded(Some(serde_json::json!({"converged": true}))),
+            )
+            .unwrap();
+        let completed = service.operation(&op).unwrap();
+        assert_eq!(completed.operation.status, OperationStatus::Succeeded);
+        assert!(completed.error.is_none());
+        assert!(
+            completed.recovery_assessment.is_none(),
+            "pre-rearm assessment must not classify converged terminal success"
+        );
+        assert!(!service
+            .store
+            .has_pending_resize_or_live_compute_progress(vm_id.as_str())
+            .unwrap());
+        let updated = service.vm(&vm_id).unwrap();
+        let mut metadata = updated.clone();
+        metadata.resource_version = updated.resource_version.next().unwrap();
+        metadata.display_name = Some("admission released after convergence".to_owned());
+        let admitted = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: metadata,
+                },
+                "post-live-recovery-metadata",
+                "post-live-recovery-metadata",
+                updated.resource_version.get(),
+            ))
+            .unwrap();
+        assert_eq!(admitted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            admitted.operation.status,
+            OperationStatus::Accepted,
+            "retry convergence must release the partial admission block"
         );
     }
 

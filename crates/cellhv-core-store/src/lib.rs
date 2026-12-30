@@ -3788,18 +3788,42 @@ impl CoreStore {
     /// retry then inspects durable progress and live state; verified dimensions
     /// are skipped.
     ///
-    /// Supports both the non-terminal InspectRequired partial outcome (running
-    /// operation carrying a current `ExitedOwned`/`ExitedPendingPolicy`
-    /// assessment and latest live-compute result `partial`) and the legacy
-    /// terminal `Failed` shape with `LIVE_COMPUTE_UPDATE_PARTIAL`. Returns
-    /// `Ok(None)` for any other operation so ordinary replay semantics remain
-    /// unchanged.
+    /// Supports both the non-terminal InspectRequired live-compute outcome
+    /// (running operation carrying a current `ExitedOwned`/
+    /// `ExitedPendingPolicy` assessment and unresolved live-compute events,
+    /// including partial/ambiguous results and progress-only state) and the
+    /// legacy terminal `Failed` shape with `LIVE_COMPUTE_UPDATE_PARTIAL`.
+    /// Returns `Ok(None)` for any other operation so ordinary replay semantics
+    /// remain unchanged.
     pub fn rearm_partial_live_compute_update_operation(
         &mut self,
         id: &OperationId,
         scope: &str,
         key: &IdempotencyKey,
         fingerprint: &str,
+    ) -> Result<Option<AcceptedOperation>> {
+        self.rearm_partial_live_compute_update_operation_with_support(
+            id,
+            scope,
+            key,
+            fingerprint,
+            true,
+        )
+    }
+
+    /// Same-operation retry rearm that additionally requires the caller's
+    /// live-compute gate/support proof to be currently available. The
+    /// default-off production gate must not re-arm durable partial progress
+    /// only for the executor/runtime to terminally close the operation and
+    /// strand its partial result event forever.
+    #[doc(hidden)]
+    pub fn rearm_partial_live_compute_update_operation_with_support(
+        &mut self,
+        id: &OperationId,
+        scope: &str,
+        key: &IdempotencyKey,
+        fingerprint: &str,
+        live_compute_update_support: bool,
     ) -> Result<Option<AcceptedOperation>> {
         let tx = self
             .conn
@@ -3816,50 +3840,17 @@ impl CoreStore {
         let running_marker_token = if entry.operation.kind == OperationKind::UpdateVm
             && entry.operation.status == OperationStatus::Running
         {
-            let marker = read_latest_recovery_assessment(&tx, id.as_str())?;
+            let marker = read_current_recovery_assessment(&tx, id.as_str())?;
             let active_token: Option<String> = tx.query_row(
                 "SELECT active_attempt_token FROM operations WHERE operation_id=?1",
                 [id.as_str()],
                 |row| row.get(0),
             )?;
-            let marker_token: Option<String> = tx
-                .query_row(
-                    "SELECT active_attempt_token FROM operation_recovery_assessments WHERE operation_id=?1 ORDER BY revision DESC LIMIT 1",
-                    [id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let latest_rearm_sequence: Option<i64> = tx.query_row(
-                "SELECT max(sequence) FROM events WHERE operation_id=?1 AND kind='operation.rearmed'",
-                [id.as_str()],
-                |row| row.get(0),
-            )?;
-            let marker_sequence: Option<i64> = match marker.as_ref() {
-                Some(stored) => tx
-                    .query_row(
-                        "SELECT sequence FROM events WHERE event_id=?1 AND operation_id=?2 AND kind='operation.recovery_assessed'",
-                        params![
-                            format!("{}:recovery-assessed:{}", id.as_str(), stored.record.revision),
-                            id.as_str()
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                None => None,
-            };
-            let marker_current = match (marker_sequence, latest_rearm_sequence) {
-                (Some(marker_sequence), Some(rearm_sequence)) => marker_sequence > rearm_sequence,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            let inspect_partial = marker_current
-                && marker.as_ref().is_some_and(|stored| {
-                    stored.record.classification == RecoveryClassification::ExitedOwned
-                        && stored.record.disposition == RecoveryDisposition::ExitedPendingPolicy
-                })
-                && active_token.is_some()
-                && marker_token == active_token
-                && operation_latest_live_compute_result_is_partial(&tx, id.as_str())?;
+            let inspect_partial = marker.as_ref().is_some_and(|stored| {
+                stored.record.classification == RecoveryClassification::ExitedOwned
+                    && stored.record.disposition == RecoveryDisposition::ExitedPendingPolicy
+            }) && active_token.is_some()
+                && operation_has_pending_live_compute_events(&tx, id.as_str())?;
             if inspect_partial {
                 active_token
             } else {
@@ -3872,6 +3863,12 @@ impl CoreStore {
         if !legacy_failed_partial && !running_inspect_partial {
             tx.commit()?;
             return Ok(None);
+        }
+        if !live_compute_update_support {
+            return Err(StoreError::InvalidDomain(format!(
+                "{}: operation {id} has partial live-compute progress that cannot be re-armed while the live-compute gate/support proof is unavailable",
+                cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+            )));
         }
         let mapping: Option<(String, String, i64)> = tx
             .query_row(
@@ -4177,7 +4174,7 @@ impl CoreStore {
         &self,
         id: &OperationId,
     ) -> Result<Option<RecoveryAssessmentRecord>> {
-        Ok(read_latest_recovery_assessment(&self.conn, id.as_str())?.map(|stored| stored.record))
+        Ok(read_current_recovery_assessment(&self.conn, id.as_str())?.map(|stored| stored.record))
     }
 
     /// Appends evidence about one fenced running attempt without resolving it.
@@ -4518,10 +4515,10 @@ impl CoreStore {
         // The interruption marker is mandatory even for an idempotent retry:
         // a normally-completed operation is never resolvable, and a resolved
         // operation keeps its marker as the latest assessment.
-        let marker = read_latest_recovery_assessment(&tx, id.as_str())?.ok_or_else(|| {
+        let marker = read_current_recovery_assessment(&tx, id.as_str())?.ok_or_else(|| {
             StoreError::Conflict {
                 kind: "operation",
-                id: format!("{id} (no restart-interruption marker)"),
+                id: format!("{id} (no current restart-interruption marker)"),
             }
         })?;
         if marker.record.classification != RecoveryClassification::ExitedOwned
@@ -4531,6 +4528,18 @@ impl CoreStore {
                 kind: "operation",
                 id: format!("{id} (latest assessment is not resolvable)"),
             });
+        }
+        // A partial/ambiguous live-compute result is non-terminal by design:
+        // operator resolution must not mint `Succeeded`/`Failed` while the
+        // durable result still keeps the VM unresolved (which would falsely
+        // claim success or permanently strand admission/migration). The
+        // operation stays InspectRequired and the same-operation retry
+        // converges the remaining dimension.
+        if operation_has_pending_live_compute_events(&tx, id.as_str())? {
+            return Err(StoreError::InvalidDomain(format!(
+                "{}: operation {id} has unresolved live-compute progress/results; retry the same operation to converge before operator resolution",
+                cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+            )));
         }
         if current_status != "running" {
             // Idempotent retry: this operation was already resolved.
@@ -5781,26 +5790,28 @@ fn validate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn operation_latest_live_compute_result_is_partial(
+fn operation_has_pending_live_compute_events(
     conn: &Connection,
     operation_id: &str,
 ) -> Result<bool> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind,payload_json FROM events WHERE operation_id=?1 AND kind=?2 ORDER BY sequence DESC LIMIT 1",
-            params![operation_id, cellhv_core_types::LIVE_COMPUTE_RESULT_KIND],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((kind, payload_json)) = row else {
+    let mut statement = conn.prepare(
+        "SELECT kind,payload_json FROM events WHERE operation_id=?1 AND kind LIKE 'operation.live_compute.%' ORDER BY sequence",
+    )?;
+    let rows = statement.query_map([operation_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (kind, payload_json) = row?;
+        match serde_json::from_str::<serde_json::Value>(&payload_json) {
+            Ok(payload) => events.push((kind, payload)),
+            Err(_) => return Ok(true),
+        }
+    }
+    if events.is_empty() {
         return Ok(false);
-    };
-    let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
-    Ok(matches!(
-        cellhv_core_types::LiveComputeEvent::parse(&kind, &payload),
-        Ok(Some(cellhv_core_types::LiveComputeEvent::Result(result)))
-            if result.phase == cellhv_core_types::LiveComputeResultPhase::Partial
-    ))
+    }
+    Ok(cellhv_core_types::live_compute_event_sequence_keeps_pending(&events))
 }
 
 fn unresolved_live_compute_operation_for_vm_conn(
@@ -6691,11 +6702,92 @@ fn read_latest_recovery_assessment(
     conn: &Connection,
     operation_id: &str,
 ) -> Result<Option<StoredRecoveryAssessment>> {
-    conn.query_row(
+    Ok(
+        read_latest_recovery_assessment_with_token(conn, operation_id)?
+            .map(|(stored, _token)| stored),
+    )
+}
+
+fn read_latest_recovery_assessment_with_token(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<(StoredRecoveryAssessment, String)>> {
+    let raw = conn.query_row(
         "SELECT revision,active_attempt_token,classification,disposition,evidence_fingerprint,evidence_json FROM operation_recovery_assessments WHERE operation_id=?1 ORDER BY revision DESC LIMIT 1",
         [operation_id],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
-    ).optional()?.map(recovery_record).transpose()
+    ).optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let token = raw.1.clone();
+    let stored = recovery_record(raw)?;
+    Ok(Some((stored, token)))
+}
+
+/// Recovery assessment that belongs to the operation's *current* attempt, not
+/// a historical revision left behind before an explicit same-operation rearm.
+///
+/// The latest assessment row is current only when its paired
+/// `operation.recovery_assessed` event postdates the latest
+/// `operation.rearmed` event and its attempt token matches the operation's
+/// current active (running) or completed (terminal) token. Historical rows
+/// remain durable and reopen-validated, but must not make a freshly re-armed
+/// retry look InspectRequired or resolvable.
+fn read_current_recovery_assessment(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<StoredRecoveryAssessment>> {
+    let Some((stored, marker_token)) =
+        read_latest_recovery_assessment_with_token(conn, operation_id)?
+    else {
+        return Ok(None);
+    };
+    let event_id = format!(
+        "{operation_id}:recovery-assessed:{}",
+        stored.record.revision
+    );
+    let assessment_sequence: Option<i64> = conn
+        .query_row(
+            "SELECT sequence FROM events WHERE event_id=?1 AND operation_id=?2 AND kind='operation.recovery_assessed'",
+            params![event_id, operation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(assessment_sequence) = assessment_sequence else {
+        return Ok(None);
+    };
+    let latest_rearm_sequence: Option<i64> = conn.query_row(
+        "SELECT max(sequence) FROM events WHERE operation_id=?1 AND kind='operation.rearmed'",
+        [operation_id],
+        |row| row.get(0),
+    )?;
+    if latest_rearm_sequence.is_some_and(|rearm| assessment_sequence <= rearm) {
+        return Ok(None);
+    }
+    let (status, active_token, completed_token): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT status,active_attempt_token,completed_attempt_token FROM operations WHERE operation_id=?1",
+            [operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "operation",
+            id: operation_id.to_owned(),
+        })?;
+    let current = match status.as_str() {
+        "running" => active_token.as_deref() == Some(marker_token.as_str()),
+        "succeeded" | "failed" | "unsupported" => {
+            active_token.is_none() && completed_token.as_deref() == Some(marker_token.as_str())
+        }
+        _ => false,
+    };
+    if current {
+        Ok(Some(stored))
+    } else {
+        Ok(None)
+    }
 }
 
 fn read_recovery_assessment_by_fingerprint(
@@ -9626,10 +9718,11 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
         request_metadata,
-        // Operator-discovery surface: carry the latest recovery
-        // assessment (restart-interruption marker, abandonment, or
-        // resolution history) on every journal entry read.
-        recovery_assessment: read_latest_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
+        // Operator-discovery surface: carry only the current attempt's
+        // recovery assessment (restart-interruption marker, abandonment, or
+        // resolution) so historical pre-rearm assessments cannot mask a
+        // freshly re-armed retry as InspectRequired.
+        recovery_assessment: read_current_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
         update_vm_effect,
         update_vm_platform_assigned,
     };
@@ -24744,6 +24837,95 @@ mod tests {
         assert_eq!(marker.revision, 1);
         assert_eq!(marker.classification, RecoveryClassification::ExitedOwned);
         assert_eq!(marker.disposition, RecoveryDisposition::ExitedPendingPolicy);
+        assert_eq!(
+            store
+                .operation_entry(&partial_operation.id)
+                .unwrap()
+                .recovery_assessment
+                .as_ref()
+                .map(|assessment| assessment.revision),
+            Some(1),
+            "current attempt marker must stay visible before rearm"
+        );
+        assert!(
+            store
+                .unresolved_live_compute_operation_for_vm(desired.id.as_str())
+                .unwrap()
+                .as_deref()
+                == Some(partial_operation.id.as_str())
+        );
+
+        // Operator resolution of a non-converged live-compute result must not
+        // mint terminal Succeeded/Failed (both dispositions) while the durable
+        // partial event still keeps the VM unresolved.
+        for (status, payload) in [
+            (OperationStatus::Succeeded, None),
+            (
+                OperationStatus::Failed,
+                Some(serde_json::json!({
+                    "code": "OPERATOR_RESOLUTION",
+                    "note": "partial live compute must converge before resolution",
+                })),
+            ),
+        ] {
+            let rejected = store.resolve_interrupted_operation(
+                &partial_operation.id,
+                status,
+                payload.as_ref(),
+                &serde_json::json!({
+                    "source": "operator-resolution",
+                    "note": "partial live compute must converge before resolution",
+                }),
+            );
+            match rejected {
+                Err(StoreError::InvalidDomain(message)) => assert!(
+                    message.starts_with(cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS),
+                    "{message}"
+                ),
+                other => panic!("partial live-compute resolution must be refused: {other:?}"),
+            }
+            let current = store.operation_entry(&partial_operation.id).unwrap();
+            assert_eq!(current.operation.status, OperationStatus::Running);
+            assert!(current.result.is_none());
+            assert!(current.error.is_none());
+            assert_eq!(
+                current
+                    .recovery_assessment
+                    .as_ref()
+                    .map(|assessment| assessment.revision),
+                Some(1)
+            );
+        }
+
+        // Withdrawing the live gate/support proof must refuse same-operation
+        // rearm before mutating durable partial state.
+        let refused_rearm = store
+            .rearm_partial_live_compute_update_operation_with_support(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+                false,
+            )
+            .unwrap_err();
+        match refused_rearm {
+            StoreError::InvalidDomain(message) => assert!(
+                message.starts_with(cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN),
+                "{message}"
+            ),
+            other => panic!("gate-off partial rearm must be refused: {other:?}"),
+        }
+        assert_eq!(
+            store
+                .operation_entry(&partial_operation.id)
+                .unwrap()
+                .operation
+                .status,
+            OperationStatus::Running
+        );
+        assert!(!store
+            .operation_has_rearm_event(&partial_operation.id)
+            .unwrap());
 
         // Wrong key/fingerprint fail closed without mutating the operation.
         assert!(matches!(
@@ -24791,6 +24973,14 @@ mod tests {
         let entry = store.operation_entry(&partial_operation.id).unwrap();
         assert!(entry.error.is_none());
         assert!(entry.result.is_none());
+        assert!(
+            entry.recovery_assessment.is_none(),
+            "pre-rearm assessment must not project as current after rearm"
+        );
+        assert!(store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .is_none());
         assert_eq!(
             store
                 .list_operation_events(&partial_operation.id)
@@ -24818,6 +25008,52 @@ mod tests {
             1,
             "rearm resets the attempt counter"
         );
+        let claimed = store.operation_entry(&partial_operation.id).unwrap();
+        assert_eq!(claimed.operation.status, OperationStatus::Running);
+        assert!(
+            claimed.recovery_assessment.is_none(),
+            "historical revision-1 marker must not classify a fresh retry as InspectRequired"
+        );
+        assert!(store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .is_none());
+        for (status, payload) in [
+            (OperationStatus::Succeeded, None),
+            (
+                OperationStatus::Failed,
+                Some(serde_json::json!({
+                    "code": "OPERATOR_RESOLUTION",
+                    "note": "historical marker must not resolve fresh retry",
+                })),
+            ),
+        ] {
+            let rejected = store.resolve_interrupted_operation(
+                &partial_operation.id,
+                status,
+                payload.as_ref(),
+                &serde_json::json!({
+                    "source": "operator-resolution",
+                    "note": "historical marker must not resolve fresh retry",
+                }),
+            );
+            assert!(
+                matches!(
+                    rejected,
+                    Err(StoreError::Conflict { kind: "operation", ref id })
+                        if id.contains("no current restart-interruption marker")
+                ),
+                "historical/token-mismatched marker must not resolve: {rejected:?}"
+            );
+            assert_eq!(
+                store
+                    .operation_entry(&partial_operation.id)
+                    .unwrap()
+                    .operation
+                    .status,
+                OperationStatus::Running
+            );
+        }
         assert!(store
             .rearm_partial_live_compute_update_operation(
                 &partial_operation.id,
@@ -24853,9 +25089,34 @@ mod tests {
         assert_eq!(second_rearm.operation.attempt_count, 0);
 
         // Converged terminal success only after the explicit retry; all old
-        // assessments remain historical and reopen remains valid.
+        // assessments remain historical and reopen remains valid. The
+        // validated converged result clears the prior partial pending marker.
         store
             .claim_operation(&partial_operation.id, "attempt-partial-3")
+            .unwrap();
+        let converged_id = cellhv_core_types::live_compute_result_event_id(
+            partial_operation.id.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &targets,
+            3,
+        );
+        store
+            .append_operation_event(
+                &partial_operation.id,
+                &converged_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "converged",
+                    "confirmed_dimensions": ["cpu", "memory"],
+                    "targets": {"cpu": 8, "memory": 4096},
+                    "attempt": 3,
+                }),
+            )
             .unwrap();
         store
             .persist_terminal_operation(
@@ -24866,6 +25127,13 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(
+            store
+                .unresolved_live_compute_operation_for_vm(desired.id.as_str())
+                .unwrap()
+                .is_none(),
+            "same-operation retry convergence must clear the partial pending marker"
+        );
         assert!(store
             .rearm_partial_live_compute_update_operation(
                 &partial_operation.id,

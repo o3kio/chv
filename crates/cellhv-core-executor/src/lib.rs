@@ -596,6 +596,7 @@ pub enum ExecutionFailureCode {
     MigrationCutoverUnknown,
     MigrationActivationFailed,
     RuntimeLiveComputePartial,
+    RuntimeLiveComputeRetryDeferred,
 }
 
 impl ExecutionFailureCode {
@@ -614,6 +615,7 @@ impl ExecutionFailureCode {
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
             Self::RuntimeLiveComputePartial => "RUNTIME_LIVE_COMPUTE_PARTIAL",
+            Self::RuntimeLiveComputeRetryDeferred => "RUNTIME_LIVE_COMPUTE_RETRY_DEFERRED",
         }
     }
 }
@@ -1439,6 +1441,22 @@ impl WorkOutcome {
 /// by the durable journal entry. Only reservation-bearing compute-effect
 /// updates admitted while the VM was running or paused take the gated live
 /// path; stopped/next-boot updates preserve B4.1 behavior.
+fn events_have_pending_live_compute_progress(events: &[cellhv_core_types::OperationEvent]) -> bool {
+    let live_events: Vec<(String, serde_json::Value)> = events
+        .iter()
+        .filter(|event| {
+            event
+                .kind
+                .starts_with(cellhv_core_types::LIVE_COMPUTE_EVENT_PREFIX)
+        })
+        .map(|event| (event.kind.clone(), event.payload.clone()))
+        .collect();
+    if live_events.is_empty() {
+        return false;
+    }
+    cellhv_core_types::live_compute_event_sequence_keeps_pending(&live_events)
+}
+
 fn entry_is_live_compute_update(entry: &OperationJournalEntry) -> bool {
     if entry.update_vm_effect != Some(cellhv_core_types::UpdateVmEffect::ComputeChanged) {
         return false;
@@ -1488,10 +1506,38 @@ async fn execute_one(
         // ambiguous, not quarantine-worthy.
         ClaimResult::Refused(_) => return WorkOutcome::ClaimRefused,
     };
-    let terminal = if entry_is_live_compute_update(&entry)
+    let is_live_compute_update = entry_is_live_compute_update(&entry);
+    // A retry of an operation with unresolved durable live-compute progress
+    // must never be terminally closed by a gate/support withdrawal or
+    // deterministic preflight refusal: its earlier progress/result events
+    // would then keep the VM permanently pending while rearm rejects the
+    // terminal row. Keep such a retry non-terminal/InspectRequired so it stays
+    // rearmable and retryable.
+    let prior_pending = if is_live_compute_update {
+        match execution
+            .list_operation_events(work.operation_id.clone())
+            .await
+        {
+            Ok(events) => events_have_pending_live_compute_progress(&events),
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
+    let deferred_retry = |operation_id: OperationId, subject: OperationSubject| {
+        WorkOutcome::Failure(ExecutionFailure {
+            operation_id: Some(operation_id),
+            subject,
+            code: ExecutionFailureCode::RuntimeLiveComputeRetryDeferred,
+        })
+    };
+    let terminal = if is_live_compute_update
         && (!live_compute_update_support.load(Ordering::SeqCst)
             || !runtime.live_compute_update_support())
     {
+        if prior_pending {
+            return deferred_retry(work.operation_id, work.subject);
+        }
         // Claim-time default-off support re-check: refuse typed terminally
         // before runtime dispatch, with no VMM/config side effect.
         TerminalOutcome::Unsupported(serde_json::json!({
@@ -1513,7 +1559,9 @@ async fn execute_one(
                 | RuntimeFailure::NetworkAttachmentRequiresStoppedVm
                 | RuntimeFailure::LiveComputeUpdateSupportUnproven
                 | RuntimeFailure::LiveComputeUpdateFeatureDisabled),
-            ) => TerminalOutcome::Unsupported(error.into_json()),
+            ) if !(is_live_compute_update && prior_pending) => {
+                TerminalOutcome::Unsupported(error.into_json())
+            }
             // A post-side-effect outcome we cannot prove either way must not be
             // recorded as terminal Failed: that would let a retry/replacement
             // operation re-issue the side effect. Leave the operation Running and
@@ -1556,6 +1604,9 @@ async fn execute_one(
                     subject: work.subject,
                     code: ExecutionFailureCode::MigrationActivationFailed,
                 })
+            }
+            Err(_) if is_live_compute_update && prior_pending => {
+                return deferred_retry(work.operation_id, work.subject);
             }
             Err(error) => TerminalOutcome::Failed(error.into_json()),
         }
