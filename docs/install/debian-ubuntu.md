@@ -53,12 +53,18 @@ package-only host reaches a working stack on real hardware.
   `ch-remote` client. A matching `ch-remote` 53.0 is useful for diagnostics,
   but the CHV services do not invoke it at runtime.
 
-- Free ports: `8080` (HTTP/BFF), `8443` (gRPC), `8444` (agent console),
-  `9101` (stord metrics), `9102` (nwd metrics), `9103` (control-plane metrics),
-  and `9901` (agent metrics). Ports `443` (HTTPS edge or binary `[http_tls]`)
-  and optionally `80` (redirect) are needed if you serve the UI; the packages
-  install no web server. The shipped edge example defaults to TLS `:443` with
-  a `:80` 301 redirect and HSTS.
+- Free ports: `8080` (HTTP/BFF), `8443` (gRPC), `8444` (legacy loopback agent
+  console; must not be exposed), `9101` (stord metrics), `9102` (nwd metrics),
+  `9103` (control-plane metrics), and `9901` (agent metrics). Ports `443`
+  (HTTPS edge or binary `[http_tls]`) and optionally `80` (redirect) are
+  needed if you serve the UI; the packages install no web server. The shipped
+  edge example defaults to TLS `:443` with a `:80` 301 redirect and HSTS.
+  Remote serial console and boot-log use the existing control-plane → agent
+  mTLS gRPC transport (`[agent.grpc]`, default `:9443`) on multi-host and the
+  existing Unix socket on single-host, bridged by the BFF behind the TLS edge
+  — **no new node port**. Only management mTLS `:9443` may be reachable from
+  the control plane to nodes, restricted to the control-plane/management
+  network; never open `8444` remotely for this feature.
 - Space under `/var/lib/chv` for the database, volumes, and images, plus space
   for guest images and firmware. Packages install no guest images or firmware.
 - No network, bridge, NAT, or firewall state is created at install time. The
@@ -212,7 +218,18 @@ If you configure `[secrets]`, the control plane needs `user_jwt`, `console_jwt`,
 and `agent_auth_token`; the agent needs the same `console_jwt` and
 `agent_auth_token`. `agent_auth_token` is the legacy shared compatibility token;
 per-node agent credentials (#1054) are issued automatically at enrollment and
-persisted `0600` in the agent identity generation.
+persisted `0600` in the agent identity generation. For the managed serial
+console/boot-log relay (#1348), the default package install does **not**
+generate or configure signing keys: manually generate a CP-only Ed25519 private
+key on the control plane (`[secrets] console_ticket_signing_key_path`) and copy
+only its public verification key to each agent (`[secrets]
+console_ticket_verify_key_path`); see
+[OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348).
+Until then console/boot-log fail closed with typed
+`CONSOLE_ROUTE_UNAVAILABLE`; legacy HS256 `console_jwt` is single-host
+compatibility only, and legacy direct `:8444` mode requires explicit
+default-off `console_legacy_direct_enabled = true` opt-in and must never be
+exposed.
 
 #### 3. Agent control-plane address
 
@@ -257,22 +274,40 @@ ready login, use the [quickstart](quickstart.md) instead.
 
 #### 6. Edge proxy (optional)
 
-Only if you want the nginx edge or the serial console: install an edge proxy.
-The package ships a proxy-only example at
-`/usr/share/chv/examples/chv-example.conf`; it terminates HTTPS `:443`
-(TLSv1.2/1.3), redirects `:80` to HTTPS with 301, emits HSTS, forwards `/` to
-`127.0.0.1:8080`, and proxies `/ws/` over `wss://` through the
-`map $request_uri $ws_backend` block to the agent console (single-host default
-`127.0.0.1:8444`). The standalone example keeps the map inline; on an
-`install.sh` host, put per-node mappings in the create-once drop-in
-`/etc/nginx/conf.d/chv-console-backends.conf` instead of editing the generated
-site file. Map values must be `IP:port` literals (no nginx resolver is
+Only if you want the optional nginx edge: install an edge proxy. The package
+ships a proxy-only example at `/usr/share/chv/examples/chv-example.conf`; it
+terminates HTTPS `:443` (TLSv1.2/1.3), redirects `:80` to HTTPS with 301,
+emits HSTS, forwards `/` to `127.0.0.1:8080`, and proxies
+`/ws/vms/{node_id}/{vm_id}/console` **unchanged** to the BFF on
+`127.0.0.1:8080` (preserving `Upgrade`/`Connection` headers and long
+read/send timeouts, rejecting `/internal/` with 404). Remote serial console
+and boot-log ride the existing control-plane → agent mTLS gRPC
+(`[agent.grpc]`, default `:9443`) on multi-host and the existing Unix socket
+on single-host, bridged by the BFF behind the TLS edge — **no new node port**.
+`console_bind = "127.0.0.1:8444"` remains loopback-default and must never be
+exposed; only existing management mTLS `:9443` may be reachable from the
+control plane to nodes, restricted to the control-plane/management network;
+never open `8444` remotely for this feature. The managed relay is gated on
+hardened console-ticket signing keys and the owning node advertising
+`console.rpc-v1` (the installer does not generate or configure those keys;
+manually provision `console_ticket_signing_key_path` on the control plane and
+`console_ticket_verify_key_path` on the agent per
+[OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348);
+old agents fail closed with typed `CONSOLE_ROUTE_UNAVAILABLE` and never fall
+back to `:8444`); multi-host console/boot-log through it is
+`[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
+`agent_ws_address`, `?proxied=false`, and
+`/etc/nginx/conf.d/chv-console-backends.conf` direct-to-agent mappings are
+legacy/direct mode, preserved only behind explicit default-off
+`console_legacy_direct_enabled = true` opt-in, and not required or configured
+by default. If you keep legacy
+mappings, map values must be `IP:port` literals (no nginx resolver is
 configured; hostnames fail with 502 `no resolver defined`), and keys are PCRE
 regexes over raw `$request_uri` (escape `.` for installer-minted node ids or
 all PCRE metacharacters for hand-minted ids, validate with `nginx -t`, and use
-canonical unencoded node ids). Provide `/etc/chv/certs/edge.{crt,key}` and pin
-`CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; do not set `[http_tls]` behind
-nginx. The
+canonical unencoded node ids); the package example has no active legacy map.
+Provide `/etc/chv/certs/edge.{crt,key}` and pin `CHV_COOKIE_SECURE=1` in
+`/etc/chv/webui.env`; do not set `[http_tls]` behind nginx. The
 [DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-edge-binary-tls-or-nginx)
 is proxy-only (the binary serves the UI from `/opt/chv/ui`) and is for the
 from-source installer layout, not the package tree. See
@@ -281,7 +316,10 @@ TLS termination at the edge is your responsibility (the example is TLS by
 default; plaintext requires an explicit replacement configuration).
 
 Do not expose `8080`, `8443`, `8444`, or the metrics listeners directly to an
-untrusted network. They default to loopback for a reason.
+untrusted network. They default to loopback for a reason. Only the existing
+management mTLS `:9443` may be reachable from the control plane to nodes,
+restricted to the control-plane/management network; never open `8444` remotely
+for console or boot-log.
 
 ## Start services
 

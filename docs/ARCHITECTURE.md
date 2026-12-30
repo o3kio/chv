@@ -80,52 +80,84 @@ chv-agent
 Observed state streamed back ──► SQLite ──► Web UI polling
 ```
 
-### Serial Console
+### Serial Console and Boot Logs
 
 ```
-Browser ──► WebSocket <BFF-issued console URL> ──► chv-agent console server ──► PTY ──► Cloud Hypervisor API
-                 │                                 (HTTP/WS, default 127.0.0.1:8444)
-                 └─ proxied mode: edge proxies /ws/ to the agent
+Browser ──► wss TLS edge ──► BFF /ws/vms/{node_id}/{vm_id}/console
+                                    │ existing control-plane -> agent channel
+                                    ├─ multi-host: mTLS gRPC :9443 ([agent.grpc])
+                                    └─ single-host: Unix socket
+                                    ▼
+                              chv-agent ConsoleService ──► PTY / console.log ──► Cloud Hypervisor
 ```
 
-The BFF mints a 60-second JWT with `aud = "chv:console"` and a unique per-mint
-`jti` nonce and returns it separately from the console URL; the UI offers it as
-the `Sec-WebSocket-Protocol` header, never as a URL query parameter. The
-`chv-agent` console server terminates the WebSocket, validates the token
-and audience, and enforces one-time-use replay prevention before bridging
-to the VM PTY. There is no gRPC hop on this path. In proxied mode the BFF
-returns `/ws/vms/{node_id}/{vm_id}/console` and an edge must forward `/ws/`
-to that node's agent listener (nginx routes by `node_id` through the
-`$ws_backend` map); in direct mode it returns
-`ws(s)://{agent_ws_address}/vms/{vm_id}/console`.
+Remote serial console and boot-log use the **existing** control-plane → agent
+mTLS gRPC transport (`[agent.grpc]`, default `:9443`) on multi-host and the
+existing Unix socket on single-host, bridged by the BFF behind the TLS edge.
+There is **no new node port**. The BFF-issued console URL is same-origin
+`/ws/vms/{node_id}/{vm_id}/console`; nginx proxies that path unchanged to the
+BFF on `127.0.0.1:8080`. The BFF validates the user session/ticket, resolves and
+authorizes the VM owner (`require_vm_owner`), checks that the path `node_id`
+matches the VM's live owning node, enforces per-VM/user/node caps and frame
+limits, and forwards console frames over the agent's gRPC `ConsoleService`.
 
-Boot logs take a separate BFF path: `POST /v1/vms/console` resolves the VM's
-owning node and calls that node agent's `GET /vms/{vm_id}/console-log` over
-the console listener (default port 8444) with `Authorization: Bearer` minted
-as a 60-second JWT with `aud = "chv:console-log"` and a unique per-mint `jti`
-nonce (5-second clock-skew leeway, `nbf` validated when present). The boot-log
-audience is domain-separated from the interactive `chv:console` ticket (each
-endpoint rejects the other's audience) and is single-use via the same replay
-cache; the unique `jti` keeps same-second tickets distinct so sequential
-requests are not rejected as replays. The agent returns a bounded tail (at most
-256 KiB raw / 500 lines); the BFF reads the JSON body with a 2 MiB cap
-(covering worst-case escaping), parses it once complete, and requires the
-response `vm_id` to match the requested VM (missing or mismatched values are
-typed `503 CONSOLE_ROUTE_UNAVAILABLE`).
-Endpoint resolution tries `agent_ws_address` → `agent_advertise_addr` →
-`agent_grpc_address` (paths stripped; explicit http/ws uses port 80, https/wss
-uses port 443, scheme-less defaults to 8444), using the first parseable usable
-endpoint and skipping blank or unparseable values. Removed nodes, nodes with at
-least one nonblank endpoint column but no parseable usable endpoint, and
-non-`unix` nodes with no parseable endpoint are refused with typed
-`503 CONSOLE_ROUTE_UNAVAILABLE` rather than falling back to a local file; the
-local runtime directory is used only for legacy node-less VMs and live `unix`
-nodes with all endpoint columns blank. The listener is plain
-HTTP/WS (no built-in TLS), so multi-host deployments must set `console_bind`
-to a management-reachable address/port (default remains `127.0.0.1:8444`
-pending #1348) and restrict the console port to the trusted management
-network. Default multi-host installer/nginx wiring remains tracked in
-#1348/#1347.
+The BFF mints a short-lived (60-second TTL), single-use, node-scoped console
+ticket with `aud = "chv:console"` and a unique `jti` nonce and returns it
+separately from the console URL; the UI offers it in the
+`Sec-WebSocket-Protocol` header, never in the URL. The control plane signs it
+with a CP-only Ed25519 (`EdDSA`) keypair as node-bound claims (`node_id`,
+`aud`, `jti`, `vm_id`); each agent holds only the public verification key and
+no signing material. Legacy HS256 remains single-host/loopback compatibility
+only when no hardened keys are configured and is not accepted by a hardened
+agent or for the managed relay. Default installations do **not** generate or
+configure these keys; operators must provision the control-plane private key
+(`[secrets] console_ticket_signing_key_path`) and matching agent public key
+(`[secrets] console_ticket_verify_key_path`) before the managed
+console/boot-log path is available (see [`docs/OPERATIONS.md`](OPERATIONS.md)).
+The agent revalidates the ticket audience, exact node binding, VM/PTY,
+replay/capacity/rate limits, and its mTLS/credential identity before bridging
+to the VM PTY. A boot-log read uses a separate `aud = "chv:console-log"`
+ticket so the interactive ticket `jti` stays single-use.
+
+Boot logs take the separate BFF path `POST /v1/vms/console`: after the owner
+check, the BFF mints a `chv:console-log` ticket and calls the owning node's
+`ReadBootLog` RPC through the existing `NodeClientPool`/agent transport (UDS on
+single-host, mTLS TCP on multi-host). It reads the owning node's bounded
+`console.log` tail through the agent — **not** a control-plane-local
+`agent_runtime_dir` filesystem read. The agent bounds the response (at most
+256 KiB raw / 500 lines), reports truncation/log-present metadata, and returns
+`{vm_id, content, lines}` to the BFF, which requires the response `vm_id` to
+match the requested VM.
+
+The managed relay is gated on hardened ticket signing plus a wired BFF
+transport and the node advertising the `console.rpc-v1` capability (reported
+in agent inventory). In the default configuration (legacy direct mode off),
+missing signing/transport/capability, old agents, and boot-log reads all fail
+closed with typed `503 CONSOLE_ROUTE_UNAVAILABLE`; the default path never
+selects a direct `:8444` URL. Legacy direct mode is honored only when the
+operator explicitly enables `console_legacy_direct_enabled = true` (default
+`false`) and configures a valid `agent_ws_address`; `?proxied=false` explicitly
+requests that opt-in legacy URL. An invalid address is a typed refusal, not a
+fallback.
+
+`console_bind = "127.0.0.1:8444"` remains the loopback default on all-in-one
+and node roles and must **not** be exposed. Legacy/direct mode is opt-in only:
+with `console_legacy_direct_enabled = true`, an explicit `agent_ws_address`
+makes the BFF return a direct browser `ws(s)://.../vms/{vm_id}/console` URL
+(when `?proxied=false` is requested or the managed gate is off), and legacy nginx
+`/etc/nginx/conf.d/chv-console-backends.conf` `map $request_uri $ws_backend`
+entries route `/ws/vms/{node_id}/...` directly to per-node `IP:8444` backends.
+Both are preserved for compatibility, discouraged, not configured/required by
+default, and carry plain HTTP/WS listener/TLS/firewall burden for the operator.
+Only the existing management mTLS port (`:9443`) may be reachable from the
+control plane to nodes, restricted to the control-plane/management network;
+never open `8444` remotely for this feature (ADR-029).
+
+The multi-host managed bridge is **`[CODE-SUPPORTED, UNQUALIFIED]`** until
+live qualification evidence exists (single-host UDS and multi-host mTLS,
+cross-node ticket rejection, replay/revocation/credential rotation, old-agent
+refusal, VM stop/delete drain, reconnect/backpressure, and no-`:8444` firewall
+evidence). Do not overclaim qualification.
 
 This console path is **serial-only**. Pinned Cloud Hypervisor v53 in this tree
 does not provide an emulated graphical VGA/display or VNC/SPICE endpoint, and

@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod connectivity;
 pub mod console_server;
+mod console_service;
 pub mod control_plane;
 pub mod controlplane_identity;
 pub mod core_migration_fence_oracle;

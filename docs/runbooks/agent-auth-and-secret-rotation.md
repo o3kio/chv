@@ -142,9 +142,16 @@ window.
    `[secrets] user_jwt`, restart the control plane, and accept that all
    existing sessions are invalidated (users log in again). Console and agent
    traffic are unaffected.
-3. **Serial console (`console_jwt`, both sides).** Set the same new value in
-   both files, then restart the agent and the control plane. Any open console
-   URL older than 60 seconds is already expired; no VM is interrupted.
+3. **Serial console (`console_jwt`, both sides).** Legacy HS256 compatibility
+   only (single-host/loopback when no hardened key is configured). Set the
+   same new value in both files, then restart the agent and the control plane.
+   Any open console URL older than 60 seconds is already expired; no VM is
+   interrupted. Managed hardened console/boot-log uses a CP-only Ed25519
+   keypair instead: rotate `[secrets] console_ticket_signing_key_path` on the
+   control plane together with the matching public
+   `console_ticket_verify_key_path` on every agent, restarting both sides; there
+   is no overlapping dual-key window, so expect a brief fail-closed cutover
+   (see `docs/OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348`).
 4. **Legacy agent token (`agent_auth_token`, compatibility fallback).** Set
    the same new value on the control plane and on agents that still rely on
    the legacy shared-token path. Nodes/agents with a per-node credential do

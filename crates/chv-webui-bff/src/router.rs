@@ -106,8 +106,26 @@ pub struct AppState {
     pub mutations: Arc<dyn MutationService>,
     pub jwt_secret: String,
     /// Separate signing key for short-lived console JWTs (#662). Never
-    /// used to validate user session tokens and vice versa.
+    /// used to validate user session tokens and vice versa. Retained as the
+    /// legacy single-host/loopback HS256 compatibility key; when
+    /// `console_ticket_signer` is set it is not used for minting.
     pub console_jwt_secret: String,
+    /// Hardened console/boot-log ticket signer (#1348). `Some` means the
+    /// control plane loaded its Ed25519 signing key and mints node-bound
+    /// `EdDSA` tickets; `None` keeps legacy HS256 minting. The managed
+    /// remote console relay is gated on this being configured.
+    pub console_ticket_signer: Option<Arc<chv_common::ConsoleTicketSigner>>,
+    /// Narrow console/boot-log transport implemented by the control-plane
+    /// service over the existing agent mTLS/UDS gRPC listener (#1348). `None`
+    /// fails the managed WebSocket/boot-log paths closed; it never falls back
+    /// to a node-local `:8444` listener or the CP-local runtime directory.
+    pub console_transport: Option<Arc<dyn crate::console::ConsoleTransport>>,
+    /// Explicit default-off operator opt-in for legacy direct browser→agent
+    /// console URLs (`agent_ws_address` / `?proxied=false`). Never enabled by
+    /// default; when enabled, a valid configured `agent_ws_address` may be
+    /// selected for `?proxied=false` or as the explicit legacy fallback when
+    /// the managed relay gate is unavailable (#1348).
+    pub console_legacy_direct_enabled: bool,
     pub agent_runtime_dir: PathBuf,
     pub cache: BffCache,
     /// Native monitoring history store (ADR-027, #602). `None` ⇒
@@ -823,6 +841,15 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             crate::auth::admin_middleware,
         ));
 
+    // Managed same-origin console WebSocket (#1348). Deliberately outside
+    // the session-JWT/role/CSRF layers: the short-lived ticket carried in
+    // `Sec-WebSocket-Protocol` is the credential, validated by the handler
+    // and forwarded unchanged to the owning agent's gRPC `ConsoleService`.
+    let console_ws = Router::new().route(
+        "/ws/vms/:node_id/:vm_id/console",
+        get(crate::handlers::console::console_ws),
+    );
+
     login
         .merge(change_password)
         .merge(viewer)
@@ -831,6 +858,7 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn(
             crate::csrf_middleware::csrf_protection,
         ))
+        .merge(console_ws)
 }
 
 /// The standalone BFF router: [`bff_router_unaudited`] plus the

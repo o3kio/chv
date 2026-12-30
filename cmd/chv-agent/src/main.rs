@@ -2141,6 +2141,7 @@ async fn attempt_enrollment(
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
         .with_compute_reservation_support(true)
+        .with_console_rpc_available(config.console_rpc_available())
         .with_migration_advertise_addr(migration_address);
     // Best-effort fabric identity (ADR-021): nwd may not be up yet during
     // enrollment; the empty identity is reported then and re-sent on the
@@ -3880,6 +3881,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             vm_lifecycle_locks.clone(),
         )),
     );
+    // #1348: a joined/disabled or multi-host node never falls back to the
+    // shared or placeholder legacy secret. The console service exists only
+    // with a configured hardened per-node verification key or the explicit
+    // single-host legacy compatibility mode.
+    let console_rpc_available = config.console_rpc_available();
+    let console_server = if console_rpc_available {
+        // Validate the console/boot-log ticket verifier before any console
+        // listener or gRPC surface accepts tickets. A configured hardened
+        // key must parse; without one, single-host/loopback compatibility
+        // uses the domain-separated legacy HS256 secret.
+        let console_ticket_verifier = match config.console_ticket_verify_key_path() {
+            Some(path) => {
+                match chv_common::ConsoleTicketVerifier::from_ed25519_pem_file(
+                    &path,
+                    &config.node_id,
+                ) {
+                    Ok(verifier) => verifier,
+                    Err(error) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %error,
+                            "FATAL: invalid console ticket verification key"
+                        );
+                        process_adapter.drain_and_close_consoles().await;
+                        return Err(
+                            format!("invalid console ticket verification key: {error}").into()
+                        );
+                    }
+                }
+            }
+            None => chv_common::ConsoleTicketVerifier::legacy_hs256(
+                config.effective_console_jwt_secret(),
+                &config.node_id,
+            )
+            .map_err(|error| format!("invalid legacy console ticket secret: {error}"))?,
+        };
+        tracing::info!(
+            mode = console_ticket_verifier.mode_name(),
+            node_id = %config.node_id,
+            "console ticket verification configured"
+        );
+        // One shared console security core backs both the legacy loopback
+        // WebSocket listener and the gRPC ConsoleService RPCs on the existing
+        // mTLS/UDS listener (#1348).
+        Some(ConsoleServer::new(
+            vm_runtime.clone(),
+            console_ticket_verifier,
+            config.runtime_dir.clone(),
+        ))
+    } else {
+        tracing::info!(
+            console_enabled = config.console_enabled,
+            topology = ?config.deployment.topology,
+            "console/boot-log service unavailable: disabled or multi-host without a configured \
+             per-node console verification key; legacy shared-secret fallback is refused"
+        );
+        None
+    };
+
     let mut agent_server = AgentServer::new(
         cache.clone(),
         vm_runtime.clone(),
@@ -3905,6 +3965,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // refused the insecure bypass in production.
     .with_agent_auth(agent_auth.clone())
     .with_allow_insecure_migration_dispatch(config.allow_insecure_migration_dispatch);
+    if let Some(console_server) = &console_server {
+        agent_server = agent_server.with_console_server(console_server.clone());
+    }
     if config.allow_insecure_migration_dispatch {
         tracing::warn!(
             "SECURITY: allow_insecure_migration_dispatch = true — this agent will honor a \
@@ -4012,38 +4075,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if config.console_enabled {
-        let console_bind = config.console_bind.clone();
-        let console_listener = match ConsoleServer::try_bind(&console_bind).await {
-            Ok(listener) => listener,
-            Err(e) => {
-                tracing::error!(
-                    bind = %console_bind,
-                    error = %e,
-                    "FATAL: console server cannot bind"
-                );
-                // Adoption above already attached live consoles: exit via the
-                // same clean-close discipline as the graceful paths so an
-                // early-startup failure cannot freeze a running guest.
-                process_adapter.drain_and_close_consoles().await;
-                return Err(e.into());
-            }
-        };
-        let console_server = ConsoleServer::new(
-            vm_runtime.clone(),
-            config.effective_console_jwt_secret(),
-            config.runtime_dir.clone(),
-        );
-        tokio::spawn(async move {
-            if let Err(e) = console_server.run(console_listener).await {
-                warn!(error = %e, bind = %console_bind, "console server exited");
-            }
-        });
-    } else {
-        info!(
-            "serial console is explicitly disabled for this node (console_enabled = false); \
-             console access is unavailable until per-node console trust is configured"
-        );
+    match console_server.clone() {
+        Some(console_server_for_legacy) if config.console_enabled => {
+            let console_bind = config.console_bind.clone();
+            let console_listener = match ConsoleServer::try_bind(&console_bind).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::error!(
+                        bind = %console_bind,
+                        error = %e,
+                        "FATAL: console server cannot bind"
+                    );
+                    // Adoption above already attached live consoles: exit via
+                    // the same clean-close discipline as the graceful paths so
+                    // an early-startup failure cannot freeze a running guest.
+                    process_adapter.drain_and_close_consoles().await;
+                    return Err(e.into());
+                }
+            };
+            tokio::spawn(async move {
+                if let Err(e) = console_server_for_legacy.run(console_listener).await {
+                    warn!(error = %e, bind = %console_bind, "console server exited");
+                }
+            });
+        }
+        Some(_) => {
+            info!(
+                "legacy serial console listener is disabled for this node \
+                 (console_enabled = false); hardened managed console/boot-log RPCs remain \
+                 available with configured per-node console trust"
+            );
+        }
+        None => {
+            // Already logged at service selection above; no console listener
+            // is bound and ConsoleService returns typed CONSOLE_UNAVAILABLE.
+        }
     }
 
     // Metrics HTTP server for Prometheus scraping
@@ -4213,6 +4279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_agent_grpc(config.agent.grpc.clone())
         .with_network_features(config.network.clone())
         .with_compute_reservation_support(true)
+        .with_console_rpc_available(console_rpc_available)
         .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
         .with_migration_tls_paths(initial_migration_tls_paths);
     let mut tick_count = 0u64;

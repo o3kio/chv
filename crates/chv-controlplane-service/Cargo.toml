@@ -56,6 +56,7 @@ metrics = { workspace = true }
 prost = { workspace = true }
 snap = { workspace = true }
 futures = "0.3"
+tokio-stream = { workspace = true }
 semver = "1"
 toml = { workspace = true }
 aws-sdk-s3 = { workspace = true }
@@ -118,7 +119,6 @@ async-trait = { workspace = true }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tonic = { workspace = true }
-tokio-stream = { workspace = true }
 
 [lints]
 workspace = true

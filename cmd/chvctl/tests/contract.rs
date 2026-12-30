@@ -196,6 +196,9 @@ use chv_controlplane_store::{
     OperationRepository, TopologyRepository, BOOT_ORDER_ORDERING_CAPABILITY,
     ISO_MEDIA_ATTACH_CAPABILITY,
 };
+use chv_webui_bff::console::{
+    BootLogRequest, BootLogResponse, ConsoleAttachRequest, ConsoleSession, ConsoleTransport,
+};
 use chv_webui_bff::mutations::{
     MutationService, ReclaimCloneTargetResponse, VmBootOrderRequest, VmIsoMediaAttachRequest,
     VmIsoMediaDetachRequest, VmNicAttachmentRequest,
@@ -208,6 +211,58 @@ use chvctl::output::OutputFormat;
 use clap::Parser as _;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+// ---------------------------------------------------------------------------
+// Harness console transport: in-process fake owning-agent boot-log path
+// ---------------------------------------------------------------------------
+
+const TEST_CONSOLE_SIGNING_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIDjqRHI5R6Itt2l90bJz3pcTRtmRoMCjoYgrJJ01eXz+\n\
+-----END PRIVATE KEY-----\n";
+
+type ConsoleBootLogs = Arc<Mutex<std::collections::HashMap<String, String>>>;
+
+struct HarnessConsoleTransport {
+    logs: ConsoleBootLogs,
+    requests: Arc<Mutex<Vec<BootLogRequest>>>,
+}
+
+#[async_trait]
+impl ConsoleTransport for HarnessConsoleTransport {
+    async fn attach_console(
+        &self,
+        _request: ConsoleAttachRequest,
+    ) -> Result<ConsoleSession, BffError> {
+        Err(BffError::ClusterApi {
+            status: 503,
+            code: "CONSOLE_ROUTE_UNAVAILABLE".into(),
+            message: "contract harness has no interactive agent console".into(),
+        })
+    }
+
+    async fn read_boot_log(&self, request: BootLogRequest) -> Result<BootLogResponse, BffError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let content = self
+            .logs
+            .lock()
+            .unwrap()
+            .get(&request.vm_id)
+            .cloned()
+            .ok_or_else(|| BffError::ClusterApi {
+                status: 404,
+                code: "BOOT_LOG_NOT_FOUND".into(),
+                message: "fake agent has no boot log for VM".into(),
+            })?;
+        Ok(BootLogResponse {
+            vm_id: request.vm_id,
+            lines: content.lines().count() as u64,
+            content,
+            truncated_bytes: false,
+            truncated_lines: false,
+            log_present: true,
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Recording mutation-service stub (the BFF test-suite pattern)
@@ -792,6 +847,8 @@ struct Harness {
     /// the JSON routes never touch it, so only the `vm import` rows
     /// read this). `_runtime_dir` keeps it alive for the row.
     agent_runtime_dir: std::path::PathBuf,
+    console_logs: ConsoleBootLogs,
+    console_boot_log_requests: Arc<Mutex<Vec<BootLogRequest>>>,
     _runtime_dir: tempfile::TempDir,
 }
 
@@ -835,7 +892,15 @@ impl Harness {
 
         let mutations = Arc::new(RecordingMutations::default());
         *mutations.pool.lock().unwrap() = Some(pool.clone());
-        let state = build_state(pool.clone(), mutations.clone(), agent_runtime_dir.clone());
+        let console_logs: ConsoleBootLogs = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let console_boot_log_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = build_state(
+            pool.clone(),
+            mutations.clone(),
+            agent_runtime_dir.clone(),
+            console_logs.clone(),
+            console_boot_log_requests.clone(),
+        );
 
         // A default/empty convergence-metrics instance suffices for these
         // rows — the harness never exercises convergence paths. The Web
@@ -1023,8 +1088,40 @@ impl Harness {
             resize_exchanges,
             recorded_requests,
             agent_runtime_dir,
+            console_logs,
+            console_boot_log_requests,
             _runtime_dir: runtime_dir,
         }
+    }
+
+    /// Set the fake owning agent's in-memory boot-log content for `vm_id`.
+    /// The BFF reads this only through the configured console transport, never
+    /// from the harness's local `agent_runtime_dir`.
+    fn set_agent_boot_log(&self, vm_id: &str, content: &str) {
+        self.console_logs
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string(), content.to_string());
+    }
+
+    /// Advertise the agent `console.rpc-v1` capability for `node_id`.
+    async fn advertise_console_rpc(&self, node_id: &str) {
+        sqlx::query(
+            "INSERT OR REPLACE INTO node_feature_capabilities (node_id, capabilities_json) \
+             VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(format!(
+            "[\"{}\"]",
+            chv_common::console_ticket::CONSOLE_RPC_CAPABILITY
+        ))
+        .execute(&self.pool)
+        .await
+        .expect("advertise console.rpc-v1");
+    }
+
+    fn console_boot_log_requests(&self) -> Vec<BootLogRequest> {
+        self.console_boot_log_requests.lock().unwrap().clone()
     }
 
     fn recorded_requests(&self) -> Vec<(String, String, Value)> {
@@ -1554,6 +1651,8 @@ fn build_state(
     pool: sqlx::SqlitePool,
     mutations: Arc<RecordingMutations>,
     agent_runtime_dir: std::path::PathBuf,
+    console_logs: ConsoleBootLogs,
+    console_boot_log_requests: Arc<Mutex<Vec<BootLogRequest>>>,
 ) -> AppState {
     AppState {
         // E03: the contract harness exercises the access-mode routes with the
@@ -1587,6 +1686,18 @@ fn build_state(
         mutations,
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-secret".to_string(),
+        console_ticket_signer: Some(Arc::new(
+            chv_common::ConsoleTicketSigner::from_ed25519_pem(TEST_CONSOLE_SIGNING_KEY_PEM)
+                .expect("valid test console signing key"),
+        )),
+        console_transport: Some(Arc::new(HarnessConsoleTransport {
+            logs: console_logs,
+            requests: console_boot_log_requests,
+        })),
+        // The legacy CLI console rows exercise direct operator-opted-in
+        // compatibility against a fake agent listener; the managed boot-log
+        // rows above use the hardened signer + transport + node capability.
+        console_legacy_direct_enabled: true,
         agent_runtime_dir,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
@@ -9046,10 +9157,9 @@ async fn vm_snapshot_delete_missing_rejected_row() {
 async fn vm_boot_log_row() {
     let h = Harness::start().await;
     h.seed_node().await;
+    h.advertise_console_rpc("n-1").await;
     h.seed_vm("a1").await;
-    let log_dir = h.agent_runtime_dir.join("vms").join("a1");
-    std::fs::create_dir_all(&log_dir).expect("console log dir");
-    std::fs::write(log_dir.join("console.log"), "line one\nline two\n").expect("console log");
+    h.set_agent_boot_log("a1", "line one\nline two\n");
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token));
 
@@ -9075,6 +9185,21 @@ async fn vm_boot_log_row() {
     assert_eq!(resp["vm_id"], "a1");
     assert_eq!(resp["content"], "line one\nline two\n");
     assert_eq!(resp["lines"], 2);
+
+    let requests = h.console_boot_log_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].node_id, "n-1");
+    assert_eq!(requests[0].vm_id, "a1");
+    let verifier = chv_common::ConsoleTicketSigner::from_ed25519_pem(TEST_CONSOLE_SIGNING_KEY_PEM)
+        .expect("test signer")
+        .verifier("n-1")
+        .expect("node verifier");
+    let claims = verifier
+        .validate(&requests[0].ticket, chv_common::CONSOLE_LOG_AUDIENCE)
+        .expect("BFF must send a valid node-bound hardened boot-log ticket");
+    assert_eq!(claims.sub, "a1");
+    assert_eq!(claims.node_id, "n-1");
+    assert_ne!(requests[0].ticket, requests[1].ticket);
 }
 
 /// `chvctl vm boot-log <vm_id>` — a removed owning node surfaces the BFF's
@@ -9130,43 +9255,47 @@ async fn vm_boot_log_removed_node_is_typed_unavailable_row() {
     );
 }
 
-/// Bounded fake-agent request-head reader for the remote boot-log contract
-/// row: loops until `\r\n\r\n` (never assumes one read), caps the head at
-/// 64 KiB, and times out after 5 seconds so a stalled peer cannot hang the
-/// suite.
-async fn read_bounded_request_head(stream: &mut tokio::net::TcpStream) -> String {
-    use tokio::io::AsyncReadExt;
+/// `chvctl vm boot-log <vm_id>` — an owning node without `console.rpc-v1`
+/// (old agent) fails closed with typed 503 and never reads a stale local log.
+#[tokio::test]
+async fn vm_boot_log_missing_node_capability_is_typed_unavailable_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("a1").await;
+    let log_dir = h.agent_runtime_dir.join("vms").join("a1");
+    std::fs::create_dir_all(&log_dir).expect("console log dir");
+    std::fs::write(log_dir.join("console.log"), "STALE_LOCAL_BOOT_LOG\n")
+        .expect("stale local console log");
+    h.set_agent_boot_log("a1", "MUST_NOT_BE_CALLED\n");
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
 
-    const MAX_HEAD_BYTES: usize = 64 * 1024;
-    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-    let read = async {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .expect("read fake agent request head");
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::BootLog {
+            vm_id: "a1".to_string(),
+            follow: false,
+            interval: 2,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("node without console.rpc-v1 must fail typed 503");
+    match err {
+        CliError::Api { status, message } => {
+            assert_eq!(status, 503, "message: {message}");
             assert!(
-                buf.len() <= MAX_HEAD_BYTES,
-                "fake agent request head exceeded {MAX_HEAD_BYTES} byte bound"
+                message.contains("CONSOLE_ROUTE_UNAVAILABLE"),
+                "typed code must surface through chvctl: {message}"
             );
-            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
+            assert!(!message.contains("STALE_LOCAL_BOOT_LOG"));
         }
-        buf
-    };
-
-    let buf = tokio::time::timeout(READ_TIMEOUT, read)
-        .await
-        .expect("timed out reading fake agent request head after 5s");
-    String::from_utf8_lossy(&buf).into_owned()
+        other => panic!("expected typed API error, got {other:?}"),
+    }
+    assert!(
+        h.console_boot_log_requests().is_empty(),
+        "missing capability must fail before calling the console transport"
+    );
 }
 
 /// `chvctl vm boot-log <vm_id>` — remote agent path: the BFF fetches the
@@ -9174,32 +9303,11 @@ async fn read_bounded_request_head(stream: &mut tokio::net::TcpStream) -> String
 /// the CLI renders the returned log.
 #[tokio::test]
 async fn vm_boot_log_remote_agent_path_row() {
-    use tokio::io::AsyncWriteExt;
-
     let h = Harness::start().await;
     h.seed_node().await;
+    h.advertise_console_rpc("n-1").await;
     h.seed_vm("a1").await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind fake agent console listener");
-    let addr = listener.local_addr().expect("fake agent addr");
-    let response_body = r#"{"vm_id":"a1","content":"remote boot\n","lines":1}"#;
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        response_body.len(),
-        response_body
-    )
-    .into_bytes();
-    let (head_tx, mut head_rx) = tokio::sync::mpsc::unbounded_channel();
-    let agent = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.expect("accept log request");
-            let head = read_bounded_request_head(&mut stream).await;
-            stream.write_all(&response).await.expect("write response");
-            head_tx.send(head).expect("send captured request head");
-        }
-    });
-    h.set_node_agent_ws_address("n-1", &addr.to_string()).await;
+    h.set_agent_boot_log("a1", "remote boot\n");
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token.clone()));
 
@@ -9252,42 +9360,26 @@ async fn vm_boot_log_remote_agent_path_row() {
     assert_eq!(parsed["content"], "remote boot\n");
     assert_eq!(parsed["lines"], 1);
 
-    let first_head = head_rx.recv().await.expect("first captured request head");
-    let second_head = head_rx.recv().await.expect("second captured request head");
-    agent.await.expect("fake agent task");
-    let mut bearers = Vec::new();
-    for head in [first_head, second_head] {
-        assert!(
-            head.starts_with("GET /vms/a1/console-log HTTP/1.1"),
-            "request head: {head}"
-        );
-        let authorization = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("authorization")
-                    .then(|| value.trim())
-            })
-            .expect("request head must carry bearer boot-log ticket");
-        let bearer = authorization
-            .strip_prefix("Bearer ")
-            .unwrap_or_else(|| panic!("expected Bearer authorization, got {authorization:?}"));
-        let segments: Vec<&str> = bearer.split('.').collect();
-        assert_eq!(
-            segments.len(),
-            3,
-            "expected a three-segment JWT bearer value: {bearer:?}"
-        );
-        assert!(
-            segments.iter().all(|segment| !segment.is_empty()),
-            "JWT bearer segments must be non-empty: {bearer:?}"
-        );
-        bearers.push(bearer.to_string());
-    }
+    let requests = h.console_boot_log_requests();
+    assert_eq!(requests.len(), 2);
     assert_ne!(
-        bearers[0], bearers[1],
+        requests[0].ticket, requests[1].ticket,
         "sequential requests must mint unique boot-log tickets"
     );
+    let verifier = chv_common::ConsoleTicketSigner::from_ed25519_pem(TEST_CONSOLE_SIGNING_KEY_PEM)
+        .expect("test signer")
+        .verifier("n-1")
+        .expect("node verifier");
+    for request in &requests {
+        assert_eq!(request.node_id, "n-1");
+        assert_eq!(request.vm_id, "a1");
+        let claims = verifier
+            .validate(&request.ticket, chv_common::CONSOLE_LOG_AUDIENCE)
+            .expect("every boot-log ticket must be hardened and node-bound");
+        assert_eq!(claims.sub, "a1");
+        assert_eq!(claims.node_id, "n-1");
+        assert!(!claims.jti.is_empty());
+    }
     assert_eq!(
         h.request_bodies("POST", "/v1/vms/console"),
         vec![
@@ -9297,8 +9389,6 @@ async fn vm_boot_log_remote_agent_path_row() {
     );
 }
 
-/// `chvctl vm console <vm_id>` — GET console-url then connect to the agent
-/// WebSocket using the ticket only as the `Sec-WebSocket-Protocol` header.
 #[tokio::test]
 async fn vm_console_route_and_unreachable_error_row() {
     let h = Harness::start().await;
@@ -10452,11 +10542,9 @@ async fn cli_boot_log_machine_stdout_and_console_refusals_row() {
     for output in ["json", "yaml"] {
         let h = Harness::start().await;
         h.seed_node().await;
+        h.advertise_console_rpc("n-1").await;
         h.seed_vm("a1").await;
-        let log_dir = h.agent_runtime_dir.join("vms").join("a1");
-        std::fs::create_dir_all(&log_dir).expect("console log dir");
-        std::fs::write(log_dir.join("console.log"), "boot line 1\nboot line 2\n")
-            .expect("console log");
+        h.set_agent_boot_log("a1", "boot line 1\nboot line 2\n");
         let token = h.seed_jwt_as("operator").await;
 
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))

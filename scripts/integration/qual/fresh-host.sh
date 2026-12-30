@@ -1208,16 +1208,17 @@ check_tls_edge() {
                 bad "nginx site config is missing TLS :443/HSTS/redirect directives"
             fi
             if grep -Fq 'map $http_upgrade $connection_upgrade' "$out" \
-                && grep -Fq 'map $request_uri $ws_backend' "$out" \
-                && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' "$out" \
-                && grep -Fq 'proxy_pass http://$ws_backend;' "$out" \
+                && grep -Fq 'location ~ ^/ws/vms/' "$out" \
+                && grep -Fq 'location ~ ^/ws/vms/[^/]+/[^/]+/console$' "$out" \
+                && grep -Fq 'proxy_pass http://127.0.0.1:8080;' "$out" \
                 && grep -Fq 'proxy_set_header Upgrade $http_upgrade;' "$out" \
                 && grep -Fq 'proxy_set_header Connection $connection_upgrade;' "$out" \
-                && grep -Fq 'location ~ ^/ws/vms/' "$out" \
-                && grep -Fq 'proxy_set_header X-Forwarded-Proto $scheme;' "$out"; then
-                ok "wss:// console proxy configured through the TLS edge"
+                && grep -Fq 'proxy_set_header X-Forwarded-Proto $scheme;' "$out" \
+                && ! grep -Fq 'rewrite ^/ws/vms/' "$out" \
+                && ! grep -Fq 'proxy_pass http://$ws_backend;' "$out"; then
+                ok "wss:// console proxy configured through the TLS edge to the BFF"
             else
-                bad "nginx wss:// console proxy/Upgrade/forwarded-proto config missing"
+                bad "nginx wss:// BFF console proxy/Upgrade/forwarded-proto config missing"
             fi
         else
             bad "nginx unavailable to assert wss:// proxy configuration"

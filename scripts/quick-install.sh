@@ -90,9 +90,18 @@
 #     unauthenticated by design (login page); every API route keeps its auth.
 #     INSTALL_CHV_PLAINTEXT_HTTP=1 explicitly opts out to the legacy plaintext
 #     :8080 listener (logged loudly, unqualified/insecure).
-#   - The serial console (/ws/) does NOT work on this path: the control plane
-#     binary does not proxy /ws/ (the #447 decision, maintainer-ratified
-#     2026-10-07) and this path installs no edge. VM lifecycle, not console.
+#   - The BFF serves the same-origin /ws/vms/... console WebSocket route on the
+#     binary's existing HTTP(S) listener, but the managed relay stays gated off
+#     until hardened console-ticket signing keys are manually provisioned and
+#     the owning agent advertises console.rpc-v1. This installer does not
+#     generate or configure those signing keys: operators must set
+#     [secrets] console_ticket_signing_key_path on the control plane (CP-only
+#     Ed25519 PKCS#8 private key) and console_ticket_verify_key_path on each
+#     agent (public key only), per docs/OPERATIONS.md. It installs no nginx
+#     edge; legacy direct mode requires explicit default-off
+#     console_legacy_direct_enabled = true opt-in and is discouraged. The node
+#     console_bind remains 127.0.0.1:8444 and must never be exposed. See
+#     docs/DEPLOYMENT.md.
 #   - Idempotency: a re-run upgrades artifacts in place. Existing config
 #     under /etc/chv, certs, the database, and the bootstrap/admin secrets
 #     are never overwritten. A pre-existing install.sh (qualified) layout is
@@ -2563,10 +2572,18 @@ print_success() {
     journalctl -u chv-controlplane -f
     journalctl -u chv-agent -f
 
-  NOTE — serial console: the /ws/ console does NOT work on this path
-  (the control plane does not proxy /ws/, and no nginx edge is installed).
-  VM lifecycle works from the WebUI; the console needs an edge proxy —
-  see docs/DEPLOYMENT.md "Serving the Web UI in package mode".
+  NOTE — serial console: the BFF serves /ws/vms/... same-origin, but the
+  managed relay stays disabled until hardened console-ticket signing keys are
+  manually provisioned and the owning agent advertises console.rpc-v1. This
+  installer does NOT generate or configure those keys and installs no nginx
+  edge: create a CP-only Ed25519 private key and set
+  [secrets] console_ticket_signing_key_path in controlplane.toml, copy the
+  matching public key to each agent and set console_ticket_verify_key_path in
+  agent.toml, then restart both services (see docs/OPERATIONS.md "Console and
+  boot-log ticket signing keys"). Keep console_bind on loopback
+  127.0.0.1:8444 and never expose :8444. Legacy direct mode requires explicit
+  default-off console_legacy_direct_enabled = true opt-in and is discouraged.
+  See docs/DEPLOYMENT.md for the managed-console prerequisites.
 
   NOTE — qualification: this path is [CONTAINER-VERIFIED] (the rc.12
   fresh-host lane passed the quick-install leg; the default TLS edge is

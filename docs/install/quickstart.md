@@ -17,10 +17,28 @@ the no-nginx lab variant, read the
   `chv-stord`, `chv-nwd`.
 - **nginx as a proxy-only TLS edge** on `:443` (with `:80` redirecting to
   HTTPS via 301 and HSTS on HTTPS responses). The binary serves the UI; nginx
-  terminates TLS, forwards everything to loopback `127.0.0.1:8080`, and
-  proxies `/ws/` over `wss://` through the create-once `$ws_backend` map
-  (`/etc/nginx/conf.d/chv-console-backends.conf`) to the agent console
-  (single-host default `127.0.0.1:8444`).
+  terminates TLS, forwards UI/API and `/ws/vms/{node_id}/{vm_id}/console`
+  unchanged to the BFF on loopback `127.0.0.1:8080` (preserving WebSocket
+  headers and long timeouts; `/internal/` returns 404). Remote serial console
+  and boot-log ride the existing control-plane → agent mTLS gRPC
+  (`[agent.grpc]`, default `:9443`) on multi-host and the existing Unix socket
+  on single-host, bridged by the BFF behind the TLS edge — **no new node
+  port**. `console_bind = "127.0.0.1:8444"` remains the loopback default and
+  must not be exposed; only existing management mTLS `:9443` may be reachable
+  from the control plane to nodes, restricted to the control-plane/management
+  network, and never open `8444` remotely. The managed relay stays gated on
+  hardened console-ticket signing keys and the owning node advertising
+  `console.rpc-v1`. **The installer does not generate or configure those
+  keys**; operators must manually provision a CP-only Ed25519 private key
+  (`[secrets] console_ticket_signing_key_path` in `controlplane.toml`) and
+  copy only its public verification key to each agent
+  (`[secrets] console_ticket_verify_key_path` in `agent.toml`) — see
+  [OPERATIONS.md § Console and boot-log ticket signing keys](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348).
+  Until then console/boot-log fail closed with typed
+  `CONSOLE_ROUTE_UNAVAILABLE`. Legacy `agent_ws_address`,
+  `?proxied=false`, and the deprecated create-once
+  `/etc/nginx/conf.d/chv-console-backends.conf` map require explicit
+  default-off `console_legacy_direct_enabled = true` opt-in.
 - **An enrolled local node**, reporting `TenantReady`.
 - **A seeded `default` network** on `10.200.0.0/24` with gateway `10.200.0.1`,
   materialized by `chv-nwd` on its own `br-<id>` bridge. It is the only owner
@@ -212,15 +230,33 @@ flight, give the operation a few seconds to settle, and if it has not started,
 press **Start** on the VM card.
 
 Its serial console lives behind the `:443` HTTPS edge over `wss://`: the UI
-opens `/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it through the
-`$ws_backend` map to the local agent on `127.0.0.1:8444` (single-host default;
-multi-node mappings live in `/etc/nginx/conf.d/chv-console-backends.conf`).
-The console is **not** available on `:8080` directly. To check the edge and
-the agent console listener:
+opens `/ws/vms/<node-id>/<vm-id>/console`; nginx proxies it **unchanged** to
+the BFF on `127.0.0.1:8080`, and the BFF bridges to the owning agent over the
+existing management mTLS gRPC `:9443` (or the existing Unix socket) — **no new
+node port**. User authentication and `require_vm_owner` authorize issuance; the
+short-lived, single-use, node-scoped ticket is carried only in
+`Sec-WebSocket-Protocol`, and the agent revalidates it together with its
+mTLS/credential identity. Boot-log reads (`POST /v1/vms/console`) are
+owner-authorized and bounded and read the owning node's `console.log` tail
+through the agent, not a control-plane-local file. The managed relay stays
+gated on hardened console-ticket signing keys plus node `console.rpc-v1`; the
+default install does **not** generate or configure those keys, so manually
+provision the CP-only Ed25519 private key on the control plane and the public
+verification key on every agent (see
+[OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348))
+before expecting console/boot-log to work. Until then, and on old agents,
+requests return typed `CONSOLE_ROUTE_UNAVAILABLE` and never fall back to
+`:8444`. `console_bind = "127.0.0.1:8444"` remains loopback-default and must
+never be exposed; only existing management mTLS `:9443` may be reachable from
+the control plane to nodes, restricted to the control-plane/management
+network. Legacy `/etc/nginx/conf.d/chv-console-backends.conf` `$ws_backend`
+map/direct mode is deprecated and requires explicit default-off
+`console_legacy_direct_enabled = true` opt-in. To check the edge and the
+legacy loopback agent console listener:
 
 ```bash
-sudo nginx -T | grep -nE 'location ~ ^/ws/|ws_backend'
-ss -ltnp | grep 8444
+sudo nginx -T | grep -nE 'location ~ \^/ws/vms/|proxy_pass http://127.0.0.1:8080'
+sudo ss -ltnp | grep ':8444\b'
 ```
 
 ## 8. Where things live
@@ -240,7 +276,7 @@ ss -ltnp | grep 8444
 | `/usr/local/share/chv/migrations/` | Database migrations |
 | `/var/log/chv/` and journald | Service logs (`journalctl -u <unit>`) |
 | `/etc/nginx/sites-available/chv` | The proxy-only TLS edge configuration (`:443` + `:80` redirect; installer-managed and rewritten on rerun) |
-| `/etc/nginx/conf.d/chv-console-backends.conf` | Per-node `$ws_backend` console routing map (created once; default `127.0.0.1:8444`; preserved across installer reruns; map values are `IP:port` literals and keys are PCRE regexes over raw `$request_uri`) |
+| `/etc/nginx/conf.d/chv-console-backends.conf` | Legacy/deprecated create-once `$ws_backend` direct-agent console map (not referenced by the managed site; preserved across installer reruns; default `127.0.0.1:8444`; map values are `IP:port` literals and keys are PCRE regexes over raw `$request_uri`; remove once no legacy mapping depends on it) |
 
 Package installs use `/usr/share/chv/ui` and `/usr/share/chv/migrations`. See
 the [installer reference](installer-reference.md) for the full flag and path map.
@@ -264,7 +300,7 @@ persistent data exists, and `--wipe` is the destructive reset.
 | Symptom | Check | Fix |
 |---|---|---|
 | Install exits: `Expected exactly one interface to own the default gateway 10.200.0.1` | `ip -4 addr show \| grep '10.200.0.1/'` | Find the other owner and remove that bridge or address. The installer already removes CHV's own legacy `chvbr0` and NAT state; `--wipe` is the reset for an expendable prior CHV install. See [uninstall](uninstall.md). |
-| `/` returns 404, a blank page, or a TLS warning | `systemctl status chv-controlplane nginx`; `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/`; `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but the HTTPS edge does not, fix the edge/certificate: `sudo nginx -t && sudo systemctl restart nginx` (or use binary `[http_tls]`; nginx is proxy-only and required only for `/ws/`). If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`; after replacing the UI tree restart the control plane so it recomputes the shell's CSP hashes. Trust `/etc/chv/certs/ca.crt` or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. |
+| `/` returns 404, a blank page, or a TLS warning | `systemctl status chv-controlplane nginx`; `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/`; `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but the HTTPS edge does not, fix the edge/certificate: `sudo nginx -t && sudo systemctl restart nginx` (or use binary `[http_tls]`; nginx is an optional proxy-only TLS edge, and the BFF serves `/ws/vms/...` itself). If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`; after replacing the UI tree restart the control plane so it recomputes the shell's CSP hashes. Trust `/etc/chv/certs/ca.crt` or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. |
 | Login page loads but API calls return 401/403 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"<password>"}'` | Complete the forced password rotation in the UI (step 5). `403 PASSWORD_CHANGE_REQUIRED` means the session predates the rotation. |
 | Node never enrolls / node list is empty | `systemctl status chv-agent`, `ls -l /etc/chv/bootstrap.token`, `journalctl -u chv-agent -n 100` | Check that `:8443` is listening and the token is valid; see [Agent Fails to Enroll](../DEPLOYMENT.md#agent-fails-to-enroll). |
 | A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|443\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then restart in the [documented order](upgrade.md#5-restart-in-order) (control plane, node daemons, agent, then nginx). |
@@ -279,7 +315,7 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 |---|---|---|
 | UI served by | Control plane on loopback `:8080` behind nginx `:443` | Control plane binary directly on `0.0.0.0:443` (`[http_tls]`) |
 | TLS | HTTPS edge on `:443` by default (`:80` 301 redirect, HSTS, `CHV_COOKIE_SECURE=1`); self-signed CHV CA with CHV-CA-signed edge cert or supplied cert/key | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); generated CHV-CA-signed edge cert or supplied cert/key; explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out to plain `:8080` |
-| Console `/ws/` | Yes, nginx → agent `:8444` | **No** |
+| Console `/ws/` | Yes, nginx proxies unchanged to BFF → existing agent mTLS/UDS; managed relay gated on manually provisioned ticket signing keys + `console.rpc-v1` | Same BFF route on binary listener; no nginx; managed relay gated on manually provisioned ticket signing keys + `console.rpc-v1` (installer does not generate or configure keys) |
 | Admin seeded | Yes, forced rotation | Yes, forced rotation |
 | Bootstrap token | Yes, one-time | Yes, one-time |
 | Default network + test VM | Yes (`dev-vm-1`) | **No** |
@@ -288,12 +324,18 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 | Re-run | Refuses with data; `--wipe` | Upgrades in place; `--force` for foreign layouts |
 | Tier | `[QUALIFIED — KVM-VERIFIED]` | `[CONTAINER-VERIFIED]` |
 
-**Exposure warning:** the quick path serves the UI/API over HTTPS on
-`0.0.0.0:443` by default but has no nginx edge proxy (so `/ws/` serial console
-is unavailable). Only the explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a
-fresh install falls back to plaintext `0.0.0.0:8080`; never expose that
-plaintext listener to untrusted networks. Preserved configs from pre-D7
-installs remain plaintext on rerun. See
+**Exposure warning:** the quick path serves the UI/API and same-origin BFF
+`/ws/vms/...` console route over HTTPS on `0.0.0.0:443` by default, with no
+nginx edge proxy; the managed console relay remains gated on manually
+provisioned hardened console-ticket signing keys plus node `console.rpc-v1`
+(the installer does not generate or configure keys). `console_bind =
+"127.0.0.1:8444"` remains loopback-only and must never be exposed; only the
+existing management mTLS `:9443` may be reachable from the control plane to
+nodes, restricted to the control-plane/management network. Only the explicit
+`INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install falls back to
+plaintext `0.0.0.0:8080`; never expose that plaintext listener to untrusted
+networks. Preserved configs from pre-D7 installs remain plaintext on rerun.
+See
 [installer reference § Mode differences](installer-reference.md#mode-differences).
 
 The quick path is a single command too:

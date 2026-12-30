@@ -2248,3 +2248,84 @@ service ImageService {
   rpc ImportImage(stream ImageUploadRequest) returns (ImageUploadResponse);
   rpc DeleteImage(ImageDeleteRequest) returns (ImageDeleteResponse);
 }
+
+// #1348: node-bound serial console and boot-log RPCs carried on the existing
+// agent mTLS/UDS gRPC listener. No new listener or port is opened; the
+// browser-facing WebSocket terminates at the control-plane BFF and bridges to
+// these RPCs. Tickets are short-lived, single-use, node-bound and validated
+// by the agent using the shared console-ticket contract.
+message ConsoleAttach {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  // Domain-separated short-lived ticket (`aud = chv:console`).
+  string ticket = 4;
+  // Initial terminal geometry (0 lets the agent keep its current size).
+  uint32 cols = 5;
+  uint32 rows = 6;
+}
+
+message ConsoleResize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message ConsoleClientFrame {
+  oneof frame {
+    ConsoleAttach attach = 1;
+    bytes input = 2;
+    ConsoleResize resize = 3;
+  }
+}
+
+message ConsoleOutput {
+  bytes data = 1;
+}
+
+message ConsoleClosed {
+  // Stable machine-readable close code (for example `VM_STOPPED`,
+  // `IDLE_TIMEOUT`, `CLIENT_CLOSED`, `FRAME_TOO_LARGE`).
+  string code = 1;
+  // Body-free human summary; never carries console content or tickets.
+  string message = 2;
+}
+
+message ConsoleServerFrame {
+  oneof frame {
+    ConsoleOutput output = 1;
+    ConsoleClosed closed = 2;
+  }
+}
+
+message ReadBootLogRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string vm_id = 3;
+  // Domain-separated short-lived ticket (`aud = chv:console-log`).
+  string ticket = 4;
+  // Optional bounded tail controls. Zero selects the server default; values
+  // above the server caps are rejected. No filesystem path is accepted.
+  uint32 max_bytes = 5;
+  uint32 max_lines = 6;
+}
+
+message ReadBootLogResponse {
+  string vm_id = 1;
+  string content = 2;
+  // Number of lines in the bounded byte tail before the line cap is applied
+  // (preserves the historic BFF `lines` value).
+  uint64 lines = 3;
+  bool truncated_bytes = 4;
+  bool truncated_lines = 5;
+  bool log_present = 6;
+}
+
+service ConsoleService {
+  // Bidirectional attach. The first client frame must carry `attach`; later
+  // frames carry raw input or resize. The server streams scrollback and live
+  // PTY output and finishes with a typed close frame. Authentication,
+  // replay, rate-limit and admission failures are returned as typed gRPC
+  // errors before the stream is established.
+  rpc AttachConsole(stream ConsoleClientFrame) returns (stream ConsoleServerFrame);
+  rpc ReadBootLog(ReadBootLogRequest) returns (ReadBootLogResponse);
+}

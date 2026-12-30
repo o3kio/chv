@@ -4,9 +4,10 @@
 # Issue #549 (the #447 tier-label gate): builds the converged container
 # image FROM the built .deb packages — the packaged proxy-only nginx
 # edge (packaging/nginx/chv-example.conf) in front of chv-controlplane
-# with [webui] enabled, serving the packaged UI tree, with the
-# chv-agent console listener behind the edge's /ws/ proxy — then
-# smoke-tests the single-listener shape end to end.
+# with [webui] enabled, serving the packaged UI tree and the same-origin
+# BFF /ws/vms/... console bridge (the /ws/ proxy targets the BFF on
+# 127.0.0.1:8080, not the agent) — then smoke-tests the single-listener
+# shape end to end.
 #
 # Assertions (all against the edge's TLS default front door on :443; :80 only
 # redirects to HTTPS, D7):
@@ -503,14 +504,14 @@ if [ -n "${TOKEN2}" ]; then
         || error "overview response is not JSON"
 fi
 
-# 9. /ws/ console proxy reaches the agent over wss:// (TLS edge) ---------------
-# A websocket upgrade attempt with an invalid console token: the AGENT must
-# answer (401/403/400/404 for the bogus token/VM, or 101 if a console
-# existed) — an nginx 502/504 would mean the edge cannot reach the
-# agent, which is the failure this assertion exists to catch. The token is
-# offered as the `Sec-WebSocket-Protocol` value (#660); a query-string token
-# is ignored. The JWT-shaped value reaches the token-validation branch rather
-# than the missing-token branch.
+# 9. /ws/ console proxy reaches the BFF over wss:// (TLS edge) ----------------
+# A websocket upgrade attempt with an invalid console token: the BFF must
+# answer (401 ticket rejection when the managed gate is configured, 503 typed
+# CONSOLE_ROUTE_UNAVAILABLE when hardened ticket signing is not configured in
+# this smoke config, or another typed 4xx/101) — an nginx 502/504 would mean
+# the edge cannot reach the BFF on 127.0.0.1:8080, which is the failure this
+# assertion exists to catch. The token is offered as the
+# `Sec-WebSocket-Protocol` value (#660); a query-string token is ignored.
 do_request "${EDGE_URL}/ws/vms/smoke-node/smoke-vm/console" \
     -H 'Connection: Upgrade' \
     -H 'Upgrade: websocket' \
@@ -519,20 +520,20 @@ do_request "${EDGE_URL}/ws/vms/smoke-node/smoke-vm/console" \
     -H 'Sec-WebSocket-Protocol: invalid.smoke.token'
 WS_STATUS="$(head -n1 "${TMP}/h" | tr -d '\r' | awk '{print $2}')"
 case "${WS_STATUS}" in
-    101|400|401|403|404)
-        pass "/ws/ upgrade reached the agent (status ${WS_STATUS})"
-        # The agent's console rejection is a bare StatusCode response —
-        # empty body, no content-type (console_server.rs). An
-        # nginx-generated 502/504 upstream error would carry an HTML
-        # error page — pins the response as upstream-sourced.
-        if [ ! -s "${TMP}/b" ] && ! grep -qi '^content-type: text/html' "${TMP}/h"; then
-            pass "/ws/ rejection is the agent's bare-401 shape (empty body)"
+    101|400|401|403|404|503)
+        pass "/ws/ upgrade reached the BFF (status ${WS_STATUS})"
+        # A BFF rejection is a typed JSON error (or an agent-style bare
+        # StatusCode on success paths); an nginx-generated 502/504 upstream
+        # error would carry an HTML error page. Pin the response as
+        # upstream-sourced rather than edge-generated.
+        if ! grep -qi '^content-type: text/html' "${TMP}/h"; then
+            pass "/ws/ rejection is upstream-sourced (not an nginx HTML error page)"
         else
-            error "/ws/ response looks edge-generated, not agent-sourced (content-type: $(grep -i '^content-type' "${TMP}/h" || echo none); body: $(head -c 100 "${TMP}/b"))"
+            error "/ws/ response looks edge-generated (content-type: $(grep -i '^content-type' "${TMP}/h" || echo none); body: $(head -c 100 "${TMP}/b"))"
         fi
         ;;
     *)
-        error "/ws/ console proxy did not reach the agent (status: ${WS_STATUS:-none}; the edge's /ws/ location must proxy to the agent console listener)"
+        error "/ws/ console proxy did not reach the BFF (status: ${WS_STATUS:-none}; the edge's /ws/ location must proxy unchanged to 127.0.0.1:8080)"
         container_logs
         ;;
 esac

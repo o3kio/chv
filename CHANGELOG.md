@@ -32,6 +32,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains **CODE-SUPPORTED, UNQUALIFIED**; no availability or field-qualification
   claim is added. Contracts: cluster API §3.4, WebUI BFF spec, ADR-029/030 and
   multi-host-PKI runbook.
+- **Managed serial-console and boot-log relay through the BFF (#1348, #1345).**
+  Post-cut work on `main` after rc.23 (not in `v0.4.0-rc.23`): the browser
+  uses the same-origin `/ws/vms/{node_id}/{vm_id}/console` WebSocket route on
+  the BFF's existing HTTP(S) listener and boot-log reads use
+  `POST /v1/vms/console`. The BFF bridges both to the owning agent over the
+  **existing** control-plane → agent mTLS gRPC transport (`[agent.grpc]`,
+  default `:9443`) on multi-host or the existing Unix socket on single-host
+  through the agent `ConsoleService`; there is **no new node port** and no
+  nginx-free gap. `console_bind = "127.0.0.1:8444"` remains loopback-only and
+  **must never be exposed**; nginx forwards `/ws/vms/...` unchanged to the BFF
+  and no longer requires per-node `:8444` map entries. Console/boot-log tickets
+  use a **CP-only Ed25519 signing keypair** with signed node-bound claims
+  (`node_id`, `aud`, `jti`); agents hold only the public verification key.
+  **Prerequisites/limitations:** default installers/packages do **not**
+  generate or configure console signing keys. Operators must manually
+  provision `[secrets] console_ticket_signing_key_path` on the control plane
+  and `[secrets] console_ticket_verify_key_path` on every agent (see
+  `docs/OPERATIONS.md`); until then console/boot-log fail closed with typed
+  `503 CONSOLE_ROUTE_UNAVAILABLE`, old/missing-capability agents fail closed
+  the same way, and there is no silent `:8444` fallback. Legacy direct mode
+  (`agent_ws_address`, `?proxied=false`, legacy nginx map) requires explicit
+  default-off top-level `console_legacy_direct_enabled = true` opt-in (not
+  under `[secrets]`). The managed
+  multi-host console/boot-log relay remains **`[CODE-SUPPORTED, UNQUALIFIED]`**:
+  live single-host UDS and multi-host mTLS bridge evidence, cross-node ticket
+  rejection/replay, revocation/rotation, old-agent refusal, VM stop/delete
+  drain, reconnect/backpressure, and no-`:8444` firewall evidence remain
+  unqualified; see ADR-029 and `docs/DEPLOYMENT.md`.
 - **ADR-022 dual VM boot model (`firmware` + `direct_kernel`).** Post-cut
   work on `main` after rc.23 (not in `v0.4.0-rc.23`): the runtime payload and
   agent lifecycle support a kernel plus optional initramfs and validated

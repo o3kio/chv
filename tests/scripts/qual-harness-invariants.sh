@@ -966,19 +966,25 @@ for needle in \
     'ssl_protocols TLSv1.2 TLSv1.3;' \
     'add_header Strict-Transport-Security "max-age=31536000" always;' \
     'return 301 https://$host$request_uri;' \
-    'map $request_uri $ws_backend' \
-    'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' \
-    'proxy_pass http://$ws_backend;' \
+    'location ~ ^/ws/vms/[^/]+/[^/]+/console$ {' \
+    'proxy_pass http://127.0.0.1:8080;' \
+    'proxy_set_header Upgrade $http_upgrade;' \
+    'proxy_set_header Connection $connection_upgrade;' \
+    'proxy_read_timeout 3600s;' \
+    'proxy_send_timeout 3600s;' \
     'chv-console-backends.conf' \
+    'DEPRECATED' \
     'proxy_set_header X-Forwarded-Proto $scheme;'; do
     grep -Fq -- "$needle" "$installer" \
         && pass "install.sh nginx edge emits ${needle}" \
         || fail "install.sh nginx edge lost: ${needle}"
 done
-if grep -Fq 'proxy_pass http://127.0.0.1:8444' "$installer"; then
-    fail "install.sh nginx edge still hardcodes the loopback console upstream"
+if grep -Fq 'proxy_pass http://127.0.0.1:8444' "$installer" \
+    || grep -Fq 'proxy_pass http://$ws_backend;' "$installer" \
+    || grep -Fq 'rewrite ^/ws/vms/' "$installer"; then
+    fail "install.sh nginx edge still routes console directly to an agent/legacy map"
 else
-    pass "install.sh nginx edge routes console backends through the managed map"
+    pass "install.sh nginx edge routes /ws/vms/ unchanged to the BFF on 127.0.0.1:8080"
 fi
 grep -Fq 'http_bind="0.0.0.0:443"' "$quick_installer" \
     && pass "quick-install.sh default config binds [http_tls] on :443" \
@@ -1003,14 +1009,17 @@ for conf in "${REPO_ROOT}/packaging/nginx/chv-example.conf" \
         && grep -Fq 'return 301 https://$host$request_uri;' "$conf" \
         && pass "${name} defaults to TLS :443 with :80 redirect and HSTS" \
         || fail "${name} still serves plaintext :80 by default"
-    if grep -Eq '^[[:space:]]*map[[:space:]]+\$request_uri[[:space:]]+\$ws_backend[[:space:]]*\{' "$conf" \
-        && grep -Eq '^[[:space:]]*default[[:space:]]+127\.0\.0\.1:8444;' "$conf" \
-        && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;' "$conf" \
-        && grep -Fq 'proxy_pass http://$ws_backend;' "$conf" \
-        && ! grep -Fq 'proxy_pass http://127.0.0.1:8444' "$conf"; then
-        pass "${name} routes console traffic through the \$ws_backend map"
+    if ! grep -Eq '^[[:space:]]*map[[:space:]]+\$request_uri[[:space:]]+\$ws_backend[[:space:]]*\{' "$conf" \
+        && grep -Fq 'location ~ ^/ws/vms/[^/]+/[^/]+/console$ {' "$conf" \
+        && grep -Fq 'proxy_pass http://127.0.0.1:8080;' "$conf" \
+        && ! grep -Fq 'proxy_pass http://127.0.0.1:8444' "$conf" \
+        && ! grep -Fq 'rewrite ^/ws/vms/' "$conf" \
+        && ! grep -Fq 'proxy_pass http://$ws_backend;' "$conf" \
+        && grep -Fq 'proxy_set_header Upgrade $http_upgrade;' "$conf" \
+        && grep -Fq 'proxy_set_header Connection $connection_upgrade;' "$conf"; then
+        pass "${name} routes /ws/vms/ unchanged to the BFF (no agent map rewrite)"
     else
-        fail "${name} lost the routed \$ws_backend console contract"
+        fail "${name} lost the managed BFF console proxy contract"
     fi
     if grep -Fq 'proxy_pass http://127.0.0.1:8080;' "$conf" \
         && ! grep -Eq '^[[:space:]]*(root|try_files)[[:space:]]' "$conf" \

@@ -1248,12 +1248,15 @@ dependencies = [
 name = "chv-common"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
  "hex",
  "hmac",
+ "jsonwebtoken",
  "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.27",
  "time",
 ]
@@ -1739,6 +1742,7 @@ dependencies = [
  "chv-observability",
  "chv-webui-bff",
  "chv-webui-bff-api",
+ "futures-util",
  "hex",
  "jsonwebtoken",
  "libc",
@@ -1746,7 +1750,6 @@ dependencies = [
  "metrics-exporter-prometheus",
  "moka",
  "rand 0.10.5",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1755,11 +1758,13 @@ dependencies = [
  "time",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "tungstenite 0.24.0",
  "uuid",
  "wiremock",
 ]

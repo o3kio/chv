@@ -97,9 +97,11 @@ terminal/close/unmount/error, and invalidate `nodes:` caches through
 requires a confirmation dialog and is admin-only.
 
 CLI enrollment (`chvctl node join-token create|list|revoke`) shares the same
-BFF service contracts. Joined nodes start with the console explicitly
-unavailable (`console_enabled = false`) and no `jwt.secret`; per-node console
-trust remains ADR-029 §6.1 work.
+BFF service contracts. Joined nodes start with the legacy console listener
+disabled (`console_enabled = false`) and no `jwt.secret`, and fail closed with
+typed `CONSOLE_UNAVAILABLE` and no `console.rpc-v1` advertisement until the
+operator configures `[secrets] console_ticket_verify_key_path` for the hardened
+managed RPC path (ADR-029 §6.1).
 
 ## State Architecture
 
