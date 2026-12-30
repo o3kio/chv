@@ -68,7 +68,9 @@ pub use monitoring_ingest::{
 pub use backup_shipper::{shipper_from_destination, BackupShipper, NullShipper};
 pub use backup_worker::BackupWorker;
 pub use bff_mutations::ControlPlaneMutationService;
-pub use compute_reservation::NodeComputeReservationSupportCache;
+pub use compute_reservation::{
+    NodeComputeReservationSupportCache, NodeLiveComputeUpdateSupportCache,
+};
 pub use console_transport::ControlPlaneConsoleTransport;
 pub use container::{ControlPlaneComponents, ControlPlaneRuntime, ControlPlaneService};
 pub use convergence_metrics::{ConvergenceMetrics, SharedConvergenceMetrics};

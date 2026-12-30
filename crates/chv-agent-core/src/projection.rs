@@ -808,6 +808,10 @@ mod tests {
             },
         )
         .unwrap();
+        // #1204 B4.2: running reserved live compute updates require the
+        // explicit internal admission gates in tests.
+        service.set_compute_reservation_support(true);
+        service.set_live_compute_update_support(true);
         service.submit(create_submission).unwrap();
         service
             .persist_observed_vm_state(&create_definition.id, ObservedPowerState::Running)
@@ -1011,10 +1015,29 @@ mod tests {
         let mut create_def = definition("vm-update-unknown");
         create_def.requested_power_state = RequestedPowerState::Running;
         create_def.observed_power_state = ObservedPowerState::Unknown;
+        create_def.compute = ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
         let mut update_def = create_def.clone();
         update_def.resource_version = ResourceVersion::new(2).unwrap();
         update_def.observed_power_state = ObservedPowerState::Running;
-        update_def.compute = ComputeSpec::new(4, 4096).unwrap();
+        update_def.compute = ComputeSpec::new_with_reservation(
+            4,
+            4096,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
         let (_dir, authority, join, journal_entry) =
             update_authority_fixture("op-update-unknown", create_def.clone(), update_def.clone())
                 .await;

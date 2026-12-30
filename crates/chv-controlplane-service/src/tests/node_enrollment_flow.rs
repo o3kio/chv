@@ -185,6 +185,7 @@ fn join_request(
         node_id: node_id.to_string(),
         advertise_addr: advertise_addr.to_string(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             node_id: String::new(),
             hostname: "host".into(),
             architecture: "x86_64".into(),

@@ -89,6 +89,98 @@ impl NodeComputeReservationSupportCache {
     }
 }
 
+/// #1204 B4.2 process-local admission cache for the internal
+/// `NodeInventory.live_compute_update_support` fence. No durable CP backing
+/// (no migration); every fresh accepted inventory report replaces the prior
+/// value, and absent/false/stale/restart/withdrawal all fail closed.
+#[derive(Debug, Default)]
+pub struct NodeLiveComputeUpdateSupportCache {
+    entries: RwLock<HashMap<String, NodeComputeReservationSupportRecord>>,
+}
+
+impl NodeLiveComputeUpdateSupportCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the node's live-compute support state from a fresh accepted
+    /// inventory report. A fresh `false` withdraws prior positive support;
+    /// entries are never merged/COALESCEd.
+    pub fn record_report(&self, node_id: &str, supported: bool, now_ms: i64) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.insert(
+            node_id.to_string(),
+            NodeComputeReservationSupportRecord {
+                supported,
+                observed_at_ms: now_ms,
+            },
+        );
+    }
+
+    /// Fail-closed support check: absent, false, or stale entries are all
+    /// unproven. The freshness bound is inclusive, matching inventory
+    /// schedulability.
+    pub fn is_supported(&self, node_id: &str, now_ms: i64) -> bool {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = entries.get(node_id) else {
+            return false;
+        };
+        if !record.supported {
+            return false;
+        }
+        let age_ms = now_ms.saturating_sub(record.observed_at_ms);
+        age_ms <= INVENTORY_STALE_AFTER_SECONDS.saturating_mul(1000)
+    }
+
+    /// Clear all entries to model CP restart. Production never calls this in
+    /// normal operation (restart starts with an empty cache).
+    #[cfg(test)]
+    pub fn clear_for_test(&self) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+    }
+}
+
+/// #1204 B4.2 internal default-off CP pre-dispatch support fence. Refuses any
+/// live compute intent before journaling/dispatch unless the target node has a
+/// fresh positive internal `live_compute_update_support` report and the
+/// internal default-false CP gate is explicitly enabled for a hermetic test
+/// seam. This is defense in depth: the public stopped-only compute-resize gate
+/// remains first and unchanged, so production CP still refuses every running
+/// compute resize and sends no agent wire request.
+pub(crate) fn ensure_live_compute_update_support(
+    target_node_id: Option<&str>,
+    cache: Option<&Arc<NodeLiveComputeUpdateSupportCache>>,
+    gate_enabled: bool,
+    now_ms: i64,
+    boundary: &str,
+) -> Result<(), ControlPlaneServiceError> {
+    let support_proven = gate_enabled
+        && match (target_node_id, cache) {
+            (Some(node_id), Some(cache)) => cache.is_supported(node_id, now_ms),
+            _ => false,
+        };
+    if !support_proven {
+        return Err(ControlPlaneServiceError::ClusterApi {
+            status: 409,
+            code: cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN.to_string(),
+            message: format!(
+                "{boundary}: live compute update support is unproven or disabled (absent, false, stale, restarted, or withdrawn internal support proof); refused before journaling/dispatch with no agent wire request"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse a raw reservation-bearing CP spec at a boundary with no durable
 /// carrier. The target support cache is consulted first so an absent, false,
 /// or stale report yields the stable `COMPUTE_RESERVATION_SUPPORT_UNPROVEN`
@@ -176,11 +268,13 @@ pub(crate) async fn refuse_cp_vm_migration_compute_progress(
         }
     }
 
-    let events: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT event_type, details, message FROM events \
+    type MigrationEventRow = (Option<String>, String, Option<String>, Option<String>);
+    let events: Vec<MigrationEventRow> = sqlx::query_as(
+        "SELECT operation_id, event_type, details, message FROM events \
          WHERE (resource_kind = 'vm' AND resource_id = ?) \
             OR operation_id IN (SELECT operation_id FROM operations \
-                                WHERE resource_kind = 'vm' AND resource_id = ?)",
+                                WHERE resource_kind = 'vm' AND resource_id = ?) \
+         ORDER BY created_at, event_id",
     )
     .bind(vm_id)
     .bind(vm_id)
@@ -190,7 +284,11 @@ pub(crate) async fn refuse_cp_vm_migration_compute_progress(
         reason: format!("failed to read durable events for vm {vm_id} migration fence: {error}"),
     })?;
 
-    for (event_type, details, message) in &events {
+    let mut live_by_operation: std::collections::BTreeMap<
+        String,
+        Vec<(String, serde_json::Value)>,
+    > = std::collections::BTreeMap::new();
+    for (operation_id, event_type, details, message) in &events {
         for payload in [details.as_deref(), message.as_deref()]
             .into_iter()
             .flatten()
@@ -206,29 +304,35 @@ pub(crate) async fn refuse_cp_vm_migration_compute_progress(
         }
         let normalized_type = event_type.to_ascii_lowercase();
         if normalized_type.contains("live_compute") || normalized_type.contains("live.compute") {
-            let clearly_terminal = details
+            let payload = details
                 .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .and_then(|value| {
-                    value
-                        .get("phase")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                })
-                .is_some_and(|phase| {
-                    matches!(
-                        phase.as_str(),
-                        "converged" | "succeeded" | "complete" | "completed" | "applied"
-                    )
-                });
-            if !clearly_terminal {
-                return Err(ChvError::Precondition {
-                    code: COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED.to_string(),
-                    reason: format!(
-                        "vm {vm_id} has durable incomplete live-compute progress event {event_type}; cross-boundary migration is refused in B4.1"
-                    ),
-                });
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            let group = operation_id
+                .clone()
+                .unwrap_or_else(|| "<unscoped>".to_string());
+            match payload {
+                Some(payload) => live_by_operation
+                    .entry(group)
+                    .or_default()
+                    .push((event_type.clone(), payload)),
+                None => {
+                    // Malformed/missing payload is always pending fail-closed.
+                    live_by_operation.entry(group).or_default().push((
+                        event_type.clone(),
+                        serde_json::Value::String("<malformed>".to_string()),
+                    ));
+                }
             }
+        }
+    }
+    for (operation_id, live_events) in live_by_operation {
+        if cellhv_core_types::live_compute_event_sequence_keeps_pending(&live_events) {
+            return Err(ChvError::Precondition {
+                code: COMPUTE_RESERVATION_MIGRATION_UNSUPPORTED.to_string(),
+                reason: format!(
+                    "vm {vm_id} has unresolved durable live-compute progress for operation {operation_id}; cross-boundary migration is refused in B4.1"
+                ),
+            });
         }
     }
     Ok(())
@@ -237,6 +341,7 @@ pub(crate) async fn refuse_cp_vm_migration_compute_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN;
 
     fn now() -> i64 {
         1_800_000_000_000
@@ -323,5 +428,116 @@ mod tests {
             ControlPlaneServiceError::ClusterApi { ref code, .. }
                 if code == COMPUTE_RESERVATION_SUPPORT_UNPROVEN
         ));
+    }
+    #[test]
+    fn b4_2_live_compute_support_cache_replaces_and_fails_closed() {
+        let cache = NodeLiveComputeUpdateSupportCache::new();
+        assert!(!cache.is_supported("node-a", now()));
+        cache.record_report("node-a", true, now());
+        assert!(cache.is_supported("node-a", now()));
+        let boundary_ms = INVENTORY_STALE_AFTER_SECONDS * 1000;
+        assert!(cache.is_supported("node-a", now() + boundary_ms));
+        assert!(!cache.is_supported("node-a", now() + boundary_ms + 1));
+        assert!(!cache.is_supported("node-b", now()));
+        cache.record_report("node-a", false, now() + 1_000);
+        assert!(!cache.is_supported("node-a", now() + 1_000));
+        cache.record_report("node-a", true, now() + 2_000);
+        assert!(cache.is_supported("node-a", now() + 2_000));
+        cache.clear_for_test();
+        assert!(!cache.is_supported("node-a", now() + 2_000));
+        // A fresh positive report replaces a prior false report.
+        cache.record_report("node-a", false, now() + 3_000);
+        cache.record_report("node-a", true, now() + 4_000);
+        assert!(cache.is_supported("node-a", now() + 4_000));
+    }
+
+    #[test]
+    fn b4_2_live_compute_fence_requires_gate_and_fresh_positive_report() {
+        let cache = Arc::new(NodeLiveComputeUpdateSupportCache::new());
+        let observed = now();
+        let code_of = |result: Result<(), ControlPlaneServiceError>| match result {
+            Err(ControlPlaneServiceError::ClusterApi { status, code, .. }) => {
+                assert_eq!(status, 409);
+                code
+            }
+            other => panic!("expected typed 409 refusal, got {other:?}"),
+        };
+        // Default-off gate refuses even a fresh positive report.
+        cache.record_report("node-a", true, observed);
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                Some("node-a"),
+                Some(&cache),
+                false,
+                observed,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        // Gate alone without cache/report refuses.
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                Some("node-a"),
+                None,
+                true,
+                observed,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                None,
+                Some(&cache),
+                true,
+                observed,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        assert!(ensure_live_compute_update_support(
+            Some("node-a"),
+            Some(&cache),
+            true,
+            observed,
+            "test",
+        )
+        .is_ok());
+        // Stale proof refuses.
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                Some("node-a"),
+                Some(&cache),
+                true,
+                observed + INVENTORY_STALE_AFTER_SECONDS * 1000 + 1,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        // Withdrawn proof refuses.
+        cache.record_report("node-a", false, observed + 1_000);
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                Some("node-a"),
+                Some(&cache),
+                true,
+                observed + 1_000,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        // Restart (empty cache) refuses.
+        cache.record_report("node-a", true, observed + 2_000);
+        cache.clear_for_test();
+        assert_eq!(
+            code_of(ensure_live_compute_update_support(
+                Some("node-a"),
+                Some(&cache),
+                true,
+                observed + 2_000,
+                "test",
+            )),
+            LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
     }
 }

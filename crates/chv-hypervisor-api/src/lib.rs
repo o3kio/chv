@@ -54,6 +54,86 @@ pub enum ComputeUpdateOutcome {
     AlreadyConverged,
 }
 
+/// #1204 B4.2 internal live-compute progress sink. The adapter invokes this
+/// under its per-VM lifecycle lock to durably record per-dimension progress
+/// before and after the VMM effect. Implementations must fail closed when the
+/// durable write cannot be established.
+#[async_trait]
+pub trait LiveComputeProgressSink: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn record_progress(
+        &self,
+        dimension: cellhv_core_types::LiveComputeDimension,
+        phase: cellhv_core_types::LiveComputeProgressPhase,
+        target: u64,
+        observed: u64,
+        attempt: u32,
+        error_code: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<(), ChvError>;
+
+    /// Prior durable `verified` progress loaded from the operation journal.
+    /// A retry must inspect durable events together with live state and never
+    /// repeat a verified dimension. Default `false` preserves simple sinks.
+    fn has_verified_progress(
+        &self,
+        dimension: cellhv_core_types::LiveComputeDimension,
+        target: u64,
+    ) -> bool {
+        matches!(
+            self.latest_progress(dimension),
+            Some((cellhv_core_types::LiveComputeProgressPhase::Verified, observed_target))
+                if observed_target == target
+        )
+    }
+
+    /// Latest durable progress `(phase, target)` for one dimension, in durable
+    /// sequence order. Retries inspect this together with live `vm.info` and
+    /// never blindly resend an unverified dimension.
+    fn latest_progress(
+        &self,
+        _dimension: cellhv_core_types::LiveComputeDimension,
+    ) -> Option<(cellhv_core_types::LiveComputeProgressPhase, u64)> {
+        None
+    }
+}
+
+/// Result classification of the gated reservation-aware live compute update.
+/// Deterministic preflight/pre-send refusals are returned as `Err`; only
+/// post-send ambiguity/partial outcomes use these non-error variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveComputeUpdateOutcome {
+    /// Every dimension was already at target; persisted configuration was
+    /// converged/read back without any `/vm.resize` call.
+    AlreadyConverged {
+        observed_cpus: u32,
+        observed_memory_bytes: u64,
+    },
+    /// Every changed dimension was applied and verified, and persisted
+    /// configuration converged/read back.
+    Converged {
+        observed_cpus: u32,
+        observed_memory_bytes: u64,
+    },
+    /// At least one dimension was confirmed applied while another required
+    /// dimension could not be applied (deterministic refusal before its
+    /// send). The confirmed compute was persisted before returning.
+    Partial {
+        confirmed_cpu_target: Option<u64>,
+        confirmed_memory_target: Option<u64>,
+        observed_cpus: u32,
+        observed_memory_bytes: u64,
+    },
+    /// Post-send outcome could not be attributed safely. `dimension` is set
+    /// when a dimension-specific progress `ambiguous` event was recorded;
+    /// `None` requires an operation-level result `ambiguous` event.
+    Ambiguous {
+        dimension: Option<cellhv_core_types::LiveComputeDimension>,
+        error_code: String,
+        reason: String,
+    },
+}
+
 /// What a start/reboot observed about guest execution (#1032).
 ///
 /// Only [`BootObservation::Observed`] is positive evidence that the guest
@@ -824,6 +904,32 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
             operation_id,
         )
         .await
+    }
+
+    /// #1204 B4.2 gated reservation-aware live compute update. Default fails
+    /// closed as `Unimplemented`. Implementations MUST acquire the per-VM
+    /// lifecycle lock, re-check the live state, immutable reservation proof
+    /// (`max_cpus`, ACPI method, exact memory hotplug capacity), growth-only
+    /// bounds, and granularity before any side effect; apply changed
+    /// dimensions deterministically CPU-then-memory, skipping dimensions
+    /// already at target; record durable `send` progress before each VMM
+    /// `/vm.resize` request; verify post-send `vm.info` and persisted-config
+    /// rewrite/readback; record `verified`; and never use the legacy
+    /// `resize_vm` method, resume/stop/restart the VM, or blindly resend.
+    async fn live_update_vm_compute_spec(
+        &self,
+        _vm_id: &str,
+        _compute: &cellhv_core_types::ComputeSpec,
+        _platform: Option<&chv_common::platform::PlatformIdentity>,
+        _operation_id: Option<&str>,
+        _attempt: u32,
+        _progress: &dyn LiveComputeProgressSink,
+    ) -> Result<LiveComputeUpdateOutcome, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason:
+                "reservation-aware live compute update is unsupported by this hypervisor adapter"
+                    .to_string(),
+        })
     }
 
     /// Converge the persisted next-boot platform identity without mutating a

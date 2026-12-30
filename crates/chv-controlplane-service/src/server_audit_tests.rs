@@ -734,6 +734,7 @@ async fn server_audit_enroll_node_is_anonymous_and_uses_issued_id() {
             migration_tls: None,
             bootstrap_token: "bootstrap-secret-token".into(),
             inventory: Some(proto::NodeInventory {
+                live_compute_update_support: false,
                 migration_tls: None,
                 node_id: "node-enrolled".into(),
                 ..Default::default()
@@ -931,6 +932,7 @@ async fn server_audit_failed_enroll_is_anonymous_with_inventory_fallback() {
             migration_tls: None,
             bootstrap_token: "bootstrap-secret-token".into(),
             inventory: Some(proto::NodeInventory {
+                live_compute_update_support: false,
                 migration_tls: None,
                 node_id: "node-claimed".into(),
                 ..Default::default()
@@ -1242,6 +1244,7 @@ fn enrollment_request(node_id: &str, wireguard_public_key: &str) -> proto::Enrol
         migration_tls: None,
         bootstrap_token: TEST_TOKEN.into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node_id.into(),
             hostname: format!("{node_id}-host"),
@@ -4592,6 +4595,7 @@ async fn call_adopted_lifecycle_rpc(
             server
                 .resize_vm(node_transition_request(
                     proto::ResizeVmRequest {
+                        expected_generation: None,
                         meta,
                         node_id: "node-a".into(),
                         vm_id: "vm-a".into(),
@@ -4830,6 +4834,7 @@ async fn call_adopted_lifecycle_rpc_service(
             service
                 .resize_vm(
                     proto::ResizeVmRequest {
+                        expected_generation: None,
                         meta,
                         node_id: "node-a".into(),
                         vm_id: "vm-a".into(),
@@ -5133,6 +5138,7 @@ async fn adopted_resize_vm_refuses_non_stopped_or_unknown_power_state_before_jou
     .expect("seed vm desired state");
     let service = lifecycle_impl(&db);
     let request = || proto::ResizeVmRequest {
+        expected_generation: None,
         meta: Some(node_transition_meta("node-a", "op-resize-refused")),
         node_id: "node-a".into(),
         vm_id: "vm-a".into(),
@@ -6585,6 +6591,7 @@ async fn balloon_resize_persists_target_is_live_and_replay_is_fenced() {
         let mut meta = node_transition_meta("node-a", op_id);
         meta.desired_state_version = "auto".into();
         proto::ResizeVmRequest {
+            expected_generation: None,
             meta: Some(meta),
             node_id: "node-a".into(),
             vm_id: "vm-a".into(),
@@ -6647,6 +6654,7 @@ async fn balloon_resize_persists_target_is_live_and_replay_is_fenced() {
                 let mut meta = node_transition_meta("node-a", "op-combined");
                 meta.desired_state_version = "auto".into();
                 proto::ResizeVmRequest {
+                    expected_generation: None,
                     meta: Some(meta),
                     node_id: "node-a".into(),
                     vm_id: "vm-a".into(),
@@ -6767,6 +6775,7 @@ async fn balloon_resize_refuses_non_running_power_states_before_journaling() {
         let error = service
             .resize_vm(
                 proto::ResizeVmRequest {
+                    expected_generation: None,
                     meta: Some(meta),
                     node_id: "node-a".into(),
                     vm_id: "vm-a".into(),
@@ -6836,6 +6845,7 @@ async fn balloon_resize_exact_replay_survives_stop_and_pause_without_journaling(
         let mut meta = node_transition_meta("node-a", op_id);
         meta.desired_state_version = "auto".into();
         proto::ResizeVmRequest {
+            expected_generation: None,
             meta: Some(meta),
             node_id: "node-a".into(),
             vm_id: vm_id.into(),
@@ -7141,6 +7151,7 @@ async fn compute_resize_enforces_persisted_balloon_below_memory_boundary() {
         let mut meta = node_transition_meta("node-a", op_id);
         meta.desired_state_version = "auto".into();
         proto::ResizeVmRequest {
+            expected_generation: None,
             meta: Some(meta),
             node_id: "node-a".into(),
             vm_id: "vm-balloon-compute".into(),
@@ -7253,6 +7264,7 @@ async fn compute_resize_enforces_persisted_balloon_below_memory_boundary() {
         service
             .resize_vm(
                 proto::ResizeVmRequest {
+                    expected_generation: None,
                     meta: Some(meta),
                     node_id: "node-a".into(),
                     vm_id: vm_id.into(),

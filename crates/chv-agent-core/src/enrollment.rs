@@ -460,6 +460,7 @@ mod tests {
             .unwrap();
 
         let inventory = proto::NodeInventory {
+            live_compute_update_support: false,
             node_id: "node-123".to_string(),
             hostname: "test-host".to_string(),
             architecture: "x86_64".to_string(),

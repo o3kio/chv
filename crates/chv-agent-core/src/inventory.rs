@@ -88,6 +88,10 @@ pub struct InventoryReporter {
     /// not a public compatibility-matrix token and is withdrawn immediately
     /// on downgrade/absence because every inventory replaces the cached fact.
     compute_reservation_support: bool,
+    /// #1204 B4.2 internal default-false live-compute update support report.
+    /// Not a public compatibility-matrix token; every inventory replaces the
+    /// cached admission fact and absence/false withdraws support.
+    live_compute_update_support: bool,
     /// Whether this process actually serves the console/boot-log RPCs
     /// (#1348). Default false so callers cannot advertise `console.rpc-v1`
     /// without explicitly enabling a configured console service.
@@ -111,6 +115,7 @@ impl InventoryReporter {
             network_features: chv_config::NetworkFeatures::default(),
             migration_tls_paths: Arc::new(RwLock::new(None)),
             compute_reservation_support: false,
+            live_compute_update_support: false,
             console_rpc_available: false,
             cpu_topology_inventory_enabled: false,
         }
@@ -184,6 +189,15 @@ impl InventoryReporter {
     /// adapter, Core runtime and CH payload carriage may pass `true`.
     pub fn with_compute_reservation_support(mut self, supported: bool) -> Self {
         self.compute_reservation_support = supported;
+        self
+    }
+
+    /// Set the internal #1204 B4.2 live-compute update support report. Only a
+    /// runtime composition that actually carries the gated live seam, durable
+    /// progress and CAS handling may pass `true`; production leaves this false
+    /// in B4.2. Never a public capability token.
+    pub fn with_live_compute_update_support(mut self, supported: bool) -> Self {
+        self.live_compute_update_support = supported;
         self
     }
 
@@ -350,6 +364,7 @@ impl InventoryReporter {
             migration_tls,
             hugepage_inventory: Some(probe_hugepage_inventory()),
             compute_reservation_support: self.compute_reservation_support,
+            live_compute_update_support: self.live_compute_update_support,
             cpu_topology_inventory: if self.cpu_topology_inventory_enabled {
                 Some(crate::cpu_topology::probe_cpu_topology_inventory())
             } else {
@@ -1413,5 +1428,44 @@ mod tests {
                 versions.feature_capabilities
             );
         }
+    }
+
+    #[test]
+    fn b4_2_additive_proto_fields_round_trip_and_default_off() {
+        use prost::Message;
+
+        // Default production inventory reports internal live-compute support
+        // false; the typed builder test seam reports true and round-trips.
+        let default_inventory =
+            InventoryReporter::new("node-b42-proto", "host-b42").build_inventory();
+        assert!(!default_inventory.live_compute_update_support);
+        let enabled_inventory = InventoryReporter::new("node-b42-proto", "host-b42")
+            .with_live_compute_update_support(true)
+            .build_inventory();
+        assert!(enabled_inventory.live_compute_update_support);
+        let decoded_inventory =
+            proto::NodeInventory::decode(enabled_inventory.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded_inventory.live_compute_update_support);
+        // Old/absent-field bytes decode with the additive field absent/false.
+        let old_inventory = proto::NodeInventory::decode([].as_slice()).unwrap();
+        assert!(!old_inventory.live_compute_update_support);
+
+        // Additive ResizeVmRequest.expected_generation round-trips and old
+        // callers that omit it decode as absent.
+        let request = proto::ResizeVmRequest {
+            meta: None,
+            node_id: "node-b42-proto".to_string(),
+            vm_id: "vm-b42-proto".to_string(),
+            desired_vcpus: Some(4),
+            desired_memory_bytes: Some(2048),
+            desired_balloon_bytes: None,
+            expected_generation: Some(42),
+        };
+        let decoded_request =
+            proto::ResizeVmRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_request.expected_generation, Some(42));
+        assert_eq!(decoded_request.desired_vcpus, Some(4));
+        let old_request = proto::ResizeVmRequest::decode([].as_slice()).unwrap();
+        assert_eq!(old_request.expected_generation, None);
     }
 }

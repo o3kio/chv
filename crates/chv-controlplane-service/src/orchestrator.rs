@@ -1841,6 +1841,13 @@ pub struct Orchestrator {
     /// CP inventory/lifecycle/reconcile services. Default absent is fail-closed.
     compute_reservation_support_cache:
         Option<Arc<crate::compute_reservation::NodeComputeReservationSupportCache>>,
+    /// #1204 B4.2 process-local live-compute support cache for pre-dispatch
+    /// withdrawal recheck. Default absent fails closed for live intents.
+    live_compute_update_support_cache:
+        Option<Arc<crate::compute_reservation::NodeLiveComputeUpdateSupportCache>>,
+    /// Default-false internal CP live-compute dispatch gate; production never
+    /// enables it in B4.2.
+    live_compute_update_support_gate_enabled: bool,
 }
 
 /// #1081/#1249: claim SQL for `Accepted` operations. Kept as a named
@@ -1991,6 +1998,8 @@ impl Orchestrator {
             core_copy_deadlines: Mutex::new(Vec::new()),
             node_rehome_service: None,
             compute_reservation_support_cache: None,
+            live_compute_update_support_cache: None,
+            live_compute_update_support_gate_enabled: false,
         }
     }
 
@@ -2008,6 +2017,44 @@ impl Orchestrator {
     ) -> Self {
         self.compute_reservation_support_cache = Some(cache);
         self
+    }
+
+    /// Wire the shared #1204 B4.2 process-local live-compute support cache
+    /// for dispatch-time withdrawal recheck.
+    pub fn with_live_compute_update_support_cache(
+        mut self,
+        cache: Arc<crate::compute_reservation::NodeLiveComputeUpdateSupportCache>,
+    ) -> Self {
+        self.live_compute_update_support_cache = Some(cache);
+        self
+    }
+
+    /// Default-off internal CP live-compute dispatch gate. Production leaves
+    /// this false; hermetic tests enable it only through the helper seam.
+    pub fn with_live_compute_update_support_gate(mut self, enabled: bool) -> Self {
+        self.live_compute_update_support_gate_enabled = enabled;
+        self
+    }
+
+    /// #1204 B4.2 dispatch-time live-compute support withdrawal recheck.
+    /// Called before any agent wire dispatch for a live compute intent; a
+    /// fresh false/absent/stale report refuses typed with no agent request.
+    pub(crate) fn ensure_live_compute_dispatch_support(
+        &self,
+        target_node_id: Option<&str>,
+        live_compute_intent: bool,
+        boundary: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if !live_compute_intent {
+            return Ok(());
+        }
+        crate::compute_reservation::ensure_live_compute_update_support(
+            target_node_id,
+            self.live_compute_update_support_cache.as_ref(),
+            self.live_compute_update_support_gate_enabled,
+            crate::lifecycle::LifecycleServiceImplementation::now_ms(),
+            boundary,
+        )
     }
 
     /// #959 PR 3: install the `[orchestrator.legacy_copy]` policy from the
@@ -7603,6 +7650,51 @@ impl Orchestrator {
                 );
                 return Ok(());
             }
+        }
+
+        // #1204 B4.2 defense-in-depth: a live compute intent marked on the
+        // operation dispatch payload rechecks the default-off internal CP
+        // support cache before any endpoint resolution/agent RPC. A withdrawn,
+        // absent, false, or stale support report terminalises typed Failed
+        // with no agent wire request. Public CP compute resizes are still
+        // refused by the unchanged stopped-only accept gate, so no production
+        // accept path emits this marker in B4.2.
+        let live_compute_dispatch_intent = row.operation_type == "ResizeVm"
+            && row.correlation_id.as_deref().is_some_and(|correlation| {
+                correlation.contains(crate::dispatch_payload::LIVE_COMPUTE_INTENT_MARKER)
+            });
+        if let Err(refusal) = self.ensure_live_compute_dispatch_support(
+            Some(node_id),
+            live_compute_dispatch_intent,
+            "vm live compute update dispatch",
+        ) {
+            let (code, message) = match refusal {
+                ControlPlaneServiceError::ClusterApi { code, message, .. } => (code, message),
+                other => (
+                    cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN.to_string(),
+                    other.to_string(),
+                ),
+            };
+            let status_update = OperationStatusUpdateInput {
+                operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                    ChvError::Internal {
+                        reason: format!("invalid operation_id: {e}"),
+                    }
+                })?,
+                status: OperationStatus::Failed,
+                error_code: Some(code),
+                error_message: Some(message),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: now_unix_ms(),
+            };
+            self.complete_terminal_and_clear_snapshot_intent(
+                row,
+                &status_update,
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await?;
+            return Ok(());
         }
 
         // #1079: Core has no force-stop command. Do not send a force-stop
@@ -51726,5 +51818,54 @@ mod tests {
                 "unexpected cross-mode error for {suffix}: {error:?}"
             );
         }
+    }
+    #[tokio::test]
+    async fn b4_2_live_compute_dispatch_recheck_withdrawal_refuses_without_dispatch() {
+        let pool = create_test_pool().await;
+        let cache = Arc::new(crate::compute_reservation::NodeLiveComputeUpdateSupportCache::new());
+        let orchestrator = test_orchestrator(&pool, "")
+            .with_live_compute_update_support_cache(cache.clone())
+            .with_live_compute_update_support_gate(true);
+        let unproven_code = |result: Result<(), ControlPlaneServiceError>| match result {
+            Err(ControlPlaneServiceError::ClusterApi { status, code, .. }) => {
+                assert_eq!(status, 409);
+                code
+            }
+            other => panic!("expected typed 409 refusal, got {other:?}"),
+        };
+        // Absent report withdraws at dispatch.
+        assert_eq!(
+            unproven_code(orchestrator.ensure_live_compute_dispatch_support(
+                Some("node-a"),
+                true,
+                "test dispatch",
+            )),
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        let now = crate::lifecycle::LifecycleServiceImplementation::now_ms();
+        cache.record_report("node-a", true, now);
+        orchestrator
+            .ensure_live_compute_dispatch_support(Some("node-a"), true, "test dispatch")
+            .expect("fresh positive support passes dispatch recheck");
+        // Withdrawal between accept and dispatch refuses typed.
+        cache.record_report("node-a", false, now + 1_000);
+        assert_eq!(
+            unproven_code(orchestrator.ensure_live_compute_dispatch_support(
+                Some("node-a"),
+                true,
+                "test dispatch withdrawal",
+            )),
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+        );
+        // Non-live dispatch is unaffected by the default-off live fence.
+        assert!(orchestrator
+            .ensure_live_compute_dispatch_support(None, false, "test non-live")
+            .is_ok());
+        // No agent dispatch attempt was recorded for any refusal.
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(rows, 0, "dispatch withdrawal refusal records no operation");
     }
 }

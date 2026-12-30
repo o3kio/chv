@@ -708,6 +708,7 @@ pub struct RestartOperation {
     pub entry: OperationJournalEntry,
     pub disposition: RestartDisposition,
     pub recovery_assessment: Option<RecoveryAssessmentRecord>,
+    pub rearmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -890,6 +891,7 @@ const STORE_MIGRATION_REFUSAL_CODES: &[&str] = &[
     "MIGRATION_HUGE_PAGE_INVENTORY_UNAVAILABLE",
     "MIGRATION_HUGE_PAGE_CAPACITY_EXHAUSTED",
     "MIGRATION_HUGE_PAGE_POLICY_MISMATCH",
+    "LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS",
 ];
 
 fn map_migration_store_error(error: cellhv_core_store::StoreError) -> OperationServiceError {
@@ -947,6 +949,10 @@ pub struct OperationService {
     /// reservation-aware spec/adapter/runtime/CH payload opts in explicitly.
     /// Never serialized into `HostCapabilities` or native API responses.
     compute_reservation_support: bool,
+    /// #1204 B4.2 internal default-false live-compute gate and support proof
+    /// at Core admission. Never serialized into `HostCapabilities` or API
+    /// responses and never advertised as a capability token.
+    live_compute_update_support: bool,
 }
 
 impl OperationService {
@@ -1002,6 +1008,7 @@ impl OperationService {
             hugepage_probe: None,
             hugepage_admission_lock: Arc::new(Mutex::new(())),
             compute_reservation_support: false,
+            live_compute_update_support: false,
         }
     }
 
@@ -1024,6 +1031,28 @@ impl OperationService {
 
     pub fn compute_reservation_support(&self) -> bool {
         self.compute_reservation_support
+    }
+
+    /// Install the #1204 B4.2 internal process-local live-compute gate/support
+    /// proof. Default false fails closed; production/support advertisement is
+    /// never changed by this setter.
+    pub fn set_live_compute_update_support(&mut self, supported: bool) {
+        self.live_compute_update_support = supported;
+    }
+
+    pub fn live_compute_update_support(&self) -> bool {
+        self.live_compute_update_support
+    }
+
+    fn ensure_live_compute_support(&self) -> Result<()> {
+        if !self.live_compute_update_support {
+            return Err(OperationServiceError::Refused {
+                code: cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN.to_owned(),
+                reason: "live compute update requires the default-off internal live-execution gate and proven runtime support"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn ensure_reservation_support(&self, definition: &VmDefinition) -> Result<()> {
@@ -1113,6 +1142,16 @@ impl OperationService {
             // row again (the runtime retries just the device step).
             if replay.operation.kind == cellhv_core_types::OperationKind::ResizeVolume {
                 if let Some(rearmed) = self.store.rearm_partial_resize_operation(
+                    &replay.operation.id,
+                    &submission.idempotency_scope,
+                    &submission.idempotency_key,
+                    &fingerprint,
+                )? {
+                    return Ok(rearmed);
+                }
+            }
+            if replay.operation.kind == cellhv_core_types::OperationKind::UpdateVm {
+                if let Some(rearmed) = self.store.rearm_partial_live_compute_update_operation(
                     &replay.operation.id,
                     &submission.idempotency_scope,
                     &submission.idempotency_key,
@@ -1820,6 +1859,7 @@ impl OperationService {
         for record in self.store.list_incomplete_execution_operations()? {
             let operation_id = record.entry.operation.id.clone();
             let recovery_assessment = self.store.latest_recovery_assessment(&operation_id)?;
+            let rearmed = self.store.operation_has_rearm_event(&operation_id)?;
             // E04 defines the subject/kind-aware restart policy. Volume
             // snapshot/clone execute in the runtime, but there is still no
             // durable "paused for snapshot" marker producer; a running
@@ -1844,6 +1884,7 @@ impl OperationService {
                 disposition,
                 entry: record.entry,
                 recovery_assessment,
+                rearmed,
             });
         }
         Ok(operations)
@@ -2015,7 +2056,6 @@ impl OperationService {
                 Ok(Some(definition.clone()))
             }
             MutationCommand::UpdateVm { definition } => {
-                definition.validate().map_err(map_definition_error)?;
                 let current = self.store.get_vm(&definition.id)?;
                 if definition.resource_version != expected_next(expected)? {
                     return Err(OperationServiceError::Invalid(
@@ -2047,24 +2087,64 @@ impl OperationService {
                         },
                     ));
                 }
-                if !definition.compute.same_reservation(&current.compute) {
-                    return Err(OperationServiceError::Invalid(
-                        "update definitions cannot change immutable compute reservation fields (max_vcpus, max_memory_bytes, memory_hotplug_method); recreate the VM to change a reservation"
+                let compute_changed = definition.compute != current.compute;
+                // Same-desired/no-op or conflicting updates cannot bypass
+                // unresolved durable live-compute progress. Refuse typed,
+                // naming the unresolved operation id, before journaling.
+                if let Some(unresolved_operation) = self
+                    .store
+                    .unresolved_live_compute_update_operation_for_vm(definition.id.as_str())?
+                {
+                    return Err(OperationServiceError::Refused {
+                        code: cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
                             .to_owned(),
-                    ));
+                        reason: format!(
+                            "vm {} has unresolved update/live-compute progress from operation {}; inspect or resolve that operation before a new update{}",
+                            definition.id,
+                            unresolved_operation,
+                            if compute_changed { "" } else { " (same-desired no-op cannot report convergence)" }
+                        ),
+                    });
                 }
-                if let Some(max_vcpus) = current.compute.max_vcpus {
-                    if definition.compute.vcpus > max_vcpus {
-                        return Err(OperationServiceError::Invalid(format!(
-                            "compute.vcpus must not exceed the immutable reservation max_vcpus ({max_vcpus})"
-                        )));
+                // A running/paused VM needing an actual compute change takes
+                // the default-off gated live path. Default production policy
+                // refuses typed before journaling/side effects.
+                let complete_same_desired =
+                    cellhv_core_types::vm_update_is_complete_same_desired(&current, definition);
+                let live_compute_change = matches!(
+                    current.observed_power_state,
+                    ObservedPowerState::Running | ObservedPowerState::Paused
+                ) && (compute_changed
+                    || (complete_same_desired && definition.compute.has_reservation()));
+                if live_compute_change {
+                    self.ensure_live_compute_support()?;
+                    cellhv_core_types::validate_live_compute_transition(
+                        &current.compute,
+                        &definition.compute,
+                    )
+                    .map_err(map_definition_error)?;
+                    definition.validate().map_err(map_definition_error)?;
+                } else {
+                    definition.validate().map_err(map_definition_error)?;
+                    if !definition.compute.same_reservation(&current.compute) {
+                        return Err(OperationServiceError::Invalid(
+                            "update definitions cannot change immutable compute reservation fields (max_vcpus, max_memory_bytes, memory_hotplug_method); recreate the VM to change a reservation"
+                                .to_owned(),
+                        ));
                     }
-                }
-                if let Some(max_memory_bytes) = current.compute.max_memory_bytes {
-                    if definition.compute.memory_bytes > max_memory_bytes {
-                        return Err(OperationServiceError::Invalid(format!(
-                            "compute.memory_bytes must not exceed the immutable reservation max_memory_bytes ({max_memory_bytes})"
-                        )));
+                    if let Some(max_vcpus) = current.compute.max_vcpus {
+                        if definition.compute.vcpus > max_vcpus {
+                            return Err(OperationServiceError::Invalid(format!(
+                                "compute.vcpus must not exceed the immutable reservation max_vcpus ({max_vcpus})"
+                            )));
+                        }
+                    }
+                    if let Some(max_memory_bytes) = current.compute.max_memory_bytes {
+                        if definition.compute.memory_bytes > max_memory_bytes {
+                            return Err(OperationServiceError::Invalid(format!(
+                                "compute.memory_bytes must not exceed the immutable reservation max_memory_bytes ({max_memory_bytes})"
+                            )));
+                        }
                     }
                 }
                 self.ensure_reservation_support(definition)?;
@@ -13578,6 +13658,573 @@ mod tests {
     }
 
     #[test]
+    fn b4_2_live_compute_admission_gate_reservation_and_unresolved_refusals() {
+        let (_dir, _path, mut service) = service();
+        service.set_compute_reservation_support(true);
+        let reserved_id = VmId::new("live-admission").unwrap();
+        let mut definition = vm("live-admission");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "create-live-admission",
+                "create-live-admission",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&reserved_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: reserved_id.clone(),
+                },
+                "start-live-admission",
+                "start-live-admission",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&reserved_id).unwrap();
+        let current_version = current.resource_version.get();
+
+        // 1. Default-off live gate refuses a running reserved compute growth
+        //    before journaling or side effects.
+        let mut growth = current.clone();
+        growth.resource_version = version(current_version + 1);
+        growth.compute = reserved_compute(4, 2048, Some(8), Some(4096));
+        let ops_before = service.operations().unwrap().len();
+        let events_before = service.events_after(0, 1000).unwrap().len();
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: growth.clone(),
+                },
+                "update-live-gated",
+                "update-live-gated",
+                current_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert_eq!(service.events_after(0, 1000).unwrap().len(), events_before);
+        assert_eq!(service.vm(&reserved_id).unwrap(), current);
+        assert!(service
+            .operation(&OperationId::new("update-live-gated").unwrap())
+            .is_err());
+
+        // 2. Enabling the internal gate admits valid growth within the
+        //    immutable reservation and preserves reservation fields.
+        service.set_live_compute_update_support(true);
+        assert!(service.live_compute_update_support());
+
+        // Shrink is refused typed before journaling.
+        let mut shrink = current.clone();
+        shrink.resource_version = version(current_version + 1);
+        shrink.compute = reserved_compute(1, 2048, Some(8), Some(4096));
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: shrink },
+                "update-live-shrink",
+                "update-live-shrink",
+                current_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED
+            ),
+            "{refused:?}"
+        );
+        // At-ceiling target (no strict positive headroom) is refused typed.
+        let mut at_ceiling = current.clone();
+        at_ceiling.resource_version = version(current_version + 1);
+        at_ceiling.compute = raw_reserved_compute(8, 2048, Some(8), Some(4096));
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: at_ceiling,
+                },
+                "update-live-ceiling",
+                "update-live-ceiling",
+                current_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION
+            ),
+            "{refused:?}"
+        );
+        // Virtio-mem target is refused typed even when reservation-equal.
+        let mut virtio = current.clone();
+        virtio.resource_version = version(current_version + 1);
+        virtio.compute = ComputeSpec {
+            memory_hotplug_method: Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem),
+            ..growth.compute.clone()
+        };
+        let retained_virtio = ComputeSpec {
+            memory_hotplug_method: Some(cellhv_core_types::MemoryHotplugMethod::VirtioMem),
+            ..current.compute.clone()
+        };
+        // Admission compares against the stored reservation; changing method
+        // is a reservation mismatch first, which is also fail-closed typed.
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: virtio },
+                "update-live-virtio",
+                "update-live-virtio",
+                current_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH
+            ),
+            "{refused:?}"
+        );
+        let _ = retained_virtio;
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+        assert_eq!(service.vm(&reserved_id).unwrap(), current);
+
+        // Valid growth is accepted, preserving the immutable reservation.
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: growth.clone(),
+                },
+                "update-live-growth",
+                "update-live-growth",
+                current_version,
+            ))
+            .unwrap();
+        let updated = service.vm(&reserved_id).unwrap();
+        assert_eq!(updated.compute, growth.compute);
+        assert_eq!(updated.compute.max_vcpus, Some(8));
+        assert_eq!(updated.compute.max_memory_bytes, Some(4096));
+        let entry = service
+            .operation(&OperationId::new("update-live-growth").unwrap())
+            .unwrap();
+        assert_eq!(
+            entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
+        );
+        // Complete the first update before admitting another UpdateVm for the
+        // same VM (finding 2 admission guard blocks non-terminal windows).
+        let growth_token = AttemptToken::new("attempt-update-live-growth").unwrap();
+        service
+            .claim_attempt(
+                &OperationId::new("update-live-growth").unwrap(),
+                &growth_token,
+            )
+            .unwrap();
+        service
+            .finish(
+                &OperationId::new("update-live-growth").unwrap(),
+                &growth_token,
+                TerminalOutcome::Succeeded(None),
+            )
+            .unwrap();
+
+        // 3. A same-desired update on a running reserved VM is never
+        //    classified MetadataOnly; it routes through live convergence.
+        let updated_version = updated.resource_version.get();
+        let mut same_desired = updated.clone();
+        same_desired.resource_version = version(updated_version + 1);
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: same_desired,
+                },
+                "update-live-same-desired",
+                "update-live-same-desired",
+                updated_version,
+            ))
+            .unwrap();
+        let same_entry = service
+            .operation(&OperationId::new("update-live-same-desired").unwrap())
+            .unwrap();
+        assert_eq!(
+            same_entry.update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::ComputeChanged),
+            "same-desired running reserved update must require live inspection, not MetadataOnly"
+        );
+
+        // 4. Unreserved running compute updates fail closed on the shared
+        //    transition validator even with the internal gate enabled.
+        let (unreserved_id, unreserved_version, _) = running_vm(&mut service, "live-unreserved");
+        let unreserved_current = service.vm(&unreserved_id).unwrap();
+        let mut unreserved_update = unreserved_current.clone();
+        unreserved_update.resource_version = version(unreserved_version + 1);
+        unreserved_update.compute = ComputeSpec::new(4, 4096).unwrap();
+        let ops_before = service.operations().unwrap().len();
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: unreserved_update,
+                },
+                "update-live-unreserved",
+                "update-live-unreserved",
+                unreserved_version,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                OperationServiceError::Refused { ref code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+
+        // 5. Unresolved durable live progress refuses a new conflicting
+        //    update (including same-desired/metadata updates), naming the
+        //    unresolved operation id.
+        let (pending_id, pending_version, _) = running_vm(&mut service, "live-pending");
+        let pending_current = service.vm(&pending_id).unwrap();
+        let mut pending_update = pending_current.clone();
+        pending_update.resource_version = version(pending_version + 1);
+        let pending_op = "update-live-pending";
+        service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: pending_update,
+                },
+                pending_op,
+                pending_op,
+                pending_version,
+            ))
+            .unwrap();
+        service
+            .append_operation_event(
+                &OperationId::new(pending_op).unwrap(),
+                "live-pending-progress",
+                "operation.live_compute.progress",
+                serde_json::json!({
+                    "schema_version": 1,
+                    "dimension": "cpu",
+                    "phase": "send",
+                    "target": 4,
+                    "observed": 2,
+                    "attempt": 1
+                }),
+            )
+            .unwrap();
+        let pending_stored = service.vm(&pending_id).unwrap();
+        let mut conflicting = pending_stored.clone();
+        conflicting.resource_version = version(pending_stored.resource_version.get() + 1);
+        let ops_before = service.operations().unwrap().len();
+        let refused = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: conflicting,
+                },
+                "update-live-conflict",
+                "update-live-conflict",
+                pending_stored.resource_version.get(),
+            ))
+            .unwrap_err();
+        match refused {
+            OperationServiceError::Refused { code, reason } => {
+                assert_eq!(
+                    code,
+                    cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+                );
+                assert!(
+                    reason.contains(pending_op),
+                    "refusal must name unresolved operation: {reason}"
+                );
+                assert!(reason.contains("same-desired no-op cannot report convergence"));
+            }
+            other => panic!("expected typed unresolved-progress refusal, got {other:?}"),
+        }
+        assert_eq!(service.operations().unwrap().len(), ops_before);
+    }
+
+    #[test]
+    fn b4_2_update_vm_admission_blocks_pre_progress_window_and_releases_after_terminal_convergence()
+    {
+        let (_dir, _path, mut service) = service();
+        service.set_compute_reservation_support(true);
+        service.set_live_compute_update_support(true);
+        let vm_id = VmId::new("live-window").unwrap();
+        let mut definition = vm("live-window");
+        definition.compute = reserved_compute(2, 1024, Some(8), Some(4096));
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                "create-live-window",
+                "create-live-window",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "start-live-window",
+                "start-live-window",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&vm_id).unwrap();
+        let mut pending = current.clone();
+        pending.resource_version = current.resource_version.next().unwrap();
+        pending.compute = reserved_compute(3, 2048, Some(8), Some(4096));
+        pending.display_name = Some("pending live growth".to_owned());
+        let existing_op = OperationId::new("existing-window-update").unwrap();
+        let pending_submission = submission(
+            MutationCommand::UpdateVm {
+                definition: pending,
+            },
+            existing_op.as_str(),
+            "existing-window-update-key",
+            current.resource_version.get(),
+        );
+        let accepted = service.submit(pending_submission.clone()).unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.status, OperationStatus::Accepted);
+
+        let pending_stored = service.vm(&vm_id).unwrap();
+        let conflict_op = OperationId::new("conflict-window-growth").unwrap();
+        let mut growth = pending_stored.clone();
+        growth.resource_version = pending_stored.resource_version.next().unwrap();
+        growth.compute = reserved_compute(4, 2048, Some(8), Some(4096));
+        let conflict_submission = submission(
+            MutationCommand::UpdateVm {
+                definition: growth.clone(),
+            },
+            conflict_op.as_str(),
+            "conflict-window-growth-key",
+            pending_stored.resource_version.get(),
+        );
+        let mut metadata_only = pending_stored.clone();
+        metadata_only.resource_version = pending_stored.resource_version.next().unwrap();
+        metadata_only.display_name = Some("metadata-only while pending".to_owned());
+        let metadata_submission = submission(
+            MutationCommand::UpdateVm {
+                definition: metadata_only.clone(),
+            },
+            "metadata-window-update",
+            "metadata-window-update-key",
+            pending_stored.resource_version.get(),
+        );
+        let mut same_desired = pending_stored.clone();
+        same_desired.resource_version = pending_stored.resource_version.next().unwrap();
+        let same_desired_submission = submission(
+            MutationCommand::UpdateVm {
+                definition: same_desired,
+            },
+            "noop-window-update",
+            "noop-window-update-key",
+            pending_stored.resource_version.get(),
+        );
+
+        let assert_no_side_effects =
+            |service: &OperationService, operations_before: usize, events_before: usize| {
+                assert_eq!(service.operations().unwrap().len(), operations_before);
+                assert_eq!(service.events_after(0, 2000).unwrap().len(), events_before);
+                assert_eq!(service.vm(&vm_id).unwrap(), pending_stored);
+                for refused in [
+                    conflict_op.as_str(),
+                    "metadata-window-update",
+                    "noop-window-update",
+                ] {
+                    assert!(service
+                        .operation(&OperationId::new(refused).unwrap())
+                        .is_err());
+                }
+            };
+
+        // Accepted/running pre-progress window: no live-compute progress
+        // event exists yet, but both conflicting growth and metadata-only /
+        // same-desired updates are refused typed naming the unresolved op.
+        let operations_before = service.operations().unwrap().len();
+        let events_before = service.events_after(0, 2000).unwrap().len();
+        for (label, candidate) in [
+            ("accepted-growth", conflict_submission.clone()),
+            ("accepted-metadata", metadata_submission.clone()),
+            ("accepted-noop", same_desired_submission.clone()),
+        ] {
+            let error = service.submit(candidate).unwrap_err();
+            match error {
+                OperationServiceError::Refused { code, reason } => {
+                    assert_eq!(
+                        code,
+                        cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS,
+                        "{label}"
+                    );
+                    assert!(reason.contains(existing_op.as_str()), "{label}: {reason}");
+                    if label.ends_with("metadata") || label.ends_with("noop") {
+                        assert!(
+                            reason.contains("same-desired no-op cannot report convergence"),
+                            "{label}: {reason}"
+                        );
+                    }
+                }
+                other => panic!("{label}: expected typed refusal, got {other:?}"),
+            }
+        }
+        assert_no_side_effects(&service, operations_before, events_before);
+
+        // Explicit retry of the exact existing operation stays allowed and
+        // returns that same operation as an idempotent replay.
+        let replay = service.submit(pending_submission.clone()).unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, existing_op);
+        assert_eq!(replay.operation.status, OperationStatus::Accepted);
+        assert_no_side_effects(&service, operations_before, events_before);
+
+        // Claimed/running, still before any durable progress event: refusal
+        // remains fail-closed and side-effect free.
+        let existing_token = AttemptToken::new("attempt-existing-window").unwrap();
+        service
+            .claim_attempt(&existing_op, &existing_token)
+            .unwrap();
+        let operations_before_running = service.operations().unwrap().len();
+        let events_before_running = service.events_after(0, 2000).unwrap().len();
+        for (label, candidate) in [
+            ("running-growth", conflict_submission.clone()),
+            ("running-metadata", metadata_submission.clone()),
+            ("running-noop", same_desired_submission),
+        ] {
+            let error = service.submit(candidate).unwrap_err();
+            match error {
+                OperationServiceError::Refused { code, reason } => {
+                    assert_eq!(
+                        code,
+                        cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS,
+                        "{label}"
+                    );
+                    assert!(reason.contains(existing_op.as_str()), "{label}: {reason}");
+                }
+                other => panic!("{label}: expected typed refusal, got {other:?}"),
+            }
+        }
+        assert_no_side_effects(&service, operations_before_running, events_before_running);
+        let running_replay = service.submit(pending_submission).unwrap();
+        assert_eq!(running_replay.disposition, Acceptance::Replay);
+        assert_eq!(running_replay.operation.id, existing_op);
+        assert_eq!(running_replay.operation.status, OperationStatus::Running);
+
+        // Terminalizing the existing operation releases admission; reusing
+        // the previously refused id/key proves no stale operation or
+        // idempotency side effect was left behind.
+        service
+            .finish(
+                &existing_op,
+                &existing_token,
+                TerminalOutcome::Succeeded(None),
+            )
+            .unwrap();
+        let admitted_growth = service.submit(conflict_submission).unwrap();
+        assert_eq!(admitted_growth.disposition, Acceptance::Accepted);
+        assert_eq!(admitted_growth.operation.id, conflict_op);
+        assert_eq!(admitted_growth.operation.status, OperationStatus::Accepted);
+        assert_eq!(
+            service.operation(&conflict_op).unwrap().update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
+        );
+
+        // Append a validated converged result while the growth operation is
+        // still non-terminal: a new same-VM update remains refused until the
+        // operation itself terminalizes (durable progress cannot substitute
+        // for terminal operation state).
+        let converged_id = cellhv_core_types::live_compute_result_event_id(
+            conflict_op.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &cellhv_core_types::LiveComputeResultTargets {
+                cpu: Some(4),
+                memory: Some(2048),
+            },
+            1,
+        );
+        service
+            .append_operation_event(
+                &conflict_op,
+                &converged_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "converged",
+                    "confirmed_dimensions": ["cpu", "memory"],
+                    "targets": {"cpu": 4, "memory": 2048},
+                    "attempt": 1,
+                }),
+            )
+            .unwrap();
+        let growth_stored = service.vm(&vm_id).unwrap();
+        let mut post_growth_metadata = growth_stored.clone();
+        post_growth_metadata.resource_version = growth_stored.resource_version.next().unwrap();
+        post_growth_metadata.display_name = Some("metadata after growth".to_owned());
+        let post_growth_submission = submission(
+            MutationCommand::UpdateVm {
+                definition: post_growth_metadata,
+            },
+            "post-growth-window-update",
+            "post-growth-window-update-key",
+            growth_stored.resource_version.get(),
+        );
+        let still_refused = service.submit(post_growth_submission.clone()).unwrap_err();
+        assert!(
+            matches!(
+                still_refused,
+                OperationServiceError::Refused { ref code, ref reason }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+                        && reason.contains(conflict_op.as_str())
+            ),
+            "{still_refused:?}"
+        );
+        let growth_token = AttemptToken::new("attempt-admitted-growth").unwrap();
+        service.claim_attempt(&conflict_op, &growth_token).unwrap();
+        service
+            .finish(
+                &conflict_op,
+                &growth_token,
+                TerminalOutcome::Succeeded(Some(serde_json::json!({"converged": true}))),
+            )
+            .unwrap();
+
+        // Terminal operation plus validated converged result releases the VM
+        // and admits the next metadata-only update.
+        let admitted_metadata = service.submit(post_growth_submission).unwrap();
+        assert_eq!(admitted_metadata.disposition, Acceptance::Accepted);
+        assert_eq!(
+            admitted_metadata.operation.status,
+            OperationStatus::Accepted
+        );
+        assert_eq!(
+            service
+                .operation(&admitted_metadata.operation.id)
+                .unwrap()
+                .update_vm_effect,
+            Some(cellhv_core_types::UpdateVmEffect::MetadataOnly)
+        );
+    }
+
+    #[test]
     fn migration_refuses_reservation_pending_resize_and_reserved_destination_before_journaling() {
         let (_dir, _path, mut service) = service();
         service.set_compute_reservation_support(true);
@@ -13631,12 +14278,14 @@ mod tests {
         assert!(service.migration_records().unwrap().is_empty());
 
         // A VM with a durable accepted UpdateVm (pending-resize marker) is
-        // refused even though the VM itself is unreserved.
+        // refused even though the VM itself is unreserved. Use a metadata-only
+        // UpdateVm so the default-off B4.2 live gate does not refuse the
+        // running compute change before this fixture can journal it.
         let (pending_id, pending_version, _) = running_vm(&mut service, "pending-resize");
         let current = service.vm(&pending_id).unwrap();
         let mut update = current.clone();
         update.resource_version = version(pending_version + 1);
-        update.compute = ComputeSpec::new(4, 2048).unwrap();
+        update.display_name = Some("pending-resize-update".to_owned());
         service
             .submit(submission(
                 MutationCommand::UpdateVm { definition: update },
@@ -13676,7 +14325,14 @@ mod tests {
                 &OperationId::new("start-live-progress").unwrap(),
                 "live-progress-running",
                 "operation.live_compute.progress",
-                serde_json::json!({"phase": "running"}),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "dimension": "cpu",
+                    "phase": "send",
+                    "target": 8,
+                    "observed": 4,
+                    "attempt": 1
+                }),
             )
             .unwrap();
         let refused = service
@@ -13711,8 +14367,14 @@ mod tests {
             .append_operation_event(
                 &OperationId::new("start-live-terminal").unwrap(),
                 "live-terminal-converged",
-                "operation.live_compute.progress",
-                serde_json::json!({"phase": "converged"}),
+                "operation.live_compute.result",
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "converged",
+                    "confirmed_dimensions": ["cpu", "memory"],
+                    "targets": {"cpu": 8, "memory": 4294967296u64},
+                    "attempt": 1
+                }),
             )
             .unwrap();
         service

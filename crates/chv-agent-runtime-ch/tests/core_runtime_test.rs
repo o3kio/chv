@@ -20958,3 +20958,705 @@ async fn create_reclaim_boot_delete_keeps_attachment_gate() {
     );
     assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
 }
+
+const LIVE_COMPUTE_RUNTIME_VM: &str = "vm-live-compute-runtime";
+
+fn live_compute_reserved(cpus: u32, memory_bytes: u64) -> ComputeSpec {
+    ComputeSpec::new_with_reservation(
+        cpus,
+        memory_bytes,
+        None,
+        None,
+        Some(4),
+        Some(4096),
+        Some(MemoryHotplugMethod::Acpi),
+    )
+    .expect("reserved compute")
+}
+
+async fn live_compute_authority(op_id: &str) -> OnlineAuthority {
+    let op = op_id.to_owned();
+    OnlineAuthority::with_seed(move |service| {
+        service.set_compute_reservation_support(true);
+        service.set_live_compute_update_support(true);
+        let vm_id = VmId::new(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        let mut create = definition(LIVE_COMPUTE_RUNTIME_VM, 0, 0);
+        create.compute = live_compute_reserved(2, 1024);
+        service
+            .submit(online_seed_submission(
+                MutationCommand::CreateVm { definition: create },
+                "seed-live-create",
+                "seed-live-create-key",
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create live VM");
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .expect("observed running");
+        let current = service.vm(&vm_id).expect("created VM");
+        let start_version = current.resource_version;
+        service
+            .submit(online_seed_submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "seed-live-start",
+                "seed-live-start-key",
+                Some(start_version),
+            ))
+            .expect("start live VM");
+        let current = service.vm(&vm_id).expect("started VM");
+        let mut target = current.clone();
+        target.resource_version = current.resource_version.next().expect("next version");
+        target.compute = live_compute_reserved(3, 2048);
+        target.observed_power_state = ObservedPowerState::Running;
+        service
+            .submit(online_seed_submission(
+                MutationCommand::UpdateVm { definition: target },
+                &op,
+                &format!("{op}-key"),
+                Some(current.resource_version),
+            ))
+            .expect("accept live update");
+    })
+    .await
+}
+
+async fn claim_live_compute_entry(
+    authority: &AuthorityHandle,
+    op_id: &str,
+) -> OperationJournalEntry {
+    let operation_id = OperationId::new(op_id).expect("op id");
+    let token = AttemptToken::new(format!("attempt-{op_id}")).expect("token");
+    match authority
+        .execution_handle()
+        .claim_attempt(operation_id, token)
+        .await
+        .expect("claim live update")
+    {
+        ClaimResult::Acquired(entry) => entry,
+        ClaimResult::Replay(_) => panic!("fresh live update must be acquired"),
+        ClaimResult::Refused(_) => panic!("fresh live update must not be claim-refused"),
+    }
+}
+
+fn live_compute_harness() -> Harness {
+    let h = harness(None);
+    h.adapter.seed_vm(LIVE_COMPUTE_RUNTIME_VM, "Running");
+    {
+        let mut vms = h.adapter.vms.lock().expect("vms lock");
+        let config = vms
+            .get_mut(LIVE_COMPUTE_RUNTIME_VM)
+            .expect("seeded live VM");
+        config.cpus = 2;
+        config.memory_bytes = 1024;
+        config.max_vcpus = Some(4);
+        config.max_memory_bytes = Some(4096);
+        config.memory_hotplug_method = Some(MemoryHotplugMethod::Acpi);
+    }
+    h
+}
+
+fn signal_events(
+    events: &[cellhv_core_types::OperationEvent],
+) -> Vec<&cellhv_core_types::OperationEvent> {
+    events
+        .iter()
+        .filter(|event| event.kind.starts_with("operation.live_compute."))
+        .collect()
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_default_gates_refuse_before_side_effects() {
+    let op_id = "op-live-runtime-gated";
+    let fixture = live_compute_authority(op_id).await;
+    let h = live_compute_harness();
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+
+    // 1. Default-false runtime support refuses before any adapter/VMM call.
+    let result = h.runtime.execute(entry.clone()).await;
+    assert!(
+        matches!(
+            result,
+            Err(RuntimeFailure::LiveComputeUpdateSupportUnproven)
+        ),
+        "default-off runtime support must refuse typed: {result:?}"
+    );
+    assert!(h.adapter.live_update_calls.lock().unwrap().is_empty());
+    assert!(h
+        .adapter
+        .live_update_dimension_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(signal_events(
+        &fixture
+            .authority
+            .list_operation_events(OperationId::new(op_id).unwrap())
+            .await
+            .unwrap()
+    )
+    .is_empty());
+
+    // 2. Enabled runtime support without a bound durable authority refuses.
+    h.runtime.set_live_compute_update_support(true);
+    let result = h.runtime.execute(entry.clone()).await;
+    assert!(
+        matches!(
+            result,
+            Err(RuntimeFailure::LiveComputeUpdateSupportUnproven)
+        ),
+        "unbound durable authority must refuse typed: {result:?}"
+    );
+    assert!(h.adapter.live_update_calls.lock().unwrap().is_empty());
+
+    // 3. Bound authority with unproven granularity refuses typed before any
+    //    progress or dimension side effect.
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(
+            result,
+            Err(RuntimeFailure::LiveComputeUpdateGranularityUnproven)
+        ),
+        "unproven granularity must fail closed typed: {result:?}"
+    );
+    assert_eq!(h.adapter.live_update_calls.lock().unwrap().len(), 1);
+    assert!(h
+        .adapter
+        .live_update_dimension_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    {
+        let config = h.adapter.vms.lock().unwrap();
+        let config = config.get(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        assert_eq!((config.cpus, config.memory_bytes), (2, 1024));
+    }
+    assert!(signal_events(
+        &fixture
+            .authority
+            .list_operation_events(OperationId::new(op_id).unwrap())
+            .await
+            .unwrap()
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_converges_in_order_records_durable_events_and_replays_without_dispatch(
+) {
+    let op_id = "op-live-runtime-converge";
+    let fixture = live_compute_authority(op_id).await;
+    let h = live_compute_harness();
+    *h.adapter.live_compute_granularity_proven.lock().unwrap() = true;
+    h.runtime.set_live_compute_update_support(true);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+
+    let result = h.runtime.execute(entry.clone()).await;
+    assert_eq!(result.expect("live compute converged"), None);
+
+    // CPU-then-memory order with only the changed dimension sent per call.
+    let dimension_calls = h
+        .adapter
+        .live_update_dimension_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        dimension_calls,
+        vec![
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                3,
+                1
+            ),
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Memory,
+                2048,
+                1
+            ),
+        ]
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms.get(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        assert_eq!((config.cpus, config.memory_bytes), (3, 2048));
+        assert_eq!(config.max_vcpus, Some(4));
+        assert_eq!(config.max_memory_bytes, Some(4096));
+        assert_eq!(
+            config.memory_hotplug_method,
+            Some(MemoryHotplugMethod::Acpi)
+        );
+    }
+
+    let operation_id = OperationId::new(op_id).unwrap();
+    let events = fixture
+        .authority
+        .list_operation_events(operation_id.clone())
+        .await
+        .unwrap();
+    let signal = signal_events(&events);
+    let kinds: Vec<_> = signal.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.result",
+        ]
+    );
+    assert_eq!(signal[0].payload["dimension"], serde_json::json!("cpu"));
+    assert_eq!(signal[0].payload["phase"], serde_json::json!("send"));
+    assert_eq!(signal[0].payload["target"], serde_json::json!(3));
+    assert_eq!(signal[0].payload["observed"], serde_json::json!(2));
+    assert_eq!(
+        signal[0].id.as_str(),
+        cellhv_core_types::live_compute_progress_event_id(
+            op_id,
+            cellhv_core_types::LiveComputeDimension::Cpu,
+            cellhv_core_types::LiveComputeProgressPhase::Send,
+            3,
+            2,
+            1,
+        )
+    );
+    assert_eq!(signal[1].payload["dimension"], serde_json::json!("cpu"));
+    assert_eq!(signal[1].payload["phase"], serde_json::json!("verified"));
+    assert_eq!(signal[1].payload["observed"], serde_json::json!(3));
+    assert_eq!(signal[2].payload["dimension"], serde_json::json!("memory"));
+    assert_eq!(signal[2].payload["phase"], serde_json::json!("send"));
+    assert_eq!(signal[2].payload["target"], serde_json::json!(2048));
+    assert_eq!(signal[2].payload["observed"], serde_json::json!(1024));
+    assert_eq!(signal[3].payload["dimension"], serde_json::json!("memory"));
+    assert_eq!(signal[3].payload["phase"], serde_json::json!("verified"));
+    assert_eq!(signal[3].payload["observed"], serde_json::json!(2048));
+    assert_eq!(signal[4].payload["phase"], serde_json::json!("converged"));
+    assert_eq!(
+        signal[4].payload["confirmed_dimensions"],
+        serde_json::json!(["cpu", "memory"])
+    );
+    assert_eq!(
+        signal[4].payload["targets"],
+        serde_json::json!({"cpu": 3, "memory": 2048})
+    );
+    assert_eq!(
+        signal[4].id.as_str(),
+        cellhv_core_types::live_compute_result_event_id(
+            op_id,
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &cellhv_core_types::LiveComputeResultTargets {
+                cpu: Some(3),
+                memory: Some(2048),
+            },
+            1,
+        )
+    );
+    let event_count = events.len();
+    let calls_after_first = h.adapter.live_update_calls.lock().unwrap().clone();
+    assert_eq!(calls_after_first.len(), 1);
+
+    // Replay of the validated terminal converged marker dispatches no VMM
+    // call and appends no duplicate progress/result event.
+    let replay = h.runtime.execute(entry).await;
+    assert_eq!(replay.expect("terminal replay converges"), None);
+    assert_eq!(
+        h.adapter.live_update_calls.lock().unwrap().clone(),
+        calls_after_first
+    );
+    assert_eq!(
+        h.adapter.live_update_dimension_calls.lock().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .authority
+            .list_operation_events(operation_id)
+            .await
+            .unwrap()
+            .len(),
+        event_count
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_partial_is_durable_and_retry_skips_verified_dimension() {
+    let op_id = "op-live-runtime-partial";
+    let fixture = live_compute_authority(op_id).await;
+    let h = live_compute_harness();
+    *h.adapter.live_compute_granularity_proven.lock().unwrap() = true;
+    h.runtime.set_live_compute_update_support(true);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+    h.adapter.refuse_live_compute_memory_before_send();
+
+    let result = h.runtime.execute(entry.clone()).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::LiveComputeUpdatePartial)),
+        "partial live compute must return non-terminal partial for inspect/retry: {result:?}"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms.get(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        assert_eq!((config.cpus, config.memory_bytes), (3, 1024));
+    }
+    let operation_id = OperationId::new(op_id).unwrap();
+    assert_eq!(
+        fixture
+            .authority
+            .operation(operation_id.clone())
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Running,
+        "partial live compute must remain non-terminal and inspectable"
+    );
+    let after_partial = fixture
+        .authority
+        .list_operation_events(operation_id.clone())
+        .await
+        .unwrap();
+    let signal = signal_events(&after_partial);
+    let kinds: Vec<_> = signal.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.result",
+        ]
+    );
+    assert_eq!(signal[2].payload["phase"], serde_json::json!("partial"));
+    assert_eq!(
+        signal[2].payload["confirmed_dimensions"],
+        serde_json::json!(["cpu"])
+    );
+    assert_eq!(
+        signal[2].payload["targets"],
+        serde_json::json!({"cpu": 3, "memory": 2048})
+    );
+
+    // Same-operation retry inspects durable CPU verification and live state,
+    // skips the verified CPU dimension, and converges only memory.
+    let retry = h.runtime.execute(entry).await;
+    assert_eq!(retry.expect("partial retry converges"), None);
+    let dimension_calls = h
+        .adapter
+        .live_update_dimension_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        dimension_calls,
+        vec![
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                3,
+                1
+            ),
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Memory,
+                2048,
+                1
+            ),
+        ],
+        "retry must not resend the verified CPU dimension"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms.get(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        assert_eq!((config.cpus, config.memory_bytes), (3, 2048));
+        assert_eq!(config.max_memory_bytes, Some(4096));
+    }
+    let after_retry = fixture
+        .authority
+        .list_operation_events(operation_id)
+        .await
+        .unwrap();
+    let signal = signal_events(&after_retry);
+    assert_eq!(
+        signal.last().map(|event| event.payload["phase"].clone()),
+        Some(serde_json::json!("converged"))
+    );
+    assert!(
+        after_retry.len() > after_partial.len(),
+        "retry must append durable memory progress and converged result"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_post_send_ambiguity_inspects_not_resends() {
+    let op_id = "op-live-runtime-ambiguous";
+    let fixture = live_compute_authority(op_id).await;
+    let h = live_compute_harness();
+    *h.adapter.live_compute_granularity_proven.lock().unwrap() = true;
+    h.runtime.set_live_compute_update_support(true);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+    h.adapter
+        .make_next_live_update_ambiguous(cellhv_core_types::LiveComputeDimension::Cpu);
+
+    let result = h.runtime.execute(entry.clone()).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "post-send ambiguity must be non-terminal worth inspection: {result:?}"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    let operation_id = OperationId::new(op_id).unwrap();
+    let after_ambiguous = fixture
+        .authority
+        .list_operation_events(operation_id.clone())
+        .await
+        .unwrap();
+    let signal = signal_events(&after_ambiguous);
+    let kinds: Vec<_> = signal.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+        ]
+    );
+    assert_eq!(signal[1].payload["phase"], serde_json::json!("ambiguous"));
+    assert_eq!(signal[1].payload["dimension"], serde_json::json!("cpu"));
+    assert_eq!(
+        signal[1].payload["error_code"],
+        serde_json::json!("VMM_RESIZE_OUTCOME_UNKNOWN")
+    );
+
+    // Recovery inspects live vm.info (CPU already applied) and records
+    // verified progress without resending CPU; only memory is sent.
+    let retry = h.runtime.execute(entry).await;
+    assert_eq!(retry.expect("ambiguity recovery converges"), None);
+    let dimension_calls = h
+        .adapter
+        .live_update_dimension_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        dimension_calls,
+        vec![
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                3,
+                1
+            ),
+            (
+                LIVE_COMPUTE_RUNTIME_VM.to_owned(),
+                cellhv_core_types::LiveComputeDimension::Memory,
+                2048,
+                1
+            ),
+        ],
+        "recovery must not blindly resend the ambiguous CPU dimension after observing target"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    let after_retry = fixture
+        .authority
+        .list_operation_events(operation_id)
+        .await
+        .unwrap();
+    let signal = signal_events(&after_retry);
+    let kinds: Vec<_> = signal.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.progress",
+            "operation.live_compute.result",
+        ]
+    );
+    assert_eq!(signal[2].payload["dimension"], serde_json::json!("cpu"));
+    assert_eq!(signal[2].payload["phase"], serde_json::json!("verified"));
+    assert_eq!(signal[5].payload["phase"], serde_json::json!("converged"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_operation_level_config_ambiguity_records_result_marker() {
+    let op_id = "op-live-runtime-config-ambiguous";
+    let fixture = live_compute_authority(op_id).await;
+    let h = live_compute_harness();
+    *h.adapter.live_compute_granularity_proven.lock().unwrap() = true;
+    h.runtime.set_live_compute_update_support(true);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+    h.adapter
+        .make_next_live_update_config_ambiguous(cellhv_core_types::LiveComputeDimension::Cpu);
+
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "post-VMM config/readback failure must be ambiguous: {result:?}"
+    );
+    let operation_id = OperationId::new(op_id).unwrap();
+    let events = fixture
+        .authority
+        .list_operation_events(operation_id)
+        .await
+        .unwrap();
+    let signal = signal_events(&events);
+    let kinds: Vec<_> = signal.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "operation.live_compute.progress",
+            "operation.live_compute.result",
+        ],
+        "operation-level ambiguity records a result marker, not a dimension ambiguity"
+    );
+    assert_eq!(signal[1].payload["phase"], serde_json::json!("ambiguous"));
+    assert_eq!(
+        signal[1].payload["error_code"],
+        serde_json::json!("LIVE_COMPUTE_CONFIG_AMBIGUOUS")
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn b4_2_runtime_live_compute_same_desired_fully_observed_converges_without_dimension_dispatch(
+) {
+    let op_id = "op-live-runtime-same-desired";
+    let op = op_id.to_owned();
+    let fixture = OnlineAuthority::with_seed(move |service| {
+        service.set_compute_reservation_support(true);
+        service.set_live_compute_update_support(true);
+        let vm_id = VmId::new(LIVE_COMPUTE_RUNTIME_VM).unwrap();
+        let mut create = definition(LIVE_COMPUTE_RUNTIME_VM, 0, 0);
+        create.compute = live_compute_reserved(3, 2048);
+        service
+            .submit(online_seed_submission(
+                MutationCommand::CreateVm { definition: create },
+                "seed-same-desired-create",
+                "seed-same-desired-create-key",
+                Some(ResourceVersion::ONE),
+            ))
+            .expect("create live VM");
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .expect("observed running");
+        let current = service.vm(&vm_id).expect("created VM");
+        let start_version = current.resource_version;
+        service
+            .submit(online_seed_submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                "seed-same-desired-start",
+                "seed-same-desired-start-key",
+                Some(start_version),
+            ))
+            .expect("start live VM");
+        let current = service.vm(&vm_id).expect("started VM");
+        let mut same_desired = current.clone();
+        same_desired.resource_version = current.resource_version.next().expect("next version");
+        same_desired.observed_power_state = ObservedPowerState::Running;
+        service
+            .submit(online_seed_submission(
+                MutationCommand::UpdateVm {
+                    definition: same_desired,
+                },
+                &op,
+                &format!("{op}-key"),
+                Some(current.resource_version),
+            ))
+            .expect("accept same-desired live update");
+    })
+    .await;
+    let h = live_compute_harness();
+    *h.adapter.live_compute_granularity_proven.lock().unwrap() = true;
+    {
+        let mut vms = h.adapter.vms.lock().expect("vms lock");
+        let config = vms
+            .get_mut(LIVE_COMPUTE_RUNTIME_VM)
+            .expect("seeded live VM");
+        config.cpus = 3;
+        config.memory_bytes = 2048;
+    }
+    h.runtime.set_live_compute_update_support(true);
+    h.runtime
+        .bind_migration_authority(fixture.authority.clone())
+        .await;
+    let entry = claim_live_compute_entry(&fixture.authority, op_id).await;
+
+    let result = h.runtime.execute(entry).await;
+    assert_eq!(
+        result.expect("fully observed same-desired target converges"),
+        None
+    );
+    assert_eq!(h.adapter.live_update_calls.lock().unwrap().len(), 1);
+    assert!(
+        h.adapter
+            .live_update_dimension_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "fully observed target must not dispatch per-dimension VMM mutations"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.update_calls.lock().unwrap().is_empty());
+
+    let operation_id = OperationId::new(op_id).unwrap();
+    let events = fixture
+        .authority
+        .list_operation_events(operation_id)
+        .await
+        .unwrap();
+    let signal = signal_events(&events);
+    assert_eq!(signal.len(), 1);
+    assert_eq!(signal[0].kind, "operation.live_compute.result");
+    assert_eq!(signal[0].payload["phase"], serde_json::json!("converged"));
+    assert_eq!(
+        signal[0].payload["confirmed_dimensions"],
+        serde_json::json!(["cpu", "memory"])
+    );
+    fixture.finish().await;
+}

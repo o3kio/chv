@@ -7124,6 +7124,22 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             let desired_vcpus = inner.desired_vcpus;
             let desired_memory_bytes = inner.desired_memory_bytes;
             let desired_balloon_bytes = inner.desired_balloon_bytes;
+            let expected_generation = inner.expected_generation;
+            if let Some(expected) = expected_generation {
+                if expected == 0 {
+                    return Err(Status::invalid_argument(
+                        "expected_generation must be greater than zero",
+                    ));
+                }
+                if i64::try_from(expected).is_err() {
+                    return Err(Status::invalid_argument(format!(
+                        "expected_generation {} must fit a signed 64-bit integer",
+                        expected
+                    )));
+                }
+            }
+            let compute_resize_requested = desired_balloon_bytes.is_none()
+                && (desired_vcpus.is_some() || desired_memory_bytes.is_some());
             let replay_meta = legacy_meta.clone();
             let replay_vm_id = vm_id.clone();
             if let Some(response) = try_replay_core_update_ack(
@@ -7145,6 +7161,31 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             field: "resource_version".to_owned(),
                             reason: "journaled update version has no valid predecessor".to_owned(),
                         })?;
+                    if let Some(expected) = expected_generation {
+                        if expected != previous.get() {
+                            return Err(ChvError::InvalidArgument {
+                                field: "expected_generation".to_owned(),
+                                reason: format!(
+                                    "expected_generation {expected} does not match the journaled Core resource version predecessor {}",
+                                    previous.get()
+                                ),
+                            });
+                        }
+                    } else if compute_resize_requested
+                        && matches!(
+                            journaled.observed_power_state,
+                            cellhv_core_types::ObservedPowerState::Running
+                                | cellhv_core_types::ObservedPowerState::Paused
+                        )
+                    {
+                        return Err(ChvError::InvalidArgument {
+                            field: "expected_generation".to_owned(),
+                            reason: format!(
+                                "{}: live compute resize requires positive expected_generation",
+                                cellhv_core_types::LIVE_COMPUTE_UPDATE_CAS_REQUIRED
+                            ),
+                        });
+                    }
                     let intent = crate::legacy_core_adapter::adapt_legacy_vm_resize(
                         &replay_meta,
                         &replay_meta.target_node_id,
@@ -7176,6 +7217,36 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .vm(vm_id.clone())
                 .await
                 .map_err(map_authority_error)?;
+            let live_compute_resize = compute_resize_requested
+                && matches!(
+                    current.observed_power_state,
+                    cellhv_core_types::ObservedPowerState::Running
+                        | cellhv_core_types::ObservedPowerState::Paused
+                );
+            match expected_generation {
+                None if live_compute_resize => {
+                    return Err(Status::failed_precondition(format!(
+                        "{}: live compute resize requires positive expected_generation",
+                        cellhv_core_types::LIVE_COMPUTE_UPDATE_CAS_REQUIRED
+                    )));
+                }
+                None => {}
+                Some(expected) if expected != current.resource_version.get() => {
+                    let mut status = Status::failed_precondition(format!(
+                        "stale expected_generation {} for vm {}: current Core resource version is {}",
+                        expected,
+                        vm_id.as_str(),
+                        current.resource_version.get()
+                    ));
+                    status.metadata_mut().insert(
+                        REFUSAL_REASON_METADATA_KEY,
+                        tonic::metadata::MetadataValue::from_static(STALE_GENERATION_REFUSAL),
+                    );
+                    return Err(status);
+                }
+                Some(_) => {}
+            }
+            let expected_core_version = current.resource_version;
             let intent = crate::legacy_core_adapter::adapt_legacy_vm_resize(
                 &legacy_meta,
                 &meta.target_node_id,
@@ -7184,7 +7255,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 inner.desired_memory_bytes,
                 inner.desired_balloon_bytes,
                 &current,
-                current.resource_version,
+                expected_core_version,
             )
             .map_err(legacy_adapter_refusal)?;
             let accepted = authority

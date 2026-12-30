@@ -3350,6 +3350,7 @@ impl MutationService for ControlPlaneMutationService {
                     desired_vcpus: None,
                     desired_memory_bytes: None,
                     desired_balloon_bytes: Some(balloon_size_bytes),
+                    expected_generation: None,
                 },
                 coupling.as_ref(),
             )
