@@ -26,7 +26,7 @@ new qualification matrix, change any evidence tier, or close #480.
 | Provision path | requires `--execute` and root; runs preflight, renders into a fresh lab root, then executes disk/network/launch/verify scripts | implemented, **not live-run**; live failures require verification |
 | Deprovision path | state-scoped only: stops recorded PIDs only when both argv[0] and `/proc/<pid>/exe` resolve to the recorded binary (canonical path/inode) and the argv has an exact `--disk path=<lab-root>/<disk-file>,...` argument; revalidates PID start time, executable identity, and exact argv (with pidfd when available) immediately before SIGTERM and SIGKILL, verifies process absence, and propagates signal failures; deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership state, wrong root/token ownership, mode, or hard links, and any unresolved or mismatched live PID | code + offline unit tests with fake host ops |
 | Cleanup path | validates denied roots, `//` anchors, basename, symlinks, safe ancestor hierarchy (non-writable non-sticky ancestors; root-owned for `--execute`), root ownership/mode, and state/token ownership/mode/nonce/hard-link state through opened directory/file descriptors; deprovisions + verifies no owned or unresolved live PID residue + revalidates through opened descriptors and deletes through a held `O_DIRECTORY|O_NOFOLLOW` fd with fd-relative recursion, refusing path/inode swaps and symlink escapes; never removes the root on an unresolved live PID; without `--execute` prints plan only | code + offline unit tests with fake host ops |
-| Scenario executor / live assertions / evidence runner | **not implemented in this slice**; only offline scenario-manifest and run-record validation (`validate-scenarios`, `validate-run-record`) exists | declared below; live execution requires live #480 work |
+| Scenario executor / live assertions / evidence runner | **not implemented in this slice**; only offline scenario planning/manifest/run-record validation (`scenario-plan`, `validate-scenarios`, `validate-run-record`) exists — `scenario-plan` prints prerequisites/assertions/forbidden outcomes/expected evidence/stop conditions without host access or execution | declared below; live execution requires live #480 work |
 | 5-node live topology | parameterized and rendered offline only | **never live-tested**; no 5-node capacity/lane claim |
 
 The harness does not modify the host primary NIC, default route, DNS, SSH
@@ -61,6 +61,12 @@ HARNESS=scripts/labs/nested-lab/nested_lab.py
 # Deterministic topology inspection (no host mutation).
 python3 -B "$HARNESS" topology --profile 3-node
 python3 -B "$HARNESS" topology --profile 5-node
+
+# Offline scenario plan/dry-run (no host access, no scenario execution): resolves
+# declared rows/profile and prints prerequisites, assertion, forbidden outcomes,
+# expected evidence/artifacts, and stop conditions; fails closed on malformed input.
+python3 -B "$HARNESS" scenario-plan --profile 3-node --scenario NL-E1
+python3 -B "$HARNESS" scenario-plan --profile 3-node --all --json
 
 # Offline scenario-manifest and evidence run-record validation (no host access,
 # no scenario execution). `--artifact-base` optionally checks artifact existence.
@@ -202,7 +208,9 @@ references, explicit `not_run` rows and `non_claims`, and failure preservation
 (overall `pass` is rejected if any row is `fail` or `blocker`). Scenario IDs
 are declared in [`scenarios.json`](../../scripts/labs/nested-lab/scenarios.json);
 E07/E08/E09 live qualification preparation is in
-[`e07-e08-e09-qualification-prep.md`](e07-e08-e09-qualification-prep.md).
+[`e07-e08-e09-qualification-prep.md`](e07-e08-e09-qualification-prep.md); the
+offline scenario-plan usage, evidence-directory skeleton, and run-record
+template are in [`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md).
 
 This slice does **not** add an evidence file, change any release/support
 matrix, modify a capability token, or run any live lab command.

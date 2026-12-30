@@ -1538,5 +1538,250 @@ class ScenarioEvidenceRecordTests(unittest.TestCase):
         self.assertIn("failure preservation", stderr.getvalue())
 
 
+class ScenarioPlanTests(unittest.TestCase):
+    def test_scenario_plan_resolves_manifest_rows_offline_and_deterministically(self):
+        manifest = NESTED_LAB.load_scenario_manifest()
+        manifest_rows = {row["id"]: row for row in manifest["scenarios"]}
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess, "run", side_effect=AssertionError("must not invoke commands")
+        ), mock.patch.object(
+            NESTED_LAB,
+            "collect_host_observation",
+            side_effect=AssertionError("must not probe host"),
+        ), mock.patch.object(
+            NESTED_LAB,
+            "render_lab",
+            side_effect=AssertionError("must not render or write lab assets"),
+        ), mock.patch.object(
+            NESTED_LAB,
+            "execute_provision",
+            side_effect=AssertionError("must not provision"),
+        ), mock.patch.object(
+            NESTED_LAB,
+            "execute_deprovision",
+            side_effect=AssertionError("must not deprovision"),
+        ), mock.patch.object(
+            NESTED_LAB,
+            "execute_cleanup",
+            side_effect=AssertionError("must not clean up"),
+        ):
+            plan = NESTED_LAB.build_scenario_plan("3-node", ["NL-E1", "NL-F2"])
+            repeated = NESTED_LAB.build_scenario_plan("3-node", ["NL-E1", "NL-F2"])
+        self.assertEqual(plan, repeated)
+        self.assertEqual(json.dumps(plan, sort_keys=True), json.dumps(repeated, sort_keys=True))
+        self.assertEqual(plan["schema"], NESTED_LAB.SCENARIO_PLAN_SCHEMA)
+        self.assertEqual(plan["mode"], "offline-dry-run")
+        self.assertFalse(plan["executes_scenarios"])
+        self.assertFalse(plan["host_access"])
+        self.assertEqual(plan["profile"]["name"], "3-node")
+        self.assertEqual(plan["profile"]["control_plane_node"], "node2")
+        self.assertEqual(plan["profile"]["agent_nodes"], ["node1", "node3"])
+        self.assertEqual(plan["profile"]["totals"]["vcpus"], 18)
+        self.assertTrue(any("20 vCPU" in item for item in plan["profile_prerequisites"]))
+        self.assertTrue(any("no concurrent live /dev/kvm" in item for item in plan["profile_prerequisites"]))
+        self.assertTrue(plan["global_stop_conditions"])
+        self.assertTrue(plan["non_claims"])
+        self.assertEqual([row["id"] for row in plan["scenarios"]], ["NL-E1", "NL-F2"])
+        for planned in plan["scenarios"]:
+            source = manifest_rows[planned["id"]]
+            self.assertEqual(planned["assertion"], source["assertion"])
+            self.assertEqual(planned["forbidden_outcomes"], source["forbidden_outcomes"])
+            self.assertEqual(planned["prerequisites"], source["prerequisites"])
+            self.assertEqual(planned["expected_evidence"], source["expected_evidence"])
+            self.assertEqual(planned["stop_conditions"], source["stop_conditions"])
+            self.assertTrue(planned["prerequisites"])
+            self.assertTrue(planned["expected_evidence"])
+            self.assertTrue(planned["stop_conditions"])
+
+        stdout = io.StringIO()
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess, "run", side_effect=AssertionError("must not invoke commands")
+        ):
+            with contextlib.redirect_stdout(stdout):
+                rc = NESTED_LAB.main(
+                    ["scenario-plan", "--profile", "3-node", "--scenario", "NL-E1", "--json"]
+                )
+        self.assertEqual(rc, 0)
+        cli_plan = json.loads(stdout.getvalue())
+        self.assertEqual(cli_plan, NESTED_LAB.build_scenario_plan("3-node", ["NL-E1"]))
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = NESTED_LAB.main(
+                ["scenario-plan", "--profile", "3-node", "--scenario", "NL-E1"]
+            )
+        self.assertEqual(rc, 0)
+        text = stdout.getvalue()
+        self.assertIn("scenario-plan: offline dry-run (no host access, no scenario execution)", text)
+        self.assertIn("scenario NL-E1", text)
+        self.assertIn("required prerequisites:", text)
+        self.assertIn("forbidden outcomes:", text)
+        self.assertIn("expected evidence/artifacts:", text)
+        self.assertIn("stop conditions:", text)
+        self.assertIn("checksum mismatch accepted", text)
+        self.assertIn("Real byte checksum/commit outputs", text)
+
+    def test_scenario_plan_all_and_profile_filtering(self):
+        manifest = NESTED_LAB.load_scenario_manifest()
+        all_three = NESTED_LAB.build_scenario_plan("3-node", [], select_all=True)
+        default_three = NESTED_LAB.build_scenario_plan("3-node", None)
+        self.assertEqual(all_three, default_three)
+        self.assertEqual(len(all_three["scenarios"]), len(manifest["scenarios"]))
+
+        all_five = NESTED_LAB.build_scenario_plan("5-node", [], select_all=True)
+        five_ids = {row["id"] for row in all_five["scenarios"]}
+        expected_five = {
+            row["id"] for row in manifest["scenarios"] if "5-node" in row["profiles"]
+        }
+        self.assertEqual(five_ids, expected_five)
+        self.assertNotIn("NL-M5", five_ids)
+        self.assertNotIn("NL-S3", five_ids)
+        self.assertEqual(all_five["profile"]["enrolled_agent_count"], 4)
+        self.assertTrue(any("32 vCPU" in item for item in all_five["profile_prerequisites"]))
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = NESTED_LAB.main(
+                [
+                    "scenario-dry-run",
+                    "--profile",
+                    "3-node",
+                    "--scenario",
+                    "NL-E1,NL-F2",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [row["id"] for row in json.loads(stdout.getvalue())["scenarios"]],
+            ["NL-E1", "NL-F2"],
+        )
+
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "--all cannot be combined"):
+            NESTED_LAB.build_scenario_plan("3-node", ["NL-E1"], select_all=True)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate scenario selection"):
+            NESTED_LAB.build_scenario_plan("3-node", ["NL-E1", "NL-E1"])
+
+    def test_scenario_plan_fails_closed_on_unknown_or_malformed_inputs(self):
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "unknown scenario profile '4-node'"):
+            NESTED_LAB.build_scenario_plan("4-node", ["NL-E1"])
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "unknown scenario id 'NL-Z9'"):
+            NESTED_LAB.build_scenario_plan("3-node", ["NL-Z9"])
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "scenario NL-M5 is not declared for topology profile 5-node"
+        ):
+            NESTED_LAB.build_scenario_plan("5-node", ["NL-M5"])
+
+        manifest = NESTED_LAB.load_scenario_manifest()
+        malformed_cases = [
+            (
+                "prerequisites must be a non-empty list",
+                lambda m: m["scenarios"][0].update(prerequisites=[]),
+            ),
+            (
+                "expected_evidence must be a non-empty list",
+                lambda m: m["scenarios"][0].update(expected_evidence="not-a-list"),
+            ),
+            (
+                "stop_conditions must be a non-empty list",
+                lambda m: m["scenarios"][0].update(stop_conditions=["x", "x"]),
+            ),
+            (
+                "unknown field",
+                lambda m: m["scenarios"][0].update(unexpected="value"),
+            ),
+            (
+                "unknown manifest field",
+                lambda m: m.update(unexpected=True),
+            ),
+            (
+                "forbidden_outcomes must be a non-empty list of unique strings",
+                lambda m: m["scenarios"][0].update(forbidden_outcomes=["same", "same"]),
+            ),
+        ]
+        for expected, mutate in malformed_cases:
+            with self.subTest(expected=expected):
+                broken = copy.deepcopy(manifest)
+                mutate(broken)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    NESTED_LAB.build_scenario_plan("3-node", ["NL-E1"], manifest=broken)
+
+        legacy = copy.deepcopy(manifest)
+        for scenario in legacy["scenarios"]:
+            for field in ("prerequisites", "expected_evidence", "stop_conditions"):
+                scenario.pop(field, None)
+        NESTED_LAB.validate_scenario_manifest(legacy)
+        legacy_plan = NESTED_LAB.build_scenario_plan("3-node", ["NL-S3"], manifest=legacy)
+        row = legacy_plan["scenarios"][0]
+        self.assertTrue(row["prerequisites"])
+        self.assertTrue(row["expected_evidence"])
+        self.assertEqual(
+            row["stop_conditions"],
+            [f"Stop immediately if forbidden outcome observed: {outcome}" for outcome in row["forbidden_outcomes"]],
+        )
+
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        temp = Path(tempdir.name)
+        duplicate_keys = temp / "duplicate-keys.json"
+        duplicate_keys.write_text('{"schema": "a", "schema": "b"}', encoding="utf-8")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate object key"):
+            NESTED_LAB.load_scenario_manifest(duplicate_keys)
+        invalid_manifest = temp / "invalid.json"
+        invalid_manifest.write_text('{"schema": "wrong"}', encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess, "run", side_effect=AssertionError("must not invoke commands")
+        ):
+            with contextlib.redirect_stderr(stderr):
+                rc = NESTED_LAB.main(
+                    [
+                        "scenario-plan",
+                        "--profile",
+                        "3-node",
+                        "--scenario",
+                        "NL-E1",
+                        "--manifest",
+                        str(invalid_manifest),
+                    ]
+                )
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid scenario manifest", stderr.getvalue())
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(
+                ["scenario-plan", "--profile", "3-node", "--scenario", "NL-Z9"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown scenario id 'NL-Z9'", stderr.getvalue())
+
+    def test_run_record_rejects_invalid_timestamp_dot_artifact_and_duplicate_keys(self):
+        bad_timestamp = good_run_record()
+        bad_timestamp["run_id"] = "2026-13-40T250000Z-3-node-53b1fa2"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "timestamp must be a valid UTC date/time"):
+            NESTED_LAB.validate_run_record(bad_timestamp)
+
+        dot_artifact = good_run_record()
+        dot_artifact["rows"][0]["artifacts"] = ["."]
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "not '.'"):
+            NESTED_LAB.validate_run_record(dot_artifact)
+
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        duplicate_record = Path(tempdir.name) / "duplicate-record.json"
+        duplicate_record.write_text(
+            '{"schema": "x", "schema": "y"}', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate object key"):
+            NESTED_LAB.load_run_record(duplicate_record)
+
+
 if __name__ == "__main__":
     unittest.main()

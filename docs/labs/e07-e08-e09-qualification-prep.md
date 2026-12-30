@@ -113,9 +113,22 @@ Related offline contracts:
 ```bash
 HARNESS=scripts/labs/nested-lab/nested_lab.py
 python3 -B "$HARNESS" validate-scenarios
+python3 -B "$HARNESS" scenario-plan --profile 3-node --scenario NL-E1
+python3 -B "$HARNESS" scenario-plan --profile 3-node --all --json
 python3 -B "$HARNESS" validate-run-record --record <run-record.json> \
   --artifact-base <artifact-dir>
 ```
+
+- `scenario-plan` (alias `scenario-dry-run`) is an offline dry-run only: it
+  resolves declared scenario ID(s)/profile, prints required prerequisites,
+  manifest assertions, forbidden outcomes, expected evidence/artifacts, stop
+  conditions, and validates declared rows without host access or executing
+  anything. It fails closed on unknown scenarios/profiles or malformed
+  manifests. Row-level prerequisites/evidence/stop-condition metadata is
+  declared in [`scenarios.json`](../../scripts/labs/nested-lab/scenarios.json);
+  the evidence directory skeleton, run-record template, and stop checklist are
+  in [`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md). No leg,
+  result, or status is changed by running offline planning commands.
 
 ## 3. E07 (#869) NFS qualification prep
 

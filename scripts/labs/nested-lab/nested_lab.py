@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -40,8 +41,27 @@ SAFE_BASENAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 OWNER_TOKEN_FILE = ".lab-owner-token"
 OWNERSHIP_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 SCENARIO_MANIFEST_SCHEMA = "chv-nested-lab-scenario-manifest-v1"
+SCENARIO_PLAN_SCHEMA = "chv-nested-lab-scenario-plan-v1"
 RUN_RECORD_SCHEMA = "chv-nested-lab-run-record-v1"
 SCENARIO_ID_RE = re.compile(r"^NL-[A-Z]+[0-9]+$")
+SCENARIO_MANIFEST_KEYS = frozenset({"schema", "profiles", "scenarios"})
+SCENARIO_ROW_KEYS = frozenset(
+    {
+        "id",
+        "spec",
+        "profiles",
+        "assertion",
+        "forbidden_outcomes",
+        "prerequisites",
+        "expected_evidence",
+        "stop_conditions",
+    }
+)
+SCENARIO_PLAN_LIST_FIELDS = (
+    ("prerequisites", "required prerequisites"),
+    ("expected_evidence", "expected evidence/artifacts"),
+    ("stop_conditions", "stop conditions"),
+)
 RUN_RECORD_STATUSES = ("pass", "refusal", "fail", "blocker")
 RUN_RECORD_OVERALL_STATUSES = ("pass", "fail", "blocker")
 RUN_ID_RE = re.compile(
@@ -278,14 +298,47 @@ def _is_nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _load_json_without_duplicate_keys(text: str) -> object:
+    """Parse JSON while rejecting duplicate object keys (fail closed on typos)."""
+
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate object key {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
+
+
 def load_scenario_manifest(path: Path = SCENARIO_MANIFEST_PATH) -> dict:
     """Load the declared scenario manifest without touching any host state."""
     try:
-        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+        text = Path(path).read_text(encoding="utf-8")
+        manifest = _load_json_without_duplicate_keys(text)
     except (OSError, ValueError) as error:
         raise LabError(f"cannot read scenario manifest {path}: {error}") from error
     validate_scenario_manifest(manifest)
     return manifest
+
+
+def _validate_string_list_field(
+    scenario: dict, field: str, label: str, description: str, errors: list[str]
+) -> None:
+    if field not in scenario:
+        return
+    value = scenario[field]
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not _is_nonempty_str(item) for item in value)
+        or len(set(value)) != len(value)
+    ):
+        errors.append(
+            f"{label}.{field} must be a non-empty list of unique non-empty strings "
+            f"({description})"
+        )
 
 
 def validate_scenario_manifest(manifest: object) -> dict:
@@ -293,6 +346,11 @@ def validate_scenario_manifest(manifest: object) -> dict:
     if not isinstance(manifest, dict):
         raise LabError("invalid scenario manifest: expected a JSON object")
     errors: list[str] = []
+    unknown_top_level = sorted(set(manifest) - SCENARIO_MANIFEST_KEYS)
+    if unknown_top_level:
+        errors.append(
+            "unknown manifest field(s): " + ", ".join(repr(key) for key in unknown_top_level)
+        )
     if manifest.get("schema") != SCENARIO_MANIFEST_SCHEMA:
         errors.append(
             f"unsupported schema {manifest.get('schema')!r} "
@@ -320,6 +378,12 @@ def validate_scenario_manifest(manifest: object) -> dict:
         if not isinstance(scenario, dict):
             errors.append(f"{label} must be an object")
             continue
+        unknown_scenario_fields = sorted(set(scenario) - SCENARIO_ROW_KEYS)
+        if unknown_scenario_fields:
+            errors.append(
+                f"{label} has unknown field(s): "
+                + ", ".join(repr(key) for key in unknown_scenario_fields)
+            )
         scenario_id = scenario.get("id")
         if not isinstance(scenario_id, str) or not SCENARIO_ID_RE.fullmatch(scenario_id):
             errors.append(f"{label}.id must match {SCENARIO_ID_RE.pattern}")
@@ -350,11 +414,164 @@ def validate_scenario_manifest(manifest: object) -> dict:
             not isinstance(forbidden, list)
             or not forbidden
             or any(not _is_nonempty_str(item) for item in forbidden)
+            or len(set(forbidden)) != len(forbidden)
         ):
-            errors.append(f"{label}.forbidden_outcomes must be a non-empty list of strings")
+            errors.append(
+                f"{label}.forbidden_outcomes must be a non-empty list of unique strings"
+            )
+        for field, description in SCENARIO_PLAN_LIST_FIELDS:
+            _validate_string_list_field(scenario, field, label, description, errors)
     if errors:
         raise LabError("invalid scenario manifest: " + "; ".join(errors))
     return manifest
+
+
+def profile_plan_prerequisites(topology: dict) -> list[str]:
+    """Build profile-level offline prerequisites without reading host state."""
+    totals = topology["totals"]
+    reserve = topology["host_reserve"]
+    required_vcpus = totals["vcpus"] + int(reserve["vcpus"])
+    required_memory_mib = totals["memory_gb"] * 1024 + int(reserve["memory_mib"])
+    required_disk_gib = totals["disk_gb"] + int(reserve["disk_gib"])
+    agents = ", ".join(topology["agent_nodes"])
+    return [
+        "Obtain the explicit exclusive lab slot first; no concurrent live /dev/kvm "
+        "or deployment-root leg may run",
+        "x86_64 host with /dev/kvm, nested svm/npt or vmx, net.ipv4.ip_forward=1 "
+        "already set, and required tools installed (the harness never changes host sysctl state)",
+        f"Profile {topology['profile']} host capacity: at least {required_vcpus} vCPU, "
+        f"{required_memory_mib} MiB available memory, and {required_disk_gib} GiB free "
+        "disk on the lab-root filesystem (aggregate plus declared reserve)",
+        "Recorded-commit release binaries, Cloud Hypervisor executable under test, "
+        "and base image/kernel/initramfs with 64-hex sha256 inputs",
+        "Fresh disposable lab root: read-only preflight, then render, then "
+        "provision --execute only after the exclusive slot is confirmed",
+        "Manual package installation, PKI/bootstrap material, role configuration, "
+        "service startup, and agent enrollment per docs/labs/nested-lab.md and "
+        "docs/runbooks/multi-host-pki.md",
+        f"Profile {topology['profile']} placement: control plane {topology['control_plane_node']}; "
+        f"enrolled agents {agents}; profile status is declared/unrun unless a dated evidence record exists",
+    ]
+
+
+def _plan_scenario_row(scenario: dict) -> dict:
+    assertion = scenario["assertion"]
+    forbidden = list(scenario["forbidden_outcomes"])
+    prerequisites = list(scenario.get("prerequisites") or [
+        "Complete the selected profile prerequisites and the setup described by the assertion."
+    ])
+    expected_evidence = list(scenario.get("expected_evidence") or [
+        f"Raw command outputs/logs/state captures proving: {assertion}"
+    ])
+    stop_conditions = list(scenario.get("stop_conditions") or [
+        f"Stop immediately if forbidden outcome observed: {outcome}"
+        for outcome in forbidden
+    ])
+    return {
+        "id": scenario["id"],
+        "spec": scenario["spec"],
+        "profiles": list(scenario["profiles"]),
+        "assertion": assertion,
+        "prerequisites": prerequisites,
+        "forbidden_outcomes": forbidden,
+        "expected_evidence": expected_evidence,
+        "stop_conditions": stop_conditions,
+    }
+
+
+def build_scenario_plan(
+    profile: str,
+    scenario_ids: list[str] | None,
+    manifest: dict | None = None,
+    select_all: bool = False,
+) -> dict:
+    """Resolve an offline, deterministic scenario dry-run plan.
+
+    Reads only the local topology/scenario manifest and never constructs HostOps,
+    invokes subprocesses, or mutates host/VM/network/storage state.
+    """
+    manifest = manifest if manifest is not None else load_scenario_manifest()
+    validate_scenario_manifest(manifest)
+    if profile not in manifest["profiles"]:
+        raise LabError(
+            f"unknown scenario profile {profile!r} "
+            f"(declared: {', '.join(manifest['profiles'])})"
+        )
+    topology = build_topology(profile)
+    if topology["profile"] != profile:
+        raise LabError(f"topology profile {topology['profile']!r} does not match {profile!r}")
+
+    by_id = {scenario["id"]: scenario for scenario in manifest["scenarios"]}
+    requested = list(scenario_ids or [])
+    if select_all and requested:
+        raise LabError("--all cannot be combined with explicit --scenario selections")
+    if select_all or not requested:
+        selected_ids = [
+            scenario["id"]
+            for scenario in manifest["scenarios"]
+            if profile in scenario["profiles"]
+        ]
+    else:
+        seen: set[str] = set()
+        for scenario_id in requested:
+            if scenario_id in seen:
+                raise LabError(f"duplicate scenario selection {scenario_id!r}")
+            seen.add(scenario_id)
+            if scenario_id not in by_id:
+                raise LabError(
+                    f"unknown scenario id {scenario_id!r} "
+                    f"(declared: {', '.join(by_id)})"
+                )
+            scenario_profiles = by_id[scenario_id]["profiles"]
+            if profile not in scenario_profiles:
+                raise LabError(
+                    f"scenario {scenario_id} is not declared for topology profile {profile} "
+                    f"(declared: {', '.join(scenario_profiles)})"
+                )
+        selected_ids = requested
+    if not selected_ids:
+        raise LabError(f"no scenarios are declared for topology profile {profile!r}")
+
+    scenarios = [_plan_scenario_row(by_id[scenario_id]) for scenario_id in selected_ids]
+    return {
+        "schema": SCENARIO_PLAN_SCHEMA,
+        "mode": "offline-dry-run",
+        "executes_scenarios": False,
+        "host_access": False,
+        "profile": {
+            "name": topology["profile"],
+            "control_plane_node": topology["control_plane_node"],
+            "agent_nodes": list(topology["agent_nodes"]),
+            "enrolled_agent_count": topology["enrolled_agent_count"],
+            "totals": dict(topology["totals"]),
+            "host_reserve": dict(topology["host_reserve"]),
+        },
+        "profile_prerequisites": profile_plan_prerequisites(topology),
+        "scenarios": scenarios,
+        "run_record_validation": {
+            "schema": RUN_RECORD_SCHEMA,
+            "run_id_format": "YYYY-MM-DDTHHMMSSZ-<profile>-<shortsha>",
+            "row_statuses": list(RUN_RECORD_STATUSES),
+            "overall_statuses": list(RUN_RECORD_OVERALL_STATUSES),
+            "command": "python3 -B scripts/labs/nested-lab/nested_lab.py "
+            "validate-run-record --record <run-record.json> --artifact-base <artifact-dir>",
+        },
+        "global_stop_conditions": [
+            "Stop the leg, preserve logs/state, and record fail or blocker if the "
+            "exclusive slot or a declared prerequisite/gate is missing",
+            "Stop if preflight fails, a planned link collides with a foreign/protected "
+            "link, or host guards are not already satisfied",
+            "Never broad-sweep or force-delete host paths; stop on unresolved PID "
+            "ownership, tamper, or cleanup residue",
+            "Stop if offline validation/invariants fail or the recorded binary/commit "
+            "is not the artifact under test",
+        ],
+        "non_claims": [
+            "Offline plan only: no scenario was executed and no host/VM/network/storage state was read or mutated.",
+            "Intended artifacts listed here are expectations only, not evidence; no qualification, approval, enablement, closure, or release claim is made.",
+            "A profile row remains declared/unrun until a dated evidence record passes validate-run-record.",
+        ],
+    }
 
 
 def _validate_artifact_reference(value: object, label: str, errors: list[str]) -> Path | None:
@@ -367,6 +584,9 @@ def _validate_artifact_reference(value: object, label: str, errors: list[str]) -
     path = Path(value)
     if path.is_absolute() or value.startswith("//") or ".." in path.parts:
         errors.append(f"{label} must be a relative path without '..': {value}")
+        return None
+    if not path.parts or path in (Path("."), Path("./")):
+        errors.append(f"{label} must name a relative artifact file, not '.': {value}")
         return None
     return path
 
@@ -425,12 +645,21 @@ def validate_run_record(
                 "run_id must match YYYY-MM-DDTHHMMSSZ-{3,5}-node-<shortsha> "
                 f"(found {run_id!r})"
             )
-        elif profile is not None:
-            run_profile = f"{run_match.group('profile')}-node"
-            if run_profile != profile:
+        else:
+            stamp = run_match.group("date") + run_match.group("time")
+            try:
+                datetime.strptime(stamp, "%Y-%m-%d%H%M%S")
+            except ValueError:
                 errors.append(
-                    f"run_id profile {run_profile} does not match topology_profile {profile}"
+                    f"run_id timestamp must be a valid UTC date/time "
+                    f"(found {run_match.group('date')}T{run_match.group('time')}Z)"
                 )
+            if profile is not None:
+                run_profile = f"{run_match.group('profile')}-node"
+                if run_profile != profile:
+                    errors.append(
+                        f"run_id profile {run_profile} does not match topology_profile {profile}"
+                    )
 
     commit = record.get("commit")
     if not _is_nonempty_str(commit) or not COMMIT_RE.fullmatch(commit):
@@ -618,7 +847,7 @@ def load_run_record(path: Path) -> dict:
     except (OSError, ValueError) as error:
         raise LabError(f"cannot read run record {path}: {error}") from error
     try:
-        record = json.loads(raw)
+        record = _load_json_without_duplicate_keys(raw)
     except ValueError as error:
         raise LabError(f"cannot parse run record {path}: {error}") from error
     if not isinstance(record, dict):
@@ -2438,6 +2667,53 @@ def _add_topology_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _print_scenario_plan(plan: dict) -> None:
+    profile = plan["profile"]
+    totals = profile["totals"]
+    print(
+        "scenario-plan: offline dry-run (no host access, no scenario execution)"
+    )
+    print(
+        f"profile={profile['name']} control_plane={profile['control_plane_node']} "
+        f"enrolled_agents={','.join(profile['agent_nodes'])} "
+        f"vcpus={totals['vcpus']} memory_gb={totals['memory_gb']} "
+        f"disk_gb={totals['disk_gb']}"
+    )
+    print("profile prerequisites:")
+    for item in plan["profile_prerequisites"]:
+        print(f"  - {item}")
+    print(f"scenarios={len(plan['scenarios'])}")
+    for scenario in plan["scenarios"]:
+        print(
+            f"scenario {scenario['id']} (spec: {scenario['spec']}; "
+            f"profiles: {', '.join(scenario['profiles'])})"
+        )
+        print(f"  assertion: {scenario['assertion']}")
+        print("  required prerequisites:")
+        for item in scenario["prerequisites"]:
+            print(f"    - {item}")
+        print("  forbidden outcomes:")
+        for item in scenario["forbidden_outcomes"]:
+            print(f"    - {item}")
+        print("  expected evidence/artifacts:")
+        for item in scenario["expected_evidence"]:
+            print(f"    - {item}")
+        print("  stop conditions:")
+        for item in scenario["stop_conditions"]:
+            print(f"    - {item}")
+    print("global stop conditions:")
+    for item in plan["global_stop_conditions"]:
+        print(f"  - {item}")
+    run_validation = plan["run_record_validation"]
+    print(
+        f"run-record validation: schema={run_validation['schema']} "
+        f"run_id_format={run_validation['run_id_format']}"
+    )
+    print("non-claims:")
+    for item in plan["non_claims"]:
+        print(f"  - {item}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Repeatable nested-virt multi-node lab harness (#480; code/test-only, no qualification claim)"
@@ -2454,6 +2730,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     scenarios_parser.add_argument("--manifest", type=Path, default=SCENARIO_MANIFEST_PATH)
     scenarios_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    scenario_plan_parser = subparsers.add_parser(
+        "scenario-plan",
+        aliases=["scenario-dry-run"],
+        help="offline dry-run plan for declared scenarios (no host access, no execution)",
+    )
+    scenario_plan_parser.add_argument("--profile", required=True, help="topology profile (3-node or 5-node)")
+    scenario_plan_parser.add_argument(
+        "--scenario",
+        action="append",
+        dest="scenarios",
+        metavar="ID",
+        help="declared scenario ID to plan (repeatable or comma-separated; default: all rows for profile)",
+    )
+    scenario_plan_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="explicitly plan every scenario declared for the profile",
+    )
+    scenario_plan_parser.add_argument("--manifest", type=Path, default=SCENARIO_MANIFEST_PATH)
+    scenario_plan_parser.add_argument("--json", action="store_true", help="emit JSON")
 
     run_record_parser = subparsers.add_parser(
         "validate-run-record",
@@ -2551,6 +2848,26 @@ def main(argv: list[str] | None = None) -> int:
                     f"scenario-manifest ok: scenarios={summary['scenarios']} "
                     f"profiles={','.join(summary['profiles'])}"
                 )
+            return 0
+
+        if args.command in ("scenario-plan", "scenario-dry-run"):
+            raw_selections: list[str] = []
+            for value in args.scenarios or []:
+                parts = [part.strip() for part in value.split(",")]
+                if any(not part for part in parts):
+                    raise LabError(f"scenario selection contains an empty ID: {value!r}")
+                raw_selections.extend(parts)
+            manifest = load_scenario_manifest(args.manifest)
+            plan = build_scenario_plan(
+                args.profile,
+                raw_selections,
+                manifest=manifest,
+                select_all=args.all,
+            )
+            if args.json:
+                print(json.dumps(plan, indent=2, sort_keys=True))
+            else:
+                _print_scenario_plan(plan)
             return 0
 
         if args.command == "validate-run-record":

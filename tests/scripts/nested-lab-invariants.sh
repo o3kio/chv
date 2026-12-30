@@ -71,8 +71,15 @@ required_source_guards=(
     'require_lab_link'
     'ownership_nonce'
     'chv-nested-lab-scenario-manifest-v1'
+    'chv-nested-lab-scenario-plan-v1'
     'chv-nested-lab-run-record-v1'
     'failure preservation'
+    'offline-dry-run'
+    'executes_scenarios'
+    'unknown scenario id'
+    'unknown scenario profile'
+    'duplicate object key'
+    'timestamp must be a valid UTC date/time'
 )
 for guard in "${required_source_guards[@]}"; do
     if grep -Eq -- "$guard" "$HARNESS"; then
@@ -198,6 +205,65 @@ printf '#!/bin/sh\necho cloud-hypervisor v55.0\n' > "${fixture}/cloud-hypervisor
 chmod +x "${fixture}/cloud-hypervisor"
 printf 'private fixture\n' > "${fixture}/id_lab"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIfixture fixture@example.invalid\n' > "${fixture}/id_lab.pub"
+
+# Offline scenario plan/dry-run must be deterministic, resolve declared fields,
+# fail closed on unknown rows/profiles/malformed manifests, and invoke zero
+# host commands.
+: > "$host_log"
+plan_json_1="${tmp}/scenario-plan-1.json"
+plan_json_2="${tmp}/scenario-plan-2.json"
+plan_text="${tmp}/scenario-plan.txt"
+if run_offline scenario-plan --profile 3-node --scenario NL-E1 --json >"$plan_json_1" 2>&1 \
+    && run_offline scenario-plan --profile 3-node --scenario NL-E1 --json >"$plan_json_2" 2>&1 \
+    && cmp -s "$plan_json_1" "$plan_json_2" \
+    && grep -q '"schema": "chv-nested-lab-scenario-plan-v1"' "$plan_json_1" \
+    && grep -q '"mode": "offline-dry-run"' "$plan_json_1" \
+    && grep -q '"executes_scenarios": false' "$plan_json_1" \
+    && grep -q '"host_access": false' "$plan_json_1" \
+    && grep -q '"NL-E1"' "$plan_json_1" \
+    && grep -q '"prerequisites"' "$plan_json_1" \
+    && grep -q '"expected_evidence"' "$plan_json_1" \
+    && grep -q '"stop_conditions"' "$plan_json_1" \
+    && [ ! -s "$host_log" ]; then
+    pass "scenario-plan resolves declared rows deterministically with zero host commands"
+else
+    fail "scenario-plan failed or invoked host commands"
+fi
+if run_offline scenario-plan --profile 3-node --scenario NL-E1 >"$plan_text" 2>&1 \
+    && grep -q 'offline dry-run (no host access, no scenario execution)' "$plan_text" \
+    && grep -q 'required prerequisites:' "$plan_text" \
+    && grep -q 'forbidden outcomes:' "$plan_text" \
+    && grep -q 'expected evidence/artifacts:' "$plan_text" \
+    && grep -q 'stop conditions:' "$plan_text" \
+    && [ ! -s "$host_log" ]; then
+    pass "scenario-plan text output prints prerequisites, assertions, evidence, and stop conditions"
+else
+    fail "scenario-plan text output is incomplete"
+fi
+plan_err="${tmp}/scenario-plan-unknown.err"
+if run_offline scenario-plan --profile 3-node --scenario NL-Z9 >/dev/null 2>"$plan_err"; then
+    fail "scenario-plan accepted an unknown scenario id"
+elif grep -q 'unknown scenario id' "$plan_err" && [ ! -s "$host_log" ]; then
+    pass "scenario-plan fails closed on unknown scenario ids without host commands"
+else
+    fail "scenario-plan did not fail closed on an unknown scenario id"
+fi
+if run_offline scenario-plan --profile 5-node --scenario NL-M5 >/dev/null 2>"$plan_err"; then
+    fail "scenario-plan accepted a row not declared for the profile"
+elif grep -q 'not declared for topology profile 5-node' "$plan_err" && [ ! -s "$host_log" ]; then
+    pass "scenario-plan fails closed on rows not declared for the selected profile"
+else
+    fail "scenario-plan did not fail closed on a row outside the selected profile"
+fi
+malformed_manifest="${tmp}/malformed-scenarios.json"
+printf '%s\n' '{"schema":"chv-nested-lab-scenario-manifest-v1","profiles":["3-node"],"scenarios":[]}' >"$malformed_manifest"
+if run_offline scenario-plan --profile 3-node --scenario NL-E1 --manifest "$malformed_manifest" >/dev/null 2>"$plan_err"; then
+    fail "scenario-plan accepted a malformed manifest"
+elif grep -q 'invalid scenario manifest' "$plan_err" && [ ! -s "$host_log" ]; then
+    pass "scenario-plan fails closed on a malformed manifest without host commands"
+else
+    fail "scenario-plan did not fail closed on a malformed manifest"
+fi
 
 lab_root="${tmp}/lab-three"
 if run_offline render --profile 3-node \
