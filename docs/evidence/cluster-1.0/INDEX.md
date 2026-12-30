@@ -14,6 +14,16 @@ below have an evidence file with reproducible commands and captured results.
 **No capability claim.** Until E13 records the qualification pack, no document,
 UI string, or release note may describe the cluster as production-capable.
 
+**Current tier truth and E13 scope (2026-12-30):** Single-host remains the only
+qualified deployment profile; multi-host is `[CODE-SUPPORTED, UNQUALIFIED]`;
+candidate `v0.4.0-rc.23` is unqualified; E13 is not started and no
+`E13-qualification.md` evidence pack exists. `#1246` remains on pinned v53.0
+with visible advisory exposure and only r4 leg/harness + adapter/runtime TLS
+tiers plus 2026-12-30 partial lab evidence; no pin move, advisory closure, or
+full-stack production-default TLS qualification is claimed. See
+[E13 tiered qualification scope and exclusions](#e13-tiered-qualification-scope-and-exclusions-2026-12-30)
+below.
+
 ## Evidence rule
 
 Each file records:
@@ -33,7 +43,7 @@ A container leg or several processes on one kernel never counts as
 | Epic | Evidence file | Required content | Lane |
 |---|---|---|---|
 | E00 | [`E00-scaffolding.md`](E00-scaffolding.md) | flag matrix (all default off), topology refusal matrix, package dependency split, contract/ADR index | unit + package build |
-| E01 | [`E01-transport.md`](E01-transport.md) | enroll → inventory → rotate → revoke; revoked reconnect refused; endpoint generation eviction; CP restart mid-session; one-node partition; node reboot | 3-node and 5-node nested-KVM lane; bare metal is E13 |
+| E01 | [`E01-transport.md`](E01-transport.md) | enroll → inventory → rotate → revoke; revoked reconnect refused; endpoint generation eviction; CP restart mid-session; one-node partition; node reboot | 3-node and 5-node nested-KVM lane; bare-metal requirement waived by the 2026-12-22 ruling |
 | E02 | `E02-node-lifecycle.md` | explicit placement, drain block/allow-stop, maintenance, removal tombstone, console routing | 3-node KVM |
 | E03 | `E03-vlan-networking.md` | same VLAN realized on all nodes, untagged tap, cross-host ping, MTU mismatch refusal, no wrong-bridge tap | 3-node and 5-node KVM |
 | E04 | [`E04-snapshot-clone.md`](E04-snapshot-clone.md) | stopped/running snapshot, clone, agent restart mid-copy, no second writer | 3-node and 5-node KVM (partial: stopped snapshot + clone on node1 and node3 at `1d9f56a5`; node3 artifacts were absent on node1 — cross-node attach/denial not exercised; #938 live re-checked on the `SnapshotVolume`/`CloneVolume` path — CP reports `Failed/SNAPSHOT_IN_USE` and terminal success truthfully, `SnapshotVm` not run; `snapshot_op` retention polled on one failing copy; ENOSPC→`RESOURCE_EXHAUSTED` observed (#939); 30 s stord copy deadline (#955) and its full-size `.part` leak (#956) observed. Not run: running-VM snapshot, agent restart mid-copy, second-writer/`ESTALE`, 5-node) |
@@ -45,13 +55,56 @@ A container leg or several processes on one kernel never counts as
 | E10 | `E10-rolling-upgrade.md` | N-1 lane with real binaries, drain/evacuate, abort, stop-based bootstrap | 3-node and 5-node KVM |
 | E11 | `E11-backup-restore.md` | pause-window, manifest/checksums/`fsck -n`, `Uploaded→Verified→RestoreValidated`, restore drill | 3-node KVM + NFS/S3 |
 | E12 | [`E12-ha-lite.md`](../../plans/epics/cluster-1.0/E12-ha-lite.md) | **Superseded by ADR-051/E14** — historical only: quorum loss, confirmed IPMI/Redfish fence, restart after fence, split-brain refusal, no fencing = no HA | not an active lane; retained for history |
-| E13 | `E13-qualification.md` | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off, CP replication/promotion/RustFS/UI qualification per qualification-spec `R1`–`R11` (mapping to ADR-051 gates 1–11 plus its gate-12 evidence record) | 3-node and 5-node bare metal |
-| E14 | [`E14-control-plane-replication.md`](../../plans/epics/cluster-1.0/E14-control-plane-replication.md) (prospective evidence file; evidence pending) | verified snapshot/bundle/key hierarchy, commit-ordered stream + durable peer ack, restart resets to `syncing`, gap/checksum fail-closed `restore_required`, peer offline/retention new generation, optional/required S3 against RustFS, TLS refusal, fenced `adopt --new-instance` epoch/instance/trust update, truthful WebUI states; no automatic failover | 2-host active-passive pair (3/5-node for cluster interactions), RustFS test target; bare metal for promotion/DR evidence |
+| E13 | `E13-qualification.md` (not yet created; no evidence pack exists) | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off, CP replication/promotion/RustFS/UI qualification per qualification-spec `R1`–`R11` (mapping to ADR-051 gates 1–11 plus its gate-12 evidence record) only when required dependency epics qualify or are explicitly excluded; see scope/exclusions below | 3-node and 5-node nested-KVM on current host (bare-metal lanes waived by the 2026-12-22 ruling) |
+| E14 | [`E14-control-plane-replication.md`](../../plans/epics/cluster-1.0/E14-control-plane-replication.md) (prospective evidence file; evidence pending) | verified snapshot/bundle/key hierarchy, commit-ordered stream + durable peer ack, restart resets to `syncing`, gap/checksum fail-closed `restore_required`, peer offline/retention new generation, optional/required S3 against RustFS, TLS refusal, fenced `adopt --new-instance` epoch/instance/trust update, truthful WebUI states; no automatic failover | 2-host active-passive pair (3/5-node for cluster interactions), RustFS test target; nested-KVM on current host (bare-metal requirement waived by the 2026-12-22 ruling) |
 
 E12 HA-lite is superseded and is **not** an active evidence requirement; its
 historical row and `E12-nested-lab.md` file are retained for history. E14 is
 design-only until its evidence file exists, and no CP replication/promotion
 claim is made before E14 and E13 qualification evidence is reviewed.
+
+## E13 tiered qualification scope and exclusions (2026-12-30)
+
+**No qualification claim.** E13 is not started as a terminal qualification
+gate; no `E13-qualification.md` evidence pack exists. Scope authority:
+[E13 epic](../../plans/epics/cluster-1.0/E13-hardening-and-qualification.md)
+§2/§5 and the [qualification spec](../../specs/cluster/cluster-qualification-spec.md)
+§5.1.
+
+### Current implementation/evidence tiers vs unqualified claims
+
+| Area | Current implementation/evidence tier | Claim status |
+|---|---|---|
+| Single-host | Existing single-host `[QUALIFIED — KVM-VERIFIED]` lineage; stable `v0.3.0`; candidate `v0.4.0-rc.23` published and unqualified (Stage C open, day 1 recorded) | Single-host remains the only qualified/supported deployment profile; no new E13 claim. |
+| Multi-host / cluster-1.0 | Code-supported; existing nested-KVM lab/partial records: E01 (3/5-node transport), E04 (partial 3-node snapshot/clone), E07 (two-/three-host NFS), E09 (two-node legacy NFS shared-storage live-migration lab), E12 nested-lab infrastructure, and dated lab smokes; E02/E05/E06/E08 are local/unit/contract only. No repeatable 3/5-node matrix, soak, chaos, security, or field pack. | `[CODE-SUPPORTED, UNQUALIFIED]`; no `[MULTI-HOST-VERIFIED]`, field, HA, scale, or production claim. |
+| E13 | Not started; no `E13-qualification.md` evidence pack | No `[FIELD-QUALIFIED]` or terminal qualification claim. |
+| `#1246` | Pinned Cloud Hypervisor v53.0 with two high-severity advisories visible (`GHSA-3r3x-6hgg-2m38`; `GHSA-v7p5-939x-236r` / `CVE-2026-149223`); r4 six-leg passed at leg/harness tier; root/non-root adapter/runtime TLS tier; 2026-12-30 partial lab evidence only (unmerged [PR #1374](https://github.com/o3kio/chv/pull/1374), pending merge: unmanaged direct-CH D-CL7 cross-host TLS migration PASS with 47,136 parsed TLS records, zero plaintext/canary hits, guest continuity/346 heartbeats; wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals captured; restart-triggered rotation/advertise-inventory ordering observed; full-stack Core-managed shared-storage attempt blocked pre-send by two baseline `93c7afe9` defects) | Not qualified at full L1; no pin move, advisory closure, full-stack production-default TLS qualification, or `#1262` adoption. |
+
+### E13 scope and exclusions
+
+- **Included only when prerequisites/evidence exist:** the implemented cluster
+  baseline and applicable qualification-spec scenarios, capped at the evidenced
+  tier (nested-KVM on the current host per the 2026-12-22 ruling, recorded
+  truthfully).
+- **Existing E09 lab evidence caveat:** the
+  [E09 live-migration lab record](E09-live-migration.md) is a two-node
+  nested-KVM NFS shared-storage legacy-authority lane; it is not the repeatable
+  3/5-node matrix or a Core-managed live-migration qualification.
+- **Explicit exclusions:** E12 HA-lite is superseded by ADR-051/E14 and is
+  historical only; E03 (`#865`) is deferred pending the 3/5-node uplink lab;
+  E11 (`#873`) is route-fenced; E10 (`#872`) waits for qualified E09; E14
+  (`#1112`) is gated behind E09 M4 and E11 key-separation gates.
+- **Required dependency epics:** `#866` (E04), `#869` (E07), `#870` (E08),
+  `#871` (E09), `#872` (E10), `#873` (E11), `#1112` (E14), and `#1246`; `#865`
+  (E03) is explicitly deferred. E13 cannot pass while a required epic remains
+  unqualified unless its capability is explicitly excluded from the claim.
+- **Migration heads:** Core `0020_iso_media_boot_order_operations.sql` and CP
+  `0119_vm_cpu_allocation_carrier.sql`; next free slots are Core `0021` and CP
+  `0120`. No E13 migration is expected.
+- **References:** [Wave 9 maintainer decisions](../../plans/2026-12-29-wave9-maintainer-decisions.md)
+  §4.3; [v53.0 advisory-discharge plan](../../plans/2026-12-29-1246-v53-advisory-discharge-plan.md);
+  [fixed-baseline r4 evidence](../vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md);
+  [unmerged PR #1374](https://github.com/o3kio/chv/pull/1374) (branch `evidence/1246-live-lab-20261230`, commit `4ce01b58`, pending merge; 2026-12-30 lab plan/record, not on `main`).
 
 ## Lab infrastructure evidence (not epic completion)
 

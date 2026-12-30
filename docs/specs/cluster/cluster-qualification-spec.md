@@ -83,6 +83,60 @@ capped by the weakest lane that produced the evidence:
 Containers MUST NOT be used to claim multi-host behavior (ADR-029
 "Qualification gates": no claim from multiple processes on one kernel).
 
+### 5.1 Current tier truth and E13 scope (2026-12-30)
+
+This scope record creates no qualification claim and promotes no tier. Merged
+code, automated tests, lab/partial evidence, and reviewed qualification
+evidence are distinct: only a completed, reviewed evidence pack plus its
+approved scope and support-matrix/status update can create a claim. See the
+[E13 epic](../../plans/epics/cluster-1.0/E13-hardening-and-qualification.md)
+§2/§5 for the recorded scope and exclusions.
+
+- **Current qualified profile:** single-host remains the only qualified
+  deployment profile (`[QUALIFIED — KVM-VERIFIED]` lineage); stable `v0.3.0`;
+  candidate `v0.4.0-rc.23` is published and unqualified (Stage C open, day 1
+  recorded). No new E13 field qualification exists.
+- **Multi-host:** `[CODE-SUPPORTED, UNQUALIFIED]`. Existing nested-KVM lab and
+  partial records include E01 (3/5-node transport), E04 (partial 3-node
+  snapshot/clone), E07 (two-/three-host NFS), E09 (two-node legacy NFS
+  shared-storage live-migration lab), the E12 nested-lab infrastructure record,
+  and dated lab smokes; E02/E05/E06/E08 are local/unit/contract only. None of
+  these is `[MULTI-HOST-VERIFIED]`, field-qualified, or a supported profile.
+  The prior [E09 lab record](../../evidence/cluster-1.0/E09-live-migration.md)
+  is a legacy-authority two-node lane, not the repeatable 3/5-node matrix or a
+  Core-managed live-migration qualification.
+- **E13 terminal gate:** not started as a qualification gate; no
+  `docs/evidence/cluster-1.0/E13-qualification.md` evidence pack exists and no
+  `[FIELD-QUALIFIED]` claim is made.
+- **`#1246` (VMM migration TLS / pin):** pinned Cloud Hypervisor remains v53.0
+  with two high-severity advisories visible (`GHSA-3r3x-6hgg-2m38`;
+  `GHSA-v7p5-939x-236r` / `CVE-2026-149223`). The fixed-baseline r4 six-leg
+  campaign passed at leg/harness tier and root/non-root adapter/runtime TLS
+  tier only. The 2026-12-30 lab evidence is partial lab evidence only, recorded
+  in the unmerged claim-approval-and-qualification/lab plan on
+  [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
+  `evidence/1246-live-lab-20261230`, commit `4ce01b58`, pending merge; not on
+  `main`): an unmanaged direct-CH D-CL7 cross-host TLS migration passed
+  (47,136 parsed TLS records, zero plaintext/canary hits, guest continuity/346
+  heartbeats), wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals
+  were captured, and restart-triggered rotation/advertise-inventory ordering
+  was observed; a full-stack Core-managed shared-storage attempt failed
+  pre-send on two baseline `93c7afe9` defects. No pin move, advisory closure,
+  full-stack production-default TLS qualification, or `#1262` adoption is
+  claimed.
+- **Explicit E13 exclusions:** E12 HA-lite is superseded by ADR-051/E14
+  (historical only; do not qualify or advertise); E03 (`#865`) is deferred
+  pending the 3/5-node uplink lab; E11 (`#873`) is hard-fenced; E10 (`#872`)
+  waits for qualified E09; E14 (`#1112`) is gated behind E09 M4 and E11
+  key-separation gates. These are explicit exclusions, not silent blockers.
+- **Required dependency epics:** `#866` (E04), `#869` (E07), `#870` (E08),
+  `#871` (E09), `#872` (E10), `#873` (E11), `#1112` (E14), and `#1246`; `#865`
+  (E03) is explicitly deferred. E13 cannot pass while a required epic remains
+  unqualified unless its capability is explicitly excluded from the claim.
+- **Migration heads:** Core `0020_iso_media_boot_order_operations.sql` and CP
+  `0119_vm_cpu_allocation_carrier.sql`; next free slots are Core `0021` and CP
+  `0120`. No E13 migration is expected or reserved by this scope.
+
 ## 6. Lanes
 
 ### 6.1 CI lanes (nested KVM)
@@ -307,7 +361,8 @@ never overwrite.
 | API error rate < 0.1 % (excl. injected) | BFF/CP metrics |
 | No double-write / split-VM | §9.1 checks |
 
-SLOs are measured on the bare-metal lane; CI reports them as informational.
+SLOs are measured on the evidence lane (nested-KVM on the current host per the
+2026-12-22 ruling); CI reports them as informational.
 
 ## 12. Security review checklist
 
@@ -402,16 +457,19 @@ overwritten.
 
 ## 15. Open questions
 
-1. Is bare-metal hardware available for every release, or only major milestones?
-   If not, the claim tier must be stated per release.
-2. Is 72 h the right soak, or 7 days for the first cluster-1.0 release?
-3. Can the 5-node lane run on the shared qualification host, or does it require
+The earlier bare-metal availability question is **resolved** by the 2026-12-22
+maintainer qualification ruling (§5/§6.2): current-host nested-KVM evidence is
+accepted as hardware-equivalent and separate bare-metal lanes are waived, while
+the actual nested-KVM environment is still recorded truthfully.
+
+1. Is 72 h the right soak, or 7 days for the first cluster-1.0 release?
+2. Can the 5-node lane run on the shared qualification host, or does it require
    a dedicated lab?
-4. How many VMs per host define "scale" — 100 total (brief) or a per-host
+3. How many VMs per host define "scale" — 100 total (brief) or a per-host
    density number?
-5. Should the harness own switch/NAS configuration, or is it operator
+4. Should the harness own switch/NAS configuration, or is it operator
    pre-provisioned and only recorded?
-6. Is a separate CP host mandatory for the evidence lane, or is CP-on-a-node
+5. Is a separate CP host mandatory for the evidence lane, or is CP-on-a-node
    acceptable for 3-node labs?
-7. What is the evidence retention period for `docs/evidence/cluster-1.0/`?
-8. Do we need a formal chaos framework, or are the scripted scenarios sufficient?
+6. What is the evidence retention period for `docs/evidence/cluster-1.0/`?
+7. Do we need a formal chaos framework, or are the scripted scenarios sufficient?
