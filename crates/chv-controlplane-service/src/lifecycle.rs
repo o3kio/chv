@@ -1451,6 +1451,7 @@ pub(crate) fn check_inject_nmi_vm_state(
 /// no `attachment_id`; malformed or partial online fields fail closed.
 pub(crate) fn validate_resize_online_fields(
     online: bool,
+    volume_id: &str,
     attached_vm_id: &str,
     attachment_id: &str,
 ) -> Result<Option<(String, String)>, ControlPlaneServiceError> {
@@ -1470,6 +1471,11 @@ pub(crate) fn validate_resize_online_fields(
     if attachment_id.is_empty() || !chv_common::is_safe_id(attachment_id) {
         return Err(ControlPlaneServiceError::InvalidArgument(
             "online volume resize requires a non-empty safe attachment_id".into(),
+        ));
+    }
+    if attachment_id == volume_id {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume resize attachment_id must not be derived from volume_id".into(),
         ));
     }
     Ok(Some((
@@ -7931,6 +7937,45 @@ impl LifecycleServiceImplementation {
         })
     }
 
+    /// #1203: a replayed online `AttachVolume` already recorded terminal
+    /// `Failed` must return that recorded outcome without reapplying the
+    /// optimistic desired attachment state or durable identity that the
+    /// orchestrator already reverted. `NODE_REMOVED` keeps its dedicated
+    /// admission refusal.
+    async fn replay_failed_online_attach_ack(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        let outcome = self
+            .operation_repo
+            .operation_outcome_details(operation_id)
+            .await?;
+        let Some((status, error_code, error_message)) = outcome else {
+            return Err(ControlPlaneServiceError::Internal(format!(
+                "replayed AttachVolume operation {operation_id} disappeared from the journal"
+            )));
+        };
+        if status == "Failed" && error_code.as_deref() == Some("NODE_REMOVED") {
+            return Err(Self::node_removed_during_admission());
+        }
+        if status == "Succeeded" {
+            return Ok(Self::ok_ack(operation_id, "attach volume accepted"));
+        }
+        tracing::debug!(
+            operation_id = %operation_id,
+            status = %status,
+            error_code = ?error_code,
+            "replaying recorded terminal online volume-attach failure without reapplying intent"
+        );
+        Ok(Self::recorded_terminal_failure_ack(
+            operation_id,
+            "AttachVolume",
+            &status,
+            error_code.as_deref(),
+            error_message.as_deref(),
+        ))
+    }
+
     /// ADR-053 O2b: look up a durable online-attach replay row for the retried
     /// request. Returns `None` when no operation was journaled for this
     /// identity; a conflicting/ambiguous row is a typed conflict.
@@ -8070,10 +8115,12 @@ impl LifecycleServiceImplementation {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let vds: Option<AttachStateRow> = sqlx::query_as(
             "SELECT desired_status, attached_vm_id, attachment_operation_id, \
-                    snapshot_operation_id, resize_operation_id, clone_source_volume_id \
+                    snapshot_operation_id, resize_operation_id, clone_source_volume_id, \
+                    attachment_id \
              FROM volume_desired_state WHERE volume_id = ?",
         )
         .bind(volume_id.as_str())
@@ -8091,6 +8138,7 @@ impl LifecycleServiceImplementation {
             snapshot_operation_id,
             resize_operation_id,
             clone_source_volume_id,
+            durable_attachment_id,
         )) = vds
         else {
             return Err(ControlPlaneServiceError::FailedPrecondition(format!(
@@ -8104,6 +8152,12 @@ impl LifecycleServiceImplementation {
         if desired_status.as_deref() == Some("Deleting") {
             return Err(ControlPlaneServiceError::FailedPrecondition(format!(
                 "volume {volume_id} is tombstoned for deletion; online attach is refused"
+            )));
+        }
+        if let Some(identity) = durable_attachment_id.as_deref() {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} has stale durable attachment_id '{identity}'; online attach \
+                 requires an unattached volume without ambiguous attachment identity"
             )));
         }
         if let Some(owner) = non_empty(attached_vm_id.as_deref()) {
@@ -8465,9 +8519,17 @@ impl LifecycleServiceImplementation {
             }
         }
 
-        type ResizeStateRow = (i64, Option<String>, Option<String>, Option<i64>);
+        type ResizeStateRow = (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        );
         let vds: Option<ResizeStateRow> = sqlx::query_as(
-            "SELECT desired_generation, attached_vm_id, resize_operation_id, resize_to_bytes \
+            "SELECT desired_generation, attached_vm_id, resize_operation_id, resize_to_bytes, \
+                    attachment_id, attachment_operation_id \
              FROM volume_desired_state WHERE volume_id = ?",
         )
         .bind(volume_id.as_str())
@@ -8478,13 +8540,19 @@ impl LifecycleServiceImplementation {
                 "failed to read resize state for volume {volume_id}: {e}"
             ))
         })?;
-        let (current_generation, attached_vm_id, existing_resize_owner, existing_resize_bytes) =
-            vds.ok_or_else(|| {
-                ControlPlaneServiceError::FailedPrecondition(format!(
-                    "volume {volume_id} has no volume_desired_state row; resize generation and \
-                     detachment cannot be proven"
-                ))
-            })?;
+        let (
+            current_generation,
+            attached_vm_id,
+            existing_resize_owner,
+            existing_resize_bytes,
+            vds_attachment_id,
+            vds_attachment_operation_id,
+        ) = vds.ok_or_else(|| {
+            ControlPlaneServiceError::FailedPrecondition(format!(
+                "volume {volume_id} has no volume_desired_state row; resize generation and \
+                 detachment cannot be proven"
+            ))
+        })?;
         let durable_attached_vm_id = attached_vm_id
             .as_deref()
             .map(str::trim)
@@ -8494,6 +8562,7 @@ impl LifecycleServiceImplementation {
         if request.online {
             let Some((requested_vm, attachment_id)) = validate_resize_online_fields(
                 true,
+                volume_id.as_str(),
                 &request.attached_vm_id,
                 &request.attachment_id,
             )?
@@ -8539,12 +8608,47 @@ impl LifecycleServiceImplementation {
                     _ => ControlPlaneServiceError::FailedPrecondition(refusal.message(durable_vm)),
                 });
             }
-            // ADR-053 O2a: the control-plane schema has no durable storage
-            // attachment handle, so admission proves durable volume/VM
-            // ownership and carries the caller's explicit safe attachment id
-            // into the Core carrier. Core/stord/runtime enforce exact
-            // attachment-id equality; never derive it from `volume_id`.
-            let _ = attachment_id;
+            // #1203: admission proves the durable attachment identity for
+            // every operation-backed/durable row. Legacy pointer-only rows
+            // (no durable id and no owning attachment operation) keep the
+            // historical volume-id fallback because they predate the durable
+            // identity column. Malformed or mismatched identities fail closed
+            // before any operation or marker is journaled.
+            let legacy_pointer_only = vds_attachment_id.is_none()
+                && vds_attachment_operation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none();
+            if !legacy_pointer_only {
+                let resolved = chv_controlplane_store::resolve_attached_storage_attachment_id(
+                    self.desired_state_repo.pool(),
+                    durable_vm,
+                    volume_id.as_str(),
+                )
+                .await
+                .map_err(|e| match e {
+                    chv_controlplane_store::StoreError::InvalidConfiguration { reason } => {
+                        ControlPlaneServiceError::FailedPrecondition(format!(
+                            "volume {volume_id} durable attachment identity for VM {durable_vm} \
+                             is invalid: {reason}"
+                        ))
+                    }
+                    other => ControlPlaneServiceError::from(other),
+                })?;
+                let Some(resolved) = resolved else {
+                    return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                        "online resize could not resolve a durable attachment identity for \
+                         volume {volume_id} on VM {durable_vm}"
+                    )));
+                };
+                if resolved != attachment_id {
+                    return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                        "online resize attachment_id '{attachment_id}' does not match durable \
+                         attachment identity '{resolved}' for volume {volume_id}"
+                    )));
+                }
+            }
         } else {
             match (durable_attached_vm_id, requested_attached) {
                 (None, Some(vm_id)) => {
@@ -10850,17 +10954,19 @@ impl LifecycleService for LifecycleServiceImplementation {
                         );
                         return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
                     }
-                    OperationStatus::Failed
-                        if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
-                    {
-                        return Err(Self::node_removed_during_admission());
+                    OperationStatus::Failed => {
+                        if replay.error_code.as_deref() == Some("NODE_REMOVED") {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        return self
+                            .replay_failed_online_attach_ack(&replay.operation_id)
+                            .await;
                     }
                     OperationStatus::Pending
                     | OperationStatus::Accepted
                     | OperationStatus::Running
                     | OperationStatus::RetryPending
-                    | OperationStatus::AwaitingOperatorInput
-                    | OperationStatus::Failed => {
+                    | OperationStatus::AwaitingOperatorInput => {
                         tracing::debug!(
                             operation_id = %replay.operation_id,
                             volume_id = %volume_id,
@@ -11132,15 +11238,19 @@ impl LifecycleService for LifecycleServiceImplementation {
                     );
                     return Ok(Self::ok_ack(&replay.operation_id, "attach volume accepted"));
                 }
-                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
-                    return Err(Self::node_removed_during_admission());
+                OperationStatus::Failed => {
+                    if replay.error_code.as_deref() == Some("NODE_REMOVED") {
+                        return Err(Self::node_removed_during_admission());
+                    }
+                    return self
+                        .replay_failed_online_attach_ack(&replay.operation_id)
+                        .await;
                 }
                 OperationStatus::Pending
                 | OperationStatus::Accepted
                 | OperationStatus::Running
                 | OperationStatus::RetryPending
-                | OperationStatus::AwaitingOperatorInput
-                | OperationStatus::Failed => {}
+                | OperationStatus::AwaitingOperatorInput => {}
                 status => {
                     return Err(ControlPlaneServiceError::Conflict(format!(
                         "operation {} is already terminal with status {}; a new volume attach \
@@ -11152,22 +11262,32 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
+        let online_attach_write = request.online;
+        let online_attachment_write = online_attachment_id.clone();
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.desired_state_repo
-                .set_volume_attachment(
-                    &VolumeAttachmentPatchInput {
-                        volume_id: volume_id.clone(),
-                        desired_generation,
-                        desired_status: None,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        attached_vm_id: Some(vm_id),
-                        attachment_operation_id: Some(operation_id.as_str().to_string()),
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
+            let input = VolumeAttachmentPatchInput {
+                volume_id: volume_id.clone(),
+                desired_generation,
+                desired_status: None,
+                requested_by: Self::normalize_requested_by(&meta),
+                updated_by: None,
+                attached_vm_id: Some(vm_id),
+                attachment_operation_id: Some(operation_id.as_str().to_string()),
+                requested_unix_ms: Self::now_ms(),
+            };
+            if online_attach_write {
+                self.desired_state_repo
+                    .set_volume_attachment_with_identity(
+                        &input,
+                        online_attachment_write.as_deref().unwrap_or_default(),
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            } else {
+                self.desired_state_repo
+                    .set_volume_attachment(&input, audit.map(AdoptedAudit::insert))
+                    .await
+            }
         })
         .await?;
 
@@ -11323,6 +11443,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         // partial online fields fail closed.
         let online_fields = validate_resize_online_fields(
             request.online,
+            volume_id.as_str(),
             &request.attached_vm_id,
             &request.attachment_id,
         )?;

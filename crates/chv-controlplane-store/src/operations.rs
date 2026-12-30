@@ -9796,12 +9796,29 @@ pub async fn volume_topology_revert_attachment_in(
             .await?;
             if let Some((dispatch_attempts, correlation_id, error_code)) = current {
                 // These terminal refusals are produced before the agent can
-                // apply the attach: a journaled-generation fence and a
-                // spec-level InvalidArgument. They are not ambiguous runtime
-                // outcomes and must still restore the optimistic topology.
+                // apply the attach: a journaled-generation fence, a spec-level
+                // InvalidArgument, an AlreadyExists admission refusal, and the
+                // deterministic online-attach validation/authority/conflict
+                // refusals (#1203). They are not ambiguous runtime outcomes
+                // and must still restore the optimistic topology and clear the
+                // durable attachment identity.
                 let refused_before_runtime = matches!(
                     error_code.as_deref(),
-                    Some("STALE_GENERATION" | "INVALID_ARGUMENT")
+                    Some(
+                        "STALE_GENERATION"
+                            | "INVALID_ARGUMENT"
+                            | "ALREADY_EXISTS"
+                            | "ATTACH_ONLINE_FIELDS_INVALID"
+                            | "ATTACH_ONLINE_AUTHORITY_REFUSED"
+                            | "ATTACH_ONLINE_VOLUME_UNQUALIFIED"
+                            | "ATTACH_LEGACY_ID_FORBIDDEN"
+                            | "ATTACH_ATTACHMENT_CONFLICT"
+                            | "ATTACH_VM_NOT_FOUND"
+                            | "ATTACH_VM_NOT_RUNNING"
+                            | "ATTACH_VM_STATE_UNOBSERVED"
+                            | "ATTACH_VOLUME_ATTACHED"
+                            | "FEATURE_UNAVAILABLE"
+                    )
                 );
                 if dispatch_attempts > 0 && !refused_before_runtime {
                     if let Some(target_vm) = correlation_target_vm(correlation_id.as_deref()) {
