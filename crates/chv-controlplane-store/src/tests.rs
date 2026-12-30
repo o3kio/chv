@@ -7026,7 +7026,8 @@ async fn volume_fragment_upsert_preserves_attachment_evidence_only_while_pointer
     }
     sqlx::query(
         "UPDATE volume_desired_state \
-         SET attached_vm_id = 'vm-marker-a', attachment_operation_id = 'op-marker-a' \
+         SET attached_vm_id = 'vm-marker-a', attachment_operation_id = 'op-marker-a', \
+             attachment_id = 'disk-marker-a' \
          WHERE volume_id = 'vol-attach-marker'",
     )
     .execute(&pool)
@@ -7066,32 +7067,36 @@ async fn volume_fragment_upsert_preserves_attachment_evidence_only_while_pointer
     repo.upsert_volume(&input(2, "vm-marker-a"), None)
         .await
         .unwrap();
-    let marker: Option<String> = sqlx::query_scalar(
-        "SELECT attachment_operation_id FROM volume_desired_state \
+    let marker: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attachment_operation_id, attachment_id FROM volume_desired_state \
          WHERE volume_id = 'vol-attach-marker'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        marker.as_deref(),
-        Some("op-marker-a"),
-        "a metadata upsert preserving the pointer must preserve the evidence"
+        marker,
+        (
+            Some("op-marker-a".to_string()),
+            Some("disk-marker-a".to_string())
+        ),
+        "a metadata upsert preserving the pointer must preserve the evidence and identity"
     );
 
     repo.upsert_volume(&input(3, "vm-marker-b"), None)
         .await
         .unwrap();
-    let marker: Option<String> = sqlx::query_scalar(
-        "SELECT attachment_operation_id FROM volume_desired_state \
+    let marker: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attachment_operation_id, attachment_id FROM volume_desired_state \
          WHERE volume_id = 'vol-attach-marker'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        marker, None,
-        "changing the attachment must clear the previous operation's evidence"
+        marker,
+        (None, None),
+        "changing the attachment must clear the previous operation's evidence and identity"
     );
 }
 
@@ -23937,13 +23942,13 @@ async fn migration_0105_clean_populated_upgrade_preserves_rows_and_enforces_uniq
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("clean populated pre-0105 database must upgrade through 0119");
+        .expect("clean populated pre-0105 database must upgrade through 0120");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        119
+        120
     );
     let indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master \
@@ -24145,13 +24150,13 @@ async fn migration_0115_is_additive_and_preserves_legacy_snapshot_rows() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0115 database must upgrade through 0119");
+        .expect("pre-0115 database must upgrade through 0120");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        119
+        120
     );
     type LegacySnapshotRow = (
         String,
@@ -24349,13 +24354,13 @@ async fn migration_0116_is_additive_and_constrains_media_and_boot_order() {
 
     crate::run_migrations(&pool, None)
         .await
-        .expect("pre-0116 database must upgrade through 0119");
+        .expect("pre-0116 database must upgrade through 0120");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        119
+        120
     );
     let presaved: (i64, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, boot_order_json \
@@ -25957,4 +25962,1248 @@ async fn enrollment_invitation_pending_cap_is_enforced_inside_immediate_transact
         bootstrap_count, MAX_PENDING_INVITATIONS,
         "the rejected insert must roll back its bootstrap token too"
     );
+}
+
+async fn seed_identity_vm(pool: &StorePool, vm_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn seed_identity_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    volume_id: &str,
+    generation: i64,
+    correlation_id: &str,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, requested_at, updated_at) \
+         VALUES (?, ?, 'volume', ?, ?, 'Accepted', ?, ?, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(volume_id)
+    .bind(operation_type)
+    .bind(generation)
+    .bind(correlation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn file_store_options(url: &str) -> sqlx::sqlite::SqliteConnectOptions {
+    use std::str::FromStr;
+    sqlx::sqlite::SqliteConnectOptions::from_str(url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .pragma("foreign_keys", "ON")
+        .busy_timeout(std::time::Duration::from_secs(5))
+}
+
+async fn open_file_store(db_name: &str) -> (tempfile::TempDir, String, StorePool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join(db_name).display());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(file_store_options(&url))
+        .await
+        .expect("pool");
+    crate::run_migrations(&pool, None)
+        .await
+        .expect("apply migrations");
+    (dir, url, pool)
+}
+
+async fn connect_file_store(url: &str) -> StorePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(file_store_options(url))
+        .await
+        .expect("reopen pool")
+}
+
+/// Stage a file-backed database through migration 0119 (the schema before
+/// `0120_volume_attachment_identity`) for additive-upgrade regression tests.
+async fn pre_0120_database(db_name: &str) -> (tempfile::TempDir, StorePool) {
+    use crate::ControlPlaneStoreConfig;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > 119 {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join(db_name).display());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(file_store_options(&url))
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0120 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0119");
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max applied version");
+    assert_eq!(applied, 119, "fixture must stop at pre-0120 schema");
+    (dir, pool)
+}
+
+/// `0120_volume_attachment_identity` is additive: existing volume desired
+/// rows survive with NULL durable identity, and the new CHECK enforces the
+/// canonical safe-id contract.
+#[tokio::test]
+async fn migration_0120_attachment_identity_is_additive_and_constrained() {
+    assert!(
+        crate::migrations_path(None)
+            .join("0120_volume_attachment_identity.sql")
+            .is_file(),
+        "the pinned 0120 migration must ship"
+    );
+    let (_dir, pool) = pre_0120_database("attachment-identity-0120.db").await;
+    let pre_column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('volume_desired_state') \
+         WHERE name = 'attachment_id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pre_column, 0, "pre-0120 schema has no attachment_id column");
+
+    seed_identity_vm(&pool, "vm-0120-legacy").await;
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+         VALUES ('vol-0120-legacy', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, \
+              attachment_operation_id) \
+         VALUES ('vol-0120-legacy', 3, 'Attached', 'vm-0120-legacy', 'op-0120-legacy')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    crate::run_migrations(&pool, None)
+        .await
+        .expect("pre-0120 database must upgrade through 0120");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        120
+    );
+    let legacy_row: (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT desired_generation, desired_status, attached_vm_id, \
+                    attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-0120-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_row,
+        (
+            3,
+            Some("Attached".to_string()),
+            Some("vm-0120-legacy".to_string()),
+            Some("op-0120-legacy".to_string()),
+            None,
+        ),
+        "legacy rows must keep NULL durable attachment identity"
+    );
+
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_id = 'disk.online-1_A' \
+         WHERE volume_id = 'vol-0120-legacy'",
+    )
+    .execute(&pool)
+    .await
+    .expect("a canonical safe id must satisfy the 0120 CHECK");
+    let long = "a".repeat(129);
+    for invalid in [
+        String::new(),
+        ".".to_string(),
+        "..".to_string(),
+        "a..b".to_string(),
+        "a/b".to_string(),
+        "a b".to_string(),
+        "disk\0bad".to_string(),
+        "\0".to_string(),
+        long,
+    ] {
+        let result = sqlx::query(
+            "UPDATE volume_desired_state SET attachment_id = ? \
+             WHERE volume_id = 'vol-0120-legacy'",
+        )
+        .bind(&invalid)
+        .execute(&pool)
+        .await;
+        assert!(
+            result.is_err(),
+            "attachment_id {invalid:?} must be rejected by the 0120 CHECK"
+        );
+    }
+}
+
+/// #1203: an online attach stores the exact durable identity atomically with
+/// the attachment pointer, operation marker, and audit row; it survives a
+/// pool close/reopen and resolves directly from storage.
+#[tokio::test]
+async fn attachment_identity_commits_atomically_and_survives_reopen() {
+    let (_dir, url, pool) = open_file_store("attachment-identity-reopen.db").await;
+    seed_vds_volume(&pool, "vol-reopen", 1, Some("Available")).await;
+    seed_identity_vm(&pool, "vm-reopen").await;
+    seed_identity_operation(
+        &pool,
+        "op-reopen-attach",
+        "AttachVolume",
+        "vol-reopen",
+        2,
+        "vm=vm-reopen:attach-online=true;attachment_id=disk-reopen-a;attach-authority=core-managed:prev=",
+    )
+    .await;
+    let repo = DesiredStateRepository::new(pool.clone());
+    let input = VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-reopen").unwrap(),
+        desired_generation: Generation::new(2),
+        desired_status: Some("Attached".into()),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: Some(ResourceId::new("vm-reopen").unwrap()),
+        attachment_operation_id: Some("op-reopen-attach".into()),
+        requested_unix_ms: 2_000,
+    };
+    repo.set_volume_attachment(
+        &input,
+        Some(&test_audit_insert(
+            "ob-reopen-attach",
+            "AttachVolume",
+            "volume",
+            "vol-reopen",
+        )),
+    )
+    .await
+    .expect("online attach commits atomically");
+    let expected = VolumeAttachmentStateRow {
+        attached_vm_id: Some("vm-reopen".into()),
+        attachment_operation_id: Some("op-reopen-attach".into()),
+        attachment_id: Some("disk-reopen-a".into()),
+    };
+    assert_eq!(
+        repo.get_volume_attachment_state(&ResourceId::new("vol-reopen").unwrap())
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        crate::resolve_attached_storage_attachment_id(&pool, "vm-reopen", "vol-reopen")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("disk-reopen-a")
+    );
+    let outbox_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_outbox WHERE outbox_id = 'ob-reopen-attach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox_rows, 1, "the audit row commits with the identity");
+
+    pool.close().await;
+    let reopened = connect_file_store(&url).await;
+    let reopened_repo = DesiredStateRepository::new(reopened.clone());
+    assert_eq!(
+        reopened_repo
+            .get_volume_attachment_state(&ResourceId::new("vol-reopen").unwrap())
+            .await
+            .unwrap(),
+        Some(expected),
+        "durable identity must survive reopening the store"
+    );
+    assert_eq!(
+        crate::resolve_attached_storage_attachment_id(&reopened, "vm-reopen", "vol-reopen")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("disk-reopen-a")
+    );
+    reopened.close().await;
+}
+
+/// #1203: legacy and offline attachments persist NULL durable identity and
+/// keep resolving to the historical `volume_id`; detach clears the identity.
+#[tokio::test]
+async fn legacy_and_offline_attachment_patches_store_null_identity() {
+    use std::collections::BTreeSet;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-legacy-null", 1, Some("Available")).await;
+    seed_vds_volume(&pool, "vol-offline-null", 1, Some("Available")).await;
+    seed_identity_vm(&pool, "vm-null").await;
+    seed_identity_operation(
+        &pool,
+        "op-offline-null",
+        "AttachVolume",
+        "vol-offline-null",
+        2,
+        "vm=vm-null:prev=",
+    )
+    .await;
+
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-legacy-null").unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: Some("Attached".into()),
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: Some(ResourceId::new("vm-null").unwrap()),
+            attachment_operation_id: None,
+            requested_unix_ms: 2_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-offline-null").unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: Some("Attached".into()),
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: Some(ResourceId::new("vm-null").unwrap()),
+            attachment_operation_id: Some("op-offline-null".into()),
+            requested_unix_ms: 2_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    for volume_id in ["vol-legacy-null", "vol-offline-null"] {
+        let state = repo
+            .get_volume_attachment_state(&ResourceId::new(volume_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.attached_vm_id.as_deref(), Some("vm-null"));
+        assert_eq!(
+            state.attachment_id, None,
+            "{volume_id} must keep NULL durable identity"
+        );
+        assert_eq!(
+            crate::resolve_attached_storage_attachment_id(&pool, "vm-null", volume_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(volume_id)
+        );
+    }
+    let expected: BTreeSet<String> = ["vol-legacy-null", "vol-offline-null"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        crate::resolve_attached_storage_attachment_ids(&pool, "vm-null")
+            .await
+            .unwrap(),
+        expected
+    );
+
+    seed_identity_operation(
+        &pool,
+        "op-detach-null",
+        "DetachVolume",
+        "vol-offline-null",
+        4,
+        "vm=vm-null:force=false",
+    )
+    .await;
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new("vol-offline-null").unwrap(),
+            desired_generation: Generation::new(4),
+            desired_status: Some("Detached".into()),
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: None,
+            attachment_operation_id: Some("op-detach-null".into()),
+            requested_unix_ms: 4_000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-offline-null").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attached_vm_id, None);
+    assert_eq!(state.attachment_id, None);
+    assert_eq!(
+        crate::resolve_attached_storage_attachment_id(&pool, "vm-null", "vol-offline-null")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// #1203: explicit/write-time identity derivation requires the exact owning
+/// online AttachVolume correlation; a same-operation replay may not overwrite
+/// an already-persisted identity.
+#[tokio::test]
+async fn attachment_identity_write_validates_correlation_and_preserves_replay() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-id-a", 1, Some("Available")).await;
+    seed_vds_volume(&pool, "vol-id-offline", 1, Some("Available")).await;
+    seed_identity_vm(&pool, "vm-id").await;
+    seed_identity_operation(
+        &pool,
+        "op-id-online",
+        "AttachVolume",
+        "vol-id-a",
+        2,
+        "vm=vm-id:attach-online=true;attachment_id=disk-id-a;attach-authority=core-managed:prev=",
+    )
+    .await;
+    seed_identity_operation(
+        &pool,
+        "op-id-offline",
+        "AttachVolume",
+        "vol-id-offline",
+        2,
+        "vm=vm-id:prev=",
+    )
+    .await;
+    let input = VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-id-a").unwrap(),
+        desired_generation: Generation::new(2),
+        desired_status: Some("Attached".into()),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: Some(ResourceId::new("vm-id").unwrap()),
+        attachment_operation_id: Some("op-id-online".into()),
+        requested_unix_ms: 2_000,
+    };
+
+    for invalid in ["../disk", "disk-id-wrong"] {
+        assert!(
+            repo.set_volume_attachment_with_identity(&input, invalid, None)
+                .await
+                .is_err(),
+            "identity {invalid:?} must not match the online operation correlation"
+        );
+    }
+    let offline_input = VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-id-offline").unwrap(),
+        desired_generation: Generation::new(2),
+        attachment_operation_id: Some("op-id-offline".into()),
+        ..input.clone()
+    };
+    assert!(
+        repo.set_volume_attachment_with_identity(&offline_input, "disk-id-offline", None)
+            .await
+            .is_err(),
+        "an offline operation must not persist a durable online identity"
+    );
+    assert_eq!(
+        repo.get_volume_attachment_state(&ResourceId::new("vol-id-offline").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .attachment_id,
+        None
+    );
+
+    repo.set_volume_attachment_with_identity(&input, "disk-id-a", None)
+        .await
+        .expect("matching explicit identity persists");
+    repo.set_volume_attachment(
+        &VolumeAttachmentPatchInput {
+            desired_generation: Generation::new(3),
+            ..input.clone()
+        },
+        None,
+    )
+    .await
+    .expect("same-operation replay with the same pointer/identity is idempotent");
+    assert_eq!(
+        repo.get_volume_attachment_state(&ResourceId::new("vol-id-a").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .attachment_id
+            .as_deref(),
+        Some("disk-id-a")
+    );
+
+    // Even if a conflicting correlation is observed later, the replay must
+    // not overwrite the identity that this operation already persisted.
+    sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = 'op-id-online'")
+        .bind("vm=vm-id:attach-online=true;attachment_id=disk-id-b;attach-authority=core-managed:prev=")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replay_override = repo
+        .set_volume_attachment_with_identity(
+            &VolumeAttachmentPatchInput {
+                desired_generation: Generation::new(4),
+                ..input
+            },
+            "disk-id-b",
+            None,
+        )
+        .await;
+    assert!(
+        replay_override.is_err(),
+        "replay must not overwrite a persisted durable attachment identity"
+    );
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-id-a").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attachment_id.as_deref(), Some("disk-id-a"));
+    assert_eq!(state.attached_vm_id.as_deref(), Some("vm-id"));
+}
+
+/// #1203: resolution fails closed on mismatched, dangling, offline, and
+/// ambiguous durable identities instead of guessing.
+#[tokio::test]
+async fn attach_identity_resolution_rejects_bad_durable_rows() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for vm in [
+        "vm-id-mismatch",
+        "vm-id-dangling",
+        "vm-id-dangling-legacy",
+        "vm-id-ambiguous",
+        "vm-id-offline",
+        "vm-id-malformed",
+    ] {
+        seed_identity_vm(&pool, vm).await;
+    }
+    seed_vds_volume(&pool, "vol-id-mismatch", 1, Some("Attached")).await;
+    seed_vds_volume(&pool, "vol-id-dangling", 1, Some("Attached")).await;
+    seed_vds_volume(&pool, "vol-id-dangling-legacy", 1, Some("Attached")).await;
+    seed_vds_volume(&pool, "vol-id-ambiguous", 1, Some("Attached")).await;
+    seed_vds_volume(&pool, "vol-id-offline-row", 1, Some("Attached")).await;
+    seed_vds_volume(&pool, "vol-id-malformed-row", 1, Some("Attached")).await;
+    seed_identity_operation(
+        &pool,
+        "op-id-mismatch",
+        "AttachVolume",
+        "vol-id-mismatch",
+        2,
+        "vm=vm-id-mismatch:attach-online=true;attachment_id=disk-corr;attach-authority=core-managed:prev=",
+    )
+    .await;
+    seed_identity_operation(
+        &pool,
+        "op-id-offline-row",
+        "AttachVolume",
+        "vol-id-offline-row",
+        2,
+        "vm=vm-id-offline:prev=",
+    )
+    .await;
+    seed_identity_operation(
+        &pool,
+        "op-id-malformed-row",
+        "AttachVolume",
+        "vol-id-malformed-row",
+        2,
+        "vm=vm-id-malformed:attach-online=true;attach-authority=core-managed:prev=",
+    )
+    .await;
+
+    for (volume_id, vm_id, op_id, identity) in [
+        (
+            "vol-id-mismatch",
+            "vm-id-mismatch",
+            Some("op-id-mismatch"),
+            Some("disk-stored"),
+        ),
+        (
+            "vol-id-dangling",
+            "vm-id-dangling",
+            Some("op-id-missing"),
+            Some("disk-dangling"),
+        ),
+        (
+            "vol-id-dangling-legacy",
+            "vm-id-dangling-legacy",
+            Some("op-id-missing-legacy"),
+            None,
+        ),
+        (
+            "vol-id-ambiguous",
+            "vm-id-ambiguous",
+            None,
+            Some("disk-no-owner"),
+        ),
+        (
+            "vol-id-offline-row",
+            "vm-id-offline",
+            Some("op-id-offline-row"),
+            Some("disk-online-on-offline"),
+        ),
+        (
+            "vol-id-malformed-row",
+            "vm-id-malformed",
+            Some("op-id-malformed-row"),
+            None,
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attached_vm_id = ?, attachment_operation_id = ?, attachment_id = ? \
+             WHERE volume_id = ?",
+        )
+        .bind(vm_id)
+        .bind(op_id)
+        .bind(identity)
+        .bind(volume_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let single = crate::resolve_attached_storage_attachment_id(&pool, vm_id, volume_id).await;
+        assert!(
+            single.is_err(),
+            "volume {volume_id} with identity {identity:?} must fail closed, got {single:?}"
+        );
+    }
+}
+
+/// #1203: duplicate resolved attachment identities on one VM fail closed.
+#[tokio::test]
+async fn attach_identity_resolution_rejects_duplicate_resolved_ids() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_identity_vm(&pool, "vm-id-dup").await;
+    for (volume_id, op_id) in [
+        ("vol-id-dup-1", "op-id-dup-1"),
+        ("vol-id-dup-2", "op-id-dup-2"),
+    ] {
+        seed_vds_volume(&pool, volume_id, 1, Some("Attached")).await;
+        seed_identity_operation(
+            &pool,
+            op_id,
+            "AttachVolume",
+            volume_id,
+            2,
+            "vm=vm-id-dup:attach-online=true;attachment_id=disk-id-dup;attach-authority=core-managed:prev=",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attached_vm_id = 'vm-id-dup', attachment_operation_id = ?, \
+                 attachment_id = 'disk-id-dup' \
+             WHERE volume_id = ?",
+        )
+        .bind(op_id)
+        .bind(volume_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::resolve_attached_storage_attachment_id(&pool, "vm-id-dup", volume_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("disk-id-dup")
+        );
+    }
+    let result = crate::resolve_attached_storage_attachment_ids(&pool, "vm-id-dup").await;
+    assert!(
+        result.is_err(),
+        "duplicate resolved attachment_id on one VM must fail closed, got {result:?}"
+    );
+}
+
+/// #1203: resize preserves the durable attachment identity and refuses an
+/// online resize correlation that does not match it.
+#[tokio::test]
+async fn volume_resize_preserves_durable_attachment_identity_and_rejects_mismatch() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    for (volume_id, op_id, attachment_id, vm_id) in [
+        (
+            "vol-resize-online",
+            "op-resize-attach-online",
+            "disk-resize-a",
+            "vm-resize",
+        ),
+        (
+            "vol-resize-offline",
+            "op-resize-attach-offline",
+            "disk-resize-off",
+            "vm-resize-off",
+        ),
+    ] {
+        seed_vds_volume(&pool, volume_id, 1, Some("Available")).await;
+        seed_identity_vm(&pool, vm_id).await;
+        seed_identity_operation(
+            &pool,
+            op_id,
+            "AttachVolume",
+            volume_id,
+            2,
+            &format!(
+                "vm={vm_id}:attach-online=true;attachment_id={attachment_id};attach-authority=core-managed:prev="
+            ),
+        )
+        .await;
+        repo.set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: ResourceId::new(volume_id).unwrap(),
+                desired_generation: Generation::new(2),
+                desired_status: Some("Attached".into()),
+                requested_by: Some("test".into()),
+                updated_by: None,
+                attached_vm_id: Some(ResourceId::new(vm_id).unwrap()),
+                attachment_operation_id: Some(op_id.into()),
+                requested_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    seed_identity_operation(
+        &pool,
+        "op-resize-online-ok",
+        "ResizeVolume",
+        "vol-resize-online",
+        3,
+        "size=4096;volume-resize-authority=core-managed;attached_vm_id=vm-resize;online=true;attachment_id=disk-resize-a",
+    )
+    .await;
+    assert!(repo
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-resize-online").unwrap(),
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(4096),
+                resize_operation_id: Some("op-resize-online-ok".into()),
+                requested_unix_ms: 3_000,
+            },
+            None,
+        )
+        .await
+        .unwrap());
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-resize-online").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attachment_id.as_deref(), Some("disk-resize-a"));
+
+    seed_identity_operation(
+        &pool,
+        "op-resize-online-bad",
+        "ResizeVolume",
+        "vol-resize-online",
+        4,
+        "size=8192;volume-resize-authority=core-managed;attached_vm_id=vm-resize;online=true;attachment_id=disk-resize-other",
+    )
+    .await;
+    let mismatch = repo
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-resize-online").unwrap(),
+                desired_generation: Generation::new(4),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(8192),
+                resize_operation_id: Some("op-resize-online-bad".into()),
+                requested_unix_ms: 4_000,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        mismatch.is_err(),
+        "a mismatched online resize correlation must fail closed"
+    );
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-resize-online").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.attachment_id.as_deref(),
+        Some("disk-resize-a"),
+        "a refused resize must not alter the durable identity"
+    );
+
+    seed_identity_operation(
+        &pool,
+        "op-resize-offline-ok",
+        "ResizeVolume",
+        "vol-resize-offline",
+        3,
+        "size=8192;volume-resize-authority=core-managed",
+    )
+    .await;
+    assert!(repo
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-resize-offline").unwrap(),
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(8192),
+                resize_operation_id: Some("op-resize-offline-ok".into()),
+                requested_unix_ms: 3_000,
+            },
+            None,
+        )
+        .await
+        .unwrap());
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-resize-offline").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.attachment_id.as_deref(),
+        Some("disk-resize-off"),
+        "offline resize must preserve the existing durable identity"
+    );
+
+    // A pre-0120/legacy attachment row (pointer only, NULL durable identity,
+    // no attachment operation marker) remains resizable online while keeping
+    // its NULL durable identity and historical volume_id fallback.
+    seed_vds_volume(&pool, "vol-resize-legacy", 1, Some("Attached")).await;
+    seed_identity_vm(&pool, "vm-resize-legacy").await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-resize-legacy' \
+         WHERE volume_id = 'vol-resize-legacy'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_identity_operation(
+        &pool,
+        "op-resize-legacy-ok",
+        "ResizeVolume",
+        "vol-resize-legacy",
+        2,
+        "size=4096;volume-resize-authority=core-managed;attached_vm_id=vm-resize-legacy;online=true;attachment_id=disk-resize-legacy",
+    )
+    .await;
+    assert!(repo
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-resize-legacy").unwrap(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(4096),
+                resize_operation_id: Some("op-resize-legacy-ok".into()),
+                requested_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap());
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-resize-legacy").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attached_vm_id.as_deref(), Some("vm-resize-legacy"));
+    assert_eq!(state.attachment_operation_id, None);
+    assert_eq!(
+        state.attachment_id, None,
+        "legacy pointer-only online resize must not invent a durable identity"
+    );
+    assert_eq!(
+        crate::resolve_attached_storage_attachment_id(
+            &pool,
+            "vm-resize-legacy",
+            "vol-resize-legacy"
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("vol-resize-legacy"),
+        "legacy pointer-only rows keep the volume_id fallback"
+    );
+}
+
+/// #1203: resolver reads fail closed when the owning online AttachVolume
+/// correlation does not carry the exact `core-managed` authority, even for
+/// pre-0120 NULL durable rows or corrupted stored durable identities.
+#[tokio::test]
+async fn attach_identity_resolution_rejects_non_core_attach_authority() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let cases = [
+        (
+            "legacy",
+            "vm=vm-auth-resolve-legacy:attach-online=true;attachment_id=disk-auth-resolve;attach-authority=legacy:prev=",
+        ),
+        (
+            "core-native",
+            "vm=vm-auth-resolve-core-native:attach-online=true;attachment_id=disk-auth-resolve;attach-authority=core-native:prev=",
+        ),
+        (
+            "unknown",
+            "vm=vm-auth-resolve-unknown:attach-online=true;attachment_id=disk-auth-resolve;attach-authority=unknown:prev=",
+        ),
+        (
+            "missing",
+            "vm=vm-auth-resolve-missing:attach-online=true;attachment_id=disk-auth-resolve:prev=",
+        ),
+        (
+            "empty",
+            "vm=vm-auth-resolve-empty:attach-online=true;attachment_id=disk-auth-resolve;attach-authority=:prev=",
+        ),
+    ];
+    for (label, correlation) in cases {
+        let vm_id = format!("vm-auth-resolve-{label}");
+        let volume_id = format!("vol-auth-resolve-{label}");
+        let op_id = format!("op-auth-resolve-{label}");
+        seed_identity_vm(&pool, &vm_id).await;
+        seed_vds_volume(&pool, &volume_id, 1, Some("Attached")).await;
+        seed_identity_operation(&pool, &op_id, "AttachVolume", &volume_id, 2, correlation).await;
+        for identity in [None, Some("disk-auth-resolve")] {
+            sqlx::query(
+                "UPDATE volume_desired_state \
+                 SET attached_vm_id = ?, attachment_operation_id = ?, attachment_id = ? \
+                 WHERE volume_id = ?",
+            )
+            .bind(&vm_id)
+            .bind(&op_id)
+            .bind(identity)
+            .bind(&volume_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let single =
+                crate::resolve_attached_storage_attachment_id(&pool, &vm_id, &volume_id).await;
+            assert!(
+                single.is_err(),
+                "{label} authority with durable={identity:?} must fail closed, got {single:?}"
+            );
+            let many = crate::resolve_attached_storage_attachment_ids(&pool, &vm_id).await;
+            assert!(
+                many.is_err(),
+                "multi-volume resolution must also fail closed for {label} authority, got {many:?}"
+            );
+        }
+    }
+}
+
+/// #1203: durable attach and resize identity writes reject any online attach
+/// correlation whose authority is not exactly `core-managed`.
+#[tokio::test]
+async fn attachment_and_resize_identity_writes_require_core_managed_authority() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_identity_vm(&pool, "vm-auth-write").await;
+    let cases = [
+        (
+            "legacy",
+            "vm=vm-auth-write:attach-online=true;attachment_id=disk-auth-write;attach-authority=legacy:prev=",
+        ),
+        (
+            "core-native",
+            "vm=vm-auth-write:attach-online=true;attachment_id=disk-auth-write;attach-authority=core-native:prev=",
+        ),
+        (
+            "unknown",
+            "vm=vm-auth-write:attach-online=true;attachment_id=disk-auth-write;attach-authority=unknown:prev=",
+        ),
+        (
+            "missing",
+            "vm=vm-auth-write:attach-online=true;attachment_id=disk-auth-write:prev=",
+        ),
+        (
+            "empty",
+            "vm=vm-auth-write:attach-online=true;attachment_id=disk-auth-write;attach-authority=:prev=",
+        ),
+    ];
+    for (label, correlation) in cases {
+        let volume_id = format!("vol-auth-write-{label}");
+        let op_id = format!("op-auth-write-{label}");
+        seed_vds_volume(&pool, &volume_id, 1, Some("Available")).await;
+        seed_identity_operation(&pool, &op_id, "AttachVolume", &volume_id, 2, correlation).await;
+        let input = VolumeAttachmentPatchInput {
+            volume_id: ResourceId::new(volume_id.clone()).unwrap(),
+            desired_generation: Generation::new(2),
+            desired_status: Some("Attached".into()),
+            requested_by: Some("test".into()),
+            updated_by: None,
+            attached_vm_id: Some(ResourceId::new("vm-auth-write").unwrap()),
+            attachment_operation_id: Some(op_id.clone()),
+            requested_unix_ms: 2_000,
+        };
+        let auto = repo.set_volume_attachment(&input, None).await;
+        assert!(
+            auto.is_err(),
+            "auto attach write must reject {label} authority, got {auto:?}"
+        );
+        let explicit = repo
+            .set_volume_attachment_with_identity(&input, "disk-auth-write", None)
+            .await;
+        assert!(
+            explicit.is_err(),
+            "explicit attach write must reject {label} authority, got {explicit:?}"
+        );
+        let state = repo
+            .get_volume_attachment_state(&ResourceId::new(volume_id.clone()).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.attached_vm_id, None,
+            "refused {label} attach write must not persist the pointer"
+        );
+        assert_eq!(state.attachment_id, None);
+        assert_eq!(state.attachment_operation_id, None);
+
+        // Online resize validation also has to reject an owning attachment
+        // operation whose correlation authority is not exact core-managed.
+        let resize_volume_id = format!("vol-auth-resize-{label}");
+        let resize_op_id = format!("op-auth-resize-{label}");
+        seed_vds_volume(&pool, &resize_volume_id, 1, Some("Attached")).await;
+        seed_identity_operation(
+            &pool,
+            &resize_op_id,
+            "AttachVolume",
+            &resize_volume_id,
+            2,
+            correlation,
+        )
+        .await;
+        let resize_correlation =
+            "size=4096;volume-resize-authority=core-managed;attached_vm_id=vm-auth-write;online=true;attachment_id=disk-auth-write";
+        let resize_operation_id = format!("op-resize-auth-{label}");
+        seed_identity_operation(
+            &pool,
+            &resize_operation_id,
+            "ResizeVolume",
+            &resize_volume_id,
+            3,
+            resize_correlation,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attached_vm_id = 'vm-auth-write', attachment_operation_id = ?, \
+                 attachment_id = 'disk-auth-write' \
+             WHERE volume_id = ?",
+        )
+        .bind(&resize_op_id)
+        .bind(&resize_volume_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let resize = repo
+            .set_volume_resize(
+                &VolumeResizePatchInput {
+                    volume_id: ResourceId::new(resize_volume_id.clone()).unwrap(),
+                    desired_generation: Generation::new(3),
+                    desired_status: None,
+                    requested_by: Some("test".into()),
+                    updated_by: None,
+                    resize_to_bytes: Some(4096),
+                    resize_operation_id: Some(resize_operation_id),
+                    requested_unix_ms: 3_000,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            resize.is_err(),
+            "online resize must reject {label} attach authority, got {resize:?}"
+        );
+        let resize_state = repo
+            .get_volume_attachment_state(&ResourceId::new(resize_volume_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resize_state.attachment_id.as_deref(),
+            Some("disk-auth-write"),
+            "refused resize must leave the existing durable identity intact"
+        );
+    }
+}
+
+/// #1203: attachment operation markers are canonicalized on write, and an
+/// untrimmed historical marker cannot be used to bypass the same-operation
+/// replay guard and overwrite a persisted durable attachment identity.
+#[tokio::test]
+async fn attachment_operation_replay_guard_handles_untrimmed_markers() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_identity_vm(&pool, "vm-id-replay").await;
+    seed_vds_volume(&pool, "vol-id-replay", 1, Some("Available")).await;
+    seed_identity_operation(
+        &pool,
+        "op-id-replay",
+        "AttachVolume",
+        "vol-id-replay",
+        2,
+        "vm=vm-id-replay:attach-online=true;attachment_id=disk-replay-a;attach-authority=core-managed:prev=",
+    )
+    .await;
+
+    let make_input = |generation: u64, marker: &str| VolumeAttachmentPatchInput {
+        volume_id: ResourceId::new("vol-id-replay").unwrap(),
+        desired_generation: Generation::new(generation),
+        desired_status: Some("Attached".into()),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        attached_vm_id: Some(ResourceId::new("vm-id-replay").unwrap()),
+        attachment_operation_id: Some(marker.to_string()),
+        requested_unix_ms: (generation * 1_000) as i64,
+    };
+
+    repo.set_volume_attachment(&make_input(2, " op-id-replay "), None)
+        .await
+        .expect("an untrimmed operation marker is canonicalized on write");
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-id-replay").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.attachment_operation_id.as_deref(),
+        Some("op-id-replay"),
+        "the stored marker must be the canonical trimmed operation id"
+    );
+    assert_eq!(state.attachment_id.as_deref(), Some("disk-replay-a"));
+
+    // Whitespace-only markers are not valid operation ids.
+    assert!(
+        repo.set_volume_attachment(&make_input(3, "   "), None)
+            .await
+            .is_err(),
+        "a whitespace-only operation marker must be rejected"
+    );
+
+    // If the operation correlation drifts, a replay with either untrimmed or
+    // canonical marker must not overwrite the already-persisted identity.
+    sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = 'op-id-replay'")
+        .bind("vm=vm-id-replay:attach-online=true;attachment_id=disk-replay-b;attach-authority=core-managed:prev=")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for marker in [" op-id-replay ", "op-id-replay"] {
+        let replay = repo
+            .set_volume_attachment(&make_input(4, marker), None)
+            .await;
+        assert!(
+            replay.is_err(),
+            "replay with marker {marker:?} must not overwrite the persisted identity, got {replay:?}"
+        );
+    }
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-id-replay").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attachment_id.as_deref(), Some("disk-replay-a"));
+    assert_eq!(
+        state.attachment_operation_id.as_deref(),
+        Some("op-id-replay")
+    );
+
+    // Even a historical row written before canonicalization with an
+    // untrimmed stored marker must still compare equal for replay guarding.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = ' op-id-replay ' \
+         WHERE volume_id = 'vol-id-replay'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay = repo
+        .set_volume_attachment(&make_input(5, "op-id-replay"), None)
+        .await;
+    assert!(
+        replay.is_err(),
+        "canonical replay against an untrimmed stored marker must fail closed, got {replay:?}"
+    );
+    let state = repo
+        .get_volume_attachment_state(&ResourceId::new("vol-id-replay").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.attachment_id.as_deref(), Some("disk-replay-a"));
 }

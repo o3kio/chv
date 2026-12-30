@@ -878,6 +878,7 @@ const CLEAR_VOLUME_ATTACHMENT_SQL: &str = r#"
 UPDATE volume_desired_state
 SET
     attached_vm_id = NULL,
+    attachment_id = NULL,
     -- The BFF prefers desired_status over runtime_status, so a retained
     -- volume must not keep displaying Attached after the VM is gone.
     desired_status = 'Detached',
@@ -6316,7 +6317,7 @@ impl OperationRepository {
                     if desired_names_vm {
                         sqlx::query(
                             "UPDATE volume_desired_state \
-                         SET attached_vm_id = NULL, updated_by = $3, \
+                         SET attached_vm_id = NULL, attachment_id = NULL, updated_by = $3, \
                              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch') \
                          WHERE volume_id = $1 AND attached_vm_id = $2 \
                            AND desired_status = 'Deleting' \
@@ -6549,11 +6550,13 @@ impl OperationRepository {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let vds: Option<CreateReclaimVdsRow> = sqlx::query_as(
             "SELECT device_name, desired_generation, desired_status, attached_vm_id, \
                     clone_source_volume_id, clone_operation_id, snapshot_op, snapshot_name, \
-                    snapshot_operation_id, attachment_operation_id, resize_operation_id \
+                    snapshot_operation_id, attachment_operation_id, resize_operation_id, \
+                    attachment_id \
              FROM volume_desired_state WHERE volume_id = $1 \
                AND create_operation_id = $2",
         )
@@ -6573,6 +6576,7 @@ impl OperationRepository {
             snapshot_operation_id,
             attachment_operation_id,
             resize_operation_id,
+            attachment_id,
         )) = vds
         else {
             retain!(CreateReclaimRetentionReason::MissingVolume);
@@ -6750,6 +6754,7 @@ impl OperationRepository {
             || snapshot_name.is_some()
             || snapshot_operation_id.is_some()
             || attachment_operation_id.is_some()
+            || attachment_id.is_some()
             || resize_operation_id.is_some()
         {
             retain!(CreateReclaimRetentionReason::CompetingOperation);
@@ -6926,6 +6931,7 @@ impl OperationRepository {
                  desired_status = 'Deleting', \
                  desired_generation = $2, \
                  attached_vm_id = CASE WHEN attached_vm_id = $3 THEN NULL ELSE attached_vm_id END, \
+                 attachment_id = CASE WHEN attached_vm_id = $3 THEN NULL ELSE attachment_id END, \
                  updated_by = $4, \
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch') \
              WHERE volume_id = $1 \
@@ -9867,7 +9873,7 @@ pub async fn revert_volume_attachment_in(
     attached_vm_id: Option<&str>,
 ) -> Result<bool, StoreError> {
     let result = sqlx::query(
-        "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+        "UPDATE volume_desired_state SET attached_vm_id = ?1, attachment_id = NULL \
          WHERE volume_id = ?2 \
            AND (\
                (attachment_operation_id IS NOT NULL \
