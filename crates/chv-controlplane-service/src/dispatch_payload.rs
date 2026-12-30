@@ -14,6 +14,10 @@
 pub(crate) const RESIZE_SIZE_PREFIX: &str = "size=";
 pub(crate) const REBOOT_FORCE_PREFIX: &str = "force=";
 pub(crate) const COREDUMP_DESTINATION_PREFIX: &str = "destination=";
+/// #1204 B4.2 internal dispatch marker for a live compute intent. Public CP
+/// accept paths stay behind the unchanged stopped-only gate and never emit
+/// it in B4.2; it exists for the internal dispatch-withdrawal recheck seam.
+pub(crate) const LIVE_COMPUTE_INTENT_MARKER: &str = "live_compute_update=true";
 
 /// The accept discriminator for a `ResizeVolume` request.
 pub(crate) fn resize_size_discriminator(bytes: u64) -> String {

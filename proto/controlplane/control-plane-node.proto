@@ -107,6 +107,13 @@ message NodeInventory {
   // compute_reservation_support above, so the next free additive field is 23.
   // Older control planes ignore it.
   CpuTopologyInventory cpu_topology_inventory = 23;
+  // #1204 B4.2: internal support-report fence proving the agent/runtime
+  // composition carries the default-off gated live-compute execution seam and
+  // durable progress handling. This is NOT a compatibility-matrix feature
+  // capability token and is never advertised publicly. Default false; absence,
+  // false, or staleness withdraws support. Field 23 was claimed by
+  // cpu_topology_inventory above, so this uses the next free additive field 24.
+  bool live_compute_update_support = 24;
 }
 
 // #1256 slice 3b: status of the agent's host CPU topology probe.
@@ -660,6 +667,11 @@ message ResizeVmRequest {
   // mutually exclusive with compute resize in a single request. The VM must
   // already have balloon configured and the target must stay below RAM.
   optional uint64 desired_balloon_bytes = 6;
+  // #1204 B4.2: additive CAS generation observed by the caller before
+  // acceptance. Required for the gated live compute path; when present also
+  // enforced for the stopped/next-boot compatibility path. Absent preserves
+  // existing stopped behavior until B4.4.
+  optional uint64 expected_generation = 7;
 }
 
 message PauseVmRequest {

@@ -18,7 +18,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::compute_reservation::NodeComputeReservationSupportCache;
+use crate::compute_reservation::{
+    NodeComputeReservationSupportCache, NodeLiveComputeUpdateSupportCache,
+};
 use crate::enrollment::derive_underlay_endpoint;
 
 #[async_trait]
@@ -52,6 +54,9 @@ pub struct InventoryServiceImplementation {
     /// #1204 B4.1 internal support fence, process-local only. Absent keeps
     /// reservation admission fail-closed (tests/embedders default unproven).
     compute_reservation_support_cache: Option<Arc<NodeComputeReservationSupportCache>>,
+    /// #1204 B4.2 internal live-compute support fence, process-local only.
+    /// Absent keeps live-compute admission/dispatch fail-closed.
+    live_compute_update_support_cache: Option<Arc<NodeLiveComputeUpdateSupportCache>>,
 }
 
 impl InventoryServiceImplementation {
@@ -75,6 +80,7 @@ impl InventoryServiceImplementation {
             cpu_inventory_repo,
             deployment_topology: DeploymentTopology::SingleHost,
             compute_reservation_support_cache: None,
+            live_compute_update_support_cache: None,
         }
     }
 
@@ -95,6 +101,17 @@ impl InventoryServiceImplementation {
         cache: Arc<NodeComputeReservationSupportCache>,
     ) -> Self {
         self.compute_reservation_support_cache = Some(cache);
+        self
+    }
+
+    /// Wire the shared process-local live-compute support cache. Every fresh
+    /// accepted inventory report replaces the node entry using CP receipt
+    /// time; absent/withdrawn/stale stays unproven.
+    pub fn with_live_compute_update_support_cache(
+        mut self,
+        cache: Arc<NodeLiveComputeUpdateSupportCache>,
+    ) -> Self {
+        self.live_compute_update_support_cache = Some(cache);
         self
     }
 
@@ -648,6 +665,9 @@ impl InventoryService for InventoryServiceImplementation {
         // no CP durable column.
         if let Some(cache) = &self.compute_reservation_support_cache {
             cache.record_report(node_id.as_str(), inventory.compute_reservation_support, now);
+        }
+        if let Some(cache) = &self.live_compute_update_support_cache {
+            cache.record_report(node_id.as_str(), inventory.live_compute_update_support, now);
         }
 
         Ok(proto::AckResponse {

@@ -1014,6 +1014,13 @@ pub struct LifecycleServiceImplementation {
     /// keeps every reservation-bearing CP boundary fail-closed.
     compute_reservation_support_cache:
         Option<std::sync::Arc<crate::compute_reservation::NodeComputeReservationSupportCache>>,
+    /// #1204 B4.2 internal process-local live-compute support fence cache.
+    /// Default absent keeps live-compute intents fail-closed.
+    live_compute_update_support_cache:
+        Option<std::sync::Arc<crate::compute_reservation::NodeLiveComputeUpdateSupportCache>>,
+    /// Default-false internal CP live-compute support gate. Production leaves
+    /// this false; hermetic tests opt in through the internal helper seam.
+    live_compute_update_support_gate_enabled: bool,
 }
 
 /// Process-wide serialization for the five synchronous control-plane-only node
@@ -1661,6 +1668,8 @@ impl LifecycleServiceImplementation {
             online_volume_attach_enabled: false,
             online_nic_attach_enabled: false,
             compute_reservation_support_cache: None,
+            live_compute_update_support_cache: None,
+            live_compute_update_support_gate_enabled: false,
         }
     }
 
@@ -1671,6 +1680,49 @@ impl LifecycleServiceImplementation {
     ) -> Self {
         self.compute_reservation_support_cache = Some(cache);
         self
+    }
+
+    /// Wire the shared process-local #1204 B4.2 live-compute support cache.
+    pub fn with_live_compute_update_support_cache(
+        mut self,
+        cache: std::sync::Arc<crate::compute_reservation::NodeLiveComputeUpdateSupportCache>,
+    ) -> Self {
+        self.live_compute_update_support_cache = Some(cache);
+        self
+    }
+
+    /// Default-off internal CP live-compute support gate. Production keeps
+    /// this false; hermetic tests enable it only to exercise the pre-dispatch
+    /// fence helper while the public stopped-only resize gate stays first.
+    pub fn with_live_compute_update_support_gate(mut self, enabled: bool) -> Self {
+        self.live_compute_update_support_gate_enabled = enabled;
+        self
+    }
+
+    /// #1204 B4.2 internal pre-journal/pre-dispatch live-compute support
+    /// fence helper. `live_compute_intent` must be false for stopped/next-boot
+    /// compute resizes and balloon-only resizes so existing compatibility
+    /// behavior is unchanged. A live intent requires both the internal
+    /// default-false gate and a fresh positive cached support report; absent,
+    /// false, stale, restarted, or withdrawn proof refuses typed with no
+    /// journaling or agent wire request.
+    #[cfg(test)]
+    pub(crate) fn ensure_live_compute_pre_dispatch_support(
+        &self,
+        target_node_id: Option<&str>,
+        live_compute_intent: bool,
+        boundary: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if !live_compute_intent {
+            return Ok(());
+        }
+        crate::compute_reservation::ensure_live_compute_update_support(
+            target_node_id,
+            self.live_compute_update_support_cache.as_ref(),
+            self.live_compute_update_support_gate_enabled,
+            Self::now_ms(),
+            boundary,
+        )
     }
 
     /// ADR-053 O2a hermetic-test hook for the default-off online-resize gate.

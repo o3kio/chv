@@ -3885,6 +3885,7 @@ async fn test_enrollment_extended_inventory_persistence() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-new-1".into(),
             hostname: "host-1".into(),
@@ -4150,6 +4151,7 @@ async fn test_enrollment_registers_fabric_identity() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-fab-1".into(),
             hostname: "host-fab-1".into(),
@@ -4238,6 +4240,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 request_unix_ms: 1000,
             }),
             inventory: Some(proto::NodeInventory {
+                live_compute_update_support: false,
                 migration_tls: None,
                 node_id: "node-fab-1".into(),
                 hostname: "host-fab-1".into(),
@@ -4316,6 +4319,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-fab-ep".into(),
             hostname: "host-fab-ep".into(),
@@ -4423,6 +4427,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-fab-v6".into(),
             hostname: "host-fab-v6".into(),
@@ -4502,6 +4507,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-fab-pin".into(),
             hostname: "host-fab-pin".into(),
@@ -4563,6 +4569,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 request_unix_ms: 1000,
             }),
             inventory: Some(proto::NodeInventory {
+                live_compute_update_support: false,
                 migration_tls: None,
                 node_id: "node-fab-pin".into(),
                 hostname: "host-fab-pin".into(),
@@ -5681,6 +5688,7 @@ fn enrollment_request(
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node_id.into(),
             hostname: "host".into(),
@@ -6899,6 +6907,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
         migration_tls: None,
         bootstrap_token: "invalid-token".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-invalid".into(),
             hostname: "host".into(),
@@ -19350,6 +19359,7 @@ async fn report_node_inventory_persists_authority_mode() {
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node.into(),
             hostname: "host".into(),
@@ -19488,6 +19498,7 @@ async fn report_node_inventory_persists_legacy_copy_replay_capability() {
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node_id.to_string(),
             hostname: "host".into(),
@@ -19564,6 +19575,7 @@ fn nfs_inventory_report(
             request_unix_ms: 1_000,
         }),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node.into(),
             hostname: "host-nfs".into(),
@@ -26663,6 +26675,7 @@ fn endpoint_inventory_report(
             request_unix_ms: 1000,
         }),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node.into(),
             hostname: "host".into(),
@@ -26849,6 +26862,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
         migration_tls: None,
         bootstrap_token: "123".into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: "node-advert-enroll".into(),
             hostname: "host".into(),
@@ -43169,6 +43183,167 @@ async fn compute_reservation_inventory_report_replaces_process_local_support_cac
 }
 
 #[tokio::test]
+async fn b4_2_live_compute_inventory_report_replaces_process_local_support_cache() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let cache = Arc::new(crate::compute_reservation::NodeLiveComputeUpdateSupportCache::new());
+    let service =
+        nfs_test_service(pool.clone()).with_live_compute_update_support_cache(cache.clone());
+
+    let mut report = nfs_inventory_report("node-live-cache", None);
+    report
+        .inventory
+        .as_mut()
+        .unwrap()
+        .live_compute_update_support = true;
+    crate::inventory::InventoryService::report_node_inventory(&service, report.clone(), None)
+        .await
+        .expect("positive live-compute support inventory report must be accepted");
+    assert!(cache.is_supported("node-live-cache", chv_common::now_unix_ms()));
+
+    // The internal support proof is not advertised as a feature token.
+    let capabilities: Option<String> = sqlx::query_scalar(
+        "SELECT capabilities_json FROM node_feature_capabilities WHERE node_id = ?",
+    )
+    .bind("node-live-cache")
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !capabilities
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("live_update"),
+        "the internal live-compute support fence must not be advertised as a token"
+    );
+
+    // Fresh false withdraws prior support (never COALESCEd).
+    report
+        .inventory
+        .as_mut()
+        .unwrap()
+        .live_compute_update_support = false;
+    report.meta.as_mut().unwrap().operation_id = "op-live-cache-false".into();
+    crate::inventory::InventoryService::report_node_inventory(&service, report, None)
+        .await
+        .expect("false live-compute support report must still be accepted");
+    assert!(!cache.is_supported("node-live-cache", chv_common::now_unix_ms()));
+}
+
+#[tokio::test]
+async fn b4_2_live_compute_cp_pre_dispatch_fence_refuses_before_journaling() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let cache = Arc::new(crate::compute_reservation::NodeLiveComputeUpdateSupportCache::new());
+    let service = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_live_compute_update_support_cache(cache.clone())
+    .with_live_compute_update_support_gate(true);
+
+    let unproven_code = |result: Result<(), ControlPlaneServiceError>| match result {
+        Err(ControlPlaneServiceError::ClusterApi { status, code, .. }) => {
+            assert_eq!(status, 409);
+            code
+        }
+        other => panic!("expected typed 409 refusal, got {other:?}"),
+    };
+    let now = crate::lifecycle::LifecycleServiceImplementation::now_ms();
+    // Absent report refuses before journaling/dispatch.
+    assert_eq!(
+        unproven_code(service.ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test pre-dispatch",
+        )),
+        cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+    );
+    // Positive fresh report proves support.
+    cache.record_report("node-live-fence", true, now);
+    service
+        .ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test pre-dispatch",
+        )
+        .expect("fresh positive support report must pass the internal fence");
+    // Non-live intent remains unaffected even when support is absent.
+    let disabled = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_live_compute_update_support_cache(cache.clone());
+    disabled
+        .ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            false,
+            "test stopped compatibility",
+        )
+        .expect("non-live intent must not require live support");
+    // Default gate false refuses even with fresh positive support.
+    assert_eq!(
+        unproven_code(disabled.ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test default-off gate",
+        )),
+        cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+    );
+    // Fresh false withdraws support.
+    cache.record_report("node-live-fence", false, now + 1_000);
+    assert_eq!(
+        unproven_code(service.ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test withdrawal",
+        )),
+        cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+    );
+    // Stale proof refuses.
+    cache.record_report(
+        "node-live-fence",
+        true,
+        crate::lifecycle::LifecycleServiceImplementation::now_ms()
+            - (chv_controlplane_types::cluster::INVENTORY_STALE_AFTER_SECONDS + 1) * 1000,
+    );
+    assert_eq!(
+        unproven_code(service.ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test stale",
+        )),
+        cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+    );
+    // Restart (empty cache) withdraws support.
+    cache.record_report(
+        "node-live-fence",
+        true,
+        crate::lifecycle::LifecycleServiceImplementation::now_ms(),
+    );
+    cache.clear_for_test();
+    assert_eq!(
+        unproven_code(service.ensure_live_compute_pre_dispatch_support(
+            Some("node-live-fence"),
+            true,
+            "test restart",
+        )),
+        cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+    );
+
+    // Every refusal happened before journaling: no operation row exists.
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0, "refused fence must journal no operation");
+}
+
+#[tokio::test]
 async fn compute_reservation_cp_create_refuses_before_journaling_without_durable_carrier() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -43434,10 +43609,18 @@ async fn compute_reservation_cp_migration_gate_refuses_durable_evidence_before_j
 
     // 4. Incomplete live-compute progress event refuses.
     sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-live-partial', 'op-live-partial', 'vm', 'vm-656', 'UpdateVm', 'Succeeded')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
         "INSERT INTO events \
-         (event_id, event_type, severity, resource_kind, resource_id, message, details) \
-         VALUES ('ev-live-partial', 'operation.live_compute.cpu', 'Info', 'vm', 'vm-656', \
-                 'progress', '{\"phase\":\"partial\"}')",
+         (event_id, event_type, severity, resource_kind, resource_id, message, details, operation_id) \
+         VALUES ('ev-live-partial', 'operation.live_compute.result', 'Info', 'vm', 'vm-656', \
+                 'progress', '{\"schema_version\":1,\"phase\":\"partial\",\"confirmed_dimensions\":[\"cpu\"],\"targets\":{\"cpu\":8,\"memory\":4294967296},\"attempt\":1}', 'op-live-partial')",
     )
     .execute(&pool)
     .await
@@ -43460,13 +43643,26 @@ async fn compute_reservation_cp_migration_gate_refuses_durable_evidence_before_j
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM operations WHERE operation_id = 'op-live-partial'")
+        .execute(&pool)
+        .await
+        .unwrap();
 
-    // 5. Clearly terminal live-compute progress does not block migration.
+    // 5. Only a validated operation-level result with phase=converged is
+    //    terminal and does not block migration.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-live-converged', 'op-live-converged', 'vm', 'vm-656', 'UpdateVm', 'Succeeded')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO events \
-         (event_id, event_type, severity, resource_kind, resource_id, message, details) \
-         VALUES ('ev-live-converged', 'operation.live_compute.cpu', 'Info', 'vm', 'vm-656', \
-                 'done', '{\"phase\":\"converged\"}')",
+         (event_id, event_type, severity, resource_kind, resource_id, message, details, operation_id) \
+         VALUES ('ev-live-converged', 'operation.live_compute.result', 'Info', 'vm', 'vm-656', \
+                 'done', '{\"schema_version\":1,\"phase\":\"converged\",\"confirmed_dimensions\":[\"cpu\",\"memory\"],\"targets\":{\"cpu\":8,\"memory\":4294967296},\"attempt\":1}', 'op-live-converged')",
     )
     .execute(&pool)
     .await
@@ -43705,6 +43901,7 @@ fn cpu_inventory_report(
             request_unix_ms: 1_000,
         }),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             node_id: node.into(),
             hostname: format!("host-{node}"),
             architecture: architecture.into(),

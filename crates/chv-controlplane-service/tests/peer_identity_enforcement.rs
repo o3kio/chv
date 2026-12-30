@@ -478,6 +478,7 @@ fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
         migration_tls: None,
         bootstrap_token: token.into(),
         inventory: Some(proto::NodeInventory {
+            live_compute_update_support: false,
             migration_tls: None,
             node_id: node_id.into(),
             hostname: "host-reenroll".into(),

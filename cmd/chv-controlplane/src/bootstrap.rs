@@ -653,6 +653,11 @@ pub async fn build_service(
     // starts empty (fail closed); no CP durable carrier/migration is added.
     let compute_reservation_support_cache =
         Arc::new(chv_controlplane_service::NodeComputeReservationSupportCache::new());
+    // #1204 B4.2: process-local live-compute support-report cache shared by
+    // inventory reporting and the internal pre-dispatch fence. Restart starts
+    // empty (fail closed); the production gate stays disabled in B4.2.
+    let live_compute_update_support_cache =
+        Arc::new(chv_controlplane_service::NodeLiveComputeUpdateSupportCache::new());
 
     let lifecycle_service = Arc::new(
         LifecycleServiceImplementation::new(
@@ -662,6 +667,7 @@ pub async fn build_service(
             desired_state_repo.clone(),
         )
         .with_compute_reservation_support_cache(compute_reservation_support_cache.clone())
+        .with_live_compute_update_support_cache(live_compute_update_support_cache.clone())
         .with_node_egress(node_client_pool.clone(), agent_transport.clone())
         // E09 §5.7: parsed once at startup; unset stays valid and refuses every
         // shared-storage migration at preflight (fail closed). The lifecycle
@@ -1169,7 +1175,8 @@ pub async fn build_service(
         NfsMountRepository::new(pool.clone()),
     )
     .with_deployment_topology(config.deployment.topology)
-    .with_compute_reservation_support_cache(compute_reservation_support_cache.clone());
+    .with_compute_reservation_support_cache(compute_reservation_support_cache.clone())
+    .with_live_compute_update_support_cache(live_compute_update_support_cache.clone());
     let volume_lease_service =
         VolumeLeaseServiceImplementation::new(VolumeLeaseRepository::new(pool.clone()));
     let telemetry_service = TelemetryServiceImplementation::new(
@@ -1359,7 +1366,8 @@ pub async fn build_service(
     .with_migration_tls_policy(migration_tls_policy)
     .with_legacy_copy_config(config.orchestrator.legacy_copy.clone())
     .with_node_rehome_service(node_rehome_service.clone())
-    .with_compute_reservation_support_cache(compute_reservation_support_cache);
+    .with_compute_reservation_support_cache(compute_reservation_support_cache)
+    .with_live_compute_update_support_cache(live_compute_update_support_cache);
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));
 
     let backup_staging_dir = config.runtime_dir.join("backups");

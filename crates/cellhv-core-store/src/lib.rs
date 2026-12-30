@@ -1458,6 +1458,61 @@ impl CoreStore {
                 }
             }
         }
+        // #1204 B4.2 finding 2: a new UpdateVm must be refused while a
+        // non-terminal live-compute UpdateVm or unresolved live-compute
+        // progress exists for the VM, including the accepted/running window
+        // before any durable progress event. Refuse inside the acceptance
+        // transaction before hugepage admission, derived-effect classification,
+        // desired-state persistence, journal events, or idempotency inserts so
+        // a refused submission leaves zero side effects.
+        if operation.kind == OperationKind::UpdateVm {
+            if let Some(vm_id) = operation.vm_id() {
+                // Preserve existing CAS error precedence before the
+                // unresolved-progress admission refusal (the operations
+                // preflight already checks staleness first).
+                if request.desired_vm.is_some() {
+                    let expected = required_expected_vm_version(request)?;
+                    let current = vm_version(&tx, vm_id)?;
+                    if current != expected {
+                        return Err(vm_version_error(&tx, vm_id, expected)?);
+                    }
+                }
+                if let Some(unresolved_operation) =
+                    unresolved_live_compute_update_operation_for_vm_conn(&tx, vm_id.as_str())?
+                {
+                    let compute_changed = match request.desired_vm {
+                        Some(desired) => {
+                            let current_json: Option<String> = tx
+                                .query_row(
+                                    "SELECT definition_json FROM vms WHERE vm_id=?1 AND deleted_at IS NULL",
+                                    [vm_id.as_str()],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            match current_json {
+                                Some(current_json) => {
+                                    let current: VmDefinition =
+                                        serde_json::from_str(&current_json)?;
+                                    desired.compute != current.compute
+                                }
+                                None => false,
+                            }
+                        }
+                        None => false,
+                    };
+                    return Err(StoreError::InvalidDomain(format!(
+                        "LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS: vm {} has unresolved update/live-compute progress from operation {}; inspect or resolve that operation before a new update{}",
+                        vm_id,
+                        unresolved_operation,
+                        if compute_changed {
+                            ""
+                        } else {
+                            " (same-desired no-op cannot report convergence)"
+                        }
+                    )));
+                }
+            }
+        }
         hugepage::enforce_operation_admission(&tx, operation, request.desired_vm, snapshot)?;
         let update_vm_classification = derive_update_vm_effect(&tx, request)?;
         let accepted_version = persist_accepted_desired_state(&tx, request)?;
@@ -3958,6 +4013,157 @@ impl CoreStore {
         }))
     }
 
+    /// #1204 B4.2: same-operation retry for an `UpdateVm` with durable partial
+    /// live-compute progress. Re-arms the exact existing operation to
+    /// `accepted` while preserving its request, fingerprint, idempotency
+    /// mapping, recovery evidence, and durable per-dimension progress. Replay/
+    /// retry then inspects durable progress and live state; verified dimensions
+    /// are skipped.
+    ///
+    /// Supports both the non-terminal InspectRequired live-compute outcome
+    /// (running operation carrying a current `ExitedOwned`/
+    /// `ExitedPendingPolicy` assessment and unresolved live-compute events,
+    /// including partial/ambiguous results and progress-only state) and the
+    /// legacy terminal `Failed` shape with `LIVE_COMPUTE_UPDATE_PARTIAL`.
+    /// Returns `Ok(None)` for any other operation so ordinary replay semantics
+    /// remain unchanged.
+    pub fn rearm_partial_live_compute_update_operation(
+        &mut self,
+        id: &OperationId,
+        scope: &str,
+        key: &IdempotencyKey,
+        fingerprint: &str,
+    ) -> Result<Option<AcceptedOperation>> {
+        self.rearm_partial_live_compute_update_operation_with_support(
+            id,
+            scope,
+            key,
+            fingerprint,
+            true,
+        )
+    }
+
+    /// Same-operation retry rearm that additionally requires the caller's
+    /// live-compute gate/support proof to be currently available. The
+    /// default-off production gate must not re-arm durable partial progress
+    /// only for the executor/runtime to terminally close the operation and
+    /// strand its partial result event forever.
+    #[doc(hidden)]
+    pub fn rearm_partial_live_compute_update_operation_with_support(
+        &mut self,
+        id: &OperationId,
+        scope: &str,
+        key: &IdempotencyKey,
+        fingerprint: &str,
+        live_compute_update_support: bool,
+    ) -> Result<Option<AcceptedOperation>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entry = read_operation_entry(&tx, id.as_str())?;
+        let legacy_failed_partial = entry.operation.kind == OperationKind::UpdateVm
+            && entry.operation.status == OperationStatus::Failed
+            && entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(|code| code.as_str())
+                == Some(cellhv_core_types::LIVE_COMPUTE_UPDATE_PARTIAL);
+        let running_marker_token = if entry.operation.kind == OperationKind::UpdateVm
+            && entry.operation.status == OperationStatus::Running
+        {
+            let marker = read_current_recovery_assessment(&tx, id.as_str())?;
+            let active_token: Option<String> = tx.query_row(
+                "SELECT active_attempt_token FROM operations WHERE operation_id=?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )?;
+            let inspect_partial = marker.as_ref().is_some_and(|stored| {
+                stored.record.classification == RecoveryClassification::ExitedOwned
+                    && stored.record.disposition == RecoveryDisposition::ExitedPendingPolicy
+            }) && active_token.is_some()
+                && operation_has_pending_live_compute_events(&tx, id.as_str())?;
+            if inspect_partial {
+                active_token
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let running_inspect_partial = running_marker_token.is_some();
+        if !legacy_failed_partial && !running_inspect_partial {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if !live_compute_update_support {
+            return Err(StoreError::InvalidDomain(format!(
+                "{}: operation {id} has partial live-compute progress that cannot be re-armed while the live-compute gate/support proof is unavailable",
+                cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN
+            )));
+        }
+        let mapping: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT request_fingerprint,operation_id,accepted_resource_version FROM idempotency_keys WHERE scope=?1 AND idempotency_key=?2",
+                params![scope, key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((stored_fingerprint, mapped_id, accepted_version)) = mapping else {
+            return Err(StoreError::Integrity(format!(
+                "partial live-compute operation {id} has no idempotency mapping"
+            )));
+        };
+        if mapped_id != id.as_str()
+            || stored_fingerprint != fingerprint
+            || entry.operation.request_fingerprint != fingerprint
+            || canonical_request_fingerprint(&entry.request)? != fingerprint
+        {
+            return Err(StoreError::Integrity(format!(
+                "partial live-compute operation {id} idempotency mapping/fingerprint disagrees"
+            )));
+        }
+        let changed = if legacy_failed_partial {
+            tx.execute(
+                "UPDATE operations SET status='accepted',result_json=NULL,error_json=NULL,retry_count=0,active_attempt_token=NULL,completed_attempt_token=NULL,completed_at=NULL WHERE operation_id=?1 AND status='failed' AND error_json IS NOT NULL AND completed_at IS NOT NULL",
+                [id.as_str()],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE operations SET status='accepted',result_json=NULL,error_json=NULL,retry_count=0,active_attempt_token=NULL,completed_attempt_token=NULL,completed_at=NULL WHERE operation_id=?1 AND status='running' AND active_attempt_token=?2 AND completed_at IS NULL",
+                params![id.as_str(), running_marker_token],
+            )?
+        };
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "operation",
+                id: id.to_string(),
+            });
+        }
+        let rearm_event_id =
+            next_labeled_event_id(&tx, id.as_str(), "operation.rearmed", "rearmed")?;
+        tx.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'operation.rearmed',?4)",
+            params![
+                rearm_event_id,
+                id.as_str(),
+                entry.operation.vm_id().map(VmId::as_str),
+                canonical_json(&serde_json::json!({
+                    "code": cellhv_core_types::LIVE_COMPUTE_UPDATE_PARTIAL,
+                    "operation_id": id.as_str(),
+                }))?,
+            ],
+        )?;
+        let operation = read_operation(&tx, id.as_str())?;
+        let accepted_resource_version = resource_version(accepted_version)?;
+        tx.commit()?;
+        Ok(Some(AcceptedOperation {
+            disposition: Acceptance::Replay,
+            operation,
+            accepted_resource_version,
+        }))
+    }
+
     pub fn operation(&self, id: &OperationId) -> Result<Operation> {
         read_operation(&self.conn, id.as_str())
     }
@@ -4200,7 +4406,7 @@ impl CoreStore {
         &self,
         id: &OperationId,
     ) -> Result<Option<RecoveryAssessmentRecord>> {
-        Ok(read_latest_recovery_assessment(&self.conn, id.as_str())?.map(|stored| stored.record))
+        Ok(read_current_recovery_assessment(&self.conn, id.as_str())?.map(|stored| stored.record))
     }
 
     /// Appends evidence about one fenced running attempt without resolving it.
@@ -4541,10 +4747,10 @@ impl CoreStore {
         // The interruption marker is mandatory even for an idempotent retry:
         // a normally-completed operation is never resolvable, and a resolved
         // operation keeps its marker as the latest assessment.
-        let marker = read_latest_recovery_assessment(&tx, id.as_str())?.ok_or_else(|| {
+        let marker = read_current_recovery_assessment(&tx, id.as_str())?.ok_or_else(|| {
             StoreError::Conflict {
                 kind: "operation",
-                id: format!("{id} (no restart-interruption marker)"),
+                id: format!("{id} (no current restart-interruption marker)"),
             }
         })?;
         if marker.record.classification != RecoveryClassification::ExitedOwned
@@ -4554,6 +4760,18 @@ impl CoreStore {
                 kind: "operation",
                 id: format!("{id} (latest assessment is not resolvable)"),
             });
+        }
+        // A partial/ambiguous live-compute result is non-terminal by design:
+        // operator resolution must not mint `Succeeded`/`Failed` while the
+        // durable result still keeps the VM unresolved (which would falsely
+        // claim success or permanently strand admission/migration). The
+        // operation stays InspectRequired and the same-operation retry
+        // converges the remaining dimension.
+        if operation_has_pending_live_compute_events(&tx, id.as_str())? {
+            return Err(StoreError::InvalidDomain(format!(
+                "{}: operation {id} has unresolved live-compute progress/results; retry the same operation to converge before operator resolution",
+                cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+            )));
         }
         if current_status != "running" {
             // Idempotent retry: this operation was already resolved.
@@ -4674,31 +4892,56 @@ impl CoreStore {
     /// `operation.live_compute.*` event that is not clearly terminal counts as
     /// pending; no migration is added for this check.
     pub fn has_pending_resize_or_live_compute_progress(&self, vm_id: &str) -> Result<bool> {
+        Ok(self.unresolved_update_operation_for_vm(vm_id)?.is_some())
+    }
+
+    /// Returns the operation id of any unresolved non-terminal
+    /// `update_vm`/`resize_vm` operation or durable live-compute event for
+    /// `vm_id`, for typed admission refusal reasons naming the unresolved
+    /// operation. The non-terminal operation check is necessary for the
+    /// accepted/running window before any progress event exists.
+    pub fn unresolved_update_operation_for_vm(&self, vm_id: &str) -> Result<Option<String>> {
+        unresolved_update_operation_for_vm_conn(&self.conn, vm_id)
+    }
+
+    /// Returns the operation id of any unresolved **live-compute** operation
+    /// for `vm_id`: a non-terminal `UpdateVm` whose authoritative effect is
+    /// `ComputeChanged` (including same-desired inspection on a reservation
+    /// bearing running VM), a legacy non-terminal `UpdateVm` whose effect
+    /// cannot be proven non-live, or any unresolved durable live-compute event.
+    /// This catches the accepted/running window before the first progress
+    /// event while leaving unrelated metadata/balloon/hugepage operations on
+    /// their existing admission path.
+    pub fn unresolved_live_compute_update_operation_for_vm(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<String>> {
+        unresolved_live_compute_update_operation_for_vm_conn(&self.conn, vm_id)
+    }
+
+    /// Returns the operation id of any unresolved (non-terminal, malformed, or
+    /// unknown) live-compute event for `vm_id`, for typed admission refusal
+    /// reasons naming the unresolved operation.
+    ///
+    /// Events are grouped per operation and evaluated in durable sequence
+    /// order: a validated result `converged` clears only its own operation's
+    /// resolved progress, never another unresolved operation, and any
+    /// malformed/unknown event keeps the operation fail-closed pending.
+    pub fn unresolved_live_compute_operation_for_vm(&self, vm_id: &str) -> Result<Option<String>> {
+        unresolved_live_compute_operation_for_vm_conn(&self.conn, vm_id)
+    }
+
+    /// Whether an operation has ever been explicitly rearmed for same-operation
+    /// retry (`operation.rearmed`). Exposed through the operation service's
+    /// restart snapshot so the executor can release a failure quarantine for
+    /// an explicitly rearmed retry without exposing attempt tokens.
+    pub fn operation_has_rearm_event(&self, id: &OperationId) -> Result<bool> {
         let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE vm_id=?1 AND status IN ('accepted','running') AND kind IN ('update_vm','resize_vm'))",
-            [vm_id],
+            "SELECT EXISTS(SELECT 1 FROM events WHERE operation_id=?1 AND kind='operation.rearmed')",
+            [id.as_str()],
             |row| row.get(0),
         )?;
-        if exists {
-            return Ok(true);
-        }
-        let mut statement = self.conn.prepare(
-            "SELECT payload_json FROM events WHERE vm_id=?1 AND kind LIKE 'operation.live_compute.%'",
-        )?;
-        let rows = statement.query_map([vm_id], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let payload_json = row?;
-            let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
-            let phase = payload.get("phase").and_then(serde_json::Value::as_str);
-            let clearly_terminal = matches!(
-                phase,
-                Some("converged" | "succeeded" | "complete" | "completed" | "applied")
-            );
-            if !clearly_terminal {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(exists)
     }
 
     /// Append one operation-scoped durable event using the existing `events`
@@ -5779,8 +6022,179 @@ fn validate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn operation_has_pending_live_compute_events(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<bool> {
+    let mut statement = conn.prepare(
+        "SELECT kind,payload_json FROM events WHERE operation_id=?1 AND kind LIKE 'operation.live_compute.%' ORDER BY sequence",
+    )?;
+    let rows = statement.query_map([operation_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (kind, payload_json) = row?;
+        match serde_json::from_str::<serde_json::Value>(&payload_json) {
+            Ok(payload) => events.push((kind, payload)),
+            Err(_) => return Ok(true),
+        }
+    }
+    if events.is_empty() {
+        return Ok(false);
+    }
+    Ok(cellhv_core_types::live_compute_event_sequence_keeps_pending(&events))
+}
+
+fn unresolved_live_compute_operation_for_vm_conn(
+    conn: &Connection,
+    vm_id: &str,
+) -> Result<Option<String>> {
+    let mut statement = conn.prepare(
+        "SELECT operation_id,kind,payload_json FROM events \
+         WHERE vm_id=?1 AND kind LIKE 'operation.live_compute.%' ORDER BY sequence",
+    )?;
+    let rows = statement.query_map([vm_id], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    // BTreeMap gives deterministic operation-id selection. Each value is
+    // (valid ordered kind/payload pairs, saw malformed/unparseable entry).
+    let mut per_operation: std::collections::BTreeMap<
+        String,
+        (Vec<(String, serde_json::Value)>, bool),
+    > = std::collections::BTreeMap::new();
+    let mut standalone_index = 0u64;
+    for row in rows {
+        let (operation_id, kind, payload_json) = row?;
+        let group_key = operation_id.clone().unwrap_or_else(|| {
+            standalone_index += 1;
+            format!("<unscoped-#{standalone_index}>")
+        });
+        let entry = per_operation
+            .entry(group_key)
+            .or_insert_with(|| (Vec::new(), false));
+        match serde_json::from_str::<serde_json::Value>(&payload_json) {
+            Ok(payload) => entry.0.push((kind, payload)),
+            Err(_) => entry.1 = true,
+        }
+    }
+    for (operation_id, (events, malformed)) in per_operation {
+        if malformed || cellhv_core_types::live_compute_event_sequence_keeps_pending(&events) {
+            return Ok(Some(operation_id));
+        }
+    }
+    Ok(None)
+}
+
+fn unresolved_update_operation_for_vm_conn(
+    conn: &Connection,
+    vm_id: &str,
+) -> Result<Option<String>> {
+    let unresolved_operation: Option<String> = conn
+        .query_row(
+            "SELECT operation_id FROM operations WHERE vm_id=?1 AND status IN ('accepted','running') AND kind IN ('update_vm','resize_vm') ORDER BY accepted_at,operation_id LIMIT 1",
+            [vm_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if unresolved_operation.is_some() {
+        return Ok(unresolved_operation);
+    }
+    unresolved_live_compute_operation_for_vm_conn(conn, vm_id)
+}
+
+fn unresolved_live_compute_update_operation_for_vm_conn(
+    conn: &Connection,
+    vm_id: &str,
+) -> Result<Option<String>> {
+    let pending_updates: Vec<String> = {
+        let mut statement = conn.prepare(
+            "SELECT operation_id FROM operations WHERE vm_id=?1 AND status IN ('accepted','running') AND kind='update_vm' ORDER BY accepted_at,operation_id",
+        )?;
+        let rows = statement.query_map([vm_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for pending_id in pending_updates {
+        let entry = read_operation_entry(conn, &pending_id)?;
+        match entry.update_vm_effect {
+            Some(
+                UpdateVmEffect::MetadataOnly
+                | UpdateVmEffect::BalloonTargetChanged
+                | UpdateVmEffect::HugepagePolicyChanged,
+            ) => {}
+            Some(UpdateVmEffect::ComputeChanged) | None => {
+                // Only a running/paused compute-change intent is a
+                // live-compute UpdateVm. Stopped/next-boot updates keep their
+                // existing serialization-free behavior. Fail closed if a
+                // pending compute intent cannot be classified.
+                let live_intent = entry
+                    .request
+                    .get("command")
+                    .and_then(|command| {
+                        command.get("definition").or_else(|| {
+                            command
+                                .get("update_vm")
+                                .and_then(|update| update.get("definition"))
+                        })
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        StoreError::Integrity(format!(
+                            "pending UpdateVm operation {pending_id} lacks a definition"
+                        ))
+                    })
+                    .and_then(|definition| {
+                        serde_json::from_value::<VmDefinition>(definition).map_err(|error| {
+                            StoreError::Integrity(format!(
+                                "pending UpdateVm operation {pending_id} definition is invalid: {error}"
+                            ))
+                        })
+                    })
+                    .map(|definition| {
+                        matches!(
+                            definition.observed_power_state,
+                            ObservedPowerState::Running | ObservedPowerState::Paused
+                        )
+                    });
+                match live_intent {
+                    Ok(true) => return Ok(Some(pending_id)),
+                    Ok(false) => {}
+                    Err(_) => return Ok(Some(pending_id)),
+                }
+            }
+        }
+    }
+    unresolved_live_compute_operation_for_vm_conn(conn, vm_id)
+}
+
 fn validate_recovery_assessment_rows(conn: &Connection) -> Result<()> {
     let mut expected_events = Vec::new();
+    let latest_rearms: std::collections::HashMap<String, i64> = {
+        let mut statement = conn.prepare(
+            "SELECT operation_id,max(sequence) FROM events WHERE kind='operation.rearmed' AND operation_id IS NOT NULL GROUP BY operation_id",
+        )?;
+        let values = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        values
+    };
+    let assessment_event_sequences: std::collections::HashMap<String, i64> = {
+        let mut statement = conn.prepare(
+            "SELECT event_id,sequence FROM events WHERE kind='operation.recovery_assessed'",
+        )?;
+        let values = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        values
+    };
     let mut statement = conn.prepare(
         "SELECT a.operation_id,a.revision,a.active_attempt_token,a.classification,a.disposition,a.evidence_fingerprint,a.evidence_json,o.status,o.active_attempt_token,o.completed_attempt_token,o.vm_id FROM operation_recovery_assessments a JOIN operations o ON o.operation_id=a.operation_id ORDER BY a.operation_id,a.revision",
     )?;
@@ -5814,12 +6228,26 @@ fn validate_recovery_assessment_rows(conn: &Connection) -> Result<()> {
             completed_token,
             vm_id,
         ) = row?;
-        let correlated = match operation_status.as_str() {
-            "running" => operation_token.as_deref() == Some(token.as_str()),
-            "succeeded" | "failed" | "unsupported" => {
-                operation_token.is_none() && completed_token.as_deref() == Some(token.as_str())
+        let expected_event_id = format!("{operation_id}:recovery-assessed:{revision}");
+        let historical_before_rearm = match (
+            assessment_event_sequences.get(&expected_event_id),
+            latest_rearms.get(&operation_id),
+        ) {
+            (Some(assessment_sequence), Some(rearm_sequence)) => {
+                assessment_sequence < rearm_sequence
             }
             _ => false,
+        };
+        let correlated = if historical_before_rearm {
+            true
+        } else {
+            match operation_status.as_str() {
+                "running" => operation_token.as_deref() == Some(token.as_str()),
+                "succeeded" | "failed" | "unsupported" => {
+                    operation_token.is_none() && completed_token.as_deref() == Some(token.as_str())
+                }
+                _ => false,
+            }
         };
         if !correlated {
             return Err(StoreError::Integrity(format!(
@@ -6506,11 +6934,92 @@ fn read_latest_recovery_assessment(
     conn: &Connection,
     operation_id: &str,
 ) -> Result<Option<StoredRecoveryAssessment>> {
-    conn.query_row(
+    Ok(
+        read_latest_recovery_assessment_with_token(conn, operation_id)?
+            .map(|(stored, _token)| stored),
+    )
+}
+
+fn read_latest_recovery_assessment_with_token(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<(StoredRecoveryAssessment, String)>> {
+    let raw = conn.query_row(
         "SELECT revision,active_attempt_token,classification,disposition,evidence_fingerprint,evidence_json FROM operation_recovery_assessments WHERE operation_id=?1 ORDER BY revision DESC LIMIT 1",
         [operation_id],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
-    ).optional()?.map(recovery_record).transpose()
+    ).optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let token = raw.1.clone();
+    let stored = recovery_record(raw)?;
+    Ok(Some((stored, token)))
+}
+
+/// Recovery assessment that belongs to the operation's *current* attempt, not
+/// a historical revision left behind before an explicit same-operation rearm.
+///
+/// The latest assessment row is current only when its paired
+/// `operation.recovery_assessed` event postdates the latest
+/// `operation.rearmed` event and its attempt token matches the operation's
+/// current active (running) or completed (terminal) token. Historical rows
+/// remain durable and reopen-validated, but must not make a freshly re-armed
+/// retry look InspectRequired or resolvable.
+fn read_current_recovery_assessment(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<StoredRecoveryAssessment>> {
+    let Some((stored, marker_token)) =
+        read_latest_recovery_assessment_with_token(conn, operation_id)?
+    else {
+        return Ok(None);
+    };
+    let event_id = format!(
+        "{operation_id}:recovery-assessed:{}",
+        stored.record.revision
+    );
+    let assessment_sequence: Option<i64> = conn
+        .query_row(
+            "SELECT sequence FROM events WHERE event_id=?1 AND operation_id=?2 AND kind='operation.recovery_assessed'",
+            params![event_id, operation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(assessment_sequence) = assessment_sequence else {
+        return Ok(None);
+    };
+    let latest_rearm_sequence: Option<i64> = conn.query_row(
+        "SELECT max(sequence) FROM events WHERE operation_id=?1 AND kind='operation.rearmed'",
+        [operation_id],
+        |row| row.get(0),
+    )?;
+    if latest_rearm_sequence.is_some_and(|rearm| assessment_sequence <= rearm) {
+        return Ok(None);
+    }
+    let (status, active_token, completed_token): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT status,active_attempt_token,completed_attempt_token FROM operations WHERE operation_id=?1",
+            [operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "operation",
+            id: operation_id.to_owned(),
+        })?;
+    let current = match status.as_str() {
+        "running" => active_token.as_deref() == Some(marker_token.as_str()),
+        "succeeded" | "failed" | "unsupported" => {
+            active_token.is_none() && completed_token.as_deref() == Some(marker_token.as_str())
+        }
+        _ => false,
+    };
+    if current {
+        Ok(Some(stored))
+    } else {
+        Ok(None)
+    }
 }
 
 fn read_recovery_assessment_by_fingerprint(
@@ -6910,6 +7419,19 @@ fn derive_update_vm_effect(
         })?;
     let current: VmDefinition = serde_json::from_str(&current_json)?;
     let compute_changed = desired.compute != current.compute;
+    // #1204 B4.2: a reservation-bearing running/paused VM may have live
+    // observed compute that differs from durable desired state. Never classify
+    // a same-desired update as MetadataOnly in that case: route it through the
+    // gated live inspect/converge path so desired-state equality alone cannot
+    // report convergence. Unreserved/stopped updates preserve existing effect
+    // classification.
+    let live_inspection_required =
+        cellhv_core_types::vm_update_is_complete_same_desired(&current, desired)
+            && current.compute.has_reservation()
+            && matches!(
+                current.observed_power_state,
+                ObservedPowerState::Running | ObservedPowerState::Paused
+            );
     let balloon_changed = desired.balloon != current.balloon;
     let hugepage_pair_changed = desired
         .hypervisor_tuning
@@ -6920,7 +7442,7 @@ fn derive_update_vm_effect(
             .as_ref()
             .map(|tuning| (tuning.memory_hugepages, tuning.memory_hugepage_size_bytes));
     let platform_assigned = current.platform.is_none() && desired.platform.is_some();
-    let effect = if compute_changed {
+    let effect = if compute_changed || live_inspection_required {
         UpdateVmEffect::ComputeChanged
     } else if balloon_changed {
         UpdateVmEffect::BalloonTargetChanged
@@ -9466,10 +9988,11 @@ fn read_operation_entry(conn: &Connection, id: &str) -> Result<OperationJournalE
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
         request_metadata,
-        // Operator-discovery surface: carry the latest recovery
-        // assessment (restart-interruption marker, abandonment, or
-        // resolution history) on every journal entry read.
-        recovery_assessment: read_latest_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
+        // Operator-discovery surface: carry only the current attempt's
+        // recovery assessment (restart-interruption marker, abandonment, or
+        // resolution) so historical pre-rearm assessments cannot mask a
+        // freshly re-armed retry as InspectRequired.
+        recovery_assessment: read_current_recovery_assessment(conn, id.as_str())?.map(|s| s.record),
         update_vm_effect,
         update_vm_platform_assigned,
     };
@@ -23986,6 +24509,1006 @@ mod tests {
             "op-online-events:terminal",
             "first terminal event id stays byte-compatible"
         );
+    }
+
+    #[test]
+    fn b4_2_live_compute_events_reopen_pending_and_conflict_fail_closed() {
+        let (_directory, path, mut store) = new_store();
+        let original = vm("vm-online", 1);
+        store.create_vm(&original).unwrap();
+        let mut desired = vm("vm-online", 2);
+        desired.display_name = Some("live-events".to_string());
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let mut operation = operation(
+            "op-live-events",
+            &canonical_request_fingerprint(&request).unwrap(),
+        );
+        operation.kind = OperationKind::UpdateVm;
+        operation.subject = OperationSubject::Vm(desired.id.clone());
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "live-event-tests",
+                idempotency_key: &IdempotencyKey::new("live-events-key").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation.id, "attempt-live-events")
+            .unwrap();
+
+        let cpu_send = serde_json::json!({
+            "schema_version": 1, "dimension": "cpu", "phase": "send",
+            "target": 8, "observed": 4, "attempt": 1
+        });
+        let cpu_verified = serde_json::json!({
+            "schema_version": 1, "dimension": "cpu", "phase": "verified",
+            "target": 8, "observed": 8, "attempt": 1
+        });
+        let memory_send = serde_json::json!({
+            "schema_version": 1, "dimension": "memory", "phase": "send",
+            "target": 4096, "observed": 2048, "attempt": 1
+        });
+        let memory_verified = serde_json::json!({
+            "schema_version": 1, "dimension": "memory", "phase": "verified",
+            "target": 4096, "observed": 4096, "attempt": 1
+        });
+        let converged = serde_json::json!({
+            "schema_version": 1, "phase": "converged",
+            "confirmed_dimensions": ["cpu", "memory"],
+            "targets": {"cpu": 8, "memory": 4096}, "attempt": 1
+        });
+        let send_id = cellhv_core_types::live_compute_progress_event_id(
+            operation.id.as_str(),
+            cellhv_core_types::LiveComputeDimension::Cpu,
+            cellhv_core_types::LiveComputeProgressPhase::Send,
+            8,
+            4,
+            1,
+        );
+        let first = store
+            .append_operation_event(
+                &operation.id,
+                &send_id,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cpu_send.clone(),
+            )
+            .unwrap();
+        assert_eq!(first.payload, cpu_send);
+        // Deterministic idempotency: exact replay returns the same event.
+        let replay = store
+            .append_operation_event(
+                &operation.id,
+                &send_id,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cpu_send.clone(),
+            )
+            .unwrap();
+        assert_eq!(first.sequence, replay.sequence);
+        // Conflicting payload reuse fails closed.
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                &send_id,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                serde_json::json!({
+                    "schema_version": 1, "dimension": "cpu", "phase": "send",
+                    "target": 8, "observed": 2, "attempt": 1
+                }),
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        // Malformed progress payload is rejected before insert.
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "op-live-events:bad-progress",
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                serde_json::json!({
+                    "schema_version": 1, "dimension": "cpu", "phase": "verified",
+                    "target": 8, "observed": 4, "attempt": 1
+                }),
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        // Unknown live-compute kind is rejected before insert.
+        assert!(matches!(
+            store.append_operation_event(
+                &operation.id,
+                "op-live-events:unknown-kind",
+                "operation.live_compute.unknown",
+                cpu_send,
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+
+        store
+            .append_operation_event(
+                &operation.id,
+                &cellhv_core_types::live_compute_progress_event_id(
+                    operation.id.as_str(),
+                    cellhv_core_types::LiveComputeDimension::Cpu,
+                    cellhv_core_types::LiveComputeProgressPhase::Verified,
+                    8,
+                    8,
+                    1,
+                ),
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cpu_verified.clone(),
+            )
+            .unwrap();
+        store
+            .append_operation_event(
+                &operation.id,
+                &cellhv_core_types::live_compute_progress_event_id(
+                    operation.id.as_str(),
+                    cellhv_core_types::LiveComputeDimension::Memory,
+                    cellhv_core_types::LiveComputeProgressPhase::Send,
+                    4096,
+                    2048,
+                    1,
+                ),
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                memory_send,
+            )
+            .unwrap();
+        // Non-terminal progress keeps the VM pending.
+        assert_eq!(
+            store
+                .unresolved_live_compute_operation_for_vm("vm-online")
+                .unwrap()
+                .as_deref(),
+            Some(operation.id.as_str())
+        );
+        assert!(store
+            .has_pending_resize_or_live_compute_progress("vm-online")
+            .unwrap());
+        store
+            .append_operation_event(
+                &operation.id,
+                &cellhv_core_types::live_compute_progress_event_id(
+                    operation.id.as_str(),
+                    cellhv_core_types::LiveComputeDimension::Memory,
+                    cellhv_core_types::LiveComputeProgressPhase::Verified,
+                    4096,
+                    4096,
+                    1,
+                ),
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                memory_verified,
+            )
+            .unwrap();
+        let result_id = cellhv_core_types::live_compute_result_event_id(
+            operation.id.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &cellhv_core_types::LiveComputeResultTargets {
+                cpu: Some(8),
+                memory: Some(4096),
+            },
+            1,
+        );
+        store
+            .append_operation_event(
+                &operation.id,
+                &result_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                converged,
+            )
+            .unwrap();
+        // Only validated result/converged is terminal.
+        assert_eq!(
+            store
+                .unresolved_live_compute_operation_for_vm("vm-online")
+                .unwrap(),
+            None
+        );
+        // The live operation itself is still non-terminal until completed.
+        assert!(store
+            .has_pending_resize_or_live_compute_progress("vm-online")
+            .unwrap());
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "attempt-live-events",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"converged": true})),
+                None,
+            )
+            .unwrap();
+        assert!(!store
+            .has_pending_resize_or_live_compute_progress("vm-online")
+            .unwrap());
+
+        // Reopen preserves the full validated progress/result history.
+        drop(store);
+        let store = CoreStore::open_existing(&path).unwrap();
+        let events = store.list_operation_events(&operation.id).unwrap();
+        let live: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind.starts_with("operation.live_compute."))
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+            ]
+        );
+
+        // Malformed legacy/unknown durable events injected directly into the
+        // existing events table remain fail-closed pending.
+        let store = store;
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) \
+                 VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
+                rusqlite::params![
+                    "ev-malformed-live",
+                    operation.id.as_str(),
+                    "vm-online",
+                    "operation.live_compute.progress",
+                    "{\"phase\":\"converged\"}",
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved_live_compute_operation_for_vm("vm-online")
+                .unwrap()
+                .as_deref(),
+            Some(operation.id.as_str())
+        );
+        assert!(store
+            .has_pending_resize_or_live_compute_progress("vm-online")
+            .unwrap());
+        store
+            .conn
+            .execute("DELETE FROM events WHERE event_id='ev-malformed-live'", [])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) \
+                 VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
+                rusqlite::params![
+                    "ev-unknown-live",
+                    operation.id.as_str(),
+                    "vm-online",
+                    "operation.live_compute.future_phase",
+                    "{\"phase\":\"converged\"}",
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved_live_compute_operation_for_vm("vm-online")
+                .unwrap()
+                .as_deref(),
+            Some(operation.id.as_str())
+        );
+        // An event after terminal cannot silently hide unresolved work.
+        store
+            .conn
+            .execute("DELETE FROM events WHERE event_id='ev-unknown-live'", [])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) \
+                 VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,?4,?5)",
+                rusqlite::params![
+                    "ev-late-progress",
+                    operation.id.as_str(),
+                    "vm-online",
+                    cellhv_core_types::LIVE_COMPUTE_PROGRESS_KIND,
+                    "{\"schema_version\":1,\"dimension\":\"cpu\",\"phase\":\"ambiguous\",\"target\":8,\"observed\":8,\"attempt\":2}",
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved_live_compute_operation_for_vm("vm-online")
+                .unwrap()
+                .as_deref(),
+            Some(operation.id.as_str())
+        );
+    }
+
+    #[test]
+    fn b4_2_update_vm_admission_blocks_pre_progress_window_without_side_effects() {
+        let (_directory, _path, mut store) = new_store();
+        let mut original = vm("vm-online", 1);
+        original.observed_power_state = ObservedPowerState::Running;
+        store.create_vm(&original).unwrap();
+        let mut desired = vm("vm-online", 2);
+        desired.observed_power_state = ObservedPowerState::Running;
+        desired.compute = ComputeSpec::new(3, 1_610_612_736).unwrap();
+        desired.display_name = Some("window-pending".to_owned());
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let mut existing_operation = operation(
+            "op-window-existing",
+            &canonical_request_fingerprint(&request).unwrap(),
+        );
+        existing_operation.kind = OperationKind::UpdateVm;
+        existing_operation.subject = OperationSubject::Vm(desired.id.clone());
+        let accept = AcceptOperation {
+            operation: &existing_operation,
+            request: &request,
+            desired_vm: Some(&desired),
+            metadata: &test_metadata(),
+            idempotency_scope: "window-tests",
+            idempotency_key: &IdempotencyKey::new("window-existing-key").unwrap(),
+            expected_vm_version: Some(version(1)),
+        };
+        store.accept_operation(&accept).unwrap();
+        let stored_vm = store.get_vm(&original.id).unwrap();
+        let counts = |store: &CoreStore| -> (i64, i64, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM operations),(SELECT count(*) FROM events),(SELECT count(*) FROM idempotency_keys)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        let before = counts(&store);
+
+        let mut metadata_desired = stored_vm.clone();
+        metadata_desired.resource_version = stored_vm.resource_version.next().unwrap();
+        metadata_desired.display_name = Some("window-conflict-metadata".to_owned());
+        let metadata_request = serde_json::json!({
+            "command": {"update_vm": {"definition": metadata_desired}},
+            "expected_vm_version": stored_vm.resource_version.get(),
+        });
+        let mut metadata_operation = operation(
+            "op-window-metadata",
+            &canonical_request_fingerprint(&metadata_request).unwrap(),
+        );
+        metadata_operation.kind = OperationKind::UpdateVm;
+        metadata_operation.subject = OperationSubject::Vm(metadata_desired.id.clone());
+
+        let mut same_desired = stored_vm.clone();
+        same_desired.resource_version = stored_vm.resource_version.next().unwrap();
+        let same_desired_request = serde_json::json!({
+            "command": {"update_vm": {"definition": same_desired}},
+            "expected_vm_version": stored_vm.resource_version.get(),
+        });
+        let mut same_desired_operation = operation(
+            "op-window-noop",
+            &canonical_request_fingerprint(&same_desired_request).unwrap(),
+        );
+        same_desired_operation.kind = OperationKind::UpdateVm;
+        same_desired_operation.subject = OperationSubject::Vm(same_desired.id.clone());
+
+        let mut growth_desired = stored_vm.clone();
+        growth_desired.resource_version = stored_vm.resource_version.next().unwrap();
+        growth_desired.compute = ComputeSpec::new(4, 2_147_483_648).unwrap();
+        let growth_request = serde_json::json!({
+            "command": {"update_vm": {"definition": growth_desired}},
+            "expected_vm_version": stored_vm.resource_version.get(),
+        });
+        let mut growth_operation = operation(
+            "op-window-growth",
+            &canonical_request_fingerprint(&growth_request).unwrap(),
+        );
+        growth_operation.kind = OperationKind::UpdateVm;
+        growth_operation.subject = OperationSubject::Vm(growth_desired.id.clone());
+
+        let assert_refused_without_side_effects =
+            |store: &mut CoreStore,
+             op: &Operation,
+             request: &serde_json::Value,
+             desired: &VmDefinition,
+             key: &str,
+             expect_same_desired_note: bool| {
+                let error = store
+                    .accept_operation(&AcceptOperation {
+                        operation: op,
+                        request,
+                        desired_vm: Some(desired),
+                        metadata: &test_metadata(),
+                        idempotency_scope: "window-tests",
+                        idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                        expected_vm_version: Some(stored_vm.resource_version),
+                    })
+                    .expect_err("pre-progress update operation must refuse a new UpdateVm");
+                match error {
+                    StoreError::InvalidDomain(message) => {
+                        assert!(
+                            message.starts_with("LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS:"),
+                            "{message}"
+                        );
+                        assert!(
+                            message.contains(existing_operation.id.as_str()),
+                            "refusal must name unresolved operation: {message}"
+                        );
+                        if expect_same_desired_note {
+                            assert!(
+                                message.contains("same-desired no-op cannot report convergence"),
+                                "{message}"
+                            );
+                        }
+                    }
+                    other => panic!("expected typed unresolved-progress refusal, got {other:?}"),
+                }
+                assert_eq!(counts(store), before);
+                assert_eq!(store.get_vm(&original.id).unwrap(), stored_vm);
+                assert!(store.operation(&op.id).is_err());
+            };
+
+        // Accepted, before any durable progress event.
+        assert_refused_without_side_effects(
+            &mut store,
+            &growth_operation,
+            &growth_request,
+            &growth_desired,
+            "window-growth-key",
+            false,
+        );
+        assert_refused_without_side_effects(
+            &mut store,
+            &metadata_operation,
+            &metadata_request,
+            &metadata_desired,
+            "window-metadata-key",
+            true,
+        );
+        assert_refused_without_side_effects(
+            &mut store,
+            &same_desired_operation,
+            &same_desired_request,
+            &same_desired,
+            "window-noop-key",
+            true,
+        );
+        // Exact replay of the existing operation is still allowed and has no
+        // new side effects.
+        let replay = store.accept_operation(&accept).unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, existing_operation.id);
+        assert_eq!(counts(&store), before);
+
+        // Claimed/running, still before any durable progress event.
+        store
+            .claim_operation(&existing_operation.id, "attempt-window")
+            .unwrap();
+        let running_before = counts(&store);
+        let running_stored_vm = store.get_vm(&original.id).unwrap();
+        let expect_running_refusal = |store: &mut CoreStore,
+                                      op: &Operation,
+                                      request: &serde_json::Value,
+                                      desired: &VmDefinition,
+                                      key: &str| {
+            let error = store
+                .accept_operation(&AcceptOperation {
+                    operation: op,
+                    request,
+                    desired_vm: Some(desired),
+                    metadata: &test_metadata(),
+                    idempotency_scope: "window-tests",
+                    idempotency_key: &IdempotencyKey::new(key).unwrap(),
+                    expected_vm_version: Some(running_stored_vm.resource_version),
+                })
+                .expect_err("running pre-progress operation must refuse a new UpdateVm");
+            assert!(
+                matches!(&error, StoreError::InvalidDomain(message)
+                    if message.starts_with("LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS:")
+                        && message.contains(existing_operation.id.as_str())),
+                "{error:?}"
+            );
+            assert_eq!(counts(store), running_before);
+            assert_eq!(store.get_vm(&original.id).unwrap(), running_stored_vm);
+        };
+        expect_running_refusal(
+            &mut store,
+            &growth_operation,
+            &growth_request,
+            &growth_desired,
+            "window-running-growth-key",
+        );
+        expect_running_refusal(
+            &mut store,
+            &metadata_operation,
+            &metadata_request,
+            &metadata_desired,
+            "window-running-metadata-key",
+        );
+        expect_running_refusal(
+            &mut store,
+            &same_desired_operation,
+            &same_desired_request,
+            &same_desired,
+            "window-running-noop-key",
+        );
+
+        // Terminalizing releases admission; reusing the refused operation id
+        // and idempotency key proves the refused attempts left no stale rows.
+        store
+            .persist_terminal_operation(
+                &existing_operation.id,
+                "attempt-window",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"ok": true})),
+                None,
+            )
+            .unwrap();
+        let admitted = store
+            .accept_operation(&AcceptOperation {
+                operation: &growth_operation,
+                request: &growth_request,
+                desired_vm: Some(&growth_desired),
+                metadata: &test_metadata(),
+                idempotency_scope: "window-tests",
+                idempotency_key: &IdempotencyKey::new("window-growth-key").unwrap(),
+                expected_vm_version: Some(running_stored_vm.resource_version),
+            })
+            .unwrap();
+        assert_eq!(admitted.disposition, Acceptance::Accepted);
+        assert_eq!(admitted.operation.id, growth_operation.id);
+    }
+
+    #[test]
+    fn b4_2_nonterminal_partial_live_compute_rearms_reopens_and_keeps_history() {
+        let (directory, path, mut store) = new_store();
+        let original = vm("vm-online", 1);
+        store.create_vm(&original).unwrap();
+        let mut desired = vm("vm-online", 2);
+        desired.display_name = Some("nonterminal-live-partial".to_owned());
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let fingerprint = canonical_request_fingerprint(&request).unwrap();
+        let mut partial_operation = operation("op-live-nonterminal-partial", &fingerprint);
+        partial_operation.kind = OperationKind::UpdateVm;
+        partial_operation.subject = OperationSubject::Vm(desired.id.clone());
+        let scope = "live-rearm-tests";
+        let key = IdempotencyKey::new("live-rearm-key").unwrap();
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &partial_operation,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &test_metadata(),
+                idempotency_scope: scope,
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        store
+            .claim_operation(&partial_operation.id, "attempt-partial-1")
+            .unwrap();
+        let targets = cellhv_core_types::LiveComputeResultTargets {
+            cpu: Some(8),
+            memory: Some(4096),
+        };
+        let partial_id = cellhv_core_types::live_compute_result_event_id(
+            partial_operation.id.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Partial,
+            &[cellhv_core_types::LiveComputeDimension::Cpu],
+            &targets,
+            1,
+        );
+        store
+            .append_operation_event(
+                &partial_operation.id,
+                &partial_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "partial",
+                    "confirmed_dimensions": ["cpu"],
+                    "targets": {"cpu": 8, "memory": 4096},
+                    "attempt": 1,
+                    "error_code": "LIVE_COMPUTE_UPDATE_PARTIAL",
+                }),
+            )
+            .unwrap();
+        store
+            .mark_operation_abandoned(&partial_operation.id, "RUNTIME_LIVE_COMPUTE_PARTIAL")
+            .unwrap();
+        assert_eq!(
+            store.operation(&partial_operation.id).unwrap().status,
+            OperationStatus::Running
+        );
+        let marker = store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .expect("abandonment marker");
+        assert_eq!(marker.revision, 1);
+        assert_eq!(marker.classification, RecoveryClassification::ExitedOwned);
+        assert_eq!(marker.disposition, RecoveryDisposition::ExitedPendingPolicy);
+        assert_eq!(
+            store
+                .operation_entry(&partial_operation.id)
+                .unwrap()
+                .recovery_assessment
+                .as_ref()
+                .map(|assessment| assessment.revision),
+            Some(1),
+            "current attempt marker must stay visible before rearm"
+        );
+        assert!(
+            store
+                .unresolved_live_compute_operation_for_vm(desired.id.as_str())
+                .unwrap()
+                .as_deref()
+                == Some(partial_operation.id.as_str())
+        );
+
+        // Operator resolution of a non-converged live-compute result must not
+        // mint terminal Succeeded/Failed (both dispositions) while the durable
+        // partial event still keeps the VM unresolved.
+        for (status, payload) in [
+            (OperationStatus::Succeeded, None),
+            (
+                OperationStatus::Failed,
+                Some(serde_json::json!({
+                    "code": "OPERATOR_RESOLUTION",
+                    "note": "partial live compute must converge before resolution",
+                })),
+            ),
+        ] {
+            let rejected = store.resolve_interrupted_operation(
+                &partial_operation.id,
+                status,
+                payload.as_ref(),
+                &serde_json::json!({
+                    "source": "operator-resolution",
+                    "note": "partial live compute must converge before resolution",
+                }),
+            );
+            match rejected {
+                Err(StoreError::InvalidDomain(message)) => assert!(
+                    message.starts_with(cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS),
+                    "{message}"
+                ),
+                other => panic!("partial live-compute resolution must be refused: {other:?}"),
+            }
+            let current = store.operation_entry(&partial_operation.id).unwrap();
+            assert_eq!(current.operation.status, OperationStatus::Running);
+            assert!(current.result.is_none());
+            assert!(current.error.is_none());
+            assert_eq!(
+                current
+                    .recovery_assessment
+                    .as_ref()
+                    .map(|assessment| assessment.revision),
+                Some(1)
+            );
+        }
+
+        // Withdrawing the live gate/support proof must refuse same-operation
+        // rearm before mutating durable partial state.
+        let refused_rearm = store
+            .rearm_partial_live_compute_update_operation_with_support(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+                false,
+            )
+            .unwrap_err();
+        match refused_rearm {
+            StoreError::InvalidDomain(message) => assert!(
+                message.starts_with(cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN),
+                "{message}"
+            ),
+            other => panic!("gate-off partial rearm must be refused: {other:?}"),
+        }
+        assert_eq!(
+            store
+                .operation_entry(&partial_operation.id)
+                .unwrap()
+                .operation
+                .status,
+            OperationStatus::Running
+        );
+        assert!(!store
+            .operation_has_rearm_event(&partial_operation.id)
+            .unwrap());
+
+        // Wrong key/fingerprint fail closed without mutating the operation.
+        assert!(matches!(
+            store.rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &IdempotencyKey::new("wrong-key").unwrap(),
+                &fingerprint,
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert!(matches!(
+            store.rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &key,
+                "wrong-fingerprint",
+            ),
+            Err(StoreError::Integrity(_))
+        ));
+        assert_eq!(
+            store.operation(&partial_operation.id).unwrap().status,
+            OperationStatus::Running
+        );
+        assert!(!store
+            .operation_has_rearm_event(&partial_operation.id)
+            .unwrap());
+
+        let rearmed = store
+            .rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+            )
+            .unwrap()
+            .expect("non-terminal InspectRequired partial must rearm");
+        assert_eq!(rearmed.disposition, Acceptance::Replay);
+        assert_eq!(rearmed.operation.id, partial_operation.id);
+        assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+        assert_eq!(rearmed.operation.attempt_count, 0);
+        assert!(store
+            .operation_has_rearm_event(&partial_operation.id)
+            .unwrap());
+        let entry = store.operation_entry(&partial_operation.id).unwrap();
+        assert!(entry.error.is_none());
+        assert!(entry.result.is_none());
+        assert!(
+            entry.recovery_assessment.is_none(),
+            "pre-rearm assessment must not project as current after rearm"
+        );
+        assert!(store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .list_operation_events(&partial_operation.id)
+                .unwrap()
+                .last()
+                .map(|event| event.kind.as_str()),
+            Some("operation.rearmed")
+        );
+
+        // Reopen while accepted: the pre-rearm assessment is historical and
+        // the journal integrity check accepts the rearmed state.
+        drop(store);
+        let mut store = CoreStore::open_existing(&path).unwrap();
+
+        // A new attempt is running again; the old assessment must not allow a
+        // second rearm of the actively running retry.
+        store
+            .claim_operation(&partial_operation.id, "attempt-partial-2")
+            .unwrap();
+        assert_eq!(
+            store
+                .operation(&partial_operation.id)
+                .unwrap()
+                .attempt_count,
+            1,
+            "rearm resets the attempt counter"
+        );
+        let claimed = store.operation_entry(&partial_operation.id).unwrap();
+        assert_eq!(claimed.operation.status, OperationStatus::Running);
+        assert!(
+            claimed.recovery_assessment.is_none(),
+            "historical revision-1 marker must not classify a fresh retry as InspectRequired"
+        );
+        assert!(store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .is_none());
+        for (status, payload) in [
+            (OperationStatus::Succeeded, None),
+            (
+                OperationStatus::Failed,
+                Some(serde_json::json!({
+                    "code": "OPERATOR_RESOLUTION",
+                    "note": "historical marker must not resolve fresh retry",
+                })),
+            ),
+        ] {
+            let rejected = store.resolve_interrupted_operation(
+                &partial_operation.id,
+                status,
+                payload.as_ref(),
+                &serde_json::json!({
+                    "source": "operator-resolution",
+                    "note": "historical marker must not resolve fresh retry",
+                }),
+            );
+            assert!(
+                matches!(
+                    rejected,
+                    Err(StoreError::Conflict { kind: "operation", ref id })
+                        if id.contains("no current restart-interruption marker")
+                ),
+                "historical/token-mismatched marker must not resolve: {rejected:?}"
+            );
+            assert_eq!(
+                store
+                    .operation_entry(&partial_operation.id)
+                    .unwrap()
+                    .operation
+                    .status,
+                OperationStatus::Running
+            );
+        }
+        assert!(store
+            .rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+            )
+            .unwrap()
+            .is_none());
+
+        // A second partial abandonment appends a new post-rearm assessment
+        // revision; reopen validates both the historical and current rows.
+        store
+            .mark_operation_abandoned(&partial_operation.id, "RUNTIME_LIVE_COMPUTE_PARTIAL")
+            .unwrap();
+        let marker = store
+            .latest_recovery_assessment(&partial_operation.id)
+            .unwrap()
+            .expect("second abandonment marker");
+        assert_eq!(marker.revision, 2);
+        drop(store);
+        let mut store = CoreStore::open_existing(&path).unwrap();
+        let second_rearm = store
+            .rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+            )
+            .unwrap()
+            .expect("second current partial marker must rearm");
+        assert_eq!(second_rearm.operation.status, OperationStatus::Accepted);
+        assert_eq!(second_rearm.operation.attempt_count, 0);
+
+        // Converged terminal success only after the explicit retry; all old
+        // assessments remain historical and reopen remains valid. The
+        // validated converged result clears the prior partial pending marker.
+        store
+            .claim_operation(&partial_operation.id, "attempt-partial-3")
+            .unwrap();
+        let converged_id = cellhv_core_types::live_compute_result_event_id(
+            partial_operation.id.as_str(),
+            cellhv_core_types::LiveComputeResultPhase::Converged,
+            &[
+                cellhv_core_types::LiveComputeDimension::Cpu,
+                cellhv_core_types::LiveComputeDimension::Memory,
+            ],
+            &targets,
+            3,
+        );
+        store
+            .append_operation_event(
+                &partial_operation.id,
+                &converged_id,
+                cellhv_core_types::LIVE_COMPUTE_RESULT_KIND,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "phase": "converged",
+                    "confirmed_dimensions": ["cpu", "memory"],
+                    "targets": {"cpu": 8, "memory": 4096},
+                    "attempt": 3,
+                }),
+            )
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &partial_operation.id,
+                "attempt-partial-3",
+                OperationStatus::Succeeded,
+                Some(&serde_json::json!({"converged": true})),
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .unresolved_live_compute_operation_for_vm(desired.id.as_str())
+                .unwrap()
+                .is_none(),
+            "same-operation retry convergence must clear the partial pending marker"
+        );
+        assert!(store
+            .rearm_partial_live_compute_update_operation(
+                &partial_operation.id,
+                scope,
+                &key,
+                &fingerprint,
+            )
+            .unwrap()
+            .is_none());
+        drop(store);
+        let mut store = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            store.operation(&partial_operation.id).unwrap().status,
+            OperationStatus::Succeeded
+        );
+
+        // Legacy terminally failed partial shape remains rearmable. Use a
+        // separate VM so the prior operation's unresolved partial event does
+        // not independently block the new UpdateVm at admission.
+        let legacy_original = vm("vm-online-legacy", 1);
+        store.create_vm(&legacy_original).unwrap();
+        let current = store.get_vm(&legacy_original.id).unwrap();
+        let mut legacy_desired = current.clone();
+        legacy_desired.resource_version = current.resource_version.next().unwrap();
+        legacy_desired.display_name = Some("legacy-live-partial".to_owned());
+        let legacy_request = serde_json::json!({
+            "command": {"update_vm": {"definition": legacy_desired}},
+            "expected_vm_version": current.resource_version.get(),
+        });
+        let legacy_fingerprint = canonical_request_fingerprint(&legacy_request).unwrap();
+        let mut legacy = operation("op-live-legacy-partial", &legacy_fingerprint);
+        legacy.kind = OperationKind::UpdateVm;
+        legacy.subject = OperationSubject::Vm(legacy_desired.id.clone());
+        let legacy_key = IdempotencyKey::new("legacy-live-rearm-key").unwrap();
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &legacy,
+                request: &legacy_request,
+                desired_vm: Some(&legacy_desired),
+                metadata: &test_metadata(),
+                idempotency_scope: scope,
+                idempotency_key: &legacy_key,
+                expected_vm_version: Some(current.resource_version),
+            })
+            .unwrap();
+        store
+            .claim_operation(&legacy.id, "attempt-legacy-partial")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &legacy.id,
+                "attempt-legacy-partial",
+                OperationStatus::Failed,
+                None,
+                Some(&serde_json::json!({
+                    "code": cellhv_core_types::LIVE_COMPUTE_UPDATE_PARTIAL,
+                    "message": "legacy terminal partial",
+                })),
+            )
+            .unwrap();
+        let legacy_rearmed = store
+            .rearm_partial_live_compute_update_operation(
+                &legacy.id,
+                scope,
+                &legacy_key,
+                &legacy_fingerprint,
+            )
+            .unwrap()
+            .expect("legacy terminal partial must remain rearmable");
+        assert_eq!(legacy_rearmed.operation.status, OperationStatus::Accepted);
+        assert_eq!(legacy_rearmed.operation.attempt_count, 0);
+        drop(store);
+        let store = CoreStore::open_existing(&path).unwrap();
+        assert!(store.operation_has_rearm_event(&legacy.id).unwrap());
+        let _ = directory;
     }
 
     #[test]

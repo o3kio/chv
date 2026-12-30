@@ -151,8 +151,9 @@ impl Drop for VmBootOpGuard {
 
 use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
-    LiveVmNetworkAttachMutation, LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation,
-    StoppedVmNetworkMutationError, VmConfig, VmCounters, VmDiskConfig, VmInfo,
+    LiveComputeProgressSink, LiveComputeUpdateOutcome, LiveVmNetworkAttachMutation,
+    LiveVmNetworkAttachMutationError, StoppedVmNetworkMutation, StoppedVmNetworkMutationError,
+    VmConfig, VmCounters, VmDiskConfig, VmInfo,
 };
 use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 
@@ -2992,6 +2993,20 @@ pub enum ObservedVmPower {
     Unknown,
 }
 
+#[allow(dead_code)]
+enum LiveDimensionApply {
+    Applied {
+        new_cpus: u32,
+        new_memory: u64,
+    },
+    RefusedBeforeSend,
+    Ambiguous {
+        dimension: Option<cellhv_core_types::LiveComputeDimension>,
+        error_code: String,
+        reason: String,
+    },
+}
+
 pub struct ProcessCloudHypervisorAdapter {
     chv_binary: std::path::PathBuf,
     vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
@@ -3101,6 +3116,17 @@ pub struct ProcessCloudHypervisorAdapter {
     /// for proven-clean-stop tests without requiring a restricted `/proc`.
     #[cfg(test)]
     observation_scan_override: Option<UntrackedVmmScan>,
+    /// #1204 B4.2 default-false proof that live-compute growth granularity is
+    /// established by qualified B4.3 evidence. Production never sets this;
+    /// without it the live seam fails closed with
+    /// `LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN` without inventing or
+    /// rounding an alignment. Tests may opt in explicitly.
+    live_compute_granularity_proven: AtomicBool,
+    /// #1204 B4.2 test seam: deterministically refuse the memory dimension
+    /// before its durable `send` progress (after a confirmed CPU dimension)
+    /// to exercise truthful partial outcomes without inventing a host limit.
+    #[cfg(test)]
+    live_compute_refuse_memory_before_send: AtomicBool,
 }
 
 /// Node configuration for the guest-liveness (boot) watchdog. Mirrors
@@ -3370,6 +3396,9 @@ impl ProcessCloudHypervisorAdapter {
             crash_after_restore_staging: false,
             #[cfg(test)]
             observation_scan_override: None,
+            live_compute_granularity_proven: AtomicBool::new(false),
+            #[cfg(test)]
+            live_compute_refuse_memory_before_send: AtomicBool::new(false),
         }
     }
 
@@ -3387,6 +3416,22 @@ impl ProcessCloudHypervisorAdapter {
     pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.media_roots = roots;
         self
+    }
+
+    /// #1204 B4.2 internal default-false live-compute granularity proof.
+    /// Production wiring must leave this false until B4.3 pins the qualified
+    /// block granularity; tests opt in through this explicit internal seam.
+    /// No public capability token or advertisement is implied.
+    pub fn with_live_compute_granularity_proof(self, proven: bool) -> Self {
+        self.live_compute_granularity_proven
+            .store(proven, Ordering::SeqCst);
+        self
+    }
+
+    #[cfg(test)]
+    fn refuse_live_compute_memory_before_send(&self) {
+        self.live_compute_refuse_memory_before_send
+            .store(true, Ordering::SeqCst);
     }
 
     /// Issue #1247 test seam: override the bounded send-migration HTTP
@@ -9884,6 +9929,211 @@ fn resolve_persisted_reservation_update(
         }
     };
     Ok((boot_vcpus, memory_bytes, reservation))
+}
+
+/// #1204 B4.2 live `vm.info` observation validated against the target
+/// immutable reservation. The state must be exactly `Running`; reservation
+/// proof compares `max_cpus` (normalized like persisted config),
+/// `hotplug_method`, and the `size + hotplug_size` ceiling before any
+/// `/vm.resize` side effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveVmmComputeObservation {
+    cpus: u32,
+    memory_bytes: u64,
+}
+
+fn parse_live_compute_observation(
+    info: &serde_json::Value,
+    vm_id: &str,
+    reservation: PersistedComputeReservation,
+) -> Result<LiveVmmComputeObservation, ChvError> {
+    let state = info
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!("live vm.info for vm {vm_id} does not report a string state"),
+        })?;
+    if state != "Running" {
+        return Err(ChvError::Precondition {
+            code: cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED.to_string(),
+            reason: format!(
+                "live compute update requires a running VM; vm {vm_id} reports state {state}"
+            ),
+        });
+    }
+    let cpus = info
+        .pointer("/config/cpus/boot_vcpus")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "live vm.info for vm {vm_id} does not report a valid config.cpus.boot_vcpus"
+            ),
+        })?;
+    let max_cpus = match info
+        .pointer("/config/cpus/max_vcpus")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "live vm.info for vm {vm_id} reports an out-of-range config.cpus.max_vcpus"
+                ),
+            })?,
+        None => cpus,
+    };
+    if max_cpus < cpus {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "live vm.info for vm {vm_id} reports config.cpus.max_vcpus below boot_vcpus"
+            ),
+        });
+    }
+    let live_max_vcpus = (max_cpus > cpus).then_some(max_cpus);
+    if live_max_vcpus != reservation.max_vcpus {
+        return Err(ChvError::Precondition {
+            code: cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH.to_string(),
+            reason: format!(
+                "live vm.info for vm {vm_id} does not match the immutable vCPU reservation ceiling"
+            ),
+        });
+    }
+    let memory_bytes = info
+        .pointer("/config/memory/size")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "live vm.info for vm {vm_id} does not report a valid config.memory.size"
+            ),
+        })?;
+    if info
+        .pointer("/config/memory/hotplugged_size")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "live vm.info for vm {vm_id} reports memory.hotplugged_size, which is not valid for create-time ACPI reservation carriage"
+            ),
+        });
+    }
+    let method = match info.pointer("/config/memory/hotplug_method") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => Some(value.as_str()),
+        Some(_) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "live vm.info for vm {vm_id} reports a non-string memory.hotplug_method"
+                ),
+            })
+        }
+    };
+    let hotplug_size = match info.pointer("/config/memory/hotplug_size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| ChvError::Internal {
+            reason: format!(
+                "live vm.info for vm {vm_id} reports a non-integer memory.hotplug_size"
+            ),
+        })?),
+    };
+    let live_memory_reservation = match (method, hotplug_size) {
+        (None, None) | (None, Some(0)) => (None, None),
+        (Some("Acpi"), None) | (Some("Acpi"), Some(0)) => (None, None),
+        (Some("Acpi"), Some(hotplug_size)) if hotplug_size > 0 => {
+            let ceiling = memory_bytes
+                .checked_add(hotplug_size)
+                .filter(|max| *max <= cellhv_core_types::MAX_SUPPORTED_MEMORY_BYTES)
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "live vm.info for vm {vm_id} reports an out-of-range ACPI memory reservation ceiling"
+                    ),
+                })?;
+            (
+                Some(ceiling),
+                Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+            )
+        }
+        (Some("VirtioMem"), _) => {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED.to_string(),
+                reason: format!(
+                    "live vm.info for vm {vm_id} reports unsupported virtio-mem; only explicit acpi reservations are accepted"
+                ),
+            })
+        }
+        (Some(_), _) => {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED.to_string(),
+                reason: format!(
+                    "live vm.info for vm {vm_id} reports an unsupported memory.hotplug_method"
+                ),
+            })
+        }
+        (None, Some(_)) => {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "live vm.info for vm {vm_id} reports memory.hotplug_size without a method"
+                ),
+            })
+        }
+    };
+    if live_memory_reservation
+        != (
+            reservation.max_memory_bytes,
+            reservation.memory_hotplug_method,
+        )
+    {
+        return Err(ChvError::Precondition {
+            code: cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH.to_string(),
+            reason: format!(
+                "live vm.info for vm {vm_id} memory hotplug method/ceiling does not match the immutable reservation"
+            ),
+        });
+    }
+    Ok(LiveVmmComputeObservation { cpus, memory_bytes })
+}
+
+/// Read back the persisted `vm-config.json` and verify its current compute
+/// pair and immutable reservation exactly match the confirmed values. Used
+/// after every live-seam persistence step so a no-op/miswritten payload can
+/// never be reported as converged.
+fn verify_persisted_live_compute_pair(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    reservation: PersistedComputeReservation,
+) -> Result<(), ChvError> {
+    let path = vm_config_file(vm_dir);
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot read back persisted vm-config {} after live compute update: {error}",
+            path.display()
+        ),
+    })?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot parse persisted vm-config {} after live compute update: {error}",
+                path.display()
+            ),
+        })?;
+    let (readback_cpus, readback_memory, readback_reservation) =
+        persisted_compute_reservation_from_payload(&payload, &path)?;
+    if readback_cpus != cpus
+        || readback_memory != memory_bytes
+        || readback_reservation != reservation
+    {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "persisted vm-config {} readback did not converge to the confirmed live compute/reservation",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Validate a target current compute against the immutable reservation. A
@@ -20229,6 +20479,36 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         .await
     }
 
+    async fn live_update_vm_compute_spec(
+        &self,
+        vm_id: &str,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+        attempt: u32,
+        progress: &dyn LiveComputeProgressSink,
+    ) -> Result<LiveComputeUpdateOutcome, ChvError> {
+        self.live_update_vm_compute_with_persist(
+            vm_id,
+            compute,
+            platform,
+            operation_id,
+            attempt,
+            progress,
+            |vm_dir, cpus, memory_bytes, platform, placement, reservation| {
+                update_persisted_compute_config_with_placement_and_reservation(
+                    vm_dir,
+                    cpus,
+                    memory_bytes,
+                    platform,
+                    placement,
+                    reservation,
+                )
+            },
+        )
+        .await
+    }
+
     async fn update_vm_balloon_target(
         &self,
         vm_id: &str,
@@ -23028,6 +23308,711 @@ impl ProcessCloudHypervisorAdapter {
         .await
     }
 
+    /// #1204 B4.2 gated reservation-aware live compute update with an
+    /// injectable persisted-config writer for hermetic failure tests. The
+    /// public trait seam delegates with the real atomic writer/readback
+    /// helper. Never calls the legacy `resize_vm` compatibility path.
+    #[allow(clippy::too_many_arguments)]
+    async fn live_update_vm_compute_with_persist<F>(
+        &self,
+        vm_id: &str,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        operation_id: Option<&str>,
+        attempt: u32,
+        progress: &dyn LiveComputeProgressSink,
+        persist: F,
+    ) -> Result<LiveComputeUpdateOutcome, ChvError>
+    where
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+                PersistedPlacementUpdate,
+                PersistedReservationUpdate,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
+    {
+        use cellhv_core_types::{LiveComputeDimension, LiveComputeProgressPhase};
+        let mut __guard = VmOpGuard::new("update");
+        compute.validate()?;
+        let reservation = PersistedComputeReservation::from_compute_spec(compute)?;
+        let placement = PersistedPlacementUpdate::Replace {
+            topology: compute.topology,
+            core_scheduling: compute.core_scheduling,
+        };
+        if let Some(identity) = platform {
+            identity
+                .validate_with_vm_id(vm_id)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "platform_identity".to_string(),
+                    reason,
+                })?;
+        }
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        if !self.live_compute_granularity_proven.load(Ordering::SeqCst) {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN.to_string(),
+                reason: "live compute growth granularity is unproven; refusing to invent or round an alignment before B4.3 pins it"
+                    .to_string(),
+            });
+        }
+        let api_socket = self.get_vm_socket(vm_id).await?;
+        let vm_dir = api_socket.parent().ok_or_else(|| ChvError::Internal {
+            reason: format!("api socket path has no parent directory for vm {vm_id}"),
+        })?;
+        let info = Self::fetch_live_compute_vm_info(&api_socket, vm_id).await?;
+        let live = parse_live_compute_observation(&info, vm_id, reservation)?;
+        // Validate the persisted payload's reservation equality and shape
+        // before any progress or VMM side effect.
+        {
+            let path = vm_config_file(vm_dir);
+            let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "cannot read persisted vm-config {} before live compute update: {error}",
+                    path.display()
+                ),
+            })?;
+            let payload: serde_json::Value =
+                serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                    reason: format!(
+                        "cannot parse persisted vm-config {} before live compute update: {error}",
+                        path.display()
+                    ),
+                })?;
+            let (_, _, persisted_reservation) =
+                persisted_compute_reservation_from_payload(&payload, &path)?;
+            if persisted_reservation != reservation {
+                return Err(ChvError::Precondition {
+                    code: cellhv_core_types::COMPUTE_RESERVATION_CONFIG_MISMATCH.to_string(),
+                    reason: format!(
+                        "persisted vm-config {} reservation does not match the immutable live compute reservation",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        let current_spec = cellhv_core_types::ComputeSpec {
+            vcpus: live.cpus,
+            memory_bytes: live.memory_bytes,
+            topology: compute.topology,
+            core_scheduling: compute.core_scheduling,
+            max_vcpus: compute.max_vcpus,
+            max_memory_bytes: compute.max_memory_bytes,
+            memory_hotplug_method: compute.memory_hotplug_method,
+        };
+        cellhv_core_types::validate_live_compute_transition(&current_spec, compute)?;
+
+        let target_cpu = compute.vcpus;
+        let target_memory = compute.memory_bytes;
+        let mut current_cpus = live.cpus;
+        let mut current_memory = live.memory_bytes;
+        let cpu_at_target = current_cpus == target_cpu;
+        let memory_at_target = current_memory == target_memory;
+
+        // Inspect durable progress against live state before any side effect.
+        // Never blindly resend a dimension whose prior send/ambiguous marker
+        // is unresolved or whose verified target contradicts live vm.info.
+        for (dimension, at_target, target, observed) in [
+            (
+                LiveComputeDimension::Cpu,
+                cpu_at_target,
+                u64::from(target_cpu),
+                u64::from(current_cpus),
+            ),
+            (
+                LiveComputeDimension::Memory,
+                memory_at_target,
+                target_memory,
+                current_memory,
+            ),
+        ] {
+            let Some((phase, prior_target)) = progress.latest_progress(dimension) else {
+                continue;
+            };
+            let resolved =
+                at_target && prior_target == target && phase == LiveComputeProgressPhase::Verified;
+            let inspection_resolvable = at_target
+                && prior_target == target
+                && matches!(
+                    phase,
+                    LiveComputeProgressPhase::Send | LiveComputeProgressPhase::Ambiguous
+                );
+            if resolved || inspection_resolvable {
+                continue;
+            }
+            let (code, detail) = if matches!(phase, LiveComputeProgressPhase::Verified) {
+                (
+                    "LIVE_COMPUTE_PROGRESS_CONFLICT",
+                    "durable verified live compute progress conflicts with live vm.info; inspect before retrying",
+                )
+            } else {
+                (
+                    "LIVE_COMPUTE_UNRESOLVED_PROGRESS",
+                    "durable live compute progress is unresolved; inspect the VM before retrying",
+                )
+            };
+            if progress
+                .record_progress(
+                    dimension,
+                    LiveComputeProgressPhase::Ambiguous,
+                    target,
+                    observed,
+                    attempt,
+                    Some(code),
+                    Some(detail),
+                )
+                .await
+                .is_err()
+            {
+                return Err(ChvError::OutcomeUnknown {
+                    operation: "live compute progress".to_string(),
+                    reason: "durable live compute ambiguity could not be recorded".to_string(),
+                });
+            }
+            return Ok(LiveComputeUpdateOutcome::Ambiguous {
+                dimension: Some(dimension),
+                error_code: code.to_string(),
+                reason: detail.to_string(),
+            });
+        }
+
+        // Dimensions already observed at target may still need persisted
+        // next-boot convergence (e.g. recovery after a crash between VMM
+        // apply and persisted rewrite). Persist the confirmed live pair and
+        // readback before resolving any prior send/ambiguous progress as
+        // verified; never report convergence from desired-state equality.
+        if cpu_at_target || memory_at_target {
+            let persisted = persist(
+                vm_dir,
+                current_cpus,
+                current_memory,
+                platform,
+                placement,
+                PersistedReservationUpdate::Replace(reservation),
+            )
+            .and_then(|_| {
+                verify_persisted_live_compute_pair(
+                    vm_dir,
+                    current_cpus,
+                    current_memory,
+                    reservation,
+                )
+            });
+            if persisted.is_err() {
+                return Ok(LiveComputeUpdateOutcome::Ambiguous {
+                    dimension: None,
+                    error_code: "LIVE_COMPUTE_CONFIG_AMBIGUOUS".to_string(),
+                    reason: "confirmed live compute could not be persisted and read back; inspect before retrying"
+                        .to_string(),
+                });
+            }
+            for (dimension, at_target, target) in [
+                (
+                    LiveComputeDimension::Cpu,
+                    cpu_at_target,
+                    u64::from(target_cpu),
+                ),
+                (
+                    LiveComputeDimension::Memory,
+                    memory_at_target,
+                    target_memory,
+                ),
+            ] {
+                if !at_target {
+                    continue;
+                }
+                let post_send_unresolved = matches!(
+                    progress.latest_progress(dimension),
+                    Some((
+                        LiveComputeProgressPhase::Send | LiveComputeProgressPhase::Ambiguous,
+                        prior_target
+                    )) if prior_target == target
+                );
+                if post_send_unresolved
+                    && progress
+                        .record_progress(
+                            dimension,
+                            LiveComputeProgressPhase::Verified,
+                            target,
+                            target,
+                            attempt,
+                            None,
+                            None,
+                        )
+                        .await
+                        .is_err()
+                {
+                    return Ok(LiveComputeUpdateOutcome::Ambiguous {
+                        dimension: None,
+                        error_code: "LIVE_COMPUTE_CONFIG_AMBIGUOUS".to_string(),
+                        reason: "verified live compute progress could not be recorded; inspect before retrying"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut applied_any = false;
+        let mut confirmed_cpu = cpu_at_target;
+        let mut confirmed_memory = memory_at_target;
+
+        if !cpu_at_target {
+            match self
+                .apply_live_compute_dimension(
+                    vm_id,
+                    &api_socket,
+                    vm_dir,
+                    compute,
+                    platform,
+                    placement,
+                    reservation,
+                    attempt,
+                    progress,
+                    LiveComputeDimension::Cpu,
+                    current_cpus,
+                    current_memory,
+                    &persist,
+                )
+                .await?
+            {
+                LiveDimensionApply::Applied {
+                    new_cpus,
+                    new_memory,
+                } => {
+                    current_cpus = new_cpus;
+                    current_memory = new_memory;
+                    applied_any = true;
+                    confirmed_cpu = current_cpus == target_cpu;
+                    confirmed_memory = current_memory == target_memory;
+                }
+                LiveDimensionApply::RefusedBeforeSend => {
+                    if confirmed_cpu || confirmed_memory {
+                        return Ok(LiveComputeUpdateOutcome::Partial {
+                            confirmed_cpu_target: confirmed_cpu.then_some(u64::from(target_cpu)),
+                            confirmed_memory_target: confirmed_memory.then_some(target_memory),
+                            observed_cpus: current_cpus,
+                            observed_memory_bytes: current_memory,
+                        });
+                    }
+                    return Err(ChvError::Precondition {
+                        code: cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED.to_string(),
+                        reason: "live compute CPU dimension was refused before send".to_string(),
+                    });
+                }
+                LiveDimensionApply::Ambiguous {
+                    dimension,
+                    error_code,
+                    reason,
+                } => {
+                    return Ok(LiveComputeUpdateOutcome::Ambiguous {
+                        dimension,
+                        error_code,
+                        reason,
+                    })
+                }
+            }
+        }
+
+        if !memory_at_target {
+            match self
+                .apply_live_compute_dimension(
+                    vm_id,
+                    &api_socket,
+                    vm_dir,
+                    compute,
+                    platform,
+                    placement,
+                    reservation,
+                    attempt,
+                    progress,
+                    LiveComputeDimension::Memory,
+                    current_cpus,
+                    current_memory,
+                    &persist,
+                )
+                .await?
+            {
+                LiveDimensionApply::Applied {
+                    new_cpus,
+                    new_memory,
+                } => {
+                    current_cpus = new_cpus;
+                    current_memory = new_memory;
+                    applied_any = true;
+                }
+                LiveDimensionApply::RefusedBeforeSend => {
+                    if confirmed_cpu || confirmed_memory {
+                        return Ok(LiveComputeUpdateOutcome::Partial {
+                            confirmed_cpu_target: confirmed_cpu.then_some(u64::from(target_cpu)),
+                            confirmed_memory_target: confirmed_memory.then_some(target_memory),
+                            observed_cpus: current_cpus,
+                            observed_memory_bytes: current_memory,
+                        });
+                    }
+                    return Err(ChvError::Precondition {
+                        code: cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED.to_string(),
+                        reason: "live compute memory dimension was refused before send".to_string(),
+                    });
+                }
+                LiveDimensionApply::Ambiguous {
+                    dimension,
+                    error_code,
+                    reason,
+                } => {
+                    return Ok(LiveComputeUpdateOutcome::Ambiguous {
+                        dimension,
+                        error_code,
+                        reason,
+                    })
+                }
+            }
+        }
+
+        if current_cpus != target_cpu || current_memory != target_memory {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "live compute update for vm {vm_id} ended without reaching both targets"
+                ),
+            });
+        }
+        __guard.succeeded = true;
+        info!(
+            vm_id = %vm_id,
+            operation_id = operation_id.unwrap_or("-"),
+            applied_any,
+            observed_cpus = current_cpus,
+            observed_memory_bytes = current_memory,
+            "live compute update verified and persisted"
+        );
+        if applied_any {
+            Ok(LiveComputeUpdateOutcome::Converged {
+                observed_cpus: current_cpus,
+                observed_memory_bytes: current_memory,
+            })
+        } else {
+            Ok(LiveComputeUpdateOutcome::AlreadyConverged {
+                observed_cpus: current_cpus,
+                observed_memory_bytes: current_memory,
+            })
+        }
+    }
+
+    /// Fetch and parse a live `vm.info` JSON object. Read failures are
+    /// deterministic pre-send (or post-send ambiguity handled by callers).
+    async fn fetch_live_compute_vm_info(
+        api_socket: &Path,
+        vm_id: &str,
+    ) -> Result<serde_json::Value, ChvError> {
+        let (status, body) =
+            Self::ch_api_request_with_body(api_socket, "GET", "/api/v1/vm.info", None).await?;
+        if status != 200 {
+            return Err(ChvError::Precondition {
+                code: cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED.to_string(),
+                reason: format!("live vm.info for vm {vm_id} returned unexpected status {status}"),
+            });
+        }
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!("live vm.info for vm {vm_id} is not valid JSON: {error}"),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_live_compute_dimension<F>(
+        &self,
+        vm_id: &str,
+        api_socket: &Path,
+        vm_dir: &Path,
+        compute: &cellhv_core_types::ComputeSpec,
+        platform: Option<&chv_common::platform::PlatformIdentity>,
+        placement: PersistedPlacementUpdate,
+        reservation: PersistedComputeReservation,
+        attempt: u32,
+        progress: &dyn LiveComputeProgressSink,
+        dimension: cellhv_core_types::LiveComputeDimension,
+        current_cpus: u32,
+        current_memory: u64,
+        persist: &F,
+    ) -> Result<LiveDimensionApply, ChvError>
+    where
+        F: Fn(
+                &Path,
+                u32,
+                u64,
+                Option<&chv_common::platform::PlatformIdentity>,
+                PersistedPlacementUpdate,
+                PersistedReservationUpdate,
+            ) -> Result<(), ChvError>
+            + Send
+            + Sync,
+    {
+        use cellhv_core_types::{LiveComputeDimension, LiveComputeProgressPhase as Phase};
+        let (target, observed, field) = match dimension {
+            LiveComputeDimension::Cpu => (
+                u64::from(compute.vcpus),
+                u64::from(current_cpus),
+                "desired_vcpus",
+            ),
+            LiveComputeDimension::Memory => (compute.memory_bytes, current_memory, "desired_ram"),
+        };
+        if observed >= target {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "live compute dimension {} for vm {vm_id} is not below its target",
+                    dimension.as_str()
+                ),
+            });
+        }
+        #[cfg(test)]
+        if dimension == LiveComputeDimension::Memory
+            && self
+                .live_compute_refuse_memory_before_send
+                .swap(false, Ordering::SeqCst)
+        {
+            return Ok(LiveDimensionApply::RefusedBeforeSend);
+        }
+        if progress
+            .record_progress(
+                dimension,
+                Phase::Send,
+                target,
+                observed,
+                attempt,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "durable live compute send progress could not be recorded for vm {vm_id} dimension {}",
+                    dimension.as_str()
+                ),
+            });
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(field.to_string(), serde_json::Value::from(target));
+        let body = serde_json::Value::Object(body).to_string();
+        let operation_label = format!("live vm.resize for vm {vm_id}");
+        let response = Self::ch_api_request_with_body_post_send_unknown(
+            api_socket,
+            "PUT",
+            "/api/v1/vm.resize",
+            Some(&body),
+            &operation_label,
+        )
+        .await;
+        let status = match response {
+            Ok((status, _)) => status,
+            Err(_) => {
+                let code = "VMM_RESIZE_OUTCOME_UNKNOWN";
+                let detail = "VMM resize reply was lost or timed out after delivery; inspect before retrying";
+                if progress
+                    .record_progress(
+                        dimension,
+                        Phase::Ambiguous,
+                        target,
+                        observed,
+                        attempt,
+                        Some(code),
+                        Some(detail),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation: "live compute progress".to_string(),
+                        reason: "durable dimension ambiguity could not be recorded".to_string(),
+                    });
+                }
+                return Ok(LiveDimensionApply::Ambiguous {
+                    dimension: Some(dimension),
+                    error_code: code.to_string(),
+                    reason: detail.to_string(),
+                });
+            }
+        };
+        if !(200..300).contains(&status) {
+            let code = "VMM_RESIZE_REJECTED";
+            let detail = "VMM resize returned a non-success status; inspect before retrying";
+            if progress
+                .record_progress(
+                    dimension,
+                    Phase::Ambiguous,
+                    target,
+                    observed,
+                    attempt,
+                    Some(code),
+                    Some(detail),
+                )
+                .await
+                .is_err()
+            {
+                return Err(ChvError::OutcomeUnknown {
+                    operation: "live compute progress".to_string(),
+                    reason: "durable dimension ambiguity could not be recorded".to_string(),
+                });
+            }
+            return Ok(LiveDimensionApply::Ambiguous {
+                dimension: Some(dimension),
+                error_code: code.to_string(),
+                reason: detail.to_string(),
+            });
+        }
+        // Post-send inspection: vm.info and reservation proof must confirm
+        // exactly the changed dimension while the other dimension is stable.
+        let info = match Self::fetch_live_compute_vm_info(api_socket, vm_id).await {
+            Ok(info) => info,
+            Err(_) => {
+                let code = "VM_INFO_UNOBSERVED";
+                let detail = "post-resize vm.info could not be observed; inspect before retrying";
+                if progress
+                    .record_progress(
+                        dimension,
+                        Phase::Ambiguous,
+                        target,
+                        observed,
+                        attempt,
+                        Some(code),
+                        Some(detail),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation: "live compute progress".to_string(),
+                        reason: "durable dimension ambiguity could not be recorded".to_string(),
+                    });
+                }
+                return Ok(LiveDimensionApply::Ambiguous {
+                    dimension: Some(dimension),
+                    error_code: code.to_string(),
+                    reason: detail.to_string(),
+                });
+            }
+        };
+        let observed_after = match parse_live_compute_observation(&info, vm_id, reservation) {
+            Ok(observed_after) => observed_after,
+            Err(_) => {
+                return Ok(LiveDimensionApply::Ambiguous {
+                    dimension: None,
+                    error_code: "VM_INFO_UNOBSERVED".to_string(),
+                    reason: "post-resize vm.info state or reservation could not be verified; inspect before retrying"
+                        .to_string(),
+                });
+            }
+        };
+        let dimension_matches = match dimension {
+            LiveComputeDimension::Cpu => {
+                u64::from(observed_after.cpus) == target
+                    && observed_after.memory_bytes == current_memory
+            }
+            LiveComputeDimension::Memory => {
+                observed_after.memory_bytes == target && observed_after.cpus == current_cpus
+            }
+        };
+        if !dimension_matches {
+            let dimension_itself = match dimension {
+                LiveComputeDimension::Cpu => u64::from(observed_after.cpus) != target,
+                LiveComputeDimension::Memory => observed_after.memory_bytes != target,
+            };
+            if dimension_itself {
+                let code = "VM_INFO_READBACK_MISMATCH";
+                let detail = "post-resize vm.info did not report the dimension target; inspect before retrying";
+                if progress
+                    .record_progress(
+                        dimension,
+                        Phase::Ambiguous,
+                        target,
+                        observed,
+                        attempt,
+                        Some(code),
+                        Some(detail),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(ChvError::OutcomeUnknown {
+                        operation: "live compute progress".to_string(),
+                        reason: "durable dimension ambiguity could not be recorded".to_string(),
+                    });
+                }
+                return Ok(LiveDimensionApply::Ambiguous {
+                    dimension: Some(dimension),
+                    error_code: code.to_string(),
+                    reason: detail.to_string(),
+                });
+            }
+            return Ok(LiveDimensionApply::Ambiguous {
+                dimension: None,
+                error_code: "VM_INFO_READBACK_MISMATCH".to_string(),
+                reason: "post-resize vm.info reported an unexpected change to the other compute dimension; inspect before retrying"
+                    .to_string(),
+            });
+        }
+        let new_cpus = match dimension {
+            LiveComputeDimension::Cpu => compute.vcpus,
+            LiveComputeDimension::Memory => current_cpus,
+        };
+        let new_memory = match dimension {
+            LiveComputeDimension::Memory => compute.memory_bytes,
+            LiveComputeDimension::Cpu => current_memory,
+        };
+        let persisted = persist(
+            vm_dir,
+            new_cpus,
+            new_memory,
+            platform,
+            placement,
+            PersistedReservationUpdate::Replace(reservation),
+        )
+        .and_then(|_| {
+            verify_persisted_live_compute_pair(vm_dir, new_cpus, new_memory, reservation)
+        });
+        if persisted.is_err() {
+            return Ok(LiveDimensionApply::Ambiguous {
+                dimension: None,
+                error_code: "LIVE_COMPUTE_CONFIG_AMBIGUOUS".to_string(),
+                reason:
+                    "post-VMM persisted config rewrite/readback failed; inspect before retrying"
+                        .to_string(),
+            });
+        }
+        if progress
+            .record_progress(
+                dimension,
+                Phase::Verified,
+                target,
+                target,
+                attempt,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        {
+            return Ok(LiveDimensionApply::Ambiguous {
+                dimension: None,
+                error_code: "LIVE_COMPUTE_CONFIG_AMBIGUOUS".to_string(),
+                reason: "verified live compute progress could not be durably recorded; inspect before retrying"
+                    .to_string(),
+            });
+        }
+        Ok(LiveDimensionApply::Applied {
+            new_cpus,
+            new_memory,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn update_vm_compute_with_persist_placement_and_reservation<F>(
         &self,
@@ -24781,9 +25766,10 @@ mod tests {
     use super::DISK_DEFAULT_QUEUES;
     use super::NET_DEFAULT_QUEUES;
     use crate::adapter::{
-        CloudHypervisorAdapter, ComputeUpdateOutcome, LiveVmNetworkAttachMutationError,
-        SnapshotResumeGate, SnapshotVmFailure, StoppedVmNetworkMutation,
-        StoppedVmNetworkMutationError, VmConfig, VmDiskConfig, VmNicConfig, VmVsockConfig,
+        CloudHypervisorAdapter, ComputeUpdateOutcome, LiveComputeProgressSink,
+        LiveComputeUpdateOutcome, LiveVmNetworkAttachMutationError, SnapshotResumeGate,
+        SnapshotVmFailure, StoppedVmNetworkMutation, StoppedVmNetworkMutationError, VmConfig,
+        VmDiskConfig, VmNicConfig, VmVsockConfig,
     };
     use crate::core_runtime::CloudHypervisorCoreRuntime;
     use crate::mock::MockHostResourceController;
@@ -24793,9 +25779,10 @@ mod tests {
         SubmitMutation,
     };
     use cellhv_core_types::{
-        BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, ObservedPowerState, Operation,
-        OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
-        RequestedPowerState, ResourceVersion, VmDefinition, VmId,
+        BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, MemoryHotplugMethod,
+        ObservedPowerState, Operation, OperationId, OperationKind, OperationRequestMetadata,
+        OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion, VmDefinition,
+        VmId,
     };
     use chv_common::hypervisor::HypervisorOverrides;
     use chv_errors::ChvError;
@@ -34140,6 +35127,7 @@ done
         vm_info_balloon: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
         vm_info_memory_actual: Arc<std::sync::Mutex<Option<u64>>>,
         vm_resize: Arc<std::sync::Mutex<(u16, String)>>,
+        vm_resize_applies: Arc<std::sync::Mutex<bool>>,
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_nmi: Arc<std::sync::Mutex<(u16, String)>>,
         vm_snapshot: Arc<std::sync::Mutex<(u16, String)>>,
@@ -34186,6 +35174,7 @@ done
                 vm_info_balloon: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_memory_actual: Arc::new(std::sync::Mutex::new(None)),
                 vm_resize: Arc::new(std::sync::Mutex::new((204, String::new()))),
+                vm_resize_applies: Arc::new(std::sync::Mutex::new(false)),
                 vm_info_device_tree: Arc::new(std::sync::Mutex::new(serde_json::json!({
                     "__ioapic": {"id": "__ioapic", "resources": [], "children": []},
                 }))),
@@ -34229,6 +35218,7 @@ done
             let vm_info_balloon = handle.vm_info_balloon.clone();
             let vm_info_memory_actual = handle.vm_info_memory_actual.clone();
             let vm_resize = handle.vm_resize.clone();
+            let vm_resize_applies = handle.vm_resize_applies.clone();
             let vm_info_device_tree = handle.vm_info_device_tree.clone();
             let vm_info_omit_device_tree = handle.vm_info_omit_device_tree.clone();
             let vm_boot = handle.vm_boot.clone();
@@ -34394,12 +35384,48 @@ done
                         || request_line.starts_with("PUT /api/v1/vm.reboot")
                     {
                         if request_line.starts_with("PUT /api/v1/vm.resize") {
+                            let (status, body) = vm_resize.lock().unwrap().clone();
+                            if *vm_resize_applies.lock().unwrap() && (200..300).contains(&status) {
+                                let request_body = request
+                                    .split_once("\r\n\r\n")
+                                    .map(|(_, body)| body)
+                                    .unwrap_or("");
+                                if let Ok(parsed) =
+                                    serde_json::from_str::<serde_json::Value>(request_body.trim())
+                                {
+                                    let mut compute = vm_info_compute.lock().unwrap();
+                                    if let Some(vcpus) = parsed
+                                        .get("desired_vcpus")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .and_then(|value| u32::try_from(value).ok())
+                                    {
+                                        compute.0 = vcpus;
+                                    }
+                                    if let Some(ram) = parsed
+                                        .get("desired_ram")
+                                        .and_then(serde_json::Value::as_u64)
+                                    {
+                                        let old_size = compute.2;
+                                        let hotplug_size = compute.4;
+                                        let ceiling = old_size.checked_add(hotplug_size);
+                                        compute.2 = ram;
+                                        if compute.3.as_deref() == Some("Acpi") {
+                                            if let (Some(_ceiling), Some(new_hotplug)) =
+                                                (ceiling, ceiling.and_then(|c| c.checked_sub(ram)))
+                                            {
+                                                if new_hotplug > 0 {
+                                                    compute.4 = new_hotplug;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if std::mem::take(&mut *drop_resize_response.lock().unwrap()) {
                                 // Model a reply lost after the VMM received the
                                 // resize request.
                                 continue;
                             }
-                            let (status, body) = vm_resize.lock().unwrap().clone();
                             let reason = match status {
                                 200 => "OK",
                                 204 => "No Content",
@@ -34786,6 +35812,14 @@ done
 
         fn set_vm_resize_response(&self, status: u16, body: &str) {
             *self.vm_resize.lock().unwrap() = (status, body.to_string());
+        }
+
+        /// #1204 B4.2: apply successful `PUT /api/v1/vm.resize` bodies to the
+        /// `vm.info` compute tuple (updating the memory reservation headroom
+        /// consistently) so live-seam readback tests observe the effect.
+        /// Default false preserves legacy mock behavior.
+        fn set_vm_resize_applies(&self, applies: bool) {
+            *self.vm_resize_applies.lock().unwrap() = applies;
         }
 
         fn set_vm_info_device_tree(&self, tree: serde_json::Value) {
@@ -60336,5 +61370,724 @@ while True:
                 .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.boot"),
             "respawn must reach vm.boot after validating the coordinated sidecar: {requests:?}"
         );
+    }
+    type RecordedProgress = (
+        cellhv_core_types::LiveComputeDimension,
+        cellhv_core_types::LiveComputeProgressPhase,
+        u64,
+        u64,
+        u32,
+        Option<String>,
+        Option<String>,
+    );
+
+    struct RecordingLiveProgressSink {
+        events: std::sync::Mutex<Vec<RecordedProgress>>,
+        latest: std::sync::Mutex<
+            std::collections::HashMap<
+                cellhv_core_types::LiveComputeDimension,
+                (cellhv_core_types::LiveComputeProgressPhase, u64),
+            >,
+        >,
+    }
+
+    impl RecordingLiveProgressSink {
+        fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+                latest: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<RecordedProgress> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LiveComputeProgressSink for RecordingLiveProgressSink {
+        async fn record_progress(
+            &self,
+            dimension: cellhv_core_types::LiveComputeDimension,
+            phase: cellhv_core_types::LiveComputeProgressPhase,
+            target: u64,
+            observed: u64,
+            attempt: u32,
+            error_code: Option<&str>,
+            reason: Option<&str>,
+        ) -> Result<(), ChvError> {
+            self.events.lock().unwrap().push((
+                dimension,
+                phase,
+                target,
+                observed,
+                attempt,
+                error_code.map(str::to_string),
+                reason.map(str::to_string),
+            ));
+            self.latest
+                .lock()
+                .unwrap()
+                .insert(dimension, (phase, target));
+            Ok(())
+        }
+
+        fn latest_progress(
+            &self,
+            dimension: cellhv_core_types::LiveComputeDimension,
+        ) -> Option<(cellhv_core_types::LiveComputeProgressPhase, u64)> {
+            self.latest.lock().unwrap().get(&dimension).copied()
+        }
+    }
+
+    fn live_compute_reserved_spec(cpus: u32, memory_bytes: u64) -> ComputeSpec {
+        ComputeSpec::new_with_reservation(
+            cpus,
+            memory_bytes,
+            None,
+            None,
+            Some(4),
+            Some(4096),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .expect("reserved compute")
+    }
+
+    fn write_live_compute_reserved_config(vm_dir: &Path, cpus: u32, memory_bytes: u64) {
+        std::fs::write(
+            vm_config_file(vm_dir),
+            serde_json::json!({
+                "cpus": {"boot_vcpus": cpus, "max_vcpus": 4},
+                "memory": {
+                    "size": memory_bytes,
+                    "hotplug_method": "Acpi",
+                    "hotplug_size": 4096u64 - memory_bytes,
+                },
+                "disks": [],
+                "net": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn live_compute_resize_put_bodies(mock: &MockChApiHandle) -> Vec<serde_json::Value> {
+        mock.request_bodies()
+            .into_iter()
+            .filter(|raw| raw.starts_with("PUT /api/v1/vm.resize"))
+            .map(|raw| {
+                let body = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body)
+                    .unwrap_or("");
+                serde_json::from_str(body.trim()).expect("resize JSON body")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_gates_and_preflight_refuse_before_side_effects() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-gated";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let config_path = vm_config_file(&vm_dir);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        let original = std::fs::read_to_string(&config_path).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        // Default-false granularity proof refuses before any socket request,
+        // progress event, or config write.
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-gated"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("unproven granularity must fail closed");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN
+            ),
+            "expected typed granularity refusal, got {error:?}"
+        );
+        assert!(mock.requests().is_empty());
+        assert!(sink.snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+
+        // Non-running live state refuses before progress or resize.
+        mock.set_vm_info_state("Paused");
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-paused"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("paused state must refuse");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED
+            ),
+            "expected typed state refusal, got {error:?}"
+        );
+        assert!(sink.snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        mock.set_vm_info_state("Running");
+        // Unsupported live virtio-mem observation is refused typed even when
+        // the target asks for ACPI.
+        mock.set_vm_info_compute(2, 4, 1024, Some("VirtioMem"), 3072);
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-virtio"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("virtio-mem live observation must refuse");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED
+            ),
+            "expected typed virtio-mem refusal, got {error:?}"
+        );
+        // A virtio-mem target definition itself is rejected by ComputeSpec
+        // validation before any progress or VMM side effect.
+        let virtio = ComputeSpec {
+            vcpus: 3,
+            memory_bytes: 2048,
+            topology: None,
+            core_scheduling: None,
+            max_vcpus: Some(4),
+            max_memory_bytes: Some(4096),
+            memory_hotplug_method: Some(MemoryHotplugMethod::VirtioMem),
+        };
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &virtio,
+                None,
+                Some("op-live-process-virtio-target"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("virtio-mem target must refuse");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED
+            ),
+            "expected typed B4.1 virtio-mem refusal, got {error:?}"
+        );
+        assert!(sink.snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        // Shrink refuses typed before progress or resize.
+        let shrink = live_compute_reserved_spec(1, 1024);
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &shrink,
+                None,
+                Some("op-live-process-shrink"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("shrink must refuse");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED
+            ),
+            "expected typed shrink refusal, got {error:?}"
+        );
+        // At-ceiling memory (no strict positive headroom) is rejected by
+        // B4.1 ComputeSpec validation before any VMM request.
+        let at_ceiling = ComputeSpec {
+            vcpus: 3,
+            memory_bytes: 4096,
+            topology: None,
+            core_scheduling: None,
+            max_vcpus: Some(4),
+            max_memory_bytes: Some(4096),
+            memory_hotplug_method: Some(MemoryHotplugMethod::Acpi),
+        };
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &at_ceiling,
+                None,
+                Some("op-live-process-ceiling"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("at-ceiling target must refuse");
+        assert!(
+            matches!(
+                &error,
+                ChvError::InvalidArgument { field, .. }
+                    if field == "compute.max_memory_bytes"
+            ),
+            "expected typed strict-headroom refusal, got {error:?}"
+        );
+        assert!(sink.snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        let requests = mock.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.starts_with("GET /api/v1/vm.info")),
+            "preflight refusals must never send VMM side effects: {requests:?}"
+        );
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_orders_cpu_then_memory_and_persists_readback() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-order";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-order"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("live compute converges");
+        assert_eq!(
+            outcome,
+            LiveComputeUpdateOutcome::Converged {
+                observed_cpus: 3,
+                observed_memory_bytes: 2048,
+            }
+        );
+
+        // Only the changed field is sent, CPU before memory, and only
+        // vm.info/vm.resize requests occur (no lifecycle side effects).
+        let bodies = live_compute_resize_put_bodies(&mock);
+        assert_eq!(
+            bodies,
+            vec![
+                serde_json::json!({"desired_vcpus": 3}),
+                serde_json::json!({"desired_ram": 2048}),
+            ]
+        );
+        let requests = mock.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("GET /api/v1/vm.info"))
+                .count(),
+            3
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.starts_with("GET /api/v1/vm.info")
+                    || request.starts_with("PUT /api/v1/vm.resize")),
+            "live compute must not call boot/stop/pause/resume/shutdown: {requests:?}"
+        );
+
+        let events = sink.snapshot();
+        let phases: Vec<_> = events
+            .iter()
+            .map(|(dimension, phase, target, observed, attempt, _, _)| {
+                (
+                    dimension.as_str(),
+                    phase.as_str(),
+                    *target,
+                    *observed,
+                    *attempt,
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                ("cpu", "send", 3, 2, 1),
+                ("cpu", "verified", 3, 3, 1),
+                ("memory", "send", 2048, 1024, 1),
+                ("memory", "verified", 2048, 2048, 1),
+            ]
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(3));
+        assert_eq!(persisted["cpus"]["max_vcpus"], serde_json::json!(4));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(2048));
+        assert_eq!(
+            persisted["memory"]["hotplug_method"],
+            serde_json::json!("Acpi")
+        );
+        assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(2048));
+        assert!(persisted["memory"].get("hotplugged_size").is_none());
+        assert!(adapter.vms.read().await.contains_key(vm_id));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_skips_dimension_already_at_target() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-skip";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 3, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(3, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-skip"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("memory-only live compute converges");
+        assert_eq!(
+            outcome,
+            LiveComputeUpdateOutcome::Converged {
+                observed_cpus: 3,
+                observed_memory_bytes: 2048,
+            }
+        );
+        assert_eq!(
+            live_compute_resize_put_bodies(&mock),
+            vec![serde_json::json!({"desired_ram": 2048})],
+            "CPU already at target must be skipped and only memory sent"
+        );
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0.as_str(), "memory");
+        assert_eq!(events[0].1.as_str(), "send");
+        assert_eq!(events[1].0.as_str(), "memory");
+        assert_eq!(events[1].1.as_str(), "verified");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(3));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(2048));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_partial_stops_before_memory_send() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-partial";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        adapter.refuse_live_compute_memory_before_send();
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-partial"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("partial outcome is returned as classified outcome");
+        assert_eq!(
+            outcome,
+            LiveComputeUpdateOutcome::Partial {
+                confirmed_cpu_target: Some(3),
+                confirmed_memory_target: None,
+                observed_cpus: 3,
+                observed_memory_bytes: 1024,
+            }
+        );
+        assert_eq!(
+            live_compute_resize_put_bodies(&mock),
+            vec![serde_json::json!({"desired_vcpus": 3})],
+            "memory must not be sent after the pre-send memory refusal"
+        );
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0.as_str(), "cpu");
+        assert_eq!(events[0].1.as_str(), "send");
+        assert_eq!(events[1].0.as_str(), "cpu");
+        assert_eq!(events[1].1.as_str(), "verified");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(3));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(1024));
+        assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(3072));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_lost_reply_ambiguous_then_inspect_without_resend() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-ambiguous";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 16).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        mock.drop_next_resize_response();
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-ambiguous"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("lost reply is returned as classified ambiguity");
+        assert!(
+            matches!(
+                outcome,
+                LiveComputeUpdateOutcome::Ambiguous {
+                    dimension: Some(cellhv_core_types::LiveComputeDimension::Cpu),
+                    ref error_code,
+                    ..
+                } if error_code == "VMM_RESIZE_OUTCOME_UNKNOWN"
+            ),
+            "expected CPU dimension ambiguity, got {outcome:?}"
+        );
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0.as_str(), "cpu");
+        assert_eq!(events[0].1.as_str(), "send");
+        assert_eq!(events[1].0.as_str(), "cpu");
+        assert_eq!(events[1].1.as_str(), "ambiguous");
+        assert_eq!(events[1].5.as_deref(), Some("VMM_RESIZE_OUTCOME_UNKNOWN"));
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(2));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(1024));
+
+        // Recovery inspects live state (CPU effect already applied by VMM) and
+        // resolves ambiguity without a second CPU resize call.
+        let retry = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-ambiguous"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("ambiguity recovery converges");
+        assert_eq!(
+            retry,
+            LiveComputeUpdateOutcome::Converged {
+                observed_cpus: 3,
+                observed_memory_bytes: 2048,
+            }
+        );
+        assert_eq!(
+            live_compute_resize_put_bodies(&mock),
+            vec![
+                serde_json::json!({"desired_vcpus": 3}),
+                serde_json::json!({"desired_ram": 2048}),
+            ],
+            "recovery must inspect and skip the already-applied CPU dimension"
+        );
+        let events = sink.snapshot();
+        let phases: Vec<_> = events
+            .iter()
+            .map(|(dimension, phase, target, observed, _, _, _)| {
+                (dimension.as_str(), phase.as_str(), *target, *observed)
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                ("cpu", "send", 3, 2),
+                ("cpu", "ambiguous", 3, 2),
+                ("cpu", "verified", 3, 3),
+                ("memory", "send", 2048, 1024),
+                ("memory", "verified", 2048, 2048),
+            ]
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(3));
+        assert_eq!(persisted["cpus"]["max_vcpus"], serde_json::json!(4));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(2048));
+        assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(2048));
+        assert!(adapter.vms.read().await.contains_key(vm_id));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_config_write_failure_after_vmm_is_operation_ambiguous() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-config-ambiguous";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_with_persist(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-config-ambiguous"),
+                1,
+                &sink,
+                |_vm_dir, _cpus, _memory, _platform, _placement, _reservation| {
+                    Err(ChvError::Internal {
+                        reason: "injected post-VMM persisted config rewrite failure".to_string(),
+                    })
+                },
+            )
+            .await
+            .expect("config failure after VMM effect is classified ambiguity");
+        assert!(
+            matches!(
+                outcome,
+                LiveComputeUpdateOutcome::Ambiguous {
+                    dimension: None,
+                    ref error_code,
+                    ..
+                } if error_code == "LIVE_COMPUTE_CONFIG_AMBIGUOUS"
+            ),
+            "expected operation-level config ambiguity, got {outcome:?}"
+        );
+        // Only the CPU send progress may be recorded; no verified marker and
+        // no memory send follow the failed post-VMM config write.
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0.as_str(), "cpu");
+        assert_eq!(events[0].1.as_str(), "send");
+        assert_eq!(
+            live_compute_resize_put_bodies(&mock),
+            vec![serde_json::json!({"desired_vcpus": 3})]
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(2));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(1024));
+        assert!(adapter.vms.read().await.contains_key(vm_id));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_2_process_live_compute_fully_at_target_is_idempotent_without_resize_call() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-process-at-target";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_granularity_proof(true);
+        write_live_compute_reserved_config(&vm_dir, 3, 2048);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(3, 4, 2048, Some("Acpi"), 2048);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-process-at-target"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("fully observed target converges idempotently");
+        assert_eq!(
+            outcome,
+            LiveComputeUpdateOutcome::AlreadyConverged {
+                observed_cpus: 3,
+                observed_memory_bytes: 2048,
+            }
+        );
+        assert!(
+            live_compute_resize_put_bodies(&mock).is_empty(),
+            "fully observed target must dispatch no /vm.resize request"
+        );
+        assert!(sink.snapshot().is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["cpus"]["boot_vcpus"], serde_json::json!(3));
+        assert_eq!(persisted["cpus"]["max_vcpus"], serde_json::json!(4));
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(2048));
+        assert_eq!(
+            persisted["memory"]["hotplug_method"],
+            serde_json::json!("Acpi")
+        );
+        assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(2048));
+        assert!(adapter.vms.read().await.contains_key(vm_id));
+        teardown_watchdog_vm(&adapter, vm_id).await;
     }
 }

@@ -21583,6 +21583,7 @@ async fn core_managed_direct_resize_routes_through_core_update() {
     converge_latest_create(&authority, vm_id, "attempt-create-resize").await;
 
     let request = || proto::ResizeVmRequest {
+        expected_generation: None,
         meta: Some(lifecycle_meta("cp-direct-resize", "2")),
         node_id: "node-1".to_string(),
         vm_id: vm_id.to_string(),
@@ -21663,6 +21664,147 @@ async fn core_managed_direct_resize_routes_through_core_update() {
     );
 }
 
+/// #1204 B4.2: additive `ResizeVmRequest.expected_generation` CAS is enforced
+/// for core-managed stopped compatibility when present, missing CAS refuses
+/// live running compute resizes, invalid/stale values journal nothing, and
+/// exact replay preserves the predecessor version check.
+#[tokio::test]
+async fn core_managed_resize_expected_generation_cas_is_enforced() {
+    let (server, authority, _dir, _join) = shim_server().await;
+    let vm_id = "vm-resize-cas";
+    let create_spec = format!(
+        r#"{{"name":"{vm_id}","cpus":2,"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+    );
+    proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+        &server,
+        Request::new(desired_state_request(
+            lifecycle_meta("cp-create-resize-cas", "1"),
+            vm_id,
+            vm_id,
+            &create_spec,
+        )),
+    )
+    .await
+    .expect("create must be accepted");
+    converge_latest_create(&authority, vm_id, "attempt-create-resize-cas").await;
+    let core_vm_id = cellhv_core_types::VmId::new(vm_id).unwrap();
+    assert_eq!(
+        authority
+            .vm(core_vm_id.clone())
+            .await
+            .unwrap()
+            .resource_version
+            .get(),
+        1
+    );
+
+    let resize = |operation_id: &str, expected: Option<u64>, cpus: u32| proto::ResizeVmRequest {
+        expected_generation: expected,
+        meta: Some(lifecycle_meta(operation_id, "2")),
+        node_id: "node-1".to_string(),
+        vm_id: vm_id.to_string(),
+        desired_vcpus: Some(cpus),
+        desired_memory_bytes: None,
+        desired_balloon_bytes: None,
+    };
+    let count_updates = || async {
+        authority
+            .operations()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::UpdateVm)
+            .count()
+    };
+
+    // Zero and out-of-signed-64-range values are invalid before journaling.
+    for expected in [0, i64::MAX as u64 + 1] {
+        let error = proto::lifecycle_service_server::LifecycleService::resize_vm(
+            &server,
+            Request::new(resize(&format!("op-invalid-{expected}"), Some(expected), 4)),
+        )
+        .await
+        .expect_err("invalid expected_generation must fail");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("expected_generation"));
+    }
+    // Stale expected_generation fails precondition before journaling.
+    let stale = proto::lifecycle_service_server::LifecycleService::resize_vm(
+        &server,
+        Request::new(resize("op-stale-resize", Some(99), 4)),
+    )
+    .await
+    .expect_err("stale expected_generation must fail");
+    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+    assert!(stale.message().contains("stale expected_generation"));
+    assert_eq!(
+        count_updates().await,
+        0,
+        "refusals must journal no UpdateVm"
+    );
+    let vm = authority.vm(core_vm_id.clone()).await.unwrap();
+    assert_eq!(vm.compute.vcpus, 2);
+    assert_eq!(vm.resource_version.get(), 1);
+
+    // Positive matching expected_generation succeeds for stopped compatibility.
+    let accepted = proto::lifecycle_service_server::LifecycleService::resize_vm(
+        &server,
+        Request::new(resize("op-matching-resize", Some(1), 4)),
+    )
+    .await
+    .expect("matching expected_generation must be accepted");
+    assert_eq!(
+        accepted.into_inner().result.unwrap().status,
+        chv_common::ACK_STATUS_IN_PROGRESS
+    );
+    let vm = authority.vm(core_vm_id.clone()).await.unwrap();
+    assert_eq!(vm.compute.vcpus, 4);
+    assert_eq!(vm.resource_version.get(), 2);
+    assert_eq!(count_updates().await, 1);
+
+    // Exact replay with the same CAS returns the journaled operation; a
+    // conflicting expected_generation on replay fails closed.
+    let replay = proto::lifecycle_service_server::LifecycleService::resize_vm(
+        &server,
+        Request::new(resize("op-matching-resize", Some(1), 4)),
+    )
+    .await
+    .expect("exact replay must succeed");
+    assert_eq!(
+        replay.into_inner().result.unwrap().status,
+        chv_common::ACK_STATUS_IN_PROGRESS
+    );
+    let conflicting_replay = proto::lifecycle_service_server::LifecycleService::resize_vm(
+        &server,
+        Request::new(resize("op-matching-resize", Some(2), 4)),
+    )
+    .await
+    .expect_err("replay with mismatched expected_generation must fail");
+    assert_eq!(conflicting_replay.code(), tonic::Code::InvalidArgument);
+    assert_eq!(count_updates().await, 1);
+
+    // A running compute resize requires positive expected_generation and
+    // refuses before journaling.
+    authority
+        .persist_observed_vm_state(
+            core_vm_id.clone(),
+            cellhv_core_types::ObservedPowerState::Running,
+        )
+        .await
+        .unwrap();
+    let missing_cas = proto::lifecycle_service_server::LifecycleService::resize_vm(
+        &server,
+        Request::new(resize("op-running-missing-cas", None, 6)),
+    )
+    .await
+    .expect_err("running compute resize without CAS must fail");
+    assert_eq!(missing_cas.code(), tonic::Code::FailedPrecondition);
+    assert!(missing_cas.message().contains("expected_generation"));
+    assert_eq!(count_updates().await, 1, "missing CAS journals no UpdateVm");
+    let vm = authority.vm(core_vm_id).await.unwrap();
+    assert_eq!(vm.compute.vcpus, 4);
+}
+
 /// Legacy (non-core-authority) `resize_vm` must not flatten a post-send
 /// `OutcomeUnknown` into an opaque internal status: its error code stays
 /// legible and it remains a non-terminal dispatch failure for retry.
@@ -21676,6 +21818,7 @@ async fn legacy_resize_preserves_outcome_unknown_status() {
     let error = proto::lifecycle_service_server::LifecycleService::resize_vm(
         &server,
         Request::new(proto::ResizeVmRequest {
+            expected_generation: None,
             meta: Some(test_meta("2")),
             node_id: "node-1".to_string(),
             vm_id: "vm-legacy-resize".to_string(),

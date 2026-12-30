@@ -413,6 +413,7 @@ fn build_inventory(
         hugepage_inventory: None,
         cpu_topology_inventory: None,
         compute_reservation_support: true,
+        live_compute_update_support: false,
     }
 }
 

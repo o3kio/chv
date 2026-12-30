@@ -11,6 +11,7 @@ use cellhv_core_operations::{
 };
 use cellhv_core_types::{canonical_json, OperationId, OperationStatus, OperationSubject, VmId};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -182,6 +183,25 @@ pub enum RuntimeFailure {
     /// ADR-022: a snapshot restore's config disagrees with the authorized
     /// persisted configuration before any side effect.
     BootSnapshotMismatch,
+    /// #1204 B4.2: the default-off internal live-compute execution gate or
+    /// runtime support proof is absent. Deterministic pre-send refusal with no
+    /// VMM/config side effect.
+    LiveComputeUpdateFeatureDisabled,
+    LiveComputeUpdateSupportUnproven,
+    LiveComputeUpdateCasRequired,
+    LiveComputeUpdateReservationRequired,
+    LiveComputeUpdateReservationMismatch,
+    LiveComputeUpdateShrinkUnsupported,
+    LiveComputeUpdateOutOfReservation,
+    LiveComputeUpdateMethodUnsupported,
+    LiveComputeUpdateUnresolvedProgress,
+    LiveComputeUpdateStateUnsupported,
+    LiveComputeUpdateGranularityUnproven,
+    /// #1204 B4.2: at least one live-compute dimension was confirmed and
+    /// persisted while another required dimension could not be applied. A
+    /// non-terminal, inspectable partial outcome; same-operation retry
+    /// converges only the remaining dimension.
+    LiveComputeUpdatePartial,
     /// The runtime issued a side effect whose outcome could not be determined
     /// (for example a timeout or connection loss after a hypervisor resize
     /// request, or an unverifiable post-write state). The operation must stay
@@ -354,6 +374,24 @@ impl RuntimeFailure {
             Self::BootIdentityMismatch => "BOOT_IDENTITY_MISMATCH",
             Self::BootPayloadMismatch => "BOOT_PAYLOAD_MISMATCH",
             Self::BootSnapshotMismatch => "BOOT_SNAPSHOT_MISMATCH",
+            Self::LiveComputeUpdateFeatureDisabled => "LIVE_COMPUTE_UPDATE_FEATURE_DISABLED",
+            Self::LiveComputeUpdateSupportUnproven => "LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN",
+            Self::LiveComputeUpdateCasRequired => "LIVE_COMPUTE_UPDATE_CAS_REQUIRED",
+            Self::LiveComputeUpdateReservationRequired => {
+                "LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED"
+            }
+            Self::LiveComputeUpdateReservationMismatch => {
+                "LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH"
+            }
+            Self::LiveComputeUpdateShrinkUnsupported => "LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED",
+            Self::LiveComputeUpdateOutOfReservation => "LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION",
+            Self::LiveComputeUpdateMethodUnsupported => "LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED",
+            Self::LiveComputeUpdateUnresolvedProgress => "LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS",
+            Self::LiveComputeUpdateStateUnsupported => "LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED",
+            Self::LiveComputeUpdateGranularityUnproven => {
+                "LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN"
+            }
+            Self::LiveComputeUpdatePartial => "LIVE_COMPUTE_UPDATE_PARTIAL",
             Self::Ambiguous => "AMBIGUOUS",
             Self::MigrationInProgress => "MIGRATION_IN_PROGRESS",
             Self::MigrationPreconditionFailed => "MIGRATION_PRECONDITION_FAILED",
@@ -445,6 +483,15 @@ impl RuntimeFailure {
                 "storage_grown": true,
                 "device_pending": true,
             }),
+            Self::LiveComputeUpdatePartial => serde_json::json!({
+                "code": self.code(),
+                "reason": "at least one live compute dimension was confirmed and persisted while another required dimension was refused before send; retry the same operation to converge only the remaining dimension",
+                "partial": true,
+            }),
+            Self::LiveComputeUpdateSupportUnproven => serde_json::json!({
+                "code": self.code(),
+                "reason": "live compute update support proof is absent or unproven on this runtime; no VMM or persisted-config side effect was performed",
+            }),
             Self::NetworkAttachmentRollbackFailed {
                 original,
                 original_detail,
@@ -507,6 +554,13 @@ pub trait CoreVmRuntime: Send + Sync + 'static {
     /// for source-intent/send/listener/activation markers. Default is a
     /// no-op for simple runtimes that never handle migration operations.
     async fn bind_migration_authority(&self, _authority: cellhv_core_operations::AuthorityHandle) {}
+
+    /// #1204 B4.2 default-false internal live-compute execution support
+    /// report. The executor re-checks this under the operation claim before
+    /// dispatching a live compute update. Simple/fake runtimes default false.
+    fn live_compute_update_support(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Error)]
@@ -541,6 +595,8 @@ pub enum ExecutionFailureCode {
     RuntimeAmbiguous,
     MigrationCutoverUnknown,
     MigrationActivationFailed,
+    RuntimeLiveComputePartial,
+    RuntimeLiveComputeRetryDeferred,
 }
 
 impl ExecutionFailureCode {
@@ -558,6 +614,8 @@ impl ExecutionFailureCode {
             Self::RuntimeAmbiguous => "RUNTIME_AMBIGUOUS",
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
+            Self::RuntimeLiveComputePartial => "RUNTIME_LIVE_COMPUTE_PARTIAL",
+            Self::RuntimeLiveComputeRetryDeferred => "RUNTIME_LIVE_COMPUTE_RETRY_DEFERRED",
         }
     }
 }
@@ -706,14 +764,18 @@ fn failure_entry_keeps(
     operation_id: &OperationId,
     dispositions: &HashMap<OperationId, RestartDisposition>,
     statuses: &HashMap<OperationId, OperationStatus>,
+    rearmed_operations: &HashSet<OperationId>,
 ) -> bool {
     match dispositions.get(operation_id) {
         // Still visibly interrupted: keep quarantining.
         Some(RestartDisposition::InspectRequired) => true,
         // The ambiguous claim never took and the op is claimable again: the
         // ambiguity is unresolved and the op must not be retried
-        // in-process — keep until restart.
-        Some(RestartDisposition::Ready) => true,
+        // in-process — keep until restart. The exception is an explicit
+        // same-operation retry that rearmed a durable partial live-compute
+        // outcome: the operator asked for that exact operation to run again,
+        // so its prior InspectRequired failure quarantine may be released.
+        Some(RestartDisposition::Ready) => !rearmed_operations.contains(operation_id),
         // Terminal in the snapshot: released. (Defensive arm: the real
         // snapshot source — `list_incomplete_execution_operations` — only
         // carries `accepted`/`running` ops, so a Terminal disposition
@@ -790,11 +852,13 @@ impl QuarantineState {
         &self,
         dispositions: &HashMap<OperationId, RestartDisposition>,
         statuses: &HashMap<OperationId, OperationStatus>,
+        rearmed_operations: &HashSet<OperationId>,
     ) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         failure.retain(|_subject, entries| {
-            entries
-                .retain(|operation_id| failure_entry_keeps(operation_id, dispositions, statuses));
+            entries.retain(|operation_id| {
+                failure_entry_keeps(operation_id, dispositions, statuses, rearmed_operations)
+            });
             !entries.is_empty()
         });
     }
@@ -824,6 +888,10 @@ pub struct JournalExecutor {
     /// composition (runtime-owner) for logging/telemetry: this crate is
     /// runtime-neutral and holds no logging facade (architecture guard).
     failure_events: Arc<Mutex<VecDeque<ExecutionFailure>>>,
+    /// #1204 B4.2 default-false internal live-compute execution gate. The
+    /// scheduler re-checks this plus the runtime support proof under the
+    /// operation claim before dispatching any live compute update.
+    live_compute_update_support: Arc<AtomicBool>,
 }
 
 impl JournalExecutor {
@@ -869,6 +937,7 @@ impl JournalExecutor {
         let scheduled: Arc<Mutex<HashSet<OperationId>>> = Arc::new(Mutex::new(HashSet::new()));
         let failure_events: Arc<Mutex<VecDeque<ExecutionFailure>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let live_compute_update_support = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run_scheduler(
             receiver,
             execution.clone(),
@@ -879,6 +948,7 @@ impl JournalExecutor {
                 quarantined: quarantined.clone(),
                 fatality: fatality.clone(),
                 failure_events: Arc::clone(&failure_events),
+                live_compute_update_support: Arc::clone(&live_compute_update_support),
             },
         ));
         Ok(Self {
@@ -892,7 +962,22 @@ impl JournalExecutor {
             fatality,
             task: Some(task),
             failure_events,
+            live_compute_update_support,
         })
+    }
+
+    /// #1204 B4.2 internal default-false live-compute execution gate. Default
+    /// false refuses live compute intents terminally under the operation claim
+    /// before runtime dispatch. Production never enables this in B4.2; tests
+    /// opt in explicitly. No public capability token or advertisement.
+    pub fn set_live_compute_update_support(&self, supported: bool) {
+        self.live_compute_update_support
+            .store(supported, Ordering::SeqCst);
+    }
+
+    /// Whether the internal live-compute execution gate is currently enabled.
+    pub fn live_compute_update_support(&self) -> bool {
+        self.live_compute_update_support.load(Ordering::SeqCst)
     }
 
     /// Scans the durable journal in authority order. This is the only ingress.
@@ -923,8 +1008,12 @@ impl JournalExecutor {
         let mut ready_ids: HashSet<OperationId> = HashSet::new();
         let mut inspect_subjects: HashSet<OperationSubject> = HashSet::new();
         let mut dispositions: HashMap<OperationId, RestartDisposition> = HashMap::new();
+        let mut rearmed_operations: HashSet<OperationId> = HashSet::new();
         for restart in &restart_snapshot {
             dispositions.insert(restart.entry.operation.id.clone(), restart.disposition);
+            if restart.rearmed {
+                rearmed_operations.insert(restart.entry.operation.id.clone());
+            }
             match restart.disposition {
                 RestartDisposition::Ready => {
                     ready_ids.insert(restart.entry.operation.id.clone());
@@ -955,7 +1044,7 @@ impl JournalExecutor {
             }
         }
         self.quarantined
-            .reconcile_failures(&dispositions, &statuses);
+            .reconcile_failures(&dispositions, &statuses, &rearmed_operations);
         // Re-derive the restart quarantine from the current snapshot: a
         // subject is quarantined exactly while it has an unresolved
         // InspectRequired operation, so an operator resolution un-quarantines
@@ -1125,6 +1214,7 @@ struct SchedulerState {
     quarantined: Arc<QuarantineState>,
     fatality: Arc<Mutex<Option<ExecutorFatality>>>,
     failure_events: Arc<Mutex<VecDeque<ExecutionFailure>>>,
+    live_compute_update_support: Arc<AtomicBool>,
 }
 
 async fn run_scheduler(
@@ -1139,6 +1229,7 @@ async fn run_scheduler(
         quarantined,
         fatality,
         failure_events,
+        live_compute_update_support,
     } = state;
     let mut report = ExecutionReport::default();
     let mut pending = VecDeque::new();
@@ -1190,11 +1281,13 @@ async fn run_scheduler(
             }
             let execution = execution.clone();
             let runtime = runtime.clone();
+            let live_compute_update_support = live_compute_update_support.clone();
             let operation_id = work.operation_id.clone();
             let work_locks = work.locks.clone();
             let task = tasks.spawn(async move {
                 let locks = work.locks.clone();
-                let result = execute_one(work, execution, runtime).await;
+                let result =
+                    execute_one(work, execution, runtime, live_compute_update_support).await;
                 (locks, result)
             });
             task_owners.insert(task.id(), operation_id);
@@ -1344,10 +1437,51 @@ impl WorkOutcome {
     }
 }
 
+/// #1204 B4.2: identify a Core-managed live-compute `UpdateVm` intent carriable
+/// by the durable journal entry. Only reservation-bearing compute-effect
+/// updates admitted while the VM was running or paused take the gated live
+/// path; stopped/next-boot updates preserve B4.1 behavior.
+fn events_have_pending_live_compute_progress(events: &[cellhv_core_types::OperationEvent]) -> bool {
+    let live_events: Vec<(String, serde_json::Value)> = events
+        .iter()
+        .filter(|event| {
+            event
+                .kind
+                .starts_with(cellhv_core_types::LIVE_COMPUTE_EVENT_PREFIX)
+        })
+        .map(|event| (event.kind.clone(), event.payload.clone()))
+        .collect();
+    if live_events.is_empty() {
+        return false;
+    }
+    cellhv_core_types::live_compute_event_sequence_keeps_pending(&live_events)
+}
+
+fn entry_is_live_compute_update(entry: &OperationJournalEntry) -> bool {
+    if entry.update_vm_effect != Some(cellhv_core_types::UpdateVmEffect::ComputeChanged) {
+        return false;
+    }
+    let Ok(Some(request)) = CanonicalRequest::try_from_value(&entry.request) else {
+        return false;
+    };
+    match request.command {
+        cellhv_core_operations::MutationCommand::UpdateVm { definition } => {
+            definition.compute.has_reservation()
+                && matches!(
+                    definition.observed_power_state,
+                    cellhv_core_types::ObservedPowerState::Running
+                        | cellhv_core_types::ObservedPowerState::Paused
+                )
+        }
+        _ => false,
+    }
+}
+
 async fn execute_one(
     work: Work,
     execution: ExecutionHandle,
     runtime: Arc<dyn CoreVmRuntime>,
+    live_compute_update_support: Arc<AtomicBool>,
 ) -> WorkOutcome {
     let claimed = match execution
         .claim_attempt(work.operation_id.clone(), work.attempt_token.clone())
@@ -1372,51 +1506,110 @@ async fn execute_one(
         // ambiguous, not quarantine-worthy.
         ClaimResult::Refused(_) => return WorkOutcome::ClaimRefused,
     };
-    let terminal = match runtime.execute(entry).await {
-        Ok(result) if valid_result(&result) => TerminalOutcome::Succeeded(result),
-        Ok(_) => {
-            return WorkOutcome::Failure(ExecutionFailure {
-                operation_id: Some(work.operation_id),
-                subject: work.subject.clone(),
-                code: ExecutionFailureCode::ResultInvalid,
-            })
+    let is_live_compute_update = entry_is_live_compute_update(&entry);
+    // A retry of an operation with unresolved durable live-compute progress
+    // must never be terminally closed by a gate/support withdrawal or
+    // deterministic preflight refusal: its earlier progress/result events
+    // would then keep the VM permanently pending while rearm rejects the
+    // terminal row. Keep such a retry non-terminal/InspectRequired so it stays
+    // rearmable and retryable.
+    let prior_pending = if is_live_compute_update {
+        match execution
+            .list_operation_events(work.operation_id.clone())
+            .await
+        {
+            Ok(events) => events_have_pending_live_compute_progress(&events),
+            Err(_) => true,
         }
-        Err(
-            error @ (RuntimeFailure::Unsupported
-            | RuntimeFailure::NetworkAttachmentRequiresStoppedVm),
-        ) => TerminalOutcome::Unsupported(error.into_json()),
-        // A post-side-effect outcome we cannot prove either way must not be
-        // recorded as terminal Failed: that would let a retry/replacement
-        // operation re-issue the side effect. Leave the operation Running and
-        // hand it to the scheduler's abandonment path, which marks it
-        // InspectRequired and failure-quarantines its subject until an
-        // operator resolves it.
-        Err(RuntimeFailure::Ambiguous) => {
-            return WorkOutcome::Failure(ExecutionFailure {
-                operation_id: Some(work.operation_id),
-                subject: work.subject,
-                code: ExecutionFailureCode::RuntimeAmbiguous,
-            })
+    } else {
+        false
+    };
+    let deferred_retry = |operation_id: OperationId, subject: OperationSubject| {
+        WorkOutcome::Failure(ExecutionFailure {
+            operation_id: Some(operation_id),
+            subject,
+            code: ExecutionFailureCode::RuntimeLiveComputeRetryDeferred,
+        })
+    };
+    let terminal = if is_live_compute_update
+        && (!live_compute_update_support.load(Ordering::SeqCst)
+            || !runtime.live_compute_update_support())
+    {
+        if prior_pending {
+            return deferred_retry(work.operation_id, work.subject);
         }
-        // Migration post-send/post-cutover unknown outcomes are never
-        // terminal-Failed (which could look retryable) and never retried or
-        // resumed: leave the operation Running, mark it InspectRequired via
-        // the abandonment path, and failure-quarantine the VM subject.
-        Err(RuntimeFailure::MigrationCutoverUnknown) => {
-            return WorkOutcome::Failure(ExecutionFailure {
-                operation_id: Some(work.operation_id),
-                subject: work.subject,
-                code: ExecutionFailureCode::MigrationCutoverUnknown,
-            })
+        // Claim-time default-off support re-check: refuse typed terminally
+        // before runtime dispatch, with no VMM/config side effect.
+        TerminalOutcome::Unsupported(serde_json::json!({
+            "code": "LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN",
+            "reason": "live compute update support proof is absent or unproven at executor claim; no VMM or persisted-config side effect was performed",
+        }))
+    } else {
+        match runtime.execute(entry).await {
+            Ok(result) if valid_result(&result) => TerminalOutcome::Succeeded(result),
+            Ok(_) => {
+                return WorkOutcome::Failure(ExecutionFailure {
+                    operation_id: Some(work.operation_id),
+                    subject: work.subject.clone(),
+                    code: ExecutionFailureCode::ResultInvalid,
+                })
+            }
+            Err(
+                error @ (RuntimeFailure::Unsupported
+                | RuntimeFailure::NetworkAttachmentRequiresStoppedVm
+                | RuntimeFailure::LiveComputeUpdateSupportUnproven
+                | RuntimeFailure::LiveComputeUpdateFeatureDisabled),
+            ) if !(is_live_compute_update && prior_pending) => {
+                TerminalOutcome::Unsupported(error.into_json())
+            }
+            // A post-side-effect outcome we cannot prove either way must not be
+            // recorded as terminal Failed: that would let a retry/replacement
+            // operation re-issue the side effect. Leave the operation Running and
+            // hand it to the scheduler's abandonment path, which marks it
+            // InspectRequired and failure-quarantines its subject until an
+            // operator resolves it.
+            Err(RuntimeFailure::Ambiguous) => {
+                return WorkOutcome::Failure(ExecutionFailure {
+                    operation_id: Some(work.operation_id),
+                    subject: work.subject,
+                    code: ExecutionFailureCode::RuntimeAmbiguous,
+                })
+            }
+            // A partial live-compute update is durable and retryable, never a
+            // terminal Failed outcome: leave the operation Running so the
+            // scheduler marks it InspectRequired and quarantines the VM until
+            // an explicit same-operation retry converges the remaining
+            // dimension.
+            Err(RuntimeFailure::LiveComputeUpdatePartial) => {
+                return WorkOutcome::Failure(ExecutionFailure {
+                    operation_id: Some(work.operation_id),
+                    subject: work.subject,
+                    code: ExecutionFailureCode::RuntimeLiveComputePartial,
+                })
+            }
+            // Migration post-send/post-cutover unknown outcomes are never
+            // terminal-Failed (which could look retryable) and never retried or
+            // resumed: leave the operation Running, mark it InspectRequired via
+            // the abandonment path, and failure-quarantine the VM subject.
+            Err(RuntimeFailure::MigrationCutoverUnknown) => {
+                return WorkOutcome::Failure(ExecutionFailure {
+                    operation_id: Some(work.operation_id),
+                    subject: work.subject,
+                    code: ExecutionFailureCode::MigrationCutoverUnknown,
+                })
+            }
+            Err(RuntimeFailure::MigrationActivationFailed) => {
+                return WorkOutcome::Failure(ExecutionFailure {
+                    operation_id: Some(work.operation_id),
+                    subject: work.subject,
+                    code: ExecutionFailureCode::MigrationActivationFailed,
+                })
+            }
+            Err(_) if is_live_compute_update && prior_pending => {
+                return deferred_retry(work.operation_id, work.subject);
+            }
+            Err(error) => TerminalOutcome::Failed(error.into_json()),
         }
-        Err(RuntimeFailure::MigrationActivationFailed) => {
-            return WorkOutcome::Failure(ExecutionFailure {
-                operation_id: Some(work.operation_id),
-                subject: work.subject,
-                code: ExecutionFailureCode::MigrationActivationFailed,
-            })
-        }
-        Err(error) => TerminalOutcome::Failed(error.into_json()),
     };
     match execution
         .finish(work.operation_id.clone(), work.attempt_token, terminal)

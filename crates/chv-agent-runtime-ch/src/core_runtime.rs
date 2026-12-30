@@ -51,8 +51,8 @@ use cellhv_core_operations::{
 };
 use cellhv_core_types::{
     canonical_request_fingerprint, migration_cancel_operation_id, migration_operation_id,
-    MigrationId, MigrationMode, MigrationPhase, MigrationRole, ObservedPowerState, OperationKind,
-    RequestedPowerState, StorageAttachmentRef, VmDefinition, VmId,
+    MigrationId, MigrationMode, MigrationPhase, MigrationRole, ObservedPowerState, OperationId,
+    OperationKind, RequestedPowerState, StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
@@ -815,6 +815,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// Doc-hidden integration-test one-shot writer-failure injection for the
     /// initial create-time media/boot-order sidecar. `false` in production.
     debug_fail_initial_media_persist: AtomicBool,
+    /// #1204 B4.2 default-false internal live-compute execution support gate.
+    /// Production never sets this in B4.2; the runtime refuses live compute
+    /// intents typed unless this explicit internal proof is enabled.
+    live_compute_update_support: AtomicBool,
 }
 
 /// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
@@ -859,6 +863,179 @@ impl MaterializationRevalidationError {
     }
 }
 
+/// #1204 B4.2 durable per-dimension live-compute progress sink backed by the
+/// existing Core operation-events table through the bound `AuthorityHandle`.
+/// Event IDs are deterministic per operation/dimension/phase/target/observed/
+/// attempt; latest durable progress is seeded from prior events so replay or
+/// retry inspects instead of resending.
+struct RuntimeLiveComputeProgressSink {
+    authority: AuthorityHandle,
+    operation_id: OperationId,
+    vm_id: VmId,
+    latest: Mutex<
+        HashMap<
+            cellhv_core_types::LiveComputeDimension,
+            (cellhv_core_types::LiveComputeProgressPhase, u64),
+        >,
+    >,
+}
+
+impl RuntimeLiveComputeProgressSink {
+    fn new(
+        authority: AuthorityHandle,
+        operation_id: OperationId,
+        vm_id: VmId,
+        latest: HashMap<
+            cellhv_core_types::LiveComputeDimension,
+            (cellhv_core_types::LiveComputeProgressPhase, u64),
+        >,
+    ) -> Self {
+        Self {
+            authority,
+            operation_id,
+            vm_id,
+            latest: Mutex::new(latest),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl chv_hypervisor_api::LiveComputeProgressSink for RuntimeLiveComputeProgressSink {
+    async fn record_progress(
+        &self,
+        dimension: cellhv_core_types::LiveComputeDimension,
+        phase: cellhv_core_types::LiveComputeProgressPhase,
+        target: u64,
+        observed: u64,
+        attempt: u32,
+        error_code: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<(), ChvError> {
+        use cellhv_core_types::{
+            live_compute_progress_event_id, LiveComputeProgressEvent,
+            LIVE_COMPUTE_EVENT_SCHEMA_VERSION, LIVE_COMPUTE_PROGRESS_KIND,
+        };
+        let event = LiveComputeProgressEvent {
+            schema_version: LIVE_COMPUTE_EVENT_SCHEMA_VERSION,
+            dimension,
+            phase,
+            target,
+            observed,
+            attempt,
+            error_code: error_code.map(str::to_string),
+            reason: reason.map(str::to_string),
+        };
+        event.validate().map_err(|_| ChvError::Internal {
+            reason: "live compute progress event validation failed".to_string(),
+        })?;
+        let payload = serde_json::to_value(&event).map_err(|_| ChvError::Internal {
+            reason: "live compute progress event serialization failed".to_string(),
+        })?;
+        let event_id = live_compute_progress_event_id(
+            self.operation_id.as_str(),
+            dimension,
+            phase,
+            target,
+            observed,
+            attempt,
+        );
+        self.authority
+            .append_operation_event(
+                self.operation_id.clone(),
+                event_id,
+                LIVE_COMPUTE_PROGRESS_KIND.to_string(),
+                payload,
+            )
+            .await
+            .map_err(|error| {
+                warn!(
+                    error = ?error,
+                    operation_id = self.operation_id.as_str(),
+                    vm_id = self.vm_id.as_str(),
+                    "durable live compute progress event append failed"
+                );
+                ChvError::Internal {
+                    reason: "durable live compute progress event append failed".to_string(),
+                }
+            })?;
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(dimension, (phase, target));
+        Ok(())
+    }
+
+    fn latest_progress(
+        &self,
+        dimension: cellhv_core_types::LiveComputeDimension,
+    ) -> Option<(cellhv_core_types::LiveComputeProgressPhase, u64)> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&dimension)
+            .copied()
+    }
+}
+
+/// Append one validated operation-level live-compute result event.
+#[allow(clippy::too_many_arguments)]
+async fn append_runtime_live_compute_result(
+    authority: &AuthorityHandle,
+    operation_id: &OperationId,
+    phase: cellhv_core_types::LiveComputeResultPhase,
+    confirmed_dimensions: Vec<cellhv_core_types::LiveComputeDimension>,
+    targets: cellhv_core_types::LiveComputeResultTargets,
+    attempt: u32,
+    error_code: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), ChvError> {
+    use cellhv_core_types::{
+        live_compute_result_event_id, LiveComputeResultEvent, LIVE_COMPUTE_EVENT_SCHEMA_VERSION,
+        LIVE_COMPUTE_RESULT_KIND,
+    };
+    let event = LiveComputeResultEvent {
+        schema_version: LIVE_COMPUTE_EVENT_SCHEMA_VERSION,
+        phase,
+        confirmed_dimensions: confirmed_dimensions.clone(),
+        targets: targets.clone(),
+        attempt,
+        error_code: error_code.map(str::to_string),
+        reason: reason.map(str::to_string),
+    };
+    event.validate().map_err(|_| ChvError::Internal {
+        reason: "live compute result event validation failed".to_string(),
+    })?;
+    let payload = serde_json::to_value(&event).map_err(|_| ChvError::Internal {
+        reason: "live compute result event serialization failed".to_string(),
+    })?;
+    let event_id = live_compute_result_event_id(
+        operation_id.as_str(),
+        phase,
+        &confirmed_dimensions,
+        &targets,
+        attempt,
+    );
+    authority
+        .append_operation_event(
+            operation_id.clone(),
+            event_id,
+            LIVE_COMPUTE_RESULT_KIND.to_string(),
+            payload,
+        )
+        .await
+        .map_err(|error| {
+            warn!(
+                error = ?error,
+                operation_id = operation_id.as_str(),
+                "durable live compute result event append failed"
+            );
+            ChvError::Internal {
+                reason: "durable live compute result event append failed".to_string(),
+            }
+        })?;
+    Ok(())
+}
+
 impl CloudHypervisorCoreRuntime {
     pub fn new(
         adapter: Arc<dyn CloudHypervisorAdapter>,
@@ -891,6 +1068,7 @@ impl CloudHypervisorCoreRuntime {
             volume_generation: Arc::new(AssumeVolumeUnobserved),
             media_roots: Vec::new(),
             debug_fail_initial_media_persist: AtomicBool::new(false),
+            live_compute_update_support: AtomicBool::new(false),
         }
     }
 
@@ -962,6 +1140,23 @@ impl CloudHypervisorCoreRuntime {
     pub fn with_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.media_roots = roots;
         self
+    }
+
+    /// #1204 B4.2 internal default-false live-compute execution support proof.
+    /// Production wiring must leave this false in B4.2; tests opt in through
+    /// this explicit internal seam. No public capability token or
+    /// advertisement is implied.
+    pub fn with_live_compute_update_support(self, supported: bool) -> Self {
+        self.live_compute_update_support
+            .store(supported, Ordering::SeqCst);
+        self
+    }
+
+    /// Mutable form of the internal live-compute support gate for compositions
+    /// that hold `Arc<CloudHypervisorCoreRuntime>`.
+    pub fn set_live_compute_update_support(&self, supported: bool) {
+        self.live_compute_update_support
+            .store(supported, Ordering::SeqCst);
     }
 
     /// Doc-hidden integration-test seam: make the next create-time initial
@@ -1734,7 +1929,60 @@ impl CloudHypervisorCoreRuntime {
                 );
                 RuntimeFailure::Ambiguous
             }
+            ChvError::Precondition { code, reason } => {
+                if let Some(failure) = Self::live_compute_failure_for_code(&code) {
+                    warn!(
+                        code = %code,
+                        reason = %reason,
+                        "live compute update refused with typed precondition"
+                    );
+                    failure
+                } else {
+                    Self::map_err(ChvError::Precondition { code, reason })
+                }
+            }
             other => Self::map_err(other),
+        }
+    }
+
+    /// Map #1204 B4.2 live-compute refusal codes to typed runtime failures so
+    /// the stable public code survives into the journal terminal error body.
+    fn live_compute_failure_for_code(code: &str) -> Option<RuntimeFailure> {
+        match code {
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_FEATURE_DISABLED => {
+                Some(RuntimeFailure::LiveComputeUpdateFeatureDisabled)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN => {
+                Some(RuntimeFailure::LiveComputeUpdateSupportUnproven)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_CAS_REQUIRED => {
+                Some(RuntimeFailure::LiveComputeUpdateCasRequired)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED => {
+                Some(RuntimeFailure::LiveComputeUpdateReservationRequired)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH => {
+                Some(RuntimeFailure::LiveComputeUpdateReservationMismatch)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED => {
+                Some(RuntimeFailure::LiveComputeUpdateShrinkUnsupported)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION => {
+                Some(RuntimeFailure::LiveComputeUpdateOutOfReservation)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED => {
+                Some(RuntimeFailure::LiveComputeUpdateMethodUnsupported)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS => {
+                Some(RuntimeFailure::LiveComputeUpdateUnresolvedProgress)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED => {
+                Some(RuntimeFailure::LiveComputeUpdateStateUnsupported)
+            }
+            cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN => {
+                Some(RuntimeFailure::LiveComputeUpdateGranularityUnproven)
+            }
+            _ => None,
         }
     }
 
@@ -7451,6 +7699,283 @@ impl CloudHypervisorCoreRuntime {
     /// post-effect failures map to `RuntimeFailure::Ambiguous` so the executor
     /// keeps the operation inspect-required instead of terminally failing or
     /// blindly retrying.
+    /// #1204 B4.2 gated live-compute `UpdateVm` convergence. Inspects durable
+    /// operation events first (terminal replay never dispatches; ambiguous
+    /// recovery seeds prior state so no dimension resends blindly), routes
+    /// through the reservation-aware live adapter seam with the durable
+    /// per-dimension progress sink, and persists the single validated
+    /// operation-level result marker.
+    async fn live_update_vm_compute(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+        definition: &VmDefinition,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        use cellhv_core_types::{
+            live_compute_event_sequence_keeps_pending, LiveComputeDimension, LiveComputeEvent,
+            LiveComputeProgressPhase, LiveComputeResultEvent, LiveComputeResultPhase,
+            LiveComputeResultTargets, LIVE_COMPUTE_EVENT_PREFIX,
+        };
+        if !self.live_compute_update_support.load(Ordering::SeqCst) {
+            return Err(RuntimeFailure::LiveComputeUpdateSupportUnproven);
+        }
+        let Some(authority) = self.bound_migration_authority() else {
+            warn!(
+                vm_id = definition.id.as_str(),
+                operation_id = op_id,
+                "live compute update refused: no durable Core authority is bound"
+            );
+            return Err(RuntimeFailure::LiveComputeUpdateSupportUnproven);
+        };
+        let operation_id = OperationId::new(op_id).map_err(|_| RuntimeFailure::InvalidRequest)?;
+        let vm_id = definition.id.clone();
+        let events = authority
+            .list_operation_events(operation_id.clone())
+            .await
+            .map_err(|error| {
+                warn!(
+                    error = ?error,
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    "cannot read durable live compute events before dispatch"
+                );
+                RuntimeFailure::Internal
+            })?;
+        let mut latest = HashMap::new();
+        let mut latest_result: Option<LiveComputeResultEvent> = None;
+        let mut sequence = Vec::new();
+        for event in &events {
+            if !event.kind.starts_with(LIVE_COMPUTE_EVENT_PREFIX) {
+                continue;
+            }
+            sequence.push((event.kind.clone(), event.payload.clone()));
+            match LiveComputeEvent::parse(&event.kind, &event.payload) {
+                Ok(Some(LiveComputeEvent::Progress(progress))) => {
+                    latest.insert(progress.dimension, (progress.phase, progress.target));
+                }
+                Ok(Some(LiveComputeEvent::Result(result))) => {
+                    latest_result = Some(result);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return Err(RuntimeFailure::LiveComputeUpdateUnresolvedProgress);
+                }
+            }
+        }
+        // A clean validated terminal result converges replay without any
+        // runtime/VMM dispatch. A malformed or premature terminal marker is
+        // refused fail-closed instead of being trusted.
+        if !sequence.is_empty() && !live_compute_event_sequence_keeps_pending(&sequence) {
+            info!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                "live compute terminal result already durable; replay dispatches no VMM call"
+            );
+            return Ok(None);
+        }
+        if let Some(result) = &latest_result {
+            if result.phase == LiveComputeResultPhase::Converged {
+                return Err(RuntimeFailure::LiveComputeUpdateUnresolvedProgress);
+            }
+            if result.phase == LiveComputeResultPhase::Ambiguous {
+                // Operation-wide ambiguity is not attributable to one
+                // dimension; seed any dimension without a progress marker as
+                // ambiguous so recovery inspects live state instead of
+                // blindly resending it.
+                for (dimension, target) in [
+                    (
+                        LiveComputeDimension::Cpu,
+                        u64::from(definition.compute.vcpus),
+                    ),
+                    (
+                        LiveComputeDimension::Memory,
+                        definition.compute.memory_bytes,
+                    ),
+                ] {
+                    latest
+                        .entry(dimension)
+                        .or_insert((LiveComputeProgressPhase::Ambiguous, target));
+                }
+            }
+        }
+        let attempt = operation.operation.attempt_count.max(1);
+        let targets = LiveComputeResultTargets {
+            cpu: Some(u64::from(definition.compute.vcpus)),
+            memory: Some(definition.compute.memory_bytes),
+        };
+        let sink = RuntimeLiveComputeProgressSink::new(
+            authority.clone(),
+            operation_id.clone(),
+            vm_id.clone(),
+            latest,
+        );
+        let outcome = match self
+            .adapter
+            .live_update_vm_compute_spec(
+                definition.id.as_str(),
+                &definition.compute,
+                definition.platform.as_ref(),
+                Some(op_id),
+                attempt,
+                &sink,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let mapped = Self::map_update_err(error);
+                if matches!(mapped, RuntimeFailure::Ambiguous) {
+                    if let Err(error) = append_runtime_live_compute_result(
+                        &authority,
+                        &operation_id,
+                        LiveComputeResultPhase::Ambiguous,
+                        Vec::new(),
+                        targets,
+                        attempt,
+                        Some("LIVE_COMPUTE_OUTCOME_AMBIGUOUS"),
+                        Some("live compute outcome is ambiguous; inspect before retrying"),
+                    )
+                    .await
+                    {
+                        warn!(error = ?error, operation_id = op_id, "live compute ambiguous result marker could not be recorded");
+                    }
+                }
+                return Err(mapped);
+            }
+        };
+        match outcome {
+            chv_hypervisor_api::LiveComputeUpdateOutcome::AlreadyConverged {
+                observed_cpus,
+                observed_memory_bytes,
+            }
+            | chv_hypervisor_api::LiveComputeUpdateOutcome::Converged {
+                observed_cpus,
+                observed_memory_bytes,
+            } => {
+                if let Err(error) = append_runtime_live_compute_result(
+                    &authority,
+                    &operation_id,
+                    LiveComputeResultPhase::Converged,
+                    vec![
+                        cellhv_core_types::LiveComputeDimension::Cpu,
+                        cellhv_core_types::LiveComputeDimension::Memory,
+                    ],
+                    targets,
+                    attempt,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    warn!(
+                        error = ?error,
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        "live compute converged result marker could not be recorded; leaving operation for inspection"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
+                }
+                info!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    cpus = definition.compute.vcpus,
+                    memory_bytes = definition.compute.memory_bytes,
+                    observed_cpus,
+                    observed_memory_bytes,
+                    "vm live compute update converged"
+                );
+                Ok(None)
+            }
+            chv_hypervisor_api::LiveComputeUpdateOutcome::Partial {
+                confirmed_cpu_target,
+                confirmed_memory_target,
+                observed_cpus,
+                observed_memory_bytes,
+            } => {
+                let mut confirmed = Vec::new();
+                if confirmed_cpu_target.is_some() {
+                    confirmed.push(cellhv_core_types::LiveComputeDimension::Cpu);
+                }
+                if confirmed_memory_target.is_some() {
+                    confirmed.push(cellhv_core_types::LiveComputeDimension::Memory);
+                }
+                if confirmed.is_empty() {
+                    return Err(RuntimeFailure::Internal);
+                }
+                if let Err(error) = append_runtime_live_compute_result(
+                    &authority,
+                    &operation_id,
+                    LiveComputeResultPhase::Partial,
+                    confirmed,
+                    targets,
+                    attempt,
+                    Some(cellhv_core_types::LIVE_COMPUTE_UPDATE_PARTIAL),
+                    Some(
+                        "at least one live compute dimension was confirmed; retry the same operation to converge the remaining dimension",
+                    ),
+                )
+                .await
+                {
+                    warn!(
+                        error = ?error,
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        "live compute partial result marker could not be recorded; leaving operation for inspection"
+                    );
+                    return Err(RuntimeFailure::Ambiguous);
+                }
+                info!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    observed_cpus,
+                    observed_memory_bytes,
+                    "vm live compute update recorded truthful partial convergence"
+                );
+                Err(RuntimeFailure::LiveComputeUpdatePartial)
+            }
+            chv_hypervisor_api::LiveComputeUpdateOutcome::Ambiguous {
+                dimension,
+                error_code,
+                reason,
+            } => {
+                if dimension.is_none() {
+                    let safe_code = if !error_code.is_empty()
+                        && error_code.len() <= 96
+                        && error_code
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    {
+                        error_code.as_str()
+                    } else {
+                        "LIVE_COMPUTE_OUTCOME_AMBIGUOUS"
+                    };
+                    if let Err(error) = append_runtime_live_compute_result(
+                        &authority,
+                        &operation_id,
+                        LiveComputeResultPhase::Ambiguous,
+                        Vec::new(),
+                        targets,
+                        attempt,
+                        Some(safe_code),
+                        Some("live compute outcome is ambiguous; inspect before retrying"),
+                    )
+                    .await
+                    {
+                        warn!(error = ?error, operation_id = op_id, "live compute ambiguous result marker could not be recorded");
+                    }
+                }
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    dimension = ?dimension,
+                    "vm live compute update outcome is ambiguous; leaving operation for inspection"
+                );
+                let _ = reason;
+                Err(RuntimeFailure::Ambiguous)
+            }
+        }
+    }
+
     async fn update_vm(
         &self,
         operation: &OperationJournalEntry,
@@ -7558,6 +8083,18 @@ impl CloudHypervisorCoreRuntime {
                 }
             }
             return Ok(None);
+        }
+        let live_compute_intent = operation.update_vm_effect
+            == Some(cellhv_core_types::UpdateVmEffect::ComputeChanged)
+            && definition.compute.has_reservation()
+            && matches!(
+                definition.observed_power_state,
+                ObservedPowerState::Running | ObservedPowerState::Paused
+            );
+        if live_compute_intent {
+            return self
+                .live_update_vm_compute(operation, op_id, &definition)
+                .await;
         }
         let outcome = self
             .adapter
@@ -14006,6 +14543,10 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 *poisoned.into_inner() = Some(authority);
             }
         }
+    }
+
+    fn live_compute_update_support(&self) -> bool {
+        self.live_compute_update_support.load(Ordering::SeqCst)
     }
 }
 

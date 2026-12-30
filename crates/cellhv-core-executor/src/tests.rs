@@ -906,6 +906,783 @@ async fn task_panic_is_fatal_and_sticky() {
     stop(f).await;
 }
 
+async fn seed_live_compute_update_fixture(op: &str) -> (Fixture, OperationId, SubmitMutation) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CoreStore::create_new(&dir.path().join("core.db")).unwrap();
+    let mut service = OperationService::new(store);
+    service.set_compute_reservation_support(true);
+    service.set_live_compute_update_support(true);
+    let (authority, execution, join) = AuthorityActor::spawn_with_execution(service, 32).unwrap();
+    let f = Fixture {
+        _dir: dir,
+        authority,
+        execution,
+        join,
+    };
+    let vm_id = VmId::new("live-vm").unwrap();
+    let create_definition = VmDefinition {
+        balloon: None,
+        id: vm_id.clone(),
+        display_name: None,
+        description: None,
+        labels: std::collections::BTreeMap::new(),
+        name: "live-vm".into(),
+        boot: BootSpec::new("/kernel").unwrap(),
+        compute: ComputeSpec::new_with_reservation(
+            2,
+            1024,
+            None,
+            None,
+            Some(8),
+            Some(4096),
+            Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+        )
+        .unwrap(),
+        storage: vec![],
+        networks: vec![],
+        requested_power_state: RequestedPowerState::Stopped,
+        observed_power_state: ObservedPowerState::Unknown,
+        resource_version: ResourceVersion::ONE,
+        cloud_init_userdata: None,
+        hypervisor_tuning: None,
+        vsock: None,
+        platform: None,
+        media: Vec::new(),
+        boot_order: Vec::new(),
+    };
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: OperationId::new("create-live-vm").unwrap(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("create-live-vm").unwrap(),
+            expected_vm_version: Some(ResourceVersion::ONE),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-create-live-vm".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::CreateVm {
+                definition: create_definition,
+            },
+        })
+        .await
+        .unwrap();
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime, 1, 4).unwrap();
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    f.authority
+        .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Running)
+        .await
+        .unwrap();
+    let current = f.authority.vm(vm_id.clone()).await.unwrap();
+    let start_version = current.resource_version;
+    f.authority
+        .submit(SubmitMutation {
+            operation_id: OperationId::new("start-live-vm").unwrap(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("start-live-vm").unwrap(),
+            expected_vm_version: Some(start_version),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-start-live-vm".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+        })
+        .await
+        .unwrap();
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime, 1, 4).unwrap();
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    let current = f.authority.vm(vm_id).await.unwrap();
+    let mut growth = current.clone();
+    growth.resource_version = current.resource_version.next().unwrap();
+    growth.compute = ComputeSpec::new_with_reservation(
+        4,
+        2048,
+        None,
+        None,
+        Some(8),
+        Some(4096),
+        Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+    )
+    .unwrap();
+    let operation_id = OperationId::new(op).unwrap();
+    let update_submission = SubmitMutation {
+        operation_id: operation_id.clone(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(current.resource_version),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: format!("external-{op}"),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::UpdateVm { definition: growth },
+    };
+    f.authority.submit(update_submission.clone()).await.unwrap();
+    (f, operation_id, update_submission)
+}
+
+#[tokio::test]
+async fn b4_2_executor_rechecks_live_gate_and_runtime_support_under_claim() {
+    struct LiveGateRuntime {
+        calls: AtomicUsize,
+        support: bool,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for LiveGateRuntime {
+        async fn execute(
+            &self,
+            _: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn live_compute_update_support(&self) -> bool {
+            self.support
+        }
+    }
+
+    // 1. Default-off executor gate refuses terminally before runtime dispatch.
+    let (f, op_id, _) = seed_live_compute_update_fixture("live-update-gated").await;
+    let runtime = Arc::new(LiveGateRuntime {
+        calls: AtomicUsize::new(0),
+        support: true,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    assert!(!executor.live_compute_update_support());
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![op_id.clone()]);
+    executor.shutdown().await.unwrap();
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "default-off executor gate must not dispatch to runtime"
+    );
+    let entry = f.authority.operation(op_id).await.unwrap();
+    assert_eq!(entry.operation.status, OperationStatus::Unsupported);
+    assert_eq!(
+        entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN")
+    );
+    stop(f).await;
+
+    // 2. Enabled executor gate still refuses when runtime support is unproven.
+    let (f, op_id, _) = seed_live_compute_update_fixture("live-update-runtime-unproven").await;
+    let runtime = Arc::new(LiveGateRuntime {
+        calls: AtomicUsize::new(0),
+        support: false,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    executor.set_live_compute_update_support(true);
+    assert!(executor.live_compute_update_support());
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "unproven runtime support must not dispatch to runtime"
+    );
+    let entry = f.authority.operation(op_id).await.unwrap();
+    assert_eq!(entry.operation.status, OperationStatus::Unsupported);
+    assert_eq!(
+        entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN")
+    );
+    stop(f).await;
+
+    // 3. Both gates proven: runtime executes and succeeds.
+    let (f, op_id, _) = seed_live_compute_update_fixture("live-update-allowed").await;
+    let runtime = Arc::new(LiveGateRuntime {
+        calls: AtomicUsize::new(0),
+        support: true,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    executor.set_live_compute_update_support(true);
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+    let entry = f.authority.operation(op_id).await.unwrap();
+    assert_eq!(entry.operation.status, OperationStatus::Succeeded);
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn b4_2_executor_partial_live_compute_is_inspectable_retryable_and_only_converged_succeeds() {
+    struct PartialThenConvergedRuntime {
+        calls: AtomicUsize,
+        authority: cellhv_core_operations::AuthorityHandle,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for PartialThenConvergedRuntime {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let operation_id = entry.operation.id.clone();
+            let attempt = entry.operation.attempt_count.max(1);
+            let targets = cellhv_core_types::LiveComputeResultTargets {
+                cpu: Some(4),
+                memory: Some(2048),
+            };
+            if call == 0 {
+                let confirmed = vec![cellhv_core_types::LiveComputeDimension::Cpu];
+                let event_id = cellhv_core_types::live_compute_result_event_id(
+                    operation_id.as_str(),
+                    cellhv_core_types::LiveComputeResultPhase::Partial,
+                    &confirmed,
+                    &targets,
+                    attempt,
+                );
+                self.authority
+                    .append_operation_event(
+                        operation_id,
+                        event_id,
+                        cellhv_core_types::LIVE_COMPUTE_RESULT_KIND.to_owned(),
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "phase": "partial",
+                            "confirmed_dimensions": ["cpu"],
+                            "targets": {"cpu": 4, "memory": 2048},
+                            "attempt": attempt,
+                            "error_code": "LIVE_COMPUTE_UPDATE_PARTIAL",
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                Err(RuntimeFailure::LiveComputeUpdatePartial)
+            } else {
+                let confirmed = vec![
+                    cellhv_core_types::LiveComputeDimension::Cpu,
+                    cellhv_core_types::LiveComputeDimension::Memory,
+                ];
+                let event_id = cellhv_core_types::live_compute_result_event_id(
+                    operation_id.as_str(),
+                    cellhv_core_types::LiveComputeResultPhase::Converged,
+                    &confirmed,
+                    &targets,
+                    attempt,
+                );
+                self.authority
+                    .append_operation_event(
+                        operation_id,
+                        event_id,
+                        cellhv_core_types::LIVE_COMPUTE_RESULT_KIND.to_owned(),
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "phase": "converged",
+                            "confirmed_dimensions": ["cpu", "memory"],
+                            "targets": {"cpu": 4, "memory": 2048},
+                            "attempt": attempt,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                Ok(None)
+            }
+        }
+        fn live_compute_update_support(&self) -> bool {
+            true
+        }
+    }
+
+    let (f, op_id, update_submission) =
+        seed_live_compute_update_fixture("live-update-partial-retry").await;
+    let vm_subject = OperationSubject::Vm(VmId::new("live-vm").unwrap());
+    let runtime = Arc::new(PartialThenConvergedRuntime {
+        calls: AtomicUsize::new(0),
+        authority: f.authority.clone(),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    executor.set_live_compute_update_support(true);
+    let first_scan = executor.scan_ready().await.unwrap();
+    assert_eq!(first_scan.scheduled, vec![op_id.clone()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if f.authority
+            .operation(op_id.clone())
+            .await
+            .unwrap()
+            .recovery_assessment
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "partial live-compute operation was never abandoned/marked InspectRequired"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let failure_events = executor.drain_failure_events();
+    assert!(
+        failure_events.iter().any(|failure| {
+            failure.code == ExecutionFailureCode::RuntimeLiveComputePartial
+                && failure.operation_id.as_ref() == Some(&op_id)
+        }),
+        "partial outcome must be reported as a non-terminal failure: {failure_events:?}"
+    );
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+
+    let entry = f.authority.operation(op_id.clone()).await.unwrap();
+    assert_eq!(
+        entry.operation.status,
+        OperationStatus::Running,
+        "partial live-compute must remain non-terminal and inspectable, not Failed"
+    );
+    assert!(entry.error.is_none());
+    assert!(executor.quarantined.contains(&vm_subject));
+    let restarts = f.execution.restart_operations().await.unwrap();
+    let restart = restarts
+        .iter()
+        .find(|restart| restart.entry.operation.id == op_id)
+        .expect("partial operation must be visible in restart/inspect snapshot");
+    assert_eq!(restart.disposition, RestartDisposition::InspectRequired);
+    assert!(!restart.rearmed);
+    let assessment = restart
+        .recovery_assessment
+        .as_ref()
+        .expect("abandonment marker must be durable");
+    assert_eq!(
+        assessment.classification,
+        cellhv_core_store::RecoveryClassification::ExitedOwned
+    );
+    assert_eq!(
+        assessment.disposition,
+        cellhv_core_store::RecoveryDisposition::ExitedPendingPolicy
+    );
+    let events = f
+        .authority
+        .list_operation_events(op_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "operation.failed" || event.kind == "operation.succeeded"),
+        "partial result must not be terminalized: {events:?}"
+    );
+
+    // A scan before retry reports the operation InspectRequired and must not
+    // dispatch it again or consume its lock.
+    let inspect_scan = executor.scan_ready().await.unwrap();
+    assert!(inspect_scan.inspect_required.contains(&op_id));
+    assert!(inspect_scan.scheduled.is_empty());
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+
+    // Conflicting/same-desired new UpdateVm operations are refused while the
+    // non-terminal live-compute operation is unresolved, naming its id.
+    let current = f.authority.vm(VmId::new("live-vm").unwrap()).await.unwrap();
+    let conflict_op = OperationId::new("live-update-conflict-during-partial").unwrap();
+    let mut conflict = current.clone();
+    conflict.resource_version = current.resource_version.next().unwrap();
+    conflict.compute = ComputeSpec::new_with_reservation(
+        5,
+        2048,
+        None,
+        None,
+        Some(8),
+        Some(4096),
+        Some(cellhv_core_types::MemoryHotplugMethod::Acpi),
+    )
+    .unwrap();
+    let conflict_error = f
+        .authority
+        .submit(SubmitMutation {
+            operation_id: conflict_op.clone(),
+            idempotency_scope: "test".into(),
+            idempotency_key: IdempotencyKey::new("live-update-conflict-during-partial").unwrap(),
+            expected_vm_version: Some(current.resource_version),
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_owned(),
+                external_operation_id: "external-conflict-during-partial".to_owned(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: None,
+            },
+            command: MutationCommand::UpdateVm {
+                definition: conflict,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            conflict_error,
+            cellhv_core_operations::AuthorityActorError::Service(
+                cellhv_core_operations::OperationServiceError::Refused { ref code, ref reason }
+            ) if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS
+                && reason.contains(op_id.as_str())
+        ),
+        "conflicting UpdateVm must be refused naming unresolved op: {conflict_error:?}"
+    );
+    assert!(f.authority.operation(conflict_op).await.is_err());
+
+    // Explicit same-operation retry re-arms only this operation and releases
+    // the failure quarantine; no new operation id/idempotency key is needed.
+    let rearmed = f.authority.submit(update_submission).await.unwrap();
+    assert_eq!(
+        rearmed.disposition,
+        cellhv_core_operations::Acceptance::Replay
+    );
+    assert_eq!(rearmed.operation.id, op_id);
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+    assert_eq!(rearmed.operation.attempt_count, 0);
+    let rearmed_restarts = f.execution.restart_operations().await.unwrap();
+    let rearmed_restart = rearmed_restarts
+        .iter()
+        .find(|restart| restart.entry.operation.id == op_id)
+        .expect("rearmed operation must be restart-visible");
+    assert_eq!(rearmed_restart.disposition, RestartDisposition::Ready);
+    assert!(rearmed_restart.rearmed);
+
+    let retry_scan = executor.scan_ready().await.unwrap();
+    assert_eq!(retry_scan.scheduled, vec![op_id.clone()]);
+    assert!(retry_scan.quarantined.is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let completed = f.authority.operation(op_id.clone()).await.unwrap();
+        if completed.operation.status == OperationStatus::Succeeded {
+            assert!(completed.error.is_none());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retried live-compute operation never reached terminal success"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 2);
+    let completed = f.authority.operation(op_id.clone()).await.unwrap();
+    assert_eq!(completed.operation.status, OperationStatus::Succeeded);
+    assert!(completed.error.is_none());
+    assert!(
+        !executor.quarantined.contains(&vm_subject),
+        "explicit retry must release the failure quarantine and leave it released after convergence"
+    );
+    let events = f.authority.list_operation_events(op_id).await.unwrap();
+    let live_phases: Vec<&str> = events
+        .iter()
+        .filter(|event| event.kind == cellhv_core_types::LIVE_COMPUTE_RESULT_KIND)
+        .map(|event| event.payload["phase"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(live_phases, vec!["partial", "converged"]);
+    assert!(events.iter().any(|event| event.kind == "operation.rearmed"));
+    assert_eq!(
+        events.last().map(|event| event.kind.as_str()),
+        Some("operation.succeeded")
+    );
+    executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
+async fn wait_for_recovery_revision(f: &Fixture, op_id: &OperationId, revision: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let entry = f.authority.operation(op_id.clone()).await.unwrap();
+        if entry
+            .recovery_assessment
+            .as_ref()
+            .map(|assessment| assessment.revision)
+            == Some(revision)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "operation {op_id} never reached recovery assessment revision {revision}: {entry:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn b4_2_partial_retry_gate_withdrawal_and_preflight_refusal_stay_retryable() {
+    struct PartialRefusalThenConvergedRuntime {
+        calls: AtomicUsize,
+        authority: cellhv_core_operations::AuthorityHandle,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for PartialRefusalThenConvergedRuntime {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let operation_id = entry.operation.id.clone();
+            let attempt = entry.operation.attempt_count.max(1);
+            let targets = cellhv_core_types::LiveComputeResultTargets {
+                cpu: Some(4),
+                memory: Some(2048),
+            };
+            match call {
+                0 => {
+                    let confirmed = vec![cellhv_core_types::LiveComputeDimension::Cpu];
+                    let event_id = cellhv_core_types::live_compute_result_event_id(
+                        operation_id.as_str(),
+                        cellhv_core_types::LiveComputeResultPhase::Partial,
+                        &confirmed,
+                        &targets,
+                        attempt,
+                    );
+                    self.authority
+                        .append_operation_event(
+                            operation_id,
+                            event_id,
+                            cellhv_core_types::LIVE_COMPUTE_RESULT_KIND.to_owned(),
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "phase": "partial",
+                                "confirmed_dimensions": ["cpu"],
+                                "targets": {"cpu": 4, "memory": 2048},
+                                "attempt": attempt,
+                                "error_code": "LIVE_COMPUTE_UPDATE_PARTIAL",
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    Err(RuntimeFailure::LiveComputeUpdatePartial)
+                }
+                1 => Err(RuntimeFailure::LiveComputeUpdateGranularityUnproven),
+                _ => {
+                    let confirmed = vec![
+                        cellhv_core_types::LiveComputeDimension::Cpu,
+                        cellhv_core_types::LiveComputeDimension::Memory,
+                    ];
+                    let event_id = cellhv_core_types::live_compute_result_event_id(
+                        operation_id.as_str(),
+                        cellhv_core_types::LiveComputeResultPhase::Converged,
+                        &confirmed,
+                        &targets,
+                        attempt,
+                    );
+                    self.authority
+                        .append_operation_event(
+                            operation_id,
+                            event_id,
+                            cellhv_core_types::LIVE_COMPUTE_RESULT_KIND.to_owned(),
+                            serde_json::json!({
+                                "schema_version": 1,
+                                "phase": "converged",
+                                "confirmed_dimensions": ["cpu", "memory"],
+                                "targets": {"cpu": 4, "memory": 2048},
+                                "attempt": attempt,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    Ok(None)
+                }
+            }
+        }
+        fn live_compute_update_support(&self) -> bool {
+            true
+        }
+    }
+
+    let (f, op_id, update_submission) =
+        seed_live_compute_update_fixture("live-update-retry-deferred").await;
+    let runtime = Arc::new(PartialRefusalThenConvergedRuntime {
+        calls: AtomicUsize::new(0),
+        authority: f.authority.clone(),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    executor.set_live_compute_update_support(true);
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![op_id.clone()]);
+    wait_for_recovery_revision(&f, &op_id, 1).await;
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+    assert!(executor
+        .drain_failure_events()
+        .iter()
+        .any(|failure| failure.code == ExecutionFailureCode::RuntimeLiveComputePartial));
+    let partial_entry = f.authority.operation(op_id.clone()).await.unwrap();
+    assert_eq!(partial_entry.operation.status, OperationStatus::Running);
+    assert!(partial_entry.error.is_none());
+    let inspect_scan = executor.scan_ready().await.unwrap();
+    assert!(inspect_scan.inspect_required.contains(&op_id));
+    assert!(inspect_scan.scheduled.is_empty());
+
+    // Withdraw the executor live gate after partial progress. Same-operation
+    // retry re-arms through the still-enabled operations gate, but the
+    // executor must leave it non-terminal/InspectRequired instead of
+    // terminalizing Unsupported and stranding the partial result event.
+    executor.set_live_compute_update_support(false);
+    let rearmed = f.authority.submit(update_submission.clone()).await.unwrap();
+    assert_eq!(
+        rearmed.disposition,
+        cellhv_core_operations::Acceptance::Replay
+    );
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+    assert_eq!(rearmed.operation.attempt_count, 0);
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![op_id.clone()]);
+    wait_for_recovery_revision(&f, &op_id, 2).await;
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        1,
+        "withdrawn gate must refuse before runtime dispatch"
+    );
+    let deferred_gate = executor.drain_failure_events();
+    assert!(
+        deferred_gate.iter().any(|failure| {
+            failure.code == ExecutionFailureCode::RuntimeLiveComputeRetryDeferred
+                && failure.operation_id.as_ref() == Some(&op_id)
+        }),
+        "gate-withdrawn retry must be deferred non-terminally: {deferred_gate:?}"
+    );
+    let gate_entry = f.authority.operation(op_id.clone()).await.unwrap();
+    assert_eq!(gate_entry.operation.status, OperationStatus::Running);
+    assert!(gate_entry.error.is_none());
+    let gate_events = f
+        .authority
+        .list_operation_events(op_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        !gate_events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "operation.failed" | "operation.unsupported" | "operation.succeeded"
+        )),
+        "gate withdrawal after partial progress must not terminalize: {gate_events:?}"
+    );
+    let deferred_gate_scan = executor.scan_ready().await.unwrap();
+    assert!(deferred_gate_scan.inspect_required.contains(&op_id));
+    assert!(deferred_gate_scan.scheduled.is_empty());
+
+    // Restore the gate and retry again. A deterministic preflight refusal
+    // (granularity proof unavailable) must likewise leave the prior partial
+    // operation non-terminal/retryable rather than Failed.
+    executor.set_live_compute_update_support(true);
+    let rearmed = f.authority.submit(update_submission.clone()).await.unwrap();
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+    assert_eq!(rearmed.operation.attempt_count, 0);
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![op_id.clone()]);
+    wait_for_recovery_revision(&f, &op_id, 3).await;
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 2);
+    let deferred_preflight = executor.drain_failure_events();
+    assert!(
+        deferred_preflight.iter().any(|failure| {
+            failure.code == ExecutionFailureCode::RuntimeLiveComputeRetryDeferred
+                && failure.operation_id.as_ref() == Some(&op_id)
+        }),
+        "deterministic preflight refusal after partial progress must be deferred: {deferred_preflight:?}"
+    );
+    let preflight_entry = f.authority.operation(op_id.clone()).await.unwrap();
+    assert_eq!(preflight_entry.operation.status, OperationStatus::Running);
+    assert!(preflight_entry.error.is_none());
+    let preflight_events = f
+        .authority
+        .list_operation_events(op_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        !preflight_events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "operation.failed" | "operation.unsupported" | "operation.succeeded"
+        )),
+        "deterministic preflight refusal after partial progress must not terminalize: {preflight_events:?}"
+    );
+    let deferred_preflight_scan = executor.scan_ready().await.unwrap();
+    assert!(deferred_preflight_scan.inspect_required.contains(&op_id));
+    assert!(deferred_preflight_scan.scheduled.is_empty());
+
+    // With refusal conditions cleared, the same-operation retry converges and
+    // terminates success instead of leaving a permanently unresolved block.
+    let rearmed = f.authority.submit(update_submission).await.unwrap();
+    assert_eq!(rearmed.operation.status, OperationStatus::Accepted);
+    assert_eq!(rearmed.operation.attempt_count, 0);
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![op_id.clone()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let completed = f.authority.operation(op_id.clone()).await.unwrap();
+        if completed.operation.status == OperationStatus::Succeeded {
+            assert!(completed.error.is_none());
+            assert!(
+                completed.recovery_assessment.is_none(),
+                "pre-rearm assessments must remain historical after convergence"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retried live-compute operation never converged: {completed:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 3);
+    let events = f
+        .authority
+        .list_operation_events(op_id.clone())
+        .await
+        .unwrap();
+    let phases: Vec<&str> = events
+        .iter()
+        .filter(|event| event.kind == cellhv_core_types::LIVE_COMPUTE_RESULT_KIND)
+        .map(|event| event.payload["phase"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(phases, vec!["partial", "converged"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "operation.rearmed")
+            .count(),
+        3
+    );
+    assert_eq!(
+        events.last().map(|event| event.kind.as_str()),
+        Some("operation.succeeded")
+    );
+    executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
+#[test]
+fn reconcile_failures_releases_ready_only_when_rearmed() {
+    let case = |disposition: RestartDisposition, rearmed: bool| {
+        let state = QuarantineState::default();
+        let op = OperationId::new("op").unwrap();
+        let subject = OperationSubject::Vm(VmId::new("vm").unwrap());
+        state.record_failure(subject.clone(), Some(op.clone()));
+        let dispositions = HashMap::from([(op.clone(), disposition)]);
+        let rearmed_operations = if rearmed {
+            HashSet::from([op])
+        } else {
+            HashSet::new()
+        };
+        state.reconcile_failures(&dispositions, &HashMap::new(), &rearmed_operations);
+        state.contains(&subject)
+    };
+    assert!(!case(RestartDisposition::Ready, true));
+    assert!(case(RestartDisposition::Ready, false));
+    assert!(case(RestartDisposition::InspectRequired, true));
+    assert!(case(RestartDisposition::InspectRequired, false));
+}
+
 #[tokio::test]
 async fn unsupported_runtime_outcome_is_persisted_as_unsupported() {
     struct Unsupported;
@@ -1877,7 +2654,7 @@ fn reconcile_failures_releases_only_resolved_entries() {
             cellhv_core_types::OperationStatus::Running,
         ),
     ]);
-    state.reconcile_failures(&dispositions, &statuses);
+    state.reconcile_failures(&dispositions, &statuses, &HashSet::new());
     // `interrupted`, `claimable` and `unmarked` keep VM "a" quarantined.
     assert!(
         state.contains(&vm_subject),
@@ -1899,7 +2676,7 @@ fn reconcile_failures_releases_only_resolved_entries() {
             cellhv_core_types::OperationStatus::Running,
         ),
     ]);
-    state.reconcile_failures(&dispositions, &statuses);
+    state.reconcile_failures(&dispositions, &statuses, &HashSet::new());
     assert!(
         state.contains(&vm_subject),
         "claimable and unmarked entries remain"
@@ -1908,7 +2685,7 @@ fn reconcile_failures_releases_only_resolved_entries() {
     // Same snapshot, but the unmarked op is now resolved too: only the
     // claimable entry (ambiguous claim, op still Ready) remains.
     let statuses = HashMap::from([(unmarked, cellhv_core_types::OperationStatus::Unsupported)]);
-    state.reconcile_failures(&dispositions, &statuses);
+    state.reconcile_failures(&dispositions, &statuses, &HashSet::new());
     assert!(state.contains(&vm_subject), "the claimable entry remains");
 
     // POSITIVE release pin (the keep-side asserts above cannot distinguish
@@ -1922,6 +2699,7 @@ fn reconcile_failures_releases_only_resolved_entries() {
     state.reconcile_failures(
         &HashMap::new(),
         &HashMap::from([(solo, cellhv_core_types::OperationStatus::Succeeded)]),
+        &HashSet::new(),
     );
     assert!(
         !state.contains(&vm_c),

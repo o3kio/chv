@@ -1147,6 +1147,561 @@ pub const COMPUTE_RESERVATION_CONFIG_MISMATCH: &str = "COMPUTE_RESERVATION_CONFI
 pub const COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE: &str =
     "COMPUTE_RESERVATION_DURABLE_CARRIER_UNAVAILABLE";
 
+/// #1204 B4.2 stable refusal codes for the default-off gated live-compute
+/// execution path. No public capability token is implied by these codes.
+pub const LIVE_COMPUTE_UPDATE_FEATURE_DISABLED: &str = "LIVE_COMPUTE_UPDATE_FEATURE_DISABLED";
+pub const LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN: &str = "LIVE_COMPUTE_UPDATE_SUPPORT_UNPROVEN";
+pub const LIVE_COMPUTE_UPDATE_CAS_REQUIRED: &str = "LIVE_COMPUTE_UPDATE_CAS_REQUIRED";
+pub const LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED: &str =
+    "LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED";
+pub const LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH: &str =
+    "LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH";
+pub const LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED: &str = "LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED";
+pub const LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION: &str = "LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION";
+pub const LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED: &str = "LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED";
+pub const LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS: &str = "LIVE_COMPUTE_UPDATE_UNRESOLVED_PROGRESS";
+pub const LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED: &str = "LIVE_COMPUTE_UPDATE_STATE_UNSUPPORTED";
+pub const LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN: &str =
+    "LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN";
+pub const LIVE_COMPUTE_UPDATE_PARTIAL: &str = "LIVE_COMPUTE_UPDATE_PARTIAL";
+
+/// #1204 B4.2 durable live-compute event kinds over the existing Core
+/// `events` table. No migration or schema column is added.
+pub const LIVE_COMPUTE_PROGRESS_KIND: &str = "operation.live_compute.progress";
+pub const LIVE_COMPUTE_RESULT_KIND: &str = "operation.live_compute.result";
+pub const LIVE_COMPUTE_EVENT_PREFIX: &str = "operation.live_compute.";
+pub const LIVE_COMPUTE_EVENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveComputeDimension {
+    Cpu,
+    Memory,
+}
+
+impl LiveComputeDimension {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveComputeProgressPhase {
+    Send,
+    Verified,
+    Ambiguous,
+}
+
+impl LiveComputeProgressPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Verified => "verified",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveComputeResultPhase {
+    Partial,
+    Ambiguous,
+    Converged,
+}
+
+impl LiveComputeResultPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Ambiguous => "ambiguous",
+            Self::Converged => "converged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveComputeProgressEvent {
+    pub schema_version: u32,
+    pub dimension: LiveComputeDimension,
+    pub phase: LiveComputeProgressPhase,
+    pub target: u64,
+    pub observed: u64,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LiveComputeProgressEvent {
+    pub fn validate(&self) -> Result<(), ChvError> {
+        if self.schema_version != LIVE_COMPUTE_EVENT_SCHEMA_VERSION {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.schema_version".to_string(),
+                reason: format!("must equal {}", LIVE_COMPUTE_EVENT_SCHEMA_VERSION),
+            });
+        }
+        if self.attempt == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.attempt".to_string(),
+                reason: "must be greater than zero".to_string(),
+            });
+        }
+        if self.target == 0 || self.observed == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.progress".to_string(),
+                reason: "target and observed compute values must be greater than zero".to_string(),
+            });
+        }
+        if self.observed > self.target {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.progress".to_string(),
+                reason: "growth-only live compute progress requires observed <= target".to_string(),
+            });
+        }
+        validate_live_compute_event_detail(self.error_code.as_deref(), self.reason.as_deref())?;
+        match self.phase {
+            LiveComputeProgressPhase::Send if self.observed >= self.target => {
+                return Err(ChvError::InvalidArgument {
+                    field: "live_compute.progress".to_string(),
+                    reason: "send progress is only valid for a dimension below target".to_string(),
+                });
+            }
+            LiveComputeProgressPhase::Verified if self.observed != self.target => {
+                return Err(ChvError::InvalidArgument {
+                    field: "live_compute.progress".to_string(),
+                    reason: "verified progress requires observed == target".to_string(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveComputeResultTargets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u64>,
+}
+
+impl LiveComputeResultTargets {
+    pub fn validate(&self) -> Result<(), ChvError> {
+        if self.cpu.is_none() && self.memory.is_none() {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.result.targets".to_string(),
+                reason: "must carry at least one checked numeric compute target".to_string(),
+            });
+        }
+        if self.cpu == Some(0) || self.memory == Some(0) {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.result.targets".to_string(),
+                reason: "targets must be greater than zero".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn target_for(&self, dimension: LiveComputeDimension) -> Option<u64> {
+        match dimension {
+            LiveComputeDimension::Cpu => self.cpu,
+            LiveComputeDimension::Memory => self.memory,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveComputeResultEvent {
+    pub schema_version: u32,
+    pub phase: LiveComputeResultPhase,
+    pub confirmed_dimensions: Vec<LiveComputeDimension>,
+    pub targets: LiveComputeResultTargets,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LiveComputeResultEvent {
+    pub fn validate(&self) -> Result<(), ChvError> {
+        if self.schema_version != LIVE_COMPUTE_EVENT_SCHEMA_VERSION {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.schema_version".to_string(),
+                reason: format!("must equal {}", LIVE_COMPUTE_EVENT_SCHEMA_VERSION),
+            });
+        }
+        if self.attempt == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.attempt".to_string(),
+                reason: "must be greater than zero".to_string(),
+            });
+        }
+        self.targets.validate()?;
+        validate_live_compute_event_detail(self.error_code.as_deref(), self.reason.as_deref())?;
+        if self.confirmed_dimensions.len() > 2 {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.result.confirmed_dimensions".to_string(),
+                reason: "must contain at most the two compute dimensions".to_string(),
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for dimension in &self.confirmed_dimensions {
+            if !seen.insert(*dimension) {
+                return Err(ChvError::InvalidArgument {
+                    field: "live_compute.result.confirmed_dimensions".to_string(),
+                    reason: "must not contain duplicate dimensions".to_string(),
+                });
+            }
+            if self.targets.target_for(*dimension).is_none() {
+                return Err(ChvError::InvalidArgument {
+                    field: "live_compute.result.targets".to_string(),
+                    reason: "must carry a checked target for every confirmed dimension".to_string(),
+                });
+            }
+        }
+        match self.phase {
+            LiveComputeResultPhase::Converged => {
+                if !seen.contains(&LiveComputeDimension::Cpu)
+                    || !seen.contains(&LiveComputeDimension::Memory)
+                    || self.targets.cpu.is_none()
+                    || self.targets.memory.is_none()
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "live_compute.result".to_string(),
+                        reason:
+                            "converged is terminal only with both cpu and memory confirmed targets"
+                                .to_string(),
+                    });
+                }
+            }
+            LiveComputeResultPhase::Partial => {
+                if seen.is_empty() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "live_compute.result".to_string(),
+                        reason: "partial requires at least one confirmed dimension".to_string(),
+                    });
+                }
+                if seen.contains(&LiveComputeDimension::Cpu)
+                    && seen.contains(&LiveComputeDimension::Memory)
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "live_compute.result".to_string(),
+                        reason: "partial cannot claim both dimensions confirmed; use converged or ambiguous"
+                            .to_string(),
+                    });
+                }
+            }
+            LiveComputeResultPhase::Ambiguous => {}
+        }
+        Ok(())
+    }
+}
+
+/// Bound and sanitize optional live-compute event detail. Events are durable
+/// operation-visible metadata: never accept host paths, control characters, or
+/// unbounded free text.
+fn validate_live_compute_event_detail(
+    error_code: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), ChvError> {
+    if let Some(code) = error_code {
+        if code.is_empty()
+            || code.len() > 96
+            || !code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.error_code".to_string(),
+                reason: "must be a bounded uppercase/identifier token".to_string(),
+            });
+        }
+    }
+    if let Some(reason) = reason {
+        if reason.is_empty()
+            || reason.len() > 256
+            || reason.contains('\0')
+            || reason.contains('/')
+            || reason.contains('\\')
+            || reason.chars().any(char::is_control)
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "live_compute.reason".to_string(),
+                reason: "must be bounded printable text with no host paths or control characters"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveComputeEvent {
+    Progress(LiveComputeProgressEvent),
+    Result(LiveComputeResultEvent),
+}
+
+impl LiveComputeEvent {
+    pub fn parse(kind: &str, payload: &serde_json::Value) -> Result<Option<Self>, ChvError> {
+        match kind {
+            LIVE_COMPUTE_PROGRESS_KIND => {
+                let event: LiveComputeProgressEvent = serde_json::from_value(payload.clone())
+                    .map_err(|error| ChvError::InvalidArgument {
+                        field: "live_compute.progress".to_string(),
+                        reason: format!("malformed progress payload: {error}"),
+                    })?;
+                event.validate()?;
+                Ok(Some(Self::Progress(event)))
+            }
+            LIVE_COMPUTE_RESULT_KIND => {
+                let event: LiveComputeResultEvent = serde_json::from_value(payload.clone())
+                    .map_err(|error| ChvError::InvalidArgument {
+                        field: "live_compute.result".to_string(),
+                        reason: format!("malformed result payload: {error}"),
+                    })?;
+                event.validate()?;
+                Ok(Some(Self::Result(event)))
+            }
+            other if other.starts_with(LIVE_COMPUTE_EVENT_PREFIX) => {
+                Err(ChvError::InvalidArgument {
+                    field: "live_compute.kind".to_string(),
+                    reason: format!("unknown live compute event kind {other}"),
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Only a validated `operation.live_compute.result` with
+    /// `phase=converged` is terminal. Malformed, unknown, progress, partial,
+    /// and ambiguous events all keep migration/inspection fail-closed.
+    pub fn is_terminal_result(&self) -> bool {
+        matches!(
+            self,
+            Self::Result(event) if event.phase == LiveComputeResultPhase::Converged
+        )
+    }
+}
+
+/// Fail-closed pending predicate for a single event shared by Core store and
+/// CP migration fences. Unknown `operation.live_compute.*` kinds or malformed
+/// payloads are pending; only a validated result `converged` event is not.
+pub fn live_compute_event_keeps_pending(kind: &str, payload: &serde_json::Value) -> bool {
+    if !kind.starts_with(LIVE_COMPUTE_EVENT_PREFIX) {
+        return false;
+    }
+    match LiveComputeEvent::parse(kind, payload) {
+        Ok(Some(event)) => !event.is_terminal_result(),
+        _ => true,
+    }
+}
+
+/// Aggregate fail-closed pending predicate over one operation's ordered live
+/// compute events (kinds and payloads in durable sequence order).
+///
+/// A validated result `converged` is terminal only when it is the last valid
+/// live-compute event, no malformed/unknown event was observed, and no
+/// dimension carries an unresolved `send` or `ambiguous` progress marker.
+/// This prevents a premature or malformed terminal marker from hiding
+/// unresolved progress while allowing a complete verified history followed by
+/// a converged result to be non-pending.
+pub fn live_compute_event_sequence_keeps_pending(events: &[(String, serde_json::Value)]) -> bool {
+    use std::collections::BTreeMap;
+    let mut dimension_progress: BTreeMap<LiveComputeDimension, (LiveComputeProgressPhase, u64)> =
+        BTreeMap::new();
+    let mut terminal = false;
+    let mut terminal_targets: Option<LiveComputeResultTargets> = None;
+    for (kind, payload) in events {
+        if !kind.starts_with(LIVE_COMPUTE_EVENT_PREFIX) {
+            continue;
+        }
+        // Any event after a terminal marker reopens unresolved work.
+        if terminal {
+            return true;
+        }
+        match LiveComputeEvent::parse(kind, payload) {
+            Ok(Some(LiveComputeEvent::Progress(progress))) => {
+                dimension_progress.insert(progress.dimension, (progress.phase, progress.target));
+            }
+            Ok(Some(LiveComputeEvent::Result(result))) => match result.phase {
+                LiveComputeResultPhase::Converged => {
+                    // Every dimension must either have verified progress at
+                    // the converged target or carry no progress marker (its
+                    // target was already observed before any send). An
+                    // ambiguous or still-pending send marker blocks terminal.
+                    for dimension in [LiveComputeDimension::Cpu, LiveComputeDimension::Memory] {
+                        if let Some((phase, target)) = dimension_progress.get(&dimension) {
+                            if *phase != LiveComputeProgressPhase::Verified {
+                                return true;
+                            }
+                            if result.targets.target_for(dimension) != Some(*target) {
+                                return true;
+                            }
+                        }
+                    }
+                    terminal = true;
+                    terminal_targets = Some(result.targets.clone());
+                }
+                LiveComputeResultPhase::Partial | LiveComputeResultPhase::Ambiguous => {}
+            },
+            Ok(None) => {}
+            Err(_) => return true,
+        }
+    }
+    // A converged result is terminal only when both checked targets are
+    // present (LiveComputeResultEvent::validate already enforces this, kept
+    // here defensively).
+    if terminal {
+        let Some(targets) = terminal_targets else {
+            return true;
+        };
+        if targets.cpu.is_none() || targets.memory.is_none() {
+            return true;
+        }
+    }
+    !terminal
+}
+
+/// Deterministic idempotency key for a per-dimension progress event.
+pub fn live_compute_progress_event_id(
+    operation_id: &str,
+    dimension: LiveComputeDimension,
+    phase: LiveComputeProgressPhase,
+    target: u64,
+    observed: u64,
+    attempt: u32,
+) -> String {
+    format!(
+        "{operation_id}:live-compute:progress:{}:{}:target={target}:observed={observed}:attempt={attempt}",
+        dimension.as_str(),
+        phase.as_str()
+    )
+}
+
+/// Deterministic idempotency key for the operation-level result event.
+pub fn live_compute_result_event_id(
+    operation_id: &str,
+    phase: LiveComputeResultPhase,
+    confirmed_dimensions: &[LiveComputeDimension],
+    targets: &LiveComputeResultTargets,
+    attempt: u32,
+) -> String {
+    let mut confirmed: Vec<&str> = confirmed_dimensions
+        .iter()
+        .map(|dimension| dimension.as_str())
+        .collect();
+    confirmed.sort_unstable();
+    format!(
+        "{operation_id}:live-compute:result:{}:confirmed={}:cpu={}:memory={}:attempt={attempt}",
+        phase.as_str(),
+        confirmed.join("+"),
+        targets
+            .cpu
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        targets
+            .memory
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    )
+}
+
+/// Shared growth-only live transition validation used at Core admission and
+/// runtime preflight. Keeps the B4.1 immutable reservation fields and rejects
+/// shrink, out-of-reservation targets, unsupported methods, and unreserved
+/// VMs with typed precondition codes.
+pub fn validate_live_compute_transition(
+    current: &ComputeSpec,
+    target: &ComputeSpec,
+) -> Result<(), ChvError> {
+    if !current.has_reservation() || !target.has_reservation() {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED.to_string(),
+            reason: "live compute update requires a create-time B4.1 compute reservation"
+                .to_string(),
+        });
+    }
+    if !current.same_reservation(target) {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH.to_string(),
+            reason: "live compute update cannot change immutable reservation fields (max_vcpus, max_memory_bytes, memory_hotplug_method)"
+                .to_string(),
+        });
+    }
+    if matches!(
+        target.memory_hotplug_method,
+        Some(MemoryHotplugMethod::VirtioMem)
+    ) {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED.to_string(),
+            reason: "memory_hotplug_method 'virtio-mem' is recognized but unsupported for live compute updates; only explicit acpi reservations are accepted"
+                .to_string(),
+        });
+    }
+    if target.vcpus < current.vcpus || target.memory_bytes < current.memory_bytes {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED.to_string(),
+            reason:
+                "live compute update is growth-only; shrink requires a stopped/next-boot update"
+                    .to_string(),
+        });
+    }
+    // B4.1 reservations require strict positive headroom: live growth must
+    // stay below the immutable ceiling, never consume it to zero headroom.
+    if target.vcpus >= current.effective_max_vcpus() {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION.to_string(),
+            reason: format!(
+                "target vcpus {} must remain below immutable reservation max_vcpus {} (strict positive headroom)",
+                target.vcpus,
+                current.effective_max_vcpus()
+            ),
+        });
+    }
+    if target.memory_bytes >= current.effective_max_memory_bytes() {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION.to_string(),
+            reason: format!(
+                "target memory_bytes {} must remain below immutable reservation max_memory_bytes {} (strict positive headroom)",
+                target.memory_bytes,
+                current.effective_max_memory_bytes()
+            ),
+        });
+    }
+    if target.memory_bytes > current.memory_bytes
+        && target.memory_hotplug_method != Some(MemoryHotplugMethod::Acpi)
+    {
+        return Err(ChvError::Precondition {
+            code: LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED.to_string(),
+            reason: "live memory growth requires an explicit validated acpi memory reservation"
+                .to_string(),
+        });
+    }
+    target.validate().map_err(|error| match error {
+        ChvError::Precondition { code, reason }
+            if code == COMPUTE_MEMORY_HOTPLUG_METHOD_UNSUPPORTED =>
+        {
+            ChvError::Precondition {
+                code: LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED.to_string(),
+                reason,
+            }
+        }
+        other => other,
+    })?;
+    Ok(())
+}
+
 /// Additive reservation field names on domain `ComputeSpec` and agent/CP
 /// `VmSpec` JSON. Raw JSON boundaries use this list to fail closed before a
 /// tolerant deserializer can silently discard supplied reservation fields.
@@ -2115,6 +2670,18 @@ pub enum UpdateVmEffect {
     HugepagePolicyChanged,
 }
 
+/// True when `desired` is a complete same-desired VM update: every desired
+/// field (compute, balloon, hugepage policy, metadata, platform, attachments)
+/// equals `current` apart from the monotonically advanced resource version.
+/// #1204 B4.2 uses this to distinguish a genuine same-desired no-op that must
+/// not be classified `MetadataOnly` for a reservation-bearing running VM from
+/// unrelated balloon/hugepage/metadata edits.
+pub fn vm_update_is_complete_same_desired(current: &VmDefinition, desired: &VmDefinition) -> bool {
+    let mut normalized = desired.clone();
+    normalized.resource_version = current.resource_version;
+    normalized == *current
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawVmDefinition")]
 pub struct VmDefinition {
@@ -2982,7 +3549,17 @@ impl OperationEvent {
                 reason: "must be greater than zero".to_string(),
             });
         }
-        require_non_empty("event.kind", &self.kind)
+        require_non_empty("event.kind", &self.kind)?;
+        if self.kind.starts_with(LIVE_COMPUTE_EVENT_PREFIX) {
+            let _ = LiveComputeEvent::parse(&self.kind, &self.payload)?;
+            if self.operation_id.is_none() || self.vm_id.is_none() {
+                return Err(ChvError::InvalidArgument {
+                    field: "event.live_compute".to_string(),
+                    reason: "live compute events must be operation- and VM-scoped".to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5918,5 +6495,342 @@ mod tests {
             ),
             "reservation-bearing migration must refuse typed: {error:?}"
         );
+    }
+    #[test]
+    fn b4_2_live_compute_progress_and_result_validation_and_pending_predicate() {
+        use serde_json::json;
+        let progress = LiveComputeProgressEvent {
+            schema_version: 1,
+            dimension: LiveComputeDimension::Cpu,
+            phase: LiveComputeProgressPhase::Send,
+            target: 8,
+            observed: 4,
+            attempt: 1,
+            error_code: None,
+            reason: None,
+        };
+        let value = serde_json::to_value(&progress).unwrap();
+        assert_eq!(
+            LiveComputeEvent::parse(LIVE_COMPUTE_PROGRESS_KIND, &value).unwrap(),
+            Some(LiveComputeEvent::Progress(progress.clone()))
+        );
+        assert!(live_compute_event_keeps_pending(
+            LIVE_COMPUTE_PROGRESS_KIND,
+            &value
+        ));
+        let verified = LiveComputeProgressEvent {
+            phase: LiveComputeProgressPhase::Verified,
+            observed: 8,
+            ..progress.clone()
+        };
+        assert!(LiveComputeEvent::parse(
+            LIVE_COMPUTE_PROGRESS_KIND,
+            &serde_json::to_value(&verified).unwrap()
+        )
+        .is_ok());
+        let ambiguous = LiveComputeProgressEvent {
+            phase: LiveComputeProgressPhase::Ambiguous,
+            ..progress.clone()
+        };
+        assert!(live_compute_event_keeps_pending(
+            LIVE_COMPUTE_PROGRESS_KIND,
+            &serde_json::to_value(&ambiguous).unwrap()
+        ));
+
+        // Malformed, unknown kind, wrong schema, incoherent phases, and
+        // unknown fields all fail closed and remain pending.
+        for bad in [
+            json!({"schema_version": 1, "dimension": "cpu", "phase": "send",
+                   "target": 8, "observed": 8, "attempt": 1}),
+            json!({"schema_version": 1, "dimension": "cpu", "phase": "verified",
+                   "target": 8, "observed": 4, "attempt": 1}),
+            json!({"schema_version": 1, "dimension": "cpu", "phase": "partial",
+                   "target": 8, "observed": 4, "attempt": 1}),
+            json!({"schema_version": 2, "dimension": "cpu", "phase": "send",
+                   "target": 8, "observed": 4, "attempt": 1}),
+            json!({"schema_version": 1, "dimension": "cpu", "phase": "send",
+                   "target": 8, "observed": 4, "attempt": 1, "secret": "x"}),
+            json!({"schema_version": 1, "dimension": "cpu", "phase": "send",
+                   "target": 8, "observed": 4, "attempt": 1,
+                   "reason": "/host/path"}),
+        ] {
+            assert!(LiveComputeEvent::parse(LIVE_COMPUTE_PROGRESS_KIND, &bad).is_err());
+            assert!(live_compute_event_keeps_pending(
+                LIVE_COMPUTE_PROGRESS_KIND,
+                &bad
+            ));
+        }
+        assert!(LiveComputeEvent::parse("operation.live_compute.unknown", &value).is_err());
+        assert!(live_compute_event_keeps_pending(
+            "operation.live_compute.unknown",
+            &value
+        ));
+        assert!(!live_compute_event_keeps_pending("unrelated.kind", &value));
+
+        let partial = LiveComputeResultEvent {
+            schema_version: 1,
+            phase: LiveComputeResultPhase::Partial,
+            confirmed_dimensions: vec![LiveComputeDimension::Cpu],
+            targets: LiveComputeResultTargets {
+                cpu: Some(8),
+                memory: Some(4096),
+            },
+            attempt: 1,
+            error_code: Some("LIVE_COMPUTE_UPDATE_PARTIAL".to_string()),
+            reason: Some("memory dimension remains pending".to_string()),
+        };
+        let partial_value = serde_json::to_value(&partial).unwrap();
+        assert!(LiveComputeEvent::parse(LIVE_COMPUTE_RESULT_KIND, &partial_value).is_ok());
+        assert!(live_compute_event_keeps_pending(
+            LIVE_COMPUTE_RESULT_KIND,
+            &partial_value
+        ));
+        let converged = LiveComputeResultEvent {
+            phase: LiveComputeResultPhase::Converged,
+            confirmed_dimensions: vec![LiveComputeDimension::Cpu, LiveComputeDimension::Memory],
+            error_code: None,
+            reason: None,
+            ..partial.clone()
+        };
+        let converged_value = serde_json::to_value(&converged).unwrap();
+        assert!(LiveComputeEvent::parse(LIVE_COMPUTE_RESULT_KIND, &converged_value).is_ok());
+        assert!(!live_compute_event_keeps_pending(
+            LIVE_COMPUTE_RESULT_KIND,
+            &converged_value
+        ));
+        // Premature converged missing both confirmed dimensions is rejected.
+        let premature = LiveComputeResultEvent {
+            phase: LiveComputeResultPhase::Converged,
+            confirmed_dimensions: vec![LiveComputeDimension::Cpu],
+            ..converged.clone()
+        };
+        assert!(LiveComputeEvent::parse(
+            LIVE_COMPUTE_RESULT_KIND,
+            &serde_json::to_value(&premature).unwrap()
+        )
+        .is_err());
+
+        // Deterministic IDs ignore confirmed-dimension input order.
+        let cpu = live_compute_progress_event_id(
+            "op-1",
+            LiveComputeDimension::Cpu,
+            LiveComputeProgressPhase::Send,
+            8,
+            4,
+            1,
+        );
+        assert_eq!(
+            cpu,
+            "op-1:live-compute:progress:cpu:send:target=8:observed=4:attempt=1"
+        );
+        assert_eq!(
+            live_compute_result_event_id(
+                "op-1",
+                LiveComputeResultPhase::Converged,
+                &[LiveComputeDimension::Cpu, LiveComputeDimension::Memory],
+                &converged.targets,
+                1
+            ),
+            live_compute_result_event_id(
+                "op-1",
+                LiveComputeResultPhase::Converged,
+                &[LiveComputeDimension::Memory, LiveComputeDimension::Cpu],
+                &converged.targets,
+                1
+            )
+        );
+        assert_ne!(
+            cpu,
+            live_compute_progress_event_id(
+                "op-1",
+                LiveComputeDimension::Cpu,
+                LiveComputeProgressPhase::Send,
+                8,
+                4,
+                2
+            )
+        );
+
+        // Aggregate sequence: verified progress + converged is non-pending;
+        // unresolved progress, malformed event, or event after terminal keeps pending.
+        let verified_value = serde_json::to_value(&verified).unwrap();
+        let memory_verified = LiveComputeProgressEvent {
+            dimension: LiveComputeDimension::Memory,
+            phase: LiveComputeProgressPhase::Verified,
+            target: 4096,
+            observed: 4096,
+            ..verified.clone()
+        };
+        let memory_value = serde_json::to_value(&memory_verified).unwrap();
+        let complete = vec![
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), value.clone()),
+            (
+                LIVE_COMPUTE_PROGRESS_KIND.to_string(),
+                verified_value.clone(),
+            ),
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), memory_value.clone()),
+            (
+                LIVE_COMPUTE_RESULT_KIND.to_string(),
+                converged_value.clone(),
+            ),
+        ];
+        assert!(!live_compute_event_sequence_keeps_pending(&complete));
+        let incomplete = vec![
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), value.clone()),
+            (
+                LIVE_COMPUTE_RESULT_KIND.to_string(),
+                converged_value.clone(),
+            ),
+        ];
+        assert!(live_compute_event_sequence_keeps_pending(&incomplete));
+        let malformed = vec![
+            (
+                LIVE_COMPUTE_PROGRESS_KIND.to_string(),
+                serde_json::json!({"bad": true}),
+            ),
+            (
+                LIVE_COMPUTE_PROGRESS_KIND.to_string(),
+                verified_value.clone(),
+            ),
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), memory_value.clone()),
+            (
+                LIVE_COMPUTE_RESULT_KIND.to_string(),
+                converged_value.clone(),
+            ),
+        ];
+        assert!(live_compute_event_sequence_keeps_pending(&malformed));
+        let reopened = vec![
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), verified_value),
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), memory_value),
+            (
+                LIVE_COMPUTE_RESULT_KIND.to_string(),
+                converged_value.clone(),
+            ),
+            (LIVE_COMPUTE_PROGRESS_KIND.to_string(), value),
+        ];
+        assert!(live_compute_event_sequence_keeps_pending(&reopened));
+        let after_partial_then_converged = vec![
+            (LIVE_COMPUTE_RESULT_KIND.to_string(), partial_value),
+            (LIVE_COMPUTE_RESULT_KIND.to_string(), converged_value),
+        ];
+        // A later validated converged result can close an earlier partial when
+        // a retry confirmed both dimensions with no unresolved send markers.
+        assert!(!live_compute_event_sequence_keeps_pending(
+            &after_partial_then_converged
+        ));
+    }
+
+    #[test]
+    fn b4_2_live_transition_enforces_reservation_growth_acpi_and_headroom() {
+        let current = ComputeSpec::new_with_reservation(
+            4,
+            2048,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        let growth = ComputeSpec::new_with_reservation(
+            6,
+            4096,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        validate_live_compute_transition(&current, &growth).unwrap();
+        // Same values are an idempotent no-op transition at this layer.
+        validate_live_compute_transition(&current, &current).unwrap();
+
+        let code_of = |target: &ComputeSpec| -> String {
+            match validate_live_compute_transition(&current, target) {
+                Err(ChvError::Precondition { code, .. }) => code,
+                other => panic!("expected typed precondition, got {other:?}"),
+            }
+        };
+        let unreserved = ComputeSpec::new(6, 4096).unwrap();
+        assert_eq!(
+            code_of(&unreserved),
+            LIVE_COMPUTE_UPDATE_RESERVATION_REQUIRED
+        );
+        let mismatch = ComputeSpec::new_with_reservation(
+            6,
+            4096,
+            None,
+            None,
+            Some(9),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        assert_eq!(code_of(&mismatch), LIVE_COMPUTE_UPDATE_RESERVATION_MISMATCH);
+        let shrink_cpu = ComputeSpec::new_with_reservation(
+            2,
+            4096,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        assert_eq!(code_of(&shrink_cpu), LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED);
+        let shrink_memory = ComputeSpec::new_with_reservation(
+            6,
+            1024,
+            None,
+            None,
+            Some(8),
+            Some(8192),
+            Some(MemoryHotplugMethod::Acpi),
+        )
+        .unwrap();
+        assert_eq!(
+            code_of(&shrink_memory),
+            LIVE_COMPUTE_UPDATE_SHRINK_UNSUPPORTED
+        );
+        for target in [
+            ComputeSpec {
+                vcpus: 8,
+                ..growth.clone()
+            },
+            ComputeSpec {
+                memory_bytes: 8192,
+                ..growth.clone()
+            },
+        ] {
+            assert_eq!(code_of(&target), LIVE_COMPUTE_UPDATE_OUT_OF_RESERVATION);
+        }
+        let current_virtio = ComputeSpec {
+            memory_hotplug_method: Some(MemoryHotplugMethod::VirtioMem),
+            ..current.clone()
+        };
+        let virtio_mem = ComputeSpec {
+            memory_hotplug_method: Some(MemoryHotplugMethod::VirtioMem),
+            ..growth.clone()
+        };
+        let error = validate_live_compute_transition(&current_virtio, &virtio_mem).unwrap_err();
+        assert!(
+            matches!(error, ChvError::Precondition { ref code, .. }
+                if code == LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED),
+            "{error:?}"
+        );
+        // Memory growth without explicit ACPI is refused.
+        let current_no_method = ComputeSpec {
+            memory_hotplug_method: None,
+            ..current.clone()
+        };
+        let growth_no_method = ComputeSpec {
+            memory_hotplug_method: None,
+            ..growth.clone()
+        };
+        let error =
+            validate_live_compute_transition(&current_no_method, &growth_no_method).unwrap_err();
+        assert!(matches!(error, ChvError::Precondition { ref code, .. }
+                if code == LIVE_COMPUTE_UPDATE_METHOD_UNSUPPORTED));
     }
 }
