@@ -1,0 +1,167 @@
+{
+  "schema": "chv-nested-lab-scenario-manifest-v1",
+  "profiles": ["3-node", "5-node"],
+  "scenarios": [
+    {
+      "id": "NL-L1",
+      "spec": "L1",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Provision L2 nodes from the defined topology; install packages; enroll agent nodes; verify inventory/roles (node2 not enrolled as agent)",
+      "forbidden_outcomes": ["unowned host links touched", "wrong-role enrollment", "re-used identity"]
+    },
+    {
+      "id": "NL-L2",
+      "spec": "L2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Create/start/stop/reboot/delete a bounded lifecycle set on every enrolled node",
+      "forbidden_outcomes": ["leaked VMM/tap/volume", "guest booted without KVM marker", "stale operation"]
+    },
+    {
+      "id": "NL-L3",
+      "spec": "L4",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Drain/uncordon a node with a migratable VM after migration prerequisites exist",
+      "forbidden_outcomes": ["VM lost or duplicated", "drain succeeds with blocked VMs"]
+    },
+    {
+      "id": "NL-M1",
+      "spec": "M1",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Shared-storage live migration loop (including 100 consecutive runs when capacity exists) with memory/data integrity and measured blackout",
+      "forbidden_outcomes": ["data-loss/corruption", "split-VM", "fabricated blackout value", "source resumed after cutover"]
+    },
+    {
+      "id": "NL-M2",
+      "spec": "M2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Typed preflight refusals before journaling (missing signing secret, non-isolated migration network, pause-first/mode refusal, capacity/CPU baseline)",
+      "forbidden_outcomes": ["VM mutated", "operation journaled anyway", "unregistered refusal code"]
+    },
+    {
+      "id": "NL-M3",
+      "spec": "M3",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Pre-cutover failure (destination kill/link break before send_migration) rolls back and keeps source Running",
+      "forbidden_outcomes": ["duplicate VM", "source left stopped", "partial destination presented as ready"]
+    },
+    {
+      "id": "NL-M4",
+      "spec": "M4",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Post-cutover/activation failure enters NeedsAttention/blocked reaper state and never auto-resumes source, including across CP restart",
+      "forbidden_outcomes": ["source auto-resumed", "duplicate writer", "silent success"]
+    },
+    {
+      "id": "NL-M5",
+      "spec": "M5",
+      "profiles": ["3-node"],
+      "assertion": "Non-isolated migration network refused unconditionally",
+      "forbidden_outcomes": ["migration sent", "toggle bypass"]
+    },
+    {
+      "id": "NL-M6",
+      "spec": "M6",
+      "profiles": ["3-node"],
+      "assertion": "pause_first=true/absent mode refusal behavior matches contract",
+      "forbidden_outcomes": ["silent legacy/precopy fallback"]
+    },
+    {
+      "id": "NL-M7",
+      "spec": "M7",
+      "profiles": ["3-node"],
+      "assertion": "Unverified clocks report blackout_unknown=true without fabricated value",
+      "forbidden_outcomes": ["synthesized blackout number"]
+    },
+    {
+      "id": "NL-S1",
+      "spec": "S1, S5",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "NFS/shared-storage disconnect during I/O: degraded/typed failure, lease expiry behavior, no silent success or split writer",
+      "forbidden_outcomes": ["silent success", "writes unfenced without reporting", "second writer"]
+    },
+    {
+      "id": "NL-S2",
+      "spec": "S2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "NFS disconnect during migration: pre-cutover rollback, no split-VM",
+      "forbidden_outcomes": ["split-VM", "source resumes after cutover"]
+    },
+    {
+      "id": "NL-S3",
+      "spec": "S3, S4",
+      "profiles": ["3-node"],
+      "assertion": "Export ENOSPC and fsid-identity mismatch typed refusals",
+      "forbidden_outcomes": ["partial volume ready", "writes after mismatch"]
+    },
+    {
+      "id": "NL-E1",
+      "spec": "E08 (#870)",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Local to NFS volume copy, checksum/commit, cross-node start on second node, source retention/rollback",
+      "forbidden_outcomes": ["checksum mismatch accepted", "partial presented ready", "lease split"]
+    },
+    {
+      "id": "NL-N1",
+      "spec": "N1, N2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "CP-node and node-node partition: VMs keep running, creates denied, heal converges, no false failover",
+      "forbidden_outcomes": ["VM killed/restarted by partition", "false failover", "stale health accepted"]
+    },
+    {
+      "id": "NL-N2",
+      "spec": "N4, E03",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Network preservation across migration; VLAN-aware uplink/MTU refusal behavior when E03 is available",
+      "forbidden_outcomes": ["guest connectivity lost across migration", "wrong-bridge tap", "MTU mismatch accepted"]
+    },
+    {
+      "id": "NL-F1",
+      "spec": "F1, F4",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Node kill and node reboot with running VMs: documented no-auto-failover behavior, health classification, no DB corruption",
+      "forbidden_outcomes": ["auto-restart/duplicate VM", "silent data corruption"]
+    },
+    {
+      "id": "NL-F2",
+      "spec": "F2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Control-plane process kill/restart during create and during migration; agents keep VMs, operations reconcile, no duplicate effects",
+      "forbidden_outcomes": ["duplicate side effects", "lost operation", "re-enrollment loop"]
+    },
+    {
+      "id": "NL-F3",
+      "spec": "F3",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "CP host loss with manual fenced promotion from verified replica/snapshot (E14 prerequisite)",
+      "forbidden_outcomes": ["stale CP accepted", "epoch/trust not advanced", "VM recreated"]
+    },
+    {
+      "id": "NL-F4",
+      "spec": "S1/S2/F1",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Agent restart mid-guest and storage disconnect during copy; documented recovery without VMM loss",
+      "forbidden_outcomes": ["VMM killed by restart", "lost console", "leaked handle"]
+    },
+    {
+      "id": "NL-F5",
+      "spec": "M3/M4",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Migration failure/cancel mid-operation; cancel before/after cutover; terminal state and cleanup",
+      "forbidden_outcomes": ["stuck non-terminal operation", "split-VM", "leaked partial"]
+    },
+    {
+      "id": "NL-F6",
+      "spec": "F1/F2",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Cleanup/recovery verification after each failure: no leaked VMMs, taps, bridges, NAT rule, volumes, leases, or operations",
+      "forbidden_outcomes": ["leaked owned resources", "broad host cleanup", "deleted foreign links"]
+    },
+    {
+      "id": "NL-F7",
+      "spec": "E03 (#865)",
+      "profiles": ["3-node", "5-node"],
+      "assertion": "Fabric ([fabric]) configuration and cross-node network extension when available",
+      "forbidden_outcomes": ["unconfigured/disabled fabric treated as pass", "host route hijack"]
+    }
+  ]
+}

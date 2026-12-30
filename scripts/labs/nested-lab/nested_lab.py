@@ -34,10 +34,25 @@ sys.dont_write_bytecode = True
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOPOLOGY_PATH = SCRIPT_DIR / "topology.json"
+SCENARIO_MANIFEST_PATH = SCRIPT_DIR / "scenarios.json"
 CREATED_BY = "scripts/labs/nested-lab/nested_lab.py"
 SAFE_BASENAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 OWNER_TOKEN_FILE = ".lab-owner-token"
 OWNERSHIP_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
+SCENARIO_MANIFEST_SCHEMA = "chv-nested-lab-scenario-manifest-v1"
+RUN_RECORD_SCHEMA = "chv-nested-lab-run-record-v1"
+SCENARIO_ID_RE = re.compile(r"^NL-[A-Z]+[0-9]+$")
+RUN_RECORD_STATUSES = ("pass", "refusal", "fail", "blocker")
+RUN_RECORD_OVERALL_STATUSES = ("pass", "fail", "blocker")
+RUN_ID_RE = re.compile(
+    r"^(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})T(?P<time>[0-9]{6})Z-"
+    r"(?P<profile>3|5)-node-(?P<sha>[0-9a-f]{7,40})$"
+)
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+LINKED_ISSUE_RE = re.compile(
+    r"^(#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)$"
+)
 DENIED_ROOTS = {
     Path("/"),
     Path("/tmp"),
@@ -254,6 +269,361 @@ def validate_topology(topology: dict) -> None:
             seen_addresses.add(address)
             seen_macs.add(mac)
             seen_taps.add(tap)
+
+
+# ---------------------------------------------------------------------------
+# Offline scenario manifest and evidence run-record validation
+# ---------------------------------------------------------------------------
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def load_scenario_manifest(path: Path = SCENARIO_MANIFEST_PATH) -> dict:
+    """Load the declared scenario manifest without touching any host state."""
+    try:
+        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise LabError(f"cannot read scenario manifest {path}: {error}") from error
+    validate_scenario_manifest(manifest)
+    return manifest
+
+
+def validate_scenario_manifest(manifest: object) -> dict:
+    """Fail closed unless the declared scenario manifest matches its contract."""
+    if not isinstance(manifest, dict):
+        raise LabError("invalid scenario manifest: expected a JSON object")
+    errors: list[str] = []
+    if manifest.get("schema") != SCENARIO_MANIFEST_SCHEMA:
+        errors.append(
+            f"unsupported schema {manifest.get('schema')!r} "
+            f"(expected {SCENARIO_MANIFEST_SCHEMA})"
+        )
+    profiles = manifest.get("profiles")
+    if (
+        not isinstance(profiles, list)
+        or not profiles
+        or any(profile not in ("3-node", "5-node") for profile in profiles)
+        or len(set(profiles)) != len(profiles)
+    ):
+        errors.append("profiles must be a unique non-empty subset of ['3-node', '5-node']")
+        profile_set: set[str] = set()
+    else:
+        profile_set = set(profiles)
+
+    scenarios = manifest.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        errors.append("scenarios must be a non-empty list")
+        scenarios = []
+    seen_ids: set[str] = set()
+    for index, scenario in enumerate(scenarios):
+        label = f"scenarios[{index}]"
+        if not isinstance(scenario, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        scenario_id = scenario.get("id")
+        if not isinstance(scenario_id, str) or not SCENARIO_ID_RE.fullmatch(scenario_id):
+            errors.append(f"{label}.id must match {SCENARIO_ID_RE.pattern}")
+        elif scenario_id in seen_ids:
+            errors.append(f"duplicate scenario id {scenario_id}")
+        else:
+            seen_ids.add(scenario_id)
+            label = scenario_id
+        if not _is_nonempty_str(scenario.get("spec")):
+            errors.append(f"{label}.spec must be a non-empty string")
+        if not _is_nonempty_str(scenario.get("assertion")):
+            errors.append(f"{label}.assertion must be a non-empty string")
+        scenario_profiles = scenario.get("profiles")
+        if (
+            not isinstance(scenario_profiles, list)
+            or not scenario_profiles
+            or any(profile not in ("3-node", "5-node") for profile in scenario_profiles)
+            or len(set(scenario_profiles)) != len(scenario_profiles)
+        ):
+            errors.append(
+                f"{label}.profiles must be a unique non-empty subset of "
+                "['3-node', '5-node']"
+            )
+        elif profile_set and not set(scenario_profiles) <= profile_set:
+            errors.append(f"{label}.profiles contains a profile missing from the manifest")
+        forbidden = scenario.get("forbidden_outcomes")
+        if (
+            not isinstance(forbidden, list)
+            or not forbidden
+            or any(not _is_nonempty_str(item) for item in forbidden)
+        ):
+            errors.append(f"{label}.forbidden_outcomes must be a non-empty list of strings")
+    if errors:
+        raise LabError("invalid scenario manifest: " + "; ".join(errors))
+    return manifest
+
+
+def _validate_artifact_reference(value: object, label: str, errors: list[str]) -> Path | None:
+    if not _is_nonempty_str(value):
+        errors.append(f"{label} must be a non-empty relative path")
+        return None
+    if "\0" in value:
+        errors.append(f"{label} contains a NUL byte")
+        return None
+    path = Path(value)
+    if path.is_absolute() or value.startswith("//") or ".." in path.parts:
+        errors.append(f"{label} must be a relative path without '..': {value}")
+        return None
+    return path
+
+
+def validate_run_record(
+    record: object,
+    manifest: dict | None = None,
+    artifact_base: Path | None = None,
+) -> dict:
+    """Validate an offline evidence run record; never executes a scenario.
+
+    Enforces the declared status vocabulary, run-id/profile/commit consistency,
+    input hashes, per-row artifact references, explicit non-run/non-claim rows,
+    and failure preservation (a record can never report overall pass while any
+    row is fail or blocker).
+    """
+    manifest = manifest if manifest is not None else load_scenario_manifest()
+    validate_scenario_manifest(manifest)
+    scenario_profiles = {
+        scenario["id"]: set(scenario["profiles"]) for scenario in manifest["scenarios"]
+    }
+    manifest_profiles = set(manifest["profiles"])
+
+    if not isinstance(record, dict):
+        raise LabError("invalid run record: expected a JSON object")
+    errors: list[str] = []
+
+    def require_string(container: dict, key: str, label: str) -> str | None:
+        value = container.get(key)
+        if not _is_nonempty_str(value):
+            errors.append(f"{label} must be a non-empty string")
+            return None
+        return value
+
+    if record.get("schema") != RUN_RECORD_SCHEMA:
+        errors.append(
+            f"schema must be {RUN_RECORD_SCHEMA} (found {record.get('schema')!r})"
+        )
+
+    profile = record.get("topology_profile")
+    if profile not in manifest_profiles:
+        errors.append(
+            f"topology_profile must be one of {sorted(manifest_profiles)} "
+            f"(found {profile!r})"
+        )
+        profile = None
+
+    run_id = record.get("run_id")
+    run_match = None
+    if not _is_nonempty_str(run_id):
+        errors.append("run_id must be a non-empty string")
+    else:
+        run_match = RUN_ID_RE.fullmatch(run_id)
+        if run_match is None:
+            errors.append(
+                "run_id must match YYYY-MM-DDTHHMMSSZ-{3,5}-node-<shortsha> "
+                f"(found {run_id!r})"
+            )
+        elif profile is not None:
+            run_profile = f"{run_match.group('profile')}-node"
+            if run_profile != profile:
+                errors.append(
+                    f"run_id profile {run_profile} does not match topology_profile {profile}"
+                )
+
+    commit = record.get("commit")
+    if not _is_nonempty_str(commit) or not COMMIT_RE.fullmatch(commit):
+        errors.append("commit must be a 7-40 character lowercase hex SHA")
+    elif run_match is not None and not commit.startswith(run_match.group("sha")):
+        errors.append(
+            f"commit {commit} does not match run_id short sha {run_match.group('sha')}"
+        )
+
+    host_facts = record.get("host_facts")
+    if not isinstance(host_facts, dict):
+        errors.append("host_facts must be an object")
+    else:
+        if not isinstance(host_facts.get("nested_kvm"), bool):
+            errors.append("host_facts.nested_kvm must be a boolean (no inferred/nested claim)")
+        require_string(host_facts, "kernel", "host_facts.kernel")
+        require_string(host_facts, "cloud_hypervisor", "host_facts.cloud_hypervisor")
+
+    inputs = record.get("inputs")
+    if not isinstance(inputs, dict):
+        errors.append("inputs must be an object")
+    else:
+        for name in ("base_image", "ch_binary", "kernel", "initramfs"):
+            entry = inputs.get(name)
+            if not isinstance(entry, dict):
+                errors.append(f"inputs.{name} must be an object with path and sha256")
+                continue
+            require_string(entry, "path", f"inputs.{name}.path")
+            digest = entry.get("sha256")
+            if not _is_nonempty_str(digest) or not SHA256_RE.fullmatch(digest):
+                errors.append(f"inputs.{name}.sha256 must be 64 lowercase hex characters")
+
+    package_versions = record.get("package_versions")
+    if not isinstance(package_versions, dict) or not package_versions:
+        errors.append("package_versions must be a non-empty object")
+    else:
+        for package, version in package_versions.items():
+            if not _is_nonempty_str(package) or not _is_nonempty_str(version):
+                errors.append(
+                    f"package_versions entry {package!r} must map a package name to a version string"
+                )
+
+    status_counts = {status: 0 for status in RUN_RECORD_STATUSES}
+    row_ids: set[str] = set()
+    artifact_refs: list[tuple[str, Path]] = []
+    rows = record.get("rows")
+    if not isinstance(rows, list) or not rows:
+        errors.append("rows must be a non-empty list of scenario outcomes")
+        rows = []
+    for index, row in enumerate(rows):
+        label = f"rows[{index}]"
+        if not isinstance(row, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or not row_id:
+            errors.append(f"{label}.id must be a non-empty string")
+        elif row_id not in scenario_profiles:
+            errors.append(f"{label}.id {row_id!r} is not in the declared scenario manifest")
+        elif row_id in row_ids:
+            errors.append(f"duplicate row id {row_id}")
+        else:
+            row_ids.add(row_id)
+            label = row_id
+            if profile is not None and profile not in scenario_profiles[row_id]:
+                errors.append(
+                    f"{label} is not declared for topology profile {profile} "
+                    f"(declared: {sorted(scenario_profiles[row_id])})"
+                )
+        status = row.get("status")
+        if status not in RUN_RECORD_STATUSES:
+            errors.append(
+                f"{label}.status must be one of {list(RUN_RECORD_STATUSES)} "
+                f"(found {status!r})"
+            )
+        else:
+            status_counts[status] += 1
+        if status == "refusal":
+            require_string(row, "refusal_code", f"{label}.refusal_code (required for refusal)")
+        elif status == "fail":
+            require_string(row, "failure_reason", f"{label}.failure_reason (required for fail)")
+        elif status == "blocker":
+            linked_issue = require_string(
+                row, "linked_issue", f"{label}.linked_issue (required for blocker)"
+            )
+            if linked_issue is not None and not LINKED_ISSUE_RE.fullmatch(linked_issue):
+                errors.append(
+                    f"{label}.linked_issue must be a #issue number or GitHub issue URL"
+                )
+        artifacts = row.get("artifacts")
+        if not isinstance(artifacts, list) or not artifacts:
+            errors.append(f"{label}.artifacts must be a non-empty list of relative paths")
+        else:
+            for artifact_index, artifact in enumerate(artifacts):
+                artifact_path = _validate_artifact_reference(
+                    artifact, f"{label}.artifacts[{artifact_index}]", errors
+                )
+                if artifact_path is not None:
+                    artifact_refs.append((f"{label}.artifacts[{artifact_index}]", artifact_path))
+
+    not_run = record.get("not_run")
+    not_run_ids: set[str] = set()
+    if not isinstance(not_run, list):
+        errors.append("not_run must be a list (use [] when every planned row ran)")
+        not_run = []
+    for index, entry in enumerate(not_run):
+        label = f"not_run[{index}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{label} must be an object with id and reason")
+            continue
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or entry_id not in scenario_profiles:
+            errors.append(f"{label}.id {entry_id!r} is not in the declared scenario manifest")
+        elif entry_id in row_ids:
+            errors.append(f"{label}.id {entry_id} is also present in rows")
+        elif entry_id in not_run_ids:
+            errors.append(f"duplicate not_run id {entry_id}")
+        else:
+            not_run_ids.add(entry_id)
+            if profile is not None and profile not in scenario_profiles[entry_id]:
+                errors.append(
+                    f"{label}.id {entry_id} is not declared for topology profile {profile} "
+                    f"(declared: {sorted(scenario_profiles[entry_id])})"
+                )
+        require_string(entry, "reason", f"{label}.reason")
+
+    non_claims = record.get("non_claims")
+    if (
+        not isinstance(non_claims, list)
+        or not non_claims
+        or any(not _is_nonempty_str(item) for item in non_claims)
+    ):
+        errors.append("non_claims must be a non-empty list of explicit non-claim strings")
+
+    overall_status = record.get("overall_status")
+    if overall_status not in RUN_RECORD_OVERALL_STATUSES:
+        errors.append(
+            f"overall_status must be one of {list(RUN_RECORD_OVERALL_STATUSES)} "
+            f"(found {overall_status!r})"
+        )
+    else:
+        if status_counts["fail"]:
+            expected_overall = "fail"
+        elif status_counts["blocker"]:
+            expected_overall = "blocker"
+        else:
+            expected_overall = "pass"
+        if overall_status != expected_overall:
+            errors.append(
+                "failure preservation: overall_status must be "
+                f"{expected_overall} for row status counts {status_counts}, "
+                f"not {overall_status}"
+            )
+
+    if artifact_base is not None:
+        base = Path(artifact_base).expanduser()
+        if not base.is_dir():
+            errors.append(f"artifact base is not a directory: {base}")
+        else:
+            resolved_base = base.resolve()
+            for label, relative in artifact_refs:
+                candidate = (resolved_base / relative).resolve()
+                if candidate != resolved_base and resolved_base not in candidate.parents:
+                    errors.append(f"{label} escapes artifact base: {relative}")
+                elif not candidate.exists():
+                    errors.append(f"{label} artifact does not exist: {relative}")
+
+    if errors:
+        raise LabError("invalid run record: " + "; ".join(errors))
+    return {
+        "run_id": run_id,
+        "topology_profile": profile,
+        "commit": commit,
+        "overall_status": overall_status,
+        "rows": len(rows),
+        "status_counts": status_counts,
+        "not_run": len(not_run),
+        "artifacts": len(artifact_refs),
+    }
+
+
+def load_run_record(path: Path) -> dict:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise LabError(f"cannot read run record {path}: {error}") from error
+    try:
+        record = json.loads(raw)
+    except ValueError as error:
+        raise LabError(f"cannot parse run record {path}: {error}") from error
+    if not isinstance(record, dict):
+        raise LabError(f"cannot parse run record {path}: expected a JSON object")
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -2078,6 +2448,26 @@ def main(argv: list[str] | None = None) -> int:
     _add_topology_args(topology_parser)
     topology_parser.add_argument("--json", action="store_true", help="emit JSON")
 
+    scenarios_parser = subparsers.add_parser(
+        "validate-scenarios",
+        help="validate the declared offline scenario manifest (no host access)",
+    )
+    scenarios_parser.add_argument("--manifest", type=Path, default=SCENARIO_MANIFEST_PATH)
+    scenarios_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    run_record_parser = subparsers.add_parser(
+        "validate-run-record",
+        help="validate an offline evidence run record (no scenario execution)",
+    )
+    run_record_parser.add_argument("--record", required=True, type=Path)
+    run_record_parser.add_argument("--manifest", type=Path)
+    run_record_parser.add_argument(
+        "--artifact-base",
+        type=Path,
+        help="optional directory to resolve row artifact paths against and require they exist",
+    )
+    run_record_parser.add_argument("--json", action="store_true", help="emit JSON")
+
     preflight_parser = subparsers.add_parser(
         "preflight", help="read-only host-safety preflight for a fresh lab root"
     )
@@ -2144,6 +2534,42 @@ def main(argv: list[str] | None = None) -> int:
                         f"storage={node['addresses']['storage']} "
                         f"migration={node['addresses']['migration']}"
                     )
+            return 0
+
+        if args.command == "validate-scenarios":
+            manifest = load_scenario_manifest(args.manifest)
+            summary = {
+                "schema": manifest["schema"],
+                "profiles": manifest["profiles"],
+                "scenarios": len(manifest["scenarios"]),
+                "scenario_ids": [scenario["id"] for scenario in manifest["scenarios"]],
+            }
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                print(
+                    f"scenario-manifest ok: scenarios={summary['scenarios']} "
+                    f"profiles={','.join(summary['profiles'])}"
+                )
+            return 0
+
+        if args.command == "validate-run-record":
+            manifest = (
+                load_scenario_manifest(args.manifest) if args.manifest else None
+            )
+            record = load_run_record(args.record)
+            summary = validate_run_record(
+                record, manifest=manifest, artifact_base=args.artifact_base
+            )
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                print(
+                    f"run-record ok: run_id={summary['run_id']} "
+                    f"profile={summary['topology_profile']} "
+                    f"overall={summary['overall_status']} rows={summary['rows']} "
+                    f"not_run={summary['not_run']} artifacts={summary['artifacts']}"
+                )
             return 0
 
         if args.command == "preflight":

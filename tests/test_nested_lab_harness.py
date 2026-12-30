@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -1301,6 +1302,240 @@ class StateAndCleanupTests(unittest.TestCase):
                 )
         self.assertEqual(rc, 2)
         self.assertIn("refusing to reuse existing lab root", stderr.getvalue())
+
+
+def good_run_record() -> dict:
+    return {
+        "schema": NESTED_LAB.RUN_RECORD_SCHEMA,
+        "run_id": "2026-12-30T120000Z-3-node-53b1fa2",
+        "topology_profile": "3-node",
+        "commit": "53b1fa23",
+        "host_facts": {
+            "nested_kvm": True,
+            "kernel": "6.8.0-fixture",
+            "cloud_hypervisor": "cloud-hypervisor v55.0",
+        },
+        "inputs": {
+            "base_image": {"path": "/lab/base.raw", "sha256": "a" * 64},
+            "ch_binary": {"path": "/lab/bin/cloud-hypervisor", "sha256": "b" * 64},
+            "kernel": {"path": "/lab/vmlinuz", "sha256": "c" * 64},
+            "initramfs": {"path": "/lab/initrd.img", "sha256": "d" * 64},
+        },
+        "package_versions": {"chv-node": "0.4.0", "chv-controlplane": "0.4.0"},
+        "rows": [
+            {
+                "id": "NL-S1",
+                "status": "pass",
+                "artifacts": ["artifacts/nl-s1.log"],
+            },
+            {
+                "id": "NL-M5",
+                "status": "refusal",
+                "refusal_code": "MIGRATION_NETWORK_UNISOLATED",
+                "artifacts": ["artifacts/nl-m5.json"],
+            },
+        ],
+        "not_run": [{"id": "NL-M6", "reason": "pause-first refusal leg not run in this prep"}],
+        "non_claims": ["No live qualification claim; run record fixture only."],
+        "overall_status": "pass",
+    }
+
+
+class ScenarioEvidenceRecordTests(unittest.TestCase):
+    def test_scenario_manifest_matches_declared_matrix_rows(self):
+        manifest = NESTED_LAB.load_scenario_manifest()
+        self.assertEqual(manifest["schema"], NESTED_LAB.SCENARIO_MANIFEST_SCHEMA)
+        manifest_ids = {scenario["id"] for scenario in manifest["scenarios"]}
+        matrix = (ROOT / "docs/labs/nested-lab-matrix.md").read_text(encoding="utf-8")
+        matrix_ids = set(re.findall(r"^\| (NL-[A-Z]+[0-9]+) \|", matrix, flags=re.MULTILINE))
+        self.assertEqual(manifest_ids, matrix_ids)
+
+        invalid = copy.deepcopy(manifest)
+        invalid["scenarios"].append(copy.deepcopy(invalid["scenarios"][0]))
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate scenario id"):
+            NESTED_LAB.validate_scenario_manifest(invalid)
+
+        bad_profile = copy.deepcopy(manifest)
+        bad_profile["scenarios"][0]["profiles"] = ["4-node"]
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "profiles must be"):
+            NESTED_LAB.validate_scenario_manifest(bad_profile)
+
+    def test_valid_run_record_passes_offline_with_no_host_side_effects(self):
+        with mock.patch.object(
+            NESTED_LAB,
+            "HostOps",
+            side_effect=AssertionError("run-record validation must not touch host ops"),
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("run-record validation must not invoke commands"),
+        ):
+            summary = NESTED_LAB.validate_run_record(good_run_record())
+        self.assertEqual(summary["overall_status"], "pass")
+        self.assertEqual(summary["rows"], 2)
+        self.assertEqual(summary["not_run"], 1)
+        self.assertEqual(summary["status_counts"]["refusal"], 1)
+        self.assertEqual(summary["artifacts"], 2)
+
+        # A failure/blocker row may be recorded, but overall_status must preserve it.
+        failing = good_run_record()
+        failing["rows"][0]["status"] = "fail"
+        failing["rows"][0]["failure_reason"] = "source resumed after cutover"
+        failing["overall_status"] = "fail"
+        summary = NESTED_LAB.validate_run_record(failing)
+        self.assertEqual(summary["overall_status"], "fail")
+
+        blocker = good_run_record()
+        blocker["rows"][0]["status"] = "blocker"
+        blocker["rows"][0]["linked_issue"] = "#865"
+        blocker["overall_status"] = "blocker"
+        self.assertEqual(NESTED_LAB.validate_run_record(blocker)["overall_status"], "blocker")
+
+    def test_run_record_rejects_invalid_fields_and_vocabulary(self):
+        mutations = [
+            (lambda r: r.update(schema="other"), "schema must be"),
+            (lambda r: r.update(run_id="not-a-run-id"), "run_id must match"),
+            (
+                lambda r: r.update(run_id="2026-12-30T120000Z-5-node-53b1fa2"),
+                "does not match topology_profile",
+            ),
+            (lambda r: r.update(topology_profile="5-node"), "does not match topology_profile"),
+            (lambda r: r.update(commit="53b1fa99"), "does not match run_id short sha"),
+            (lambda r: r.update(commit="not-hex"), "commit must be"),
+            (lambda r: r["host_facts"].update(nested_kvm="yes"), "nested_kvm must be a boolean"),
+            (lambda r: r["inputs"]["kernel"].update(sha256="short"), "sha256 must be"),
+            (lambda r: r.update(package_versions={}), "package_versions must be"),
+            (lambda r: r["rows"][0].update(id="NL-Z9"), "not in the declared scenario manifest"),
+            (lambda r: r["rows"].append(copy.deepcopy(r["rows"][0])), "duplicate row id"),
+            (lambda r: r["rows"][0].update(status="skipped"), "status must be one of"),
+            (lambda r: r["rows"][1].pop("refusal_code"), "refusal_code"),
+            (lambda r: r["rows"][0].update(artifacts=[]), "artifacts must be"),
+            (lambda r: r["rows"][0].update(artifacts=["/abs/log"]), "relative path"),
+            (lambda r: r["rows"][0].update(artifacts=["../escape/log"]), "without '..'"),
+            (lambda r: r.update(not_run=[{"id": "NL-Z9", "reason": "x"}]), "not in the declared scenario manifest"),
+            (lambda r: r.update(not_run=[{"id": "NL-S1", "reason": "dup"}]), "also present in rows"),
+            (lambda r: r.update(non_claims=[]), "non_claims must be"),
+            (lambda r: r.update(overall_status="skipped"), "overall_status must be"),
+        ]
+        for mutate, expected in mutations:
+            with self.subTest(expected=expected):
+                record = good_run_record()
+                mutate(record)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    NESTED_LAB.validate_run_record(record)
+
+    def test_run_record_requires_failure_preservation_and_profile_declaration(self):
+        fail_hidden_as_pass = good_run_record()
+        fail_hidden_as_pass["rows"][0]["status"] = "fail"
+        fail_hidden_as_pass["rows"][0]["failure_reason"] = "data corruption"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "failure preservation"):
+            NESTED_LAB.validate_run_record(fail_hidden_as_pass)
+
+        missing_reason = good_run_record()
+        missing_reason["rows"][0]["status"] = "fail"
+        missing_reason["overall_status"] = "fail"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "failure_reason"):
+            NESTED_LAB.validate_run_record(missing_reason)
+
+        blocker_hidden = good_run_record()
+        blocker_hidden["rows"][0]["status"] = "blocker"
+        blocker_hidden["rows"][0]["linked_issue"] = "#865"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "failure preservation"):
+            NESTED_LAB.validate_run_record(blocker_hidden)
+
+        bad_issue = good_run_record()
+        bad_issue["rows"][0]["status"] = "blocker"
+        bad_issue["rows"][0]["linked_issue"] = "issue 865"
+        bad_issue["overall_status"] = "blocker"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "linked_issue"):
+            NESTED_LAB.validate_run_record(bad_issue)
+
+        wrong_profile = good_run_record()
+        wrong_profile["run_id"] = "2026-12-30T120000Z-5-node-53b1fa2"
+        wrong_profile["topology_profile"] = "5-node"
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "NL-M5 is not declared"):
+            NESTED_LAB.validate_run_record(wrong_profile)
+
+        wrong_not_run_profile = good_run_record()
+        wrong_not_run_profile["run_id"] = "2026-12-30T120000Z-5-node-53b1fa2"
+        wrong_not_run_profile["topology_profile"] = "5-node"
+        wrong_not_run_profile["rows"] = [wrong_not_run_profile["rows"][0]]
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, r"not_run\[0\]\.id NL-M6 is not declared"
+        ):
+            NESTED_LAB.validate_run_record(wrong_not_run_profile)
+
+    def test_load_run_record_rejects_invalid_utf8_as_lab_error(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        record_path = Path(tempdir.name) / "run-record.json"
+        record_path.write_bytes(b"\xff\xfe\x00")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "cannot read run record"):
+            NESTED_LAB.load_run_record(record_path)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(["validate-run-record", "--record", str(record_path)])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot read run record", stderr.getvalue())
+
+    def test_run_record_artifact_base_checks_existence_and_escape(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        base = Path(tempdir.name)
+        (base / "artifacts").mkdir()
+        (base / "artifacts/nl-s1.log").write_text("log\n", encoding="utf-8")
+        (base / "artifacts/nl-m5.json").write_text("{}\n", encoding="utf-8")
+        record = good_run_record()
+
+        summary = NESTED_LAB.validate_run_record(record, artifact_base=base)
+        self.assertEqual(summary["artifacts"], 2)
+
+        (base / "artifacts/nl-m5.json").unlink()
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "artifact does not exist"):
+            NESTED_LAB.validate_run_record(record, artifact_base=base)
+
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = Path(outside_dir.name) / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        (base / "artifacts/nl-m5.json").symlink_to(outside)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "escapes artifact base"):
+            NESTED_LAB.validate_run_record(record, artifact_base=base)
+
+    def test_cli_validation_commands_are_offline_and_fail_closed(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        temp = Path(tempdir.name)
+        record_path = temp / "run-record.json"
+        record_path.write_text(json.dumps(good_run_record()), encoding="utf-8")
+
+        stdout = io.StringIO()
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("must not invoke commands"),
+        ):
+            with contextlib.redirect_stdout(stdout):
+                rc = NESTED_LAB.main(["validate-scenarios"])
+                self.assertEqual(rc, 0)
+                rc = NESTED_LAB.main(["validate-run-record", "--record", str(record_path)])
+                self.assertEqual(rc, 0)
+        output = stdout.getvalue()
+        self.assertIn("scenario-manifest ok: scenarios=23", output)
+        self.assertIn("run-record ok: run_id=2026-12-30T120000Z-3-node-53b1fa2", output)
+
+        invalid_record = good_run_record()
+        invalid_record["overall_status"] = "pass"
+        invalid_record["rows"][0]["status"] = "fail"
+        invalid_record["rows"][0]["failure_reason"] = "kept"
+        record_path.write_text(json.dumps(invalid_record), encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(["validate-run-record", "--record", str(record_path)])
+        self.assertEqual(rc, 2)
+        self.assertIn("failure preservation", stderr.getvalue())
 
 
 if __name__ == "__main__":
