@@ -407,8 +407,21 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    [ADR-056](../adr/056-migration-memory-stream-tls.md) (implemented
    fail-closed in #1246; unqualified). The current tree requires native mTLS
    for every `tcp:` stream under mandatory D-CL7 isolation with no plaintext
-   fallback; live nested-KVM/packet-capture qualification is still pending, and
-   `unix:` is unchanged.
+   fallback, and `unix:` is unchanged. The 2026-12-30 lab run is partial
+   supporting evidence only, not full qualification: an unmanaged direct-CH
+   D-CL7 cross-host TLS migration passed with 47,136 parsed TLS records, zero
+   plaintext/canary hits, and guest continuity (346 heartbeats); wrong-CA and
+   live CP `MIGRATION_NETWORK_UNISOLATED` refusals were captured; and
+   restart-triggered rotation and advertise/inventory ordering were observed.
+   A full-stack Core-managed shared-storage migration failed pre-send on two
+   baseline `93c7afe9` defects. The production-default pin remains v53.0 with
+   visible high-severity advisory exposure (`GHSA-3r3x-6hgg-2m38`;
+   `GHSA-v7p5-939x-236r` / `CVE-2026-149223`), and no full-stack
+   qualification, pin move, advisory closure, or `#1262` row adoption is
+   claimed. The lab record is in the unmerged plan on
+   [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
+   `evidence/1246-live-lab-20261230`, commit `4ce01b58`, pending merge; not
+   present on `main`).
 
 ## Post-v53 upstream feature tracking (`#1262`)
 
@@ -422,10 +435,14 @@ and authorizes no independent `#1262` code lane or feature implementation.
 **Candidate/re-pin decision — 2026-12-30 r4:** the patched v54.2 candidate
 completed the r4 six-leg campaign at leg/harness tier, including the fixed
 M4.2 clean-install leg and adapter/runtime-level live migration TLS, but the
-full `#1246` L1 exit criteria are **not** satisfied (no live full-stack
-CP-orchestrated TLS preflight/journaling, rotation/CSR/advertise ordering, or
-dedicated D-CL7 cross-host migration) and the production-default pin remains
-**v53.0**. See the
+full `#1246` L1 exit criteria are **not** satisfied. The 2026-12-30 lab run
+recorded unmanaged direct-CH D-CL7 cross-host TLS migration plus wrong-CA and
+CP isolation-preflight refusals and restart-triggered rotation/advertise
+ordering as partial supporting evidence only; the full-stack Core-managed
+shared-storage attempt failed pre-send, and full-stack production-default TLS
+qualification (including CP-orchestrated TLS preflight/journaling) is still
+absent. The production-default pin remains **v53.0** with visible advisory
+exposure. See the
 [r4 evidence record](../../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md).
 Because the candidate is not qualified and the pin does not move, **no row is
 adopted** at this decision. The table below records the final per-row
