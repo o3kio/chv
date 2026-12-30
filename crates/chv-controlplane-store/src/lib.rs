@@ -156,8 +156,8 @@ pub use desired_state::{
     NetworkL2Input, NetworkStatusPatchInput, VmBalloonTargetPatchInput, VmBootDesiredState,
     VmBootDesiredStateMode, VmDesiredStateInput, VmMediaDesiredStateRow, VmMetadataPatchInput,
     VmNicDesiredStateRow, VmPowerStatePatchInput, VmResourcesPatchInput,
-    VolumeAttachmentPatchInput, VolumeDesiredStateInput, VolumeResizePatchInput,
-    VolumeSnapshotPatchInput, VolumeSummaryRow,
+    VolumeAttachmentPatchInput, VolumeAttachmentStateRow, VolumeDesiredStateInput,
+    VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use enrollment::{
     commit_enrollment, EnrollmentCommit, EnrollmentCommitOutcome, FabricIdentityCommit,

@@ -1,3 +1,4 @@
+use crate::attach_payload::{attach_dispatch_payload, resize_identity_correlation};
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::snapshot_name_from_correlation;
 use crate::{NetworkExposureInput, StoreError, StorePool};
@@ -365,6 +366,15 @@ ON CONFLICT (volume_id) DO UPDATE SET
         THEN volume_desired_state.attachment_operation_id
         ELSE NULL
     END,
+    -- #1203: durable online attachment identity follows the same ownership
+    -- rule as the attachment operation marker: metadata/fragment upserts
+    -- preserve it only while the attachment pointer is unchanged; changing
+    -- the pointer clears the stale identity atomically with the marker.
+    attachment_id = CASE
+        WHEN volume_desired_state.attached_vm_id IS EXCLUDED.attached_vm_id
+        THEN volume_desired_state.attachment_id
+        ELSE NULL
+    END,
     -- Row 16: preserve the resize operation owner while the patch leaves the
     -- resize marker unchanged; clear it when the fragment changes the value.
     resize_operation_id = CASE
@@ -581,7 +591,8 @@ INSERT INTO volume_desired_state (
     attached_vm_id,
     requested_at,
     updated_at,
-    attachment_operation_id
+    attachment_operation_id,
+    attachment_id
 )
 SELECT
     $1,
@@ -592,7 +603,8 @@ SELECT
     $6,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
-    $8
+    $8,
+    $9
 -- #792 review: the accept-time `live_vms` check in the service is not
 -- transactional with this write, so re-check the VM's liveness inside the
 -- same statement. A NULL target is a detach and always passes; an attach
@@ -609,6 +621,9 @@ ON CONFLICT (volume_id) DO UPDATE SET
     attached_vm_id = EXCLUDED.attached_vm_id,
     -- #1081: evidence commits atomically with the attachment intent.
     attachment_operation_id = EXCLUDED.attachment_operation_id,
+    -- #1203: durable online attachment identity commits in the same
+    -- statement as the attachment pointer and its owning operation.
+    attachment_id = EXCLUDED.attachment_id,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -667,7 +682,8 @@ INSERT INTO volume_desired_state (
     resize_to_bytes,
     resize_operation_id,
     requested_at,
-    updated_at
+    updated_at,
+    attachment_id
 )
 VALUES (
     $1,
@@ -678,7 +694,8 @@ VALUES (
     $6,
     $8,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
+    $9
 )
 ON CONFLICT (volume_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -687,6 +704,11 @@ ON CONFLICT (volume_id) DO UPDATE SET
     updated_by = EXCLUDED.updated_by,
     resize_to_bytes = EXCLUDED.resize_to_bytes,
     resize_operation_id = EXCLUDED.resize_operation_id,
+    -- #1203: resize never clears or invents an attachment identity. It
+    -- preserves the current durable identity; an online resize correlation
+    -- may only backfill the exact identity already proven by the owning
+    -- attachment operation.
+    attachment_id = COALESCE(EXCLUDED.attachment_id, volume_desired_state.attachment_id),
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -779,6 +801,17 @@ pub struct VolumeSummaryRow {
     pub max_iops: Option<i64>,
     pub max_bytes_burst: Option<i64>,
     pub max_iops_burst: Option<i64>,
+}
+
+/// Row shape returned by
+/// [`DesiredStateRepository::get_volume_attachment_state`].
+#[derive(sqlx::FromRow, Clone, Debug, PartialEq, Eq)]
+pub struct VolumeAttachmentStateRow {
+    pub attached_vm_id: Option<String>,
+    pub attachment_operation_id: Option<String>,
+    /// #1203 durable online storage attachment identity; NULL for
+    /// legacy/offline attachments and detached rows.
+    pub attachment_id: Option<String>,
 }
 
 /// What the clone path knows BEFORE the write transaction opens (#384).
@@ -1458,36 +1491,265 @@ impl DesiredStateRepository {
 
     /// Persist a volume attachment intent.
     ///
-    /// `audit` is the request's pre-minted audit-outbox row (#706). When
-    /// present, the patch, its tombstone/liveness checks, and the outbox
-    /// enqueue share one `BEGIN IMMEDIATE` transaction, so the evidence
-    /// commits with the attachment change or not at all. Every other caller
-    /// passes `None` and keeps the original autocommit statement.
+    /// `audit` is the request's pre-minted audit-outbox row (#706). The
+    /// patch, its tombstone/liveness checks, the durable #1203 attachment
+    /// identity derivation, and the outbox enqueue share one
+    /// `BEGIN IMMEDIATE` transaction, so the evidence and identity commit
+    /// with the attachment change or not at all.
+    ///
+    /// The durable online `attachment_id` is derived inside that transaction
+    /// from the owning `operations` row named by `attachment_operation_id`
+    /// when it is an online `AttachVolume`. Legacy/offline attaches persist
+    /// NULL (the historical `volume_id` identity); detaches clear the
+    /// durable identity. An existing same-operation replay may only rewrite
+    /// the exact identity/pointer it already persisted, never overwrite it.
     pub async fn set_volume_attachment(
         &self,
         input: &VolumeAttachmentPatchInput,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<(), StoreError> {
-        match audit {
-            None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::set_volume_attachment_on(&mut conn, input).await
+        self.set_volume_attachment_inner(input, None, audit).await
+    }
+
+    /// Additive #1203 entry point for callers that already hold an explicit
+    /// durable online attachment id. The id must match the owning online
+    /// `AttachVolume` operation correlation exactly; legacy/offline patches
+    /// continue to use [`Self::set_volume_attachment`] and store NULL.
+    pub async fn set_volume_attachment_with_identity(
+        &self,
+        input: &VolumeAttachmentPatchInput,
+        attachment_id: &str,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        self.set_volume_attachment_inner(input, Some(attachment_id), audit)
+            .await
+    }
+
+    async fn set_volume_attachment_inner(
+        &self,
+        input: &VolumeAttachmentPatchInput,
+        expected_attachment_id: Option<&str>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        Self::set_volume_attachment_on(&mut tx, input, expected_attachment_id).await?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn canonical_attachment_operation_id(raw: Option<&str>) -> Result<Option<String>, StoreError> {
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "attachment_operation_id must not be empty".into(),
+            });
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    async fn resolve_attachment_identity_for_patch_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &VolumeAttachmentPatchInput,
+        operation_id: Option<&str>,
+        expected_attachment_id: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let invalid = |reason: String| StoreError::InvalidConfiguration { reason };
+        let Some(vm_id) = input.attached_vm_id.as_ref().map(ResourceId::as_str) else {
+            if expected_attachment_id.is_some() {
+                return Err(invalid(format!(
+                    "detach for volume {} cannot carry a durable attachment_id",
+                    input.volume_id
+                )));
             }
-            Some(audit) => {
-                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
-                Self::set_volume_attachment_on(&mut tx, input).await?;
-                enqueue_adopted_row(&mut tx, audit).await?;
-                tx.commit().await?;
-                Ok(())
+            return Ok(None);
+        };
+        if let Some(expected) = expected_attachment_id {
+            if expected.trim() != expected || !chv_common::is_safe_id(expected) {
+                return Err(invalid(format!(
+                    "durable attachment_id {expected:?} for volume {} is malformed",
+                    input.volume_id
+                )));
             }
+            if expected == input.volume_id.as_str() {
+                return Err(invalid(format!(
+                    "durable attachment_id for volume {} must not equal volume_id",
+                    input.volume_id
+                )));
+            }
+        }
+        let Some(operation_id) = operation_id else {
+            if expected_attachment_id.is_some() {
+                return Err(invalid(format!(
+                    "durable attachment_id for volume {} requires an owning AttachVolume \
+                     operation",
+                    input.volume_id
+                )));
+            }
+            return Ok(None);
+        };
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?1",
+        )
+        .bind(operation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((operation_type, resource_id, correlation_id)) = row else {
+            if expected_attachment_id.is_some() {
+                return Err(invalid(format!(
+                    "durable attachment_id for volume {} references missing attachment \
+                     operation '{operation_id}'",
+                    input.volume_id
+                )));
+            }
+            // Preserve historical behavior for callers that write an
+            // operation marker before (or without) the operation row; the
+            // resolver still fails closed on the dangling pointer.
+            return Ok(None);
+        };
+        if operation_type != "AttachVolume" {
+            return Err(invalid(format!(
+                "volume {} attachment operation '{operation_id}' has type \
+                 '{operation_type}', not AttachVolume",
+                input.volume_id
+            )));
+        }
+        if resource_id.as_deref() != Some(input.volume_id.as_str()) {
+            return Err(invalid(format!(
+                "volume {} attachment operation '{operation_id}' is for resource {:?}",
+                input.volume_id, resource_id
+            )));
+        }
+        let correlation = correlation_id.ok_or_else(|| {
+            invalid(format!(
+                "volume {} attachment operation '{operation_id}' has no correlation payload",
+                input.volume_id
+            ))
+        })?;
+        let payload = attach_dispatch_payload(&correlation).map_err(|_| {
+            invalid(format!(
+                "volume {} attachment operation '{operation_id}' has malformed correlation \
+                 payload",
+                input.volume_id
+            ))
+        })?;
+        if payload.vm_id != vm_id {
+            return Err(invalid(format!(
+                "volume {} attachment operation '{operation_id}' targets vm '{}', not '{vm_id}'",
+                input.volume_id, payload.vm_id
+            )));
+        }
+        if payload.online {
+            if payload.authority != Some(crate::AUTHORITY_MODE_CORE_MANAGED) {
+                return Err(invalid(format!(
+                    "online AttachVolume operation '{operation_id}' for volume {} lacks exact \
+                     'core-managed' attach authority",
+                    input.volume_id
+                )));
+            }
+            let attachment_id = payload.attachment_id.ok_or_else(|| {
+                invalid(format!(
+                    "online AttachVolume operation '{operation_id}' for volume {} has no \
+                     explicit attachment_id",
+                    input.volume_id
+                ))
+            })?;
+            if attachment_id == input.volume_id.as_str() {
+                return Err(invalid(format!(
+                    "online AttachVolume operation '{operation_id}' for volume {} reuses \
+                     volume_id as attachment_id",
+                    input.volume_id
+                )));
+            }
+            if let Some(expected) = expected_attachment_id {
+                if expected != attachment_id {
+                    return Err(invalid(format!(
+                        "durable attachment_id '{expected}' for volume {} does not match \
+                         online AttachVolume operation '{operation_id}' attachment_id \
+                         '{attachment_id}'",
+                        input.volume_id
+                    )));
+                }
+            }
+            Ok(Some(attachment_id.to_string()))
+        } else {
+            if let Some(expected) = expected_attachment_id {
+                return Err(invalid(format!(
+                    "durable attachment_id '{expected}' for volume {} conflicts with offline \
+                     AttachVolume operation '{operation_id}'",
+                    input.volume_id
+                )));
+            }
+            Ok(None)
         }
     }
 
     async fn set_volume_attachment_on(
         conn: &mut sqlx::SqliteConnection,
         input: &VolumeAttachmentPatchInput,
+        expected_attachment_id: Option<&str>,
     ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
+        // Normalize the owning operation marker once so writes, lookups, and
+        // same-operation replay comparisons all use the same canonical id.
+        let operation_id =
+            Self::canonical_attachment_operation_id(input.attachment_operation_id.as_deref())?;
+        let attachment_id = Self::resolve_attachment_identity_for_patch_on(
+            conn,
+            input,
+            operation_id.as_deref(),
+            expected_attachment_id,
+        )
+        .await?;
+
+        // Replay protection: a same-operation rewrite may backfill an older
+        // NULL identity, but it must never retarget the attachment or
+        // overwrite a different persisted identity. Historical rows may
+        // carry an untrimmed marker, so compare canonical trimmed ids.
+        let existing: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = ?1",
+        )
+        .bind(input.volume_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((existing_vm, existing_operation, existing_identity)) = existing {
+            let existing_operation = existing_operation
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if operation_id.is_some() && existing_operation == operation_id.as_deref() {
+                let input_vm = input.attached_vm_id.as_ref().map(ResourceId::as_str);
+                if existing_vm.as_deref() != input_vm {
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "replay of attachment operation {:?} for volume {} cannot retarget \
+                             attached vm from {:?} to {:?}",
+                            operation_id, input.volume_id, existing_vm, input_vm
+                        ),
+                    });
+                }
+                if let Some(existing_identity) = existing_identity.as_deref() {
+                    if attachment_id.as_deref() != Some(existing_identity) {
+                        return Err(StoreError::InvalidConfiguration {
+                            reason: format!(
+                                "replay of attachment operation {:?} for volume {} cannot \
+                                 overwrite durable attachment_id '{existing_identity}' with \
+                                 {:?}",
+                                operation_id, input.volume_id, attachment_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         let result = sqlx::query(PATCH_VOLUME_ATTACHMENT_SQL)
             .bind(input.volume_id.as_str())
             .bind(generation)
@@ -1496,7 +1758,8 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(input.attached_vm_id.as_ref().map(ResourceId::as_str))
             .bind(input.requested_unix_ms)
-            .bind(&input.attachment_operation_id)
+            .bind(operation_id.as_deref())
+            .bind(attachment_id.as_deref())
             .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
@@ -1556,6 +1819,13 @@ impl DesiredStateRepository {
     /// conflict. Legacy patches (`resize_operation_id = None`) keep their
     /// historical generation-fenced upsert.
     ///
+    /// #1203: resize preserves the durable online `attachment_id` in the same
+    /// statement as the resize intent/marker. When the owning operation is an
+    /// online `ResizeVolume`, its correlation attachment_id must match the
+    /// durable identity already proven by the attachment operation (or
+    /// backfill the pre-0120 NULL column from that exact match); a mismatch or
+    /// malformed correlation fails closed without writing the resize.
+    ///
     /// Returns `true` when the patch was written (including an idempotent
     /// same-owner rewrite) and `false` for a non-retryable terminal replay.
     ///
@@ -1565,21 +1835,185 @@ impl DesiredStateRepository {
         input: &VolumeResizePatchInput,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<bool, StoreError> {
-        match audit {
-            None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::set_volume_resize_on(&mut conn, input).await
-            }
-            Some(audit) => {
-                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
-                let written = Self::set_volume_resize_on(&mut tx, input).await?;
-                if written {
-                    enqueue_adopted_row(&mut tx, audit).await?;
-                }
-                tx.commit().await?;
-                Ok(written)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let written = Self::set_volume_resize_on(&mut tx, input).await?;
+        if written {
+            if let Some(audit) = audit {
+                enqueue_adopted_row(&mut tx, audit).await?;
             }
         }
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    async fn resolve_resize_attachment_identity_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &VolumeResizePatchInput,
+        correlation_id: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let invalid = |reason: String| StoreError::InvalidConfiguration { reason };
+        let Some(correlation_id) = correlation_id else {
+            return Ok(None);
+        };
+        let parsed = resize_identity_correlation(correlation_id).map_err(|_| {
+            invalid(format!(
+                "resize operation {:?} for volume {} has malformed correlation payload",
+                input.resize_operation_id, input.volume_id
+            ))
+        })?;
+        let Some(online_attachment_id) = parsed.online_attachment_id else {
+            // Offline/legacy resize never invents or clears attachment
+            // identity; the SQL COALESCE preserves the existing column.
+            return Ok(None);
+        };
+        if online_attachment_id == input.volume_id.as_str() {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} reuses volume_id as \
+                 attachment_id",
+                input.resize_operation_id, input.volume_id
+            )));
+        }
+        let Some(attached_vm_id) = parsed.attached_vm_id else {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} has no attached_vm_id",
+                input.resize_operation_id, input.volume_id
+            )));
+        };
+        type VdsIdentityRow = (Option<String>, Option<String>, Option<String>);
+        let row: Option<VdsIdentityRow> = sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = ?1",
+        )
+        .bind(input.volume_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((stored_vm, attachment_operation_id, durable_attachment_id)) = row else {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} has no durable attachment \
+                 desired state",
+                input.resize_operation_id, input.volume_id
+            )));
+        };
+        if stored_vm.as_deref() != Some(attached_vm_id) {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} targets vm '{}', but durable \
+                 desired state is attached to {:?}",
+                input.resize_operation_id, input.volume_id, attached_vm_id, stored_vm
+            )));
+        }
+        if let Some(durable_attachment_id) = durable_attachment_id.as_deref() {
+            if durable_attachment_id != online_attachment_id {
+                return Err(invalid(format!(
+                    "online ResizeVolume operation {:?} for volume {} attachment_id '{}' \
+                     does not match durable attachment_id '{durable_attachment_id}'",
+                    input.resize_operation_id, input.volume_id, online_attachment_id
+                )));
+            }
+        }
+        // A legacy/offline attachment row has neither a durable identity nor
+        // an owning attachment operation. Preserve its historical volume_id
+        // fallback rather than inventing a durable id from the resize
+        // correlation. A row that claims a durable identity without its
+        // owning attachment operation, or has an owning operation, must
+        // prove the exact same online identity below.
+        let Some(operation_id) = attachment_operation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            if durable_attachment_id.is_some() {
+                return Err(invalid(format!(
+                    "online ResizeVolume operation {:?} for volume {} has durable \
+                     attachment_id without an owning attachment operation",
+                    input.resize_operation_id, input.volume_id
+                )));
+            }
+            return Ok(None);
+        };
+        let attachment_operation: Option<(String, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT operation_type, resource_id, correlation_id \
+                 FROM operations WHERE operation_id = ?1",
+            )
+            .bind(operation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some((operation_type, resource_id, correlation)) = attachment_operation else {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} references missing \
+                 attachment operation '{operation_id}'",
+                input.resize_operation_id, input.volume_id
+            )));
+        };
+        if operation_type != "AttachVolume"
+            || resource_id.as_deref() != Some(input.volume_id.as_str())
+        {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} references invalid \
+                 attachment operation '{operation_id}' ({operation_type}, resource {:?})",
+                input.resize_operation_id, input.volume_id, resource_id
+            )));
+        }
+        let correlation = correlation.ok_or_else(|| {
+            invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} references attachment \
+                 operation '{operation_id}' with no correlation payload",
+                input.resize_operation_id, input.volume_id
+            ))
+        })?;
+        let payload = attach_dispatch_payload(&correlation).map_err(|_| {
+            invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} references attachment \
+                 operation '{operation_id}' with malformed correlation payload",
+                input.resize_operation_id, input.volume_id
+            ))
+        })?;
+        if payload.vm_id != attached_vm_id {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} references attachment \
+                 operation '{operation_id}' targeting vm '{}'",
+                input.resize_operation_id, input.volume_id, payload.vm_id
+            )));
+        }
+        if !payload.online {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} requires an online \
+                 AttachVolume operation, but '{operation_id}' is offline",
+                input.resize_operation_id, input.volume_id
+            )));
+        }
+        if payload.authority != Some(crate::AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} requires an online \
+                 AttachVolume operation '{operation_id}' with exact 'core-managed' authority",
+                input.resize_operation_id, input.volume_id
+            )));
+        }
+        let attachment_id = payload.attachment_id.ok_or_else(|| {
+            invalid(format!(
+                "online AttachVolume operation '{operation_id}' for volume {} has no \
+                 explicit attachment_id",
+                input.volume_id
+            ))
+        })?;
+        if attachment_id == input.volume_id.as_str() {
+            return Err(invalid(format!(
+                "online AttachVolume operation '{operation_id}' for volume {} reuses \
+                 volume_id as attachment_id",
+                input.volume_id
+            )));
+        }
+        if attachment_id != online_attachment_id {
+            return Err(invalid(format!(
+                "online ResizeVolume operation {:?} for volume {} attachment_id '{}' \
+                 does not match online AttachVolume operation '{operation_id}' \
+                 attachment_id '{attachment_id}'",
+                input.resize_operation_id, input.volume_id, online_attachment_id
+            )));
+        }
+        Ok(Some(
+            durable_attachment_id.unwrap_or_else(|| online_attachment_id.to_string()),
+        ))
     }
 
     async fn set_volume_resize_on(
@@ -1587,13 +2021,23 @@ impl DesiredStateRepository {
         input: &VolumeResizePatchInput,
     ) -> Result<bool, StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
+        let mut attachment_identity: Option<String> = None;
         if let Some(owner) = input.resize_operation_id.as_deref() {
-            let row: Option<(String, Option<String>)> =
-                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?1")
-                    .bind(owner)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if let Some((status, error_code)) = row {
+            type ResizeOperationRow = (
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+            );
+            let row: Option<ResizeOperationRow> = sqlx::query_as(
+                "SELECT status, error_code, operation_type, resource_id, correlation_id \
+                     FROM operations WHERE operation_id = ?1",
+            )
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((status, error_code, operation_type, resource_id, correlation_id)) = row {
                 let not_retryable = matches!(
                     status.as_str(),
                     "Succeeded" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
@@ -1602,6 +2046,29 @@ impl DesiredStateRepository {
                 if not_retryable {
                     return Ok(false);
                 }
+                if operation_type != "ResizeVolume" {
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "volume {} resize operation '{owner}' has type \
+                             '{operation_type}', not ResizeVolume",
+                            input.volume_id
+                        ),
+                    });
+                }
+                if resource_id.as_deref() != Some(input.volume_id.as_str()) {
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "volume {} resize operation '{owner}' is for resource {:?}",
+                            input.volume_id, resource_id
+                        ),
+                    });
+                }
+                attachment_identity = Self::resolve_resize_attachment_identity_on(
+                    conn,
+                    input,
+                    correlation_id.as_deref(),
+                )
+                .await?;
             }
             // Only one live resize owner per volume. A legacy NULL owner is
             // not this operation and is refused rather than silently
@@ -1650,6 +2117,7 @@ impl DesiredStateRepository {
             .bind(input.resize_to_bytes)
             .bind(input.requested_unix_ms)
             .bind(&input.resize_operation_id)
+            .bind(attachment_identity.as_deref())
             .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
@@ -1898,6 +2366,26 @@ impl DesiredStateRepository {
             .bind(volume_id.as_str())
             .fetch_optional(&self.pool)
             .await?;
+        Ok(row)
+    }
+
+    /// Read a volume's durable attachment state (#1203).
+    ///
+    /// Returns `None` when no `volume_desired_state` row exists. A present
+    /// row reports the attachment pointer, the owning attachment operation
+    /// marker, and the durable online attachment identity (NULL for
+    /// legacy/offline attachments and detached rows).
+    pub async fn get_volume_attachment_state(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<Option<VolumeAttachmentStateRow>, StoreError> {
+        let row = sqlx::query_as::<_, VolumeAttachmentStateRow>(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = $1",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row)
     }
 
