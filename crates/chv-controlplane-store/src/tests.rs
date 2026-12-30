@@ -25857,3 +25857,104 @@ async fn test_set_vm_resources_enforces_balloon_below_memory_boundary() {
             .unwrap();
     assert_eq!(disabled_memory, Some(512));
 }
+
+#[tokio::test]
+async fn enrollment_invitation_pending_cap_is_enforced_inside_immediate_transaction() {
+    let test_db = TestDb::new().await;
+    let repo = NodeEnrollmentRepository::new(test_db.pool.clone());
+    let expires_at = chv_common::datetime::format_rfc3339(
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(30),
+    );
+    let not_after = chv_common::datetime::format_rfc3339(
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(35),
+    );
+    for index in 0..(MAX_PENDING_INVITATIONS - 1) {
+        let invitation_id = format!("inv-store-cap-{index}");
+        let node_id = format!("hv-store-cap-{index}");
+        let token_hash = format!("{:064x}", index + 1);
+        let serial = format!("{:08x}", 0x2000 + index);
+        let outcome = repo
+            .create_invitation(
+                &CreateInvitationInput {
+                    invitation_id: &invitation_id,
+                    node_id: &node_id,
+                    display_name: None,
+                    expected_advertise_addr: "192.0.2.90",
+                    intent_kind: INTENT_KIND_NEW,
+                    token_hash: &token_hash,
+                    bootstrap_certificate_serial: &serial,
+                    bootstrap_not_after: &not_after,
+                    expires_at: &expires_at,
+                    created_by: "seed",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CreateInvitationOutcome::Created(_)));
+    }
+
+    // One slot remains. Two concurrent creators both pass any preflight and
+    // race for the final slot; the BEGIN IMMEDIATE transaction must admit
+    // exactly one and return PendingLimit for the other.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for index in 0..2u32 {
+        let repo = repo.clone();
+        let barrier = barrier.clone();
+        let invitation_id = format!("inv-store-race-{index}");
+        let node_id = format!("hv-store-race-{index}");
+        let token_hash = format!("{:064x}", 0x9000 + index);
+        let serial = format!("{:08x}", 0x3000 + index);
+        let expires_at = expires_at.clone();
+        let not_after = not_after.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let outcome = repo
+                .create_invitation(
+                    &CreateInvitationInput {
+                        invitation_id: &invitation_id,
+                        node_id: &node_id,
+                        display_name: None,
+                        expected_advertise_addr: "192.0.2.91",
+                        intent_kind: INTENT_KIND_NEW,
+                        token_hash: &token_hash,
+                        bootstrap_certificate_serial: &serial,
+                        bootstrap_not_after: &not_after,
+                        expires_at: &expires_at,
+                        created_by: "race",
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            outcome
+        }));
+    }
+    let mut created = 0usize;
+    let mut limited = 0usize;
+    for handle in handles {
+        match handle.await.unwrap() {
+            CreateInvitationOutcome::Created(_) => created += 1,
+            CreateInvitationOutcome::PendingLimit => limited += 1,
+            other => panic!("unexpected race outcome: {other:?}"),
+        }
+    }
+    assert_eq!(created, 1, "exactly the final slot may be created");
+    assert_eq!(limited, 1, "the losing concurrent creator must hit the cap");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM node_enrollment_invitations WHERE status = 'pending'",
+    )
+    .fetch_one(&test_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, MAX_PENDING_INVITATIONS);
+    let bootstrap_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bootstrap_tokens")
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        bootstrap_count, MAX_PENDING_INVITATIONS,
+        "the rejected insert must roll back its bootstrap token too"
+    );
+}

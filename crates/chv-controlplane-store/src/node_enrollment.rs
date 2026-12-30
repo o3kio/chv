@@ -18,6 +18,10 @@ pub const INVITATION_STATUS_EXPIRED: &str = "expired";
 pub const INTENT_KIND_NEW: &str = "new";
 pub const INTENT_KIND_REENROLL: &str = "reenroll";
 
+/// Hard global cap on simultaneous pending enrollment invitations. Enforced
+/// inside the same `BEGIN IMMEDIATE` transaction that inserts an invitation.
+pub const MAX_PENDING_INVITATIONS: i64 = 100;
+
 #[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
 pub struct EnrollmentInvitation {
     pub invitation_id: String,
@@ -103,6 +107,7 @@ pub enum CreateInvitationOutcome {
     NodeExists,
     Tombstoned,
     PendingExists(String),
+    PendingLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +361,18 @@ impl NodeEnrollmentRepository {
         if let Some(invitation_id) = existing {
             tx.rollback().await?;
             return Ok(CreateInvitationOutcome::PendingExists(invitation_id));
+        }
+
+        // Authoritative global pending cap inside the same IMMEDIATE write
+        // transaction as the insert, so concurrent creators cannot race past it.
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM node_enrollment_invitations WHERE status = 'pending'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending >= MAX_PENDING_INVITATIONS {
+            tx.rollback().await?;
+            return Ok(CreateInvitationOutcome::PendingLimit);
         }
 
         sqlx::query(

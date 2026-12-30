@@ -1257,3 +1257,313 @@ async fn concurrent_join_node_consumes_at_most_max_uses_and_writes_only_winners(
         .iter()
         .all(|row| !row.metadata.contains(&token.token)));
 }
+
+fn enrollment_service_with_trust(
+    fixture: &FlowFixture,
+    cp_server_ca_pem: String,
+    cp_client_ca_pem: String,
+    node_ca_pem: String,
+    issuer: Arc<dyn CertificateIssuer>,
+) -> NodeEnrollmentService {
+    NodeEnrollmentService::new(
+        NodeEnrollmentRepository::new(fixture.pool.clone()),
+        NodeRepository::new(fixture.pool.clone()),
+        Some(issuer),
+        Some(CertificateRevocationRepository::new(fixture.pool.clone())),
+        Some(NodeAgentCredentialRepository::with_crypto(
+            fixture.pool.clone(),
+            chv_controlplane_store::test_util::test_credential_encryption(),
+        )),
+        DeploymentTopology::MultiHost,
+    )
+    .with_public_url(Some("https://cp.example.test:8443".into()))
+    .with_public_trust(
+        Some(cp_server_ca_pem),
+        Some(cp_client_ca_pem),
+        Some(node_ca_pem),
+    )
+}
+
+struct InvalidUtf8Issuer {
+    certificate_pem: Vec<u8>,
+    private_key_pem: Vec<u8>,
+    serial: String,
+}
+
+#[async_trait::async_trait]
+impl CertificateIssuer for InvalidUtf8Issuer {
+    async fn issue_node_identities(
+        &self,
+        _node_id: &NodeId,
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        Err(ControlPlaneServiceError::Internal(
+            "not used in this test".into(),
+        ))
+    }
+
+    async fn issue_bootstrap_certificate(
+        &self,
+        _node_id: &NodeId,
+        _ttl: time::Duration,
+    ) -> Result<IssuedCertificate, ControlPlaneServiceError> {
+        Ok(IssuedCertificate {
+            certificate_pem: self.certificate_pem.clone(),
+            private_key_pem: self.private_key_pem.clone(),
+            ca_pem: Vec::new(),
+            serial: self.serial.clone(),
+        })
+    }
+}
+
+async fn invitation_count(pool: &StorePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM node_enrollment_invitations")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn join_token_count(pool: &StorePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM node_join_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn malformed_public_trust_and_non_utf8_issuer_material_fail_before_persistence() {
+    let fixture = flow_fixture().await;
+
+    // Every CA role is parsed and validated, not just the fingerprint-bearing
+    // server CA; malformed material fails before either store transaction.
+    for (label, cp_server, cp_client, node_ca) in [
+        (
+            "server",
+            "not pem".to_string(),
+            fixture.cp_client_ca_pem.clone(),
+            fixture.node_ca_pem.clone(),
+        ),
+        (
+            "client",
+            fixture.cp_server_ca_pem.clone(),
+            "not pem".to_string(),
+            fixture.node_ca_pem.clone(),
+        ),
+        (
+            "node",
+            fixture.cp_server_ca_pem.clone(),
+            fixture.cp_client_ca_pem.clone(),
+            "not pem".to_string(),
+        ),
+    ] {
+        let issuer: Arc<dyn CertificateIssuer> = fixture.issuer.clone();
+        let service =
+            enrollment_service_with_trust(&fixture, cp_server, cp_client, node_ca, issuer);
+        let invitation_error = service
+            .create_invitation(
+                CreateInvitationRequest {
+                    node_id: "hv-bad-trust".into(),
+                    display_name: None,
+                    expected_advertise_addr: "192.0.2.70".into(),
+                    expires_in_seconds: Some(900),
+                },
+                "admin",
+                None,
+            )
+            .await
+            .expect_err("malformed CA must refuse invitations");
+        assert!(
+            matches!(
+                invitation_error,
+                ControlPlaneServiceError::ClusterApi {
+                    status: 503,
+                    ref code,
+                    ..
+                } if code == "NODE_ENROLLMENT_UNAVAILABLE"
+            ),
+            "unexpected invitation error for malformed {label} CA: {invitation_error:?}"
+        );
+        let token_error = service
+            .create_join_token(
+                CreateJoinTokenRequest {
+                    label: "bad trust".into(),
+                    intended_node_id: None,
+                    ttl_seconds: Some(900),
+                    max_uses: Some(1),
+                },
+                "admin",
+                None,
+            )
+            .await
+            .expect_err("malformed CA must refuse join tokens");
+        assert!(
+            matches!(
+                token_error,
+                ControlPlaneServiceError::ClusterApi {
+                    status: 503,
+                    ref code,
+                    ..
+                } if code == "NODE_ENROLLMENT_UNAVAILABLE"
+            ),
+            "unexpected token error for malformed {label} CA: {token_error:?}"
+        );
+    }
+    assert_eq!(invitation_count(&fixture.pool).await, 0);
+    assert_eq!(join_token_count(&fixture.pool).await, 0);
+
+    // Invalid UTF-8 returned by the issuer is converted before the store
+    // transaction, for both the certificate and private-key PEM fields.
+    for (label, certificate_pem, private_key_pem) in [
+        ("certificate", vec![0xff], b"unused-key".to_vec()),
+        ("private key", b"unused-cert".to_vec(), vec![0xff]),
+    ] {
+        let issuer: Arc<dyn CertificateIssuer> = Arc::new(InvalidUtf8Issuer {
+            certificate_pem,
+            private_key_pem,
+            serial: format!("f0{}", if label == "certificate" { "01" } else { "02" }),
+        });
+        let service = enrollment_service_with_trust(
+            &fixture,
+            fixture.cp_server_ca_pem.clone(),
+            fixture.cp_client_ca_pem.clone(),
+            fixture.node_ca_pem.clone(),
+            issuer,
+        );
+        let error = service
+            .create_invitation(
+                CreateInvitationRequest {
+                    node_id: format!("hv-utf8-{}", label.replace(' ', "-")),
+                    display_name: None,
+                    expected_advertise_addr: "192.0.2.71".into(),
+                    expires_in_seconds: Some(900),
+                },
+                "admin",
+                None,
+            )
+            .await
+            .expect_err("non-UTF-8 issuer PEM must fail closed");
+        match error {
+            ControlPlaneServiceError::Internal(message) => {
+                assert!(
+                    message.contains("not UTF-8"),
+                    "unexpected internal error: {message}"
+                );
+            }
+            other => panic!("expected Internal for non-UTF-8 {label}, got {other:?}"),
+        }
+    }
+    assert_eq!(invitation_count(&fixture.pool).await, 0);
+    assert_eq!(join_token_count(&fixture.pool).await, 0);
+    let audit_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(audit_rows, 0);
+}
+
+#[tokio::test]
+async fn pending_invitation_cap_is_rejected_before_minting_and_frees_after_cancel() {
+    let fixture = flow_fixture().await;
+    let repo = NodeEnrollmentRepository::new(fixture.pool.clone());
+    let expires_at = chv_common::datetime::format_rfc3339(
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(30),
+    );
+    let not_after = chv_common::datetime::format_rfc3339(
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(35),
+    );
+    for index in 0..MAX_PENDING_INVITATIONS {
+        let invitation_id = format!("inv-cap-{index}");
+        let node_id = format!("hv-cap-{index}");
+        let token_hash = format!("{:064x}", index + 1);
+        let serial = format!("{:08x}", 0x1000 + index);
+        let created = repo
+            .create_invitation(
+                &chv_controlplane_store::CreateInvitationInput {
+                    invitation_id: &invitation_id,
+                    node_id: &node_id,
+                    display_name: None,
+                    expected_advertise_addr: "192.0.2.80",
+                    intent_kind: chv_controlplane_store::INTENT_KIND_NEW,
+                    token_hash: &token_hash,
+                    bootstrap_certificate_serial: &serial,
+                    bootstrap_not_after: &not_after,
+                    expires_at: &expires_at,
+                    created_by: "seed",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            created,
+            chv_controlplane_store::CreateInvitationOutcome::Created(_)
+        ));
+    }
+    let baseline_calls = fixture.issuer.total_calls();
+    let error = fixture
+        .enrollment
+        .create_invitation(
+            CreateInvitationRequest {
+                node_id: "hv-cap-overflow".into(),
+                display_name: None,
+                expected_advertise_addr: "192.0.2.81".into(),
+                expires_in_seconds: Some(900),
+            },
+            "admin",
+            None,
+        )
+        .await
+        .expect_err("pending cap must refuse creation");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi {
+                status: 409,
+                ref code,
+                ..
+            } if code == "NODE_ENROLLMENT_PENDING_LIMIT"
+        ),
+        "unexpected pending-limit error: {error:?}"
+    );
+    assert_eq!(
+        fixture.issuer.total_calls(),
+        baseline_calls,
+        "pending-limit refusal must happen before minting a certificate"
+    );
+    assert_eq!(
+        invitation_count(&fixture.pool).await,
+        MAX_PENDING_INVITATIONS
+    );
+
+    fixture
+        .enrollment
+        .cancel_invitation("inv-cap-0", "admin", Some("free slot"), None)
+        .await
+        .expect("cancel one invitation");
+    let created = fixture
+        .enrollment
+        .create_invitation(
+            CreateInvitationRequest {
+                node_id: "hv-cap-replacement".into(),
+                display_name: None,
+                expected_advertise_addr: "192.0.2.82".into(),
+                expires_in_seconds: Some(900),
+            },
+            "admin",
+            None,
+        )
+        .await
+        .expect("slot freed by cancellation");
+    assert_eq!(created.invitation.node_id, "hv-cap-replacement");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM node_enrollment_invitations WHERE status = 'pending'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, MAX_PENDING_INVITATIONS);
+    assert_eq!(
+        invitation_count(&fixture.pool).await,
+        MAX_PENDING_INVITATIONS + 1
+    );
+}

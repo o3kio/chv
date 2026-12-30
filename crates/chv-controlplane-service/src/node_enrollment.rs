@@ -25,6 +25,7 @@ use serde::Serialize;
 use std::net::IpAddr;
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
+use x509_parser::prelude::FromDer;
 
 pub const INVITATION_TTL_MIN_SECS: u64 = 300;
 pub const INVITATION_TTL_DEFAULT_SECS: u64 = 1800;
@@ -32,7 +33,7 @@ pub const INVITATION_TTL_MAX_SECS: u64 = 3600;
 pub const JOIN_TOKEN_TTL_MIN_SECS: u64 = 300;
 pub const JOIN_TOKEN_TTL_DEFAULT_SECS: u64 = 1800;
 pub const JOIN_TOKEN_TTL_MAX_SECS: u64 = 3600;
-pub const MAX_PENDING_INVITATIONS: i64 = 100;
+pub const MAX_PENDING_INVITATIONS: i64 = chv_controlplane_store::MAX_PENDING_INVITATIONS;
 pub const MAX_JOIN_TOKEN_USES: i64 = 1000;
 pub const ADMIN_MUTATION_RATE_LIMIT_PER_MINUTE: usize = 30;
 const BOOTSTRAP_SERIAL_ATTEMPTS: usize = 16;
@@ -134,6 +135,15 @@ pub struct CreateInvitationRequest {
 pub struct CancelledInvitation {
     pub invitation: EnrollmentInvitationView,
     pub changed: bool,
+}
+
+/// Fully parsed and fingerprint-checked public enrollment trust anchors.
+struct ValidatedPublicTrust {
+    cp_server_ca_pem: String,
+    cp_client_ca_pem: String,
+    node_ca_pem: String,
+    ca_fingerprint_sha256: String,
+    node_ca_fingerprint_sha256: String,
 }
 
 /// Input for creating a CLI shared join token.
@@ -302,7 +312,27 @@ impl NodeEnrollmentService {
                     .into(),
             ));
         }
+        if let Err(message) = validated_public_trust_from(
+            self.cp_server_ca_pem.as_deref(),
+            self.cp_client_ca_pem.as_deref(),
+            self.node_ca_pem.as_deref(),
+        ) {
+            return Some(("NODE_ENROLLMENT_UNAVAILABLE".into(), message));
+        }
         None
+    }
+
+    fn validated_public_trust(&self) -> Result<ValidatedPublicTrust, ControlPlaneServiceError> {
+        validated_public_trust_from(
+            self.cp_server_ca_pem.as_deref(),
+            self.cp_client_ca_pem.as_deref(),
+            self.node_ca_pem.as_deref(),
+        )
+        .map_err(|message| ControlPlaneServiceError::ClusterApi {
+            status: 503,
+            code: "NODE_ENROLLMENT_UNAVAILABLE".into(),
+            message,
+        })
     }
 
     fn ensure_available(&self) -> Result<(), ControlPlaneServiceError> {
@@ -385,6 +415,17 @@ impl NodeEnrollmentService {
             INVITATION_TTL_MAX_SECS,
             "NODE_ENROLLMENT_TTL_INVALID",
         )?;
+        // Parse every public trust anchor and compute all fingerprints before
+        // any certificate minting or store transaction. Malformed CA material
+        // therefore fails closed without persisting an unusable invitation.
+        let ValidatedPublicTrust {
+            cp_server_ca_pem,
+            cp_client_ca_pem,
+            node_ca_pem,
+            ca_fingerprint_sha256,
+            node_ca_fingerprint_sha256,
+        } = self.validated_public_trust()?;
+        let public_url = self.public_url.clone().unwrap_or_default();
 
         // Refuse active/tombstoned identities before minting a bootstrap
         // certificate; the transaction below re-checks authoritatively.
@@ -468,6 +509,20 @@ impl NodeEnrollmentService {
             ))
         })?;
 
+        // Convert the minted PEM material before opening the store transaction
+        // so an invalid issuer response cannot leave a persisted invitation.
+        let bootstrap_certificate_pem =
+            String::from_utf8(minted.certificate_pem).map_err(|_| {
+                ControlPlaneServiceError::Internal(
+                    "issued bootstrap certificate is not UTF-8 PEM".into(),
+                )
+            })?;
+        let bootstrap_private_key_pem =
+            String::from_utf8(minted.private_key_pem).map_err(|_| {
+                ControlPlaneServiceError::Internal(
+                    "issued bootstrap private key is not UTF-8 PEM".into(),
+                )
+            })?;
         let bootstrap_not_after =
             chv_common::datetime::format_rfc3339(deadline + Duration::minutes(5));
         let input = CreateInvitationInput {
@@ -518,20 +573,18 @@ impl NodeEnrollmentService {
                     ),
                 })
             }
+            CreateInvitationOutcome::PendingLimit => {
+                return Err(ControlPlaneServiceError::ClusterApi {
+                    status: 409,
+                    code: "NODE_ENROLLMENT_PENDING_LIMIT".into(),
+                    message: format!(
+                        "at most {MAX_PENDING_INVITATIONS} pending enrollment invitations are allowed; \
+                         cancel or wait for existing invitations to expire"
+                    ),
+                })
+            }
         };
 
-        let public_url = self.public_url.clone().unwrap_or_default();
-        let cp_server_ca_pem = self.cp_server_ca_pem.clone().unwrap_or_default();
-        let cp_client_ca_pem = self.cp_client_ca_pem.clone().unwrap_or_default();
-        let node_ca_pem = self.node_ca_pem.clone().unwrap_or_default();
-        let ca_fingerprint_sha256 = pem_fingerprint(&cp_server_ca_pem).ok_or_else(|| {
-            ControlPlaneServiceError::Internal(
-                "control-plane server CA certificate is not valid PEM".into(),
-            )
-        })?;
-        let node_ca_fingerprint_sha256 = pem_fingerprint(&node_ca_pem).ok_or_else(|| {
-            ControlPlaneServiceError::Internal("node CA certificate is not valid PEM".into())
-        })?;
         let join_bundle = JoinBundle {
             schema_version: 1,
             control_plane_url: public_url,
@@ -543,17 +596,9 @@ impl NodeEnrollmentService {
             cp_server_ca_pem,
             cp_client_ca_pem,
             node_ca_pem,
-            bootstrap_certificate_pem: String::from_utf8(minted.certificate_pem).map_err(|_| {
-                ControlPlaneServiceError::Internal(
-                    "issued bootstrap certificate is not UTF-8 PEM".into(),
-                )
-            })?,
+            bootstrap_certificate_pem,
             bootstrap_certificate_serial: minted.serial,
-            bootstrap_private_key_pem: String::from_utf8(minted.private_key_pem).map_err(|_| {
-                ControlPlaneServiceError::Internal(
-                    "issued bootstrap private key is not UTF-8 PEM".into(),
-                )
-            })?,
+            bootstrap_private_key_pem,
             bootstrap_token: token,
         };
         Ok(CreatedInvitation {
@@ -667,6 +712,11 @@ impl NodeEnrollmentService {
                 "max_uses must be between 1 and {MAX_JOIN_TOKEN_USES}"
             )));
         }
+        // Validate all public CA PEMs and the join-token CA fingerprint
+        // before the store transaction so malformed trust material cannot
+        // persist a token row and audit row with no usable response.
+        let ca_fingerprint_sha256 = self.validated_public_trust()?.ca_fingerprint_sha256;
+        let public_url = self.public_url.clone().unwrap_or_default();
         let now = OffsetDateTime::now_utc();
         let expires_at =
             chv_common::datetime::format_rfc3339(now + Duration::seconds(ttl_secs as i64));
@@ -708,12 +758,6 @@ impl NodeEnrollmentService {
                 })
             }
         };
-        let public_url = self.public_url.clone().unwrap_or_default();
-        let ca_fingerprint_sha256 = self.ca_fingerprint_sha256().ok_or_else(|| {
-            ControlPlaneServiceError::Internal(
-                "control-plane server CA certificate is not valid PEM".into(),
-            )
-        })?;
         let installer_base = self
             .installer_base_url
             .clone()
@@ -891,9 +935,101 @@ fn generate_token(prefix: &str) -> String {
     token
 }
 
+fn parse_single_ca_pem(pem: &str, role: &str) -> Result<(Vec<u8>, String), String> {
+    if pem.trim().is_empty() || pem.len() > 64 * 1024 {
+        return Err(format!("{role} is empty or exceeds the 64 KiB PEM bound"));
+    }
+    let mut der = None;
+    let mut blocks = 0usize;
+    for block in x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()) {
+        let block = block.map_err(|_| format!("{role} is not valid PEM"))?;
+        if block.label != "CERTIFICATE" {
+            return Err(format!(
+                "{role} must contain only CERTIFICATE blocks (found a {} block)",
+                block.label
+            ));
+        }
+        blocks += 1;
+        if blocks > 1 {
+            return Err(format!("{role} must contain exactly one CERTIFICATE block"));
+        }
+        der = Some(block.contents);
+    }
+    let der = der.ok_or_else(|| format!("{role} must contain exactly one CERTIFICATE block"))?;
+    if der.is_empty() {
+        return Err(format!("{role} contains an empty CERTIFICATE block"));
+    }
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der)
+        .map_err(|_| format!("{role} contains an invalid X.509 certificate"))?;
+    let is_ca = cert
+        .basic_constraints()
+        .map_err(|_| format!("{role} has an invalid basicConstraints extension"))?
+        .is_some_and(|bc| bc.value.ca);
+    if !is_ca {
+        return Err(format!("{role} must be a CA certificate"));
+    }
+    let now = OffsetDateTime::now_utc();
+    if cert.validity().not_before.to_datetime() > now + Duration::seconds(300) {
+        return Err(format!("{role} is not yet valid"));
+    }
+    if cert.validity().not_after.to_datetime() <= now {
+        return Err(format!("{role} is expired"));
+    }
+    let fingerprint = chv_common::sha256_hex_bytes(&der);
+    Ok((der, fingerprint))
+}
+
+fn validated_public_trust_from(
+    cp_server_ca_pem: Option<&str>,
+    cp_client_ca_pem: Option<&str>,
+    node_ca_pem: Option<&str>,
+) -> Result<ValidatedPublicTrust, String> {
+    let cp_server = cp_server_ca_pem
+        .filter(|pem| !pem.trim().is_empty())
+        .ok_or_else(|| "control-plane server CA public certificate is required".to_string())?;
+    let cp_client = cp_client_ca_pem
+        .filter(|pem| !pem.trim().is_empty())
+        .ok_or_else(|| "control-plane client CA public certificate is required".to_string())?;
+    let node = node_ca_pem
+        .filter(|pem| !pem.trim().is_empty())
+        .ok_or_else(|| "node CA public certificate is required".to_string())?;
+    let (cp_server_der, ca_fingerprint_sha256) =
+        parse_single_ca_pem(cp_server, "control-plane server CA")?;
+    let (cp_client_der, _) = parse_single_ca_pem(cp_client, "control-plane client CA")?;
+    let (node_der, node_ca_fingerprint_sha256) = parse_single_ca_pem(node, "node CA")?;
+    if cp_server_der == cp_client_der {
+        return Err(
+            "control-plane server CA and control-plane client CA must be distinct trust domains"
+                .into(),
+        );
+    }
+    if cp_server_der == node_der {
+        return Err(
+            "control-plane server CA must not be the node CA (a node certificate holder could \
+             impersonate the control plane)"
+                .into(),
+        );
+    }
+    if cp_client_der == node_der {
+        return Err(
+            "control-plane client CA must not be the node CA (a node certificate holder could \
+             authenticate as the control plane)"
+                .into(),
+        );
+    }
+    Ok(ValidatedPublicTrust {
+        cp_server_ca_pem: cp_server.to_string(),
+        cp_client_ca_pem: cp_client.to_string(),
+        node_ca_pem: node.to_string(),
+        ca_fingerprint_sha256,
+        node_ca_fingerprint_sha256,
+    })
+}
+
 pub fn pem_fingerprint(pem: &str) -> Option<String> {
-    let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
-    Some(chv_common::sha256_hex_bytes(&parsed.contents))
+    parse_single_ca_pem(pem, "CA certificate")
+        .ok()
+        .map(|(_, fingerprint)| fingerprint)
 }
 
 fn shell_single_quote(raw: &str) -> String {

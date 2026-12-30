@@ -566,6 +566,9 @@ CHV_DB_PATH="${CHV_DATA_DIR}/controlplane.db"
 # Host configuration root for files CHV itself creates. Env-overridable so
 # sandbox tests can redirect them; on a real host the default is /etc.
 CHV_HOST_ETC="${CHV_HOST_ETC:-/etc}"
+# Installed CHV binary directory. Env-overridable for sandbox tests; on a real
+# host the default is /usr/bin.
+CHV_BIN_DIR="${CHV_BIN_DIR:-/usr/bin}"
 # Systemd vendor/tmpfiles locations are overridable so installer tests can
 # exercise the real unit-install path without touching the host.
 CHV_TMPFILES_DIR="${CHV_TMPFILES_DIR:-/usr/lib/tmpfiles.d}"
@@ -5295,8 +5298,32 @@ ${procs}"
         && [ -n "$(ls -A "${CHV_DATA_DIR}/agent/identity" 2>/dev/null)" ]; then
         existing+=("${CHV_DATA_DIR}/agent/identity")
     fi
+
+    # A prior package/tarball install can leave CHV systemd units or binaries
+    # behind even after services are stopped and config/state are removed.
+    # Treat those as an existing deployment so join never overwrites them.
+    local unit_dir candidate
+    local unit_dirs=(
+        "${CHV_SYSTEMD_ETC_DIR:-${CHV_HOST_ETC}/systemd/system}"
+        "${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+        "${CHV_SYSTEMD_LEGACY_LIB_DIR:-/lib/systemd/system}"
+        "${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}"
+    )
+    for unit_dir in "${unit_dirs[@]}"; do
+        [ -d "$unit_dir" ] || continue
+        for candidate in "$unit_dir"/chv-*.service; do
+            if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+                existing+=("$candidate")
+            fi
+        done
+    done
+    for candidate in "${CHV_BIN_DIR}"/chv-* "${CHV_BIN_DIR}/chvctl"; do
+        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+            existing+=("$candidate")
+        fi
+    done
     if [ "${#existing[@]}" -gt 0 ]; then
-        fatal "node join requires a fresh host: existing CHV configuration, keys, or identity found: ${existing[*]}. Decommission the existing deployment before joining this host."
+        fatal "node join requires a fresh host: existing CHV configuration, keys, identity, unit files, or binaries found: ${existing[*]}. Decommission the existing deployment before joining this host."
     fi
 }
 

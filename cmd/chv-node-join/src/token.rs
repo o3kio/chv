@@ -8,7 +8,9 @@ use crate::validate::{self, LeafClass, LeafEku};
 use control_plane_node_api::control_plane_node_api as proto;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -53,22 +55,7 @@ pub async fn read_token(
         std::env::var(name)
             .map_err(|_| format!("join token environment variable {name} is not set"))?
     } else if let Some(path) = file_path {
-        let metadata = tokio::fs::symlink_metadata(path)
-            .await
-            .map_err(|e| format!("cannot read join token file {}: {e}", path.display()))?;
-        if !metadata.file_type().is_file() {
-            return Err(format!(
-                "join token file {} must be a regular file, not a symlink or special file",
-                path.display()
-            ));
-        }
-        if metadata.len() > (MAX_TOKEN_BYTES + 16) as u64 {
-            return Err("join token file is too large".into());
-        }
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("cannot read join token file {}: {e}", path.display()))?;
-        String::from_utf8(bytes).map_err(|_| "join token file is not valid UTF-8".to_string())?
+        read_token_file(path)?
     } else if stdin {
         let mut bytes = Vec::new();
         let mut handle = tokio::io::stdin().take((MAX_TOKEN_BYTES + 17) as u64);
@@ -87,6 +74,56 @@ pub async fn read_token(
         );
     };
     validate::validate_token_format(&raw, JOIN_TOKEN_PREFIX, "join token")
+}
+
+fn read_token_file(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        // Single O_NOFOLLOW open: never follow a final symlink, never block on
+        // a FIFO/device, and keep the descriptor private to this process. All
+        // subsequent type/size/read checks use this exact open file handle.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                format!(
+                    "join token file {} must be a regular file, not a symlink or special file",
+                    path.display()
+                )
+            } else {
+                format!("cannot read join token file {}: {error}", path.display())
+            }
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect join token file {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "join token file {} must be a regular file, not a symlink or special file",
+            path.display()
+        ));
+    }
+    if metadata.len() > (MAX_TOKEN_BYTES + 16) as u64 {
+        return Err("join token file is too large".into());
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_TOKEN_BYTES + 17) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read join token file {}: {error}", path.display()))?;
+    if bytes.len() > MAX_TOKEN_BYTES + 16 {
+        return Err("join token file is too large".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "join token file is not valid UTF-8".to_string())
+}
+
+fn post_commit_local_failure(node_id: &str, error: String) -> String {
+    format!(
+        "control-plane JoinNode for node {node_id} completed (the join token use may already be \
+         consumed), but local identity staging failed: {error}. The identity was not installed; \
+         revoke or remove the partial enrollment on the control plane, then re-enroll with a fresh \
+         join token."
+    )
 }
 
 fn generate_node_csr(node_id: &str) -> Result<(String, String), String> {
@@ -443,7 +480,6 @@ fn stage_token_identity(input: TokenStaging<'_>) -> Result<String, String> {
     );
 
     let stage_result = (|| -> Result<(), String> {
-        stage::prepare_out_dir(input.out_dir)?;
         stage::write_new_file(
             input.out_dir,
             stage::CP_SERVER_CA_FILE,
@@ -576,10 +612,7 @@ fn stage_token_identity(input: TokenStaging<'_>) -> Result<String, String> {
         )?;
         Ok(())
     })();
-    if let Err(error) = stage_result {
-        stage::cleanup_out_dir(input.out_dir);
-        return Err(error);
-    }
+    stage_result?;
     Ok(generation)
 }
 
@@ -594,6 +627,11 @@ pub(crate) async fn run_token(input: TokenJoinInput) -> Result<(), String> {
         return Err("--agent-grpc-port must be non-zero".into());
     }
     let token = validate::validate_token_format(&input.token, JOIN_TOKEN_PREFIX, "join token")?;
+
+    // Preflight the operator's destination and allocate our private sibling
+    // staging directory before any network call. A non-empty or unwritable
+    // out_dir fails here, before JoinNode can consume the one-time token.
+    let staging = stage::StagingDir::prepare(&input.out_dir)?;
     let (client_key_pem, client_csr_pem) = generate_node_csr(&node_id)?;
     let (server_key_pem, server_csr_pem) = generate_node_csr(&node_id)?;
 
@@ -647,6 +685,11 @@ pub(crate) async fn run_token(input: TokenJoinInput) -> Result<(), String> {
         .map_err(|status| sanitize_status_error(&status, &token))?
         .into_inner();
 
+    // From this point on JoinNode has committed on the control plane (and
+    // consumed token use), so validate the response fully in memory and stage
+    // into our private temporary directory before publishing out_dir. Any
+    // local failure after this boundary reports the committed remote state and
+    // safe recovery instead of implying the node was not enrolled.
     let validated = validate_join_response(
         response,
         &node_id,
@@ -654,10 +697,11 @@ pub(crate) async fn run_token(input: TokenJoinInput) -> Result<(), String> {
         &trust,
         &client_key_pem,
         &server_key_pem,
-    )?;
+    )
+    .map_err(|error| post_commit_local_failure(&node_id, error))?;
 
     stage_token_identity(TokenStaging {
-        out_dir: &input.out_dir,
+        out_dir: staging.path(),
         node_id: &node_id,
         control_plane_url: &target.url,
         advertise_addr: &advertise_addr,
@@ -668,7 +712,11 @@ pub(crate) async fn run_token(input: TokenJoinInput) -> Result<(), String> {
         server_certificate_pem: &validated.server_certificate_pem,
         server_key_pem: &server_key_pem,
         response: &validated,
-    })?;
+    })
+    .map_err(|error| post_commit_local_failure(&node_id, error))?;
+    staging
+        .commit()
+        .map_err(|error| post_commit_local_failure(&node_id, error))?;
     Ok(())
 }
 
@@ -725,6 +773,49 @@ mod tests {
         assert!(runtime
             .block_on(read_token(None, Some(&bad), false))
             .is_err());
+
+        let link = dir.path().join("token-link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let error = runtime
+            .block_on(read_token(None, Some(&link), false))
+            .expect_err("symlink token file must be refused");
+        assert!(
+            error.contains("regular file") || error.contains("symlink"),
+            "unexpected symlink error: {error}"
+        );
+
+        let dir_as_file = dir.path().join("token-dir");
+        std::fs::create_dir(&dir_as_file).unwrap();
+        let error = runtime
+            .block_on(read_token(None, Some(&dir_as_file), false))
+            .expect_err("directory token path must be refused");
+        assert!(
+            error.contains("regular file"),
+            "unexpected directory error: {error}"
+        );
+    }
+
+    #[test]
+    fn token_join_refuses_non_empty_out_dir_before_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("operator-out");
+        std::fs::create_dir(&out_dir).unwrap();
+        std::fs::write(out_dir.join("keep.txt"), b"keep").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime
+            .block_on(run_token(TokenJoinInput {
+                control_plane_url: "https://cp.example.test:8443".into(),
+                ca_fingerprint: "ab".repeat(32),
+                node_id: "hv-01".into(),
+                advertise_addr: "192.0.2.11".into(),
+                agent_grpc_port: 9443,
+                token: format!("chv_jtok_{}", "cd".repeat(32)),
+                out_dir: out_dir.clone(),
+            }))
+            .expect_err("non-empty out dir must fail before any network call");
+        assert!(error.contains("must be empty"), "unexpected error: {error}");
+        assert_eq!(std::fs::read(out_dir.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -835,8 +926,9 @@ mod tests {
         assert_eq!(validated.server_serial, "2222bbbb");
 
         let dir = tempfile::tempdir().unwrap();
+        let staging = stage::StagingDir::prepare(dir.path()).unwrap();
         let generation = stage_token_identity(TokenStaging {
-            out_dir: dir.path(),
+            out_dir: staging.path(),
             node_id: "hv-01",
             control_plane_url: "https://cp.example.test:8443",
             advertise_addr: "192.0.2.11",
@@ -849,6 +941,7 @@ mod tests {
             response: &validated,
         })
         .unwrap();
+        staging.commit().unwrap();
         assert!(dir
             .path()
             .join("identity/.enrollment-in-progress")

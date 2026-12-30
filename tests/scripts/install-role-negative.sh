@@ -642,6 +642,11 @@ fresh_case() {
         CHV_CONFIG_DIR="${case_root}/etc"
         CHV_DATA_DIR="${case_root}/data"
         CHV_DB_PATH="${case_root}/data/controlplane.db"
+        CHV_SYSTEMD_ETC_DIR="${case_root}/systemd-etc"
+        CHV_SYSTEMD_VENDOR_DIR="${case_root}/systemd-vendor"
+        CHV_SYSTEMD_LEGACY_LIB_DIR="${case_root}/lib-systemd"
+        CHV_SYSTEMD_STATE_DIR="${case_root}/systemd-state"
+        CHV_BIN_DIR="${case_root}/bin"
         systemctl() { return 1; }
         list_chv_runtime_processes() { :; }
         eval "${setup}"
@@ -663,6 +668,13 @@ fresh_case shared-secret refuse ': > "${CHV_CONFIG_DIR}/jwt_secret"'
 fresh_case db refuse 'printf "x\n" > "${CHV_DB_PATH}"'
 fresh_case identity refuse 'mkdir -p "${CHV_DATA_DIR}/agent/identity/g1"; : > "${CHV_DATA_DIR}/agent/identity/g1/client.crt"'
 fresh_case service refuse 'systemctl() { [ "$1" = "is-active" ]; }'
+fresh_case unit-file refuse 'mkdir -p "${CHV_SYSTEMD_ETC_DIR}"; : > "${CHV_SYSTEMD_ETC_DIR}/chv-agent.service"'
+fresh_case vendor-unit-file refuse 'mkdir -p "${CHV_SYSTEMD_VENDOR_DIR}"; : > "${CHV_SYSTEMD_VENDOR_DIR}/chv-controlplane.service"'
+fresh_case legacy-lib-unit-file refuse 'mkdir -p "${CHV_SYSTEMD_LEGACY_LIB_DIR}"; : > "${CHV_SYSTEMD_LEGACY_LIB_DIR}/chv-stord.service"'
+fresh_case state-unit-file refuse 'mkdir -p "${CHV_SYSTEMD_STATE_DIR}"; : > "${CHV_SYSTEMD_STATE_DIR}/chv-agent.service"'
+fresh_case binary refuse 'mkdir -p "${CHV_BIN_DIR}"; : > "${CHV_BIN_DIR}/chv-agent"'
+fresh_case node-join-binary refuse 'mkdir -p "${CHV_BIN_DIR}"; : > "${CHV_BIN_DIR}/chv-node-join"'
+fresh_case chvctl-binary refuse 'mkdir -p "${CHV_BIN_DIR}"; : > "${CHV_BIN_DIR}/chvctl"'
 
 # The token helper is invoked with the environment variable NAME (never the
 # token value), and public metadata is revalidated before use.

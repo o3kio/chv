@@ -16,6 +16,7 @@ chv-common = { path = "../../crates/chv-common" }
 chv-controlplane-types = { path = "../../crates/chv-controlplane-types" }
 control-plane-node-api = { path = "../../gen/rust/control-plane-node-api" }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 hyper-util = { workspace = true }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

@@ -194,7 +194,7 @@ pub use node_enrollment::{
     CreateJoinTokenOutcome, EnrollmentInvitation, EnrollmentInvitationView, EnrollmentNodeState,
     JoinTokenValidation, NodeEnrollmentRepository, NodeJoinToken, NodeJoinTokenView,
     INTENT_KIND_NEW, INTENT_KIND_REENROLL, INVITATION_STATUS_CANCELLED, INVITATION_STATUS_CONSUMED,
-    INVITATION_STATUS_EXPIRED, INVITATION_STATUS_PENDING,
+    INVITATION_STATUS_EXPIRED, INVITATION_STATUS_PENDING, MAX_PENDING_INVITATIONS,
 };
 pub use nodes::{
     inject_nmi_authority_from_key, inject_nmi_key_with_authority, volume_copy_authority_from_key,

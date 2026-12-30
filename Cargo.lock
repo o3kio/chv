@@ -1551,6 +1551,7 @@ dependencies = [
  "clap",
  "control-plane-node-api",
  "hyper-util",
+ "libc",
  "rcgen",
  "rustls",
  "serde",

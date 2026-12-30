@@ -385,6 +385,12 @@ pub(crate) async fn run_bundle(
 ) -> Result<(), String> {
     let bundle = load_bundle(bundle_path, advertise_override)?;
 
+    // Validate the operator's destination path and allocate an invocation-
+    // owned private sibling staging directory before any network call. An
+    // existing non-empty or unwritable destination fails closed here, without
+    // deleting or modifying the operator path.
+    let staging = stage::StagingDir::prepare(out_dir)?;
+
     // Verify the control-plane TLS endpoint against the bundle's pinned
     // server CA (chain, SAN/domain, serverAuth EKU, time) before staging any
     // file or touching services.
@@ -393,31 +399,35 @@ pub(crate) async fn run_bundle(
         .await
         .map_err(|e| format!("control-plane TLS preflight failed: {e}"))?;
 
+    let stage_dir = staging.path();
     let stage_result = (|| -> Result<(), String> {
-        stage::prepare_out_dir(out_dir)?;
         stage::write_new_file(
-            out_dir,
+            stage_dir,
             stage::CP_SERVER_CA_FILE,
             bundle.cp_server_ca_pem.as_bytes(),
         )?;
         stage::write_new_file(
-            out_dir,
+            stage_dir,
             stage::CP_CLIENT_CA_FILE,
             bundle.cp_client_ca_pem.as_bytes(),
         )?;
-        stage::write_new_file(out_dir, stage::NODE_CA_FILE, bundle.node_ca_pem.as_bytes())?;
         stage::write_new_file(
-            out_dir,
+            stage_dir,
+            stage::NODE_CA_FILE,
+            bundle.node_ca_pem.as_bytes(),
+        )?;
+        stage::write_new_file(
+            stage_dir,
             stage::BOOTSTRAP_CERT_FILE,
             bundle.bootstrap_certificate_pem.as_bytes(),
         )?;
         stage::write_new_file(
-            out_dir,
+            stage_dir,
             stage::BOOTSTRAP_KEY_FILE,
             bundle.bootstrap_private_key_pem.as_bytes(),
         )?;
         stage::write_new_file(
-            out_dir,
+            stage_dir,
             stage::BOOTSTRAP_TOKEN_FILE,
             bundle.bootstrap_token.as_bytes(),
         )?;
@@ -436,7 +446,7 @@ pub(crate) async fn run_bundle(
             agent_grpc_port: Some(DEFAULT_AGENT_GRPC_PORT),
         };
         stage::write_public_metadata(
-            out_dir,
+            stage_dir,
             &bundle.node_id,
             &bundle.control_plane_url,
             &bundle.advertise_addr,
@@ -444,11 +454,10 @@ pub(crate) async fn run_bundle(
             &metadata,
         )
     })();
-    if let Err(error) = stage_result {
-        stage::cleanup_out_dir(out_dir);
-        return Err(error);
-    }
-    Ok(())
+    stage_result?;
+    // The temporary directory is complete and private; atomically publish it
+    // at out_dir only after every file has been written and fsynced.
+    staging.commit()
 }
 
 #[cfg(test)]
@@ -655,6 +664,25 @@ mod tests {
         let err = validate_value(value).unwrap_err();
         assert!(!err.contains(secret));
         assert!(!err.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn run_bundle_refuses_non_empty_out_dir_without_modifying_it() {
+        let f = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let bundle_path = root.path().join("bundle.chvjoin");
+        std::fs::write(&bundle_path, serde_json::to_vec(&f.bundle).unwrap()).unwrap();
+        let out_dir = root.path().join("operator-out");
+        std::fs::create_dir(&out_dir).unwrap();
+        std::fs::write(out_dir.join("keep.txt"), b"keep").unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime
+            .block_on(run_bundle(&bundle_path, &out_dir, None))
+            .expect_err("non-empty out dir must fail before TLS/staging");
+        assert!(error.contains("must be empty"), "unexpected error: {error}");
+        assert_eq!(std::fs::read(out_dir.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
     }
 
     #[test]
