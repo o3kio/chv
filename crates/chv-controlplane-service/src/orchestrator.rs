@@ -1785,6 +1785,66 @@ fn deterministic_restore_snapshot_pre_execution_refusal(
     }
 }
 
+/// Whether an `AttachVolume` row carries durable online-attach intent (valid
+/// strict online markers, or malformed/partial online markers that must fail
+/// closed). Legacy/offline rows return false and keep their historical
+/// bounded-retry dispatch-error semantics.
+fn is_online_attach_operation_row(row: &AcceptedOperationRow) -> bool {
+    if row.operation_type != "AttachVolume" {
+        return false;
+    }
+    let correlation = row.correlation_id.as_deref().unwrap_or("");
+    match crate::dispatch_payload::attach_dispatch_payload(correlation) {
+        Ok(payload) => payload.online,
+        Err(()) => {
+            correlation.contains("attach-online=")
+                || correlation.contains("attachment_id=")
+                || correlation.contains("attach-authority=")
+        }
+    }
+}
+
+/// Deterministic pre-execution refusals for a Core online `AttachVolume`.
+///
+/// These typed validation/conflict/authority/capability refusals are rejected
+/// before any online attach RPC is attempted. Retrying the identical request
+/// can never succeed, so the first dispatch attempt terminalises Failed with
+/// the truthful typed code and reverts the optimistic topology. The temporary
+/// local volume-migration guard keeps its bounded retry instead.
+fn deterministic_online_attach_pre_execution_refusal(error: &ChvError) -> Option<(String, String)> {
+    match error {
+        ChvError::InvalidArgument { .. } | ChvError::AlreadyExists { .. } => {
+            Some((error.error_code().to_string(), error.to_string()))
+        }
+        ChvError::Precondition { code, .. }
+            if is_online_attach_pre_execution_refusal_code(code) =>
+        {
+            Some((code.clone(), error.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Typed refusal codes that prove a Core online `AttachVolume` was rejected
+/// before it could establish an attachment. These must agree with the store's
+/// `refused_before_runtime` topology-revert set so a terminal refusal always
+/// clears the optimistic attachment/identity.
+fn is_online_attach_pre_execution_refusal_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ATTACH_ONLINE_FIELDS_INVALID"
+            | "ATTACH_ONLINE_AUTHORITY_REFUSED"
+            | "ATTACH_ONLINE_VOLUME_UNQUALIFIED"
+            | "ATTACH_LEGACY_ID_FORBIDDEN"
+            | "ATTACH_ATTACHMENT_CONFLICT"
+            | "ATTACH_VM_NOT_FOUND"
+            | "ATTACH_VM_NOT_RUNNING"
+            | "ATTACH_VM_STATE_UNOBSERVED"
+            | "ATTACH_VOLUME_ATTACHED"
+            | "FEATURE_UNAVAILABLE"
+    )
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -3335,6 +3395,40 @@ impl Orchestrator {
                     );
                 }
                 return Ok(());
+            }
+        }
+
+        // #1203: a typed validation/conflict/authority/capability refusal on
+        // a Core online AttachVolume is deterministic. On the operation's
+        // first dispatch attempt (the attempt just recorded, so
+        // dispatch_attempts == 1) it provably never reached the online attach
+        // RPC, so terminalise Failed with the truthful typed code and revert
+        // the optimistic topology. AttachVolume has no Core operation-status
+        // identity to prove absence after an earlier attempt; a prior attempt
+        // keeps the existing fail-closed bounded-retry behavior instead of
+        // overwriting a possibly-live attachment.
+        if is_online_attach_operation_row(row) {
+            if let Some((code, message)) = deterministic_online_attach_pre_execution_refusal(e) {
+                let had_prior_dispatch_attempt = match sqlx::query_scalar::<_, i64>(
+                    "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
+                )
+                .bind(&row.operation_id)
+                .fetch_optional(&self.pool)
+                .await
+                {
+                    Ok(Some(attempts)) => attempts > 1,
+                    Ok(None) | Err(_) => true,
+                };
+                if !had_prior_dispatch_attempt {
+                    self.terminalise_attach_pre_execution_refusal(row, code, message)
+                        .await?;
+                    return Ok(());
+                }
+                warn!(
+                    operation_id = %row.operation_id,
+                    "online attach refusal follows an earlier dispatch attempt; keeping \
+                     fail-closed retry semantics without terminalising"
+                );
             }
         }
 
@@ -8188,20 +8282,22 @@ impl Orchestrator {
                     // accept-time optimistic attachment must belong to this
                     // operation and target VM, else a replay conflict or
                     // topology drift must not reach the online RPC.
-                    let vds: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                        "SELECT attached_vm_id, attachment_operation_id \
-                         FROM volume_desired_state WHERE volume_id = ?",
-                    )
-                    .bind(&row.resource_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| ChvError::Internal {
-                        reason: format!(
-                            "failed to read durable attachment identity for volume {}: {e}",
-                            row.resource_id
-                        ),
-                    })?;
-                    let Some((attached_vm, attachment_operation)) = vds else {
+                    let vds: Option<(Option<String>, Option<String>, Option<String>)> =
+                        sqlx::query_as(
+                            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+                             FROM volume_desired_state WHERE volume_id = ?",
+                        )
+                        .bind(&row.resource_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to read durable attachment identity for volume {}: {e}",
+                                row.resource_id
+                            ),
+                        })?;
+                    let Some((attached_vm, attachment_operation, durable_attachment_id)) = vds
+                    else {
                         return Err(ChvError::Precondition {
                             code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
                             reason: format!(
@@ -8220,6 +8316,73 @@ impl Orchestrator {
                                 "online attach operation {} does not own the durable attachment \
                                  (attached_vm={attached_vm:?}, attachment_operation={:?})",
                                 row.operation_id, attachment_operation
+                            ),
+                        });
+                    }
+                    if let Some(durable) = durable_attachment_id.as_deref() {
+                        if durable.trim() != durable
+                            || !chv_common::is_safe_id(durable)
+                            || durable == row.resource_id
+                        {
+                            return Err(ChvError::Precondition {
+                                code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                                reason: format!(
+                                    "online attach operation {} has malformed durable \
+                                     attachment_id {durable:?} for volume {}",
+                                    row.operation_id, row.resource_id
+                                ),
+                            });
+                        }
+                        if Some(durable) != journaled_attachment_id {
+                            return Err(ChvError::Precondition {
+                                code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
+                                reason: format!(
+                                    "online attach operation {} durable attachment_id '{}' \
+                                     does not match journaled attachment_id {:?} for volume {}",
+                                    row.operation_id,
+                                    durable,
+                                    journaled_attachment_id,
+                                    row.resource_id
+                                ),
+                            });
+                        }
+                    }
+                    let resolved_attachment_id =
+                        chv_controlplane_store::resolve_attached_storage_attachment_id(
+                            &self.pool,
+                            vm_id,
+                            &row.resource_id,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            chv_controlplane_store::StoreError::InvalidConfiguration { reason } => {
+                                ChvError::Precondition {
+                                    code: "ATTACH_ONLINE_FIELDS_INVALID".to_string(),
+                                    reason: format!(
+                                    "online attach operation {} has malformed durable attachment \
+                                     identity for volume {}: {reason}",
+                                    row.operation_id, row.resource_id
+                                ),
+                                }
+                            }
+                            other => ChvError::Internal {
+                                reason: format!(
+                                    "failed to resolve durable attachment identity for volume \
+                                     {}: {other}",
+                                    row.resource_id
+                                ),
+                            },
+                        })?;
+                    if resolved_attachment_id.as_deref() != journaled_attachment_id {
+                        return Err(ChvError::Precondition {
+                            code: "ATTACH_ATTACHMENT_CONFLICT".to_string(),
+                            reason: format!(
+                                "online attach operation {} resolved attachment identity {:?} \
+                                 does not match journaled attachment_id {:?} for volume {}",
+                                row.operation_id,
+                                resolved_attachment_id,
+                                journaled_attachment_id,
+                                row.resource_id
                             ),
                         });
                     }
@@ -9024,6 +9187,83 @@ impl Orchestrator {
                                     row.operation_id
                                 ),
                             });
+                        }
+                        // #1203: operation-backed/durable attachment identity
+                        // must agree with the journaled online resize
+                        // correlation. Legacy pointer-only rows (NULL durable
+                        // identity and no owning attachment operation) keep
+                        // the historical volume-id fallback; malformed,
+                        // mismatched, or authority-inconsistent identities
+                        // fail closed as a deterministic pre-execution
+                        // refusal.
+                        let identity_row: Option<(Option<String>, Option<String>)> =
+                            sqlx::query_as(
+                                "SELECT attachment_id, attachment_operation_id \
+                                 FROM volume_desired_state WHERE volume_id = ?",
+                            )
+                            .bind(&row.resource_id)
+                            .fetch_optional(&self.pool)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                    "failed to read durable attachment identity for volume {} \
+                                     during ResizeVolume dispatch: {e}",
+                                    row.resource_id
+                                ),
+                            })?;
+                        let (durable_attachment_id, durable_attachment_operation) =
+                            identity_row.unwrap_or((None, None));
+                        let legacy_pointer_only = durable_attachment_id.is_none()
+                            && durable_attachment_operation
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .is_none();
+                        if !legacy_pointer_only {
+                            let resolved =
+                                chv_controlplane_store::resolve_attached_storage_attachment_id(
+                                    &self.pool,
+                                    vm_id,
+                                    &row.resource_id,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    ChvError::Precondition {
+                                        code: "RESIZE_ATTACHMENT_MISMATCH".to_string(),
+                                        reason: format!(
+                                            "Core-managed ResizeVolume operation {} durable \
+                                         attachment identity for volume {} is invalid: {e}",
+                                            row.operation_id, row.resource_id
+                                        ),
+                                    }
+                                })?;
+                            let Some(resolved) = resolved else {
+                                return Err(ChvError::Precondition {
+                                    code: "RESIZE_ATTACHMENT_MISMATCH".to_string(),
+                                    reason: format!(
+                                        "Core-managed ResizeVolume operation {} could not \
+                                         resolve a durable attachment identity for volume {} \
+                                         on VM {vm_id}",
+                                        row.operation_id, row.resource_id
+                                    ),
+                                });
+                            };
+                            if journaled_online
+                                && Some(resolved.as_str()) != journaled_attachment_id
+                            {
+                                return Err(ChvError::Precondition {
+                                    code: "RESIZE_ATTACHMENT_MISMATCH".to_string(),
+                                    reason: format!(
+                                        "Core-managed ResizeVolume operation {} journaled \
+                                         attachment_id {:?} does not match durable attachment \
+                                         identity '{}' for volume {}",
+                                        row.operation_id,
+                                        journaled_attachment_id,
+                                        resolved,
+                                        row.resource_id
+                                    ),
+                                });
+                            }
                         }
                         let (present, desired_power_state, observed_power_state) =
                             crate::lifecycle::load_resize_attached_vm_state(&self.pool, vm_id)
@@ -11976,6 +12216,45 @@ impl Orchestrator {
             error_code = %code,
             applied,
             "deterministic pre-execution start refusal terminalised Failed without retry"
+        );
+        Ok(applied)
+    }
+
+    /// #1203: terminalise a deterministic pre-execution refusal on a Core
+    /// online `AttachVolume` through the same guarded terminal outcome used
+    /// for agent acks. A failed attach reverts the optimistic topology and
+    /// clears the durable attachment identity in the same transaction; the
+    /// write is guarded `ActiveOnly`, so a concurrent terminal writer wins
+    /// once and no side effect repeats.
+    async fn terminalise_attach_pre_execution_refusal(
+        &self,
+        row: &AcceptedOperationRow,
+        code: String,
+        message: String,
+    ) -> Result<bool, ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(code.clone()),
+            error_message: Some(message),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self.apply_terminal_ack_outcome(row, &status_update).await?;
+        metrics::counter!("orchestrator_core_online_attach_pre_execution_refusal_terminal_total")
+            .increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            volume_id = %row.resource_id,
+            error_code = %code,
+            applied,
+            "deterministic pre-execution online attach refusal terminalised Failed without retry"
         );
         Ok(applied)
     }
@@ -46384,6 +46663,65 @@ mod tests {
         result.operation_id
     }
 
+    async fn seed_online_attach_then_accept_online_resize(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+        operation_prefix: &str,
+        attachment_id: &str,
+    ) -> (String, String) {
+        let attach_request_key = format!("{operation_prefix}-attach");
+        let resize_request_key = format!("{operation_prefix}-resize");
+        let attach_operation_id = accept_core_orch_online_attach(
+            pool,
+            node_id,
+            volume_id,
+            &attach_request_key,
+            vm_id,
+            attachment_id,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', completed_at = updated_at \
+             WHERE operation_id = ?",
+        )
+        .bind(&attach_operation_id)
+        .execute(pool)
+        .await
+        .expect("terminalise the accepted attach before resizing");
+        sqlx::query("UPDATE volumes SET migratable = 1 WHERE volume_id = ?")
+            .bind(volume_id)
+            .execute(pool)
+            .await
+            .expect("align durable migratable with the resize fixture spec");
+        sqlx::query("UPDATE node_feature_capabilities SET capabilities_json = ? WHERE node_id = ?")
+            .bind(r#"["online-volume-attach","online-volume-resize"]"#)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("advertise both online capabilities");
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read desired generation after online attach");
+        let resize_operation_id = accept_core_orch_online_resize(
+            pool,
+            node_id,
+            volume_id,
+            &resize_request_key,
+            generation as u64,
+            2048,
+            vm_id,
+            attachment_id,
+        )
+        .await;
+        (attach_operation_id, resize_operation_id)
+    }
+
     fn spawn_mock_core_resize_services(
         pattern: &str,
         node_id: &str,
@@ -46769,6 +47107,235 @@ mod tests {
         .unwrap();
         assert_eq!(resize_to_bytes, None);
         assert_eq!(resize_owner, None);
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_durable_identity_dispatches_and_preserves_identity() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-resize-durable";
+        let volume = "vol-orch-resize-durable";
+        let vm = "vm-orch-resize-durable";
+        seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+        let (attach_operation_id, operation_id) = seed_online_attach_then_accept_online_resize(
+            &pool,
+            node,
+            volume,
+            vm,
+            "op-orch-resize-durable",
+            "attachment-durable",
+        )
+        .await;
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some(
+                "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-orch-resize-durable;online=true;attachment_id=attachment-durable"
+            )
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("durable online resize tick");
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one online resize dispatch: {calls:?}");
+        assert_eq!(calls[0].attachment_id, "attachment-durable");
+        assert!(calls[0].online);
+        assert_eq!(calls[0].backend_class, "local");
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 2048, "success converges capacity");
+        type ResizeVdsStateRow = (
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let (marker, marker_owner, attached, attach_owner, durable_id): ResizeVdsStateRow =
+            sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id, attached_vm_id, \
+                        attachment_operation_id, attachment_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker, None);
+        assert_eq!(marker_owner, None);
+        assert_eq!(attached.as_deref(), Some(vm));
+        assert_eq!(attach_owner.as_deref(), Some(attach_operation_id.as_str()));
+        assert_eq!(
+            durable_id.as_deref(),
+            Some("attachment-durable"),
+            "resize completion must preserve the durable attachment identity"
+        );
+        let durable_image_type: Option<String> =
+            sqlx::query_scalar("SELECT image_type FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(durable_image_type.as_deref(), Some("raw"));
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("post-success tick");
+        assert_eq!(
+            agent.resize_calls.lock().unwrap().len(),
+            1,
+            "terminal resized operation must not replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_durable_identity_mismatch_refuses_before_agent_dispatch() {
+        let pool = create_test_pool().await;
+        let node = "node-orch-resize-id-mismatch";
+        let volume = "vol-orch-resize-id-mismatch";
+        let vm = "vm-orch-resize-id-mismatch";
+        seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+        let (_attach_operation_id, operation_id) = seed_online_attach_then_accept_online_resize(
+            &pool,
+            node,
+            volume,
+            vm,
+            "op-orch-resize-id-mismatch",
+            "attachment-durable",
+        )
+        .await;
+        let desired_generation_before: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE volume_desired_state SET attachment_id = 'attachment-other' \
+             WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            node,
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("durable identity mismatch tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "malformed durable identity must refuse before any agent RPC"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("RESIZE_ATTACHMENT_MISMATCH"),
+            "durable identity mismatch must terminalise with its typed code"
+        );
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("durable attachment identity") && message.contains("attachment-other"),
+            "unexpected refusal message: {message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts(&pool, &operation_id).await, 1);
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, 1024, "refusal must not grow capacity");
+        let (marker, marker_owner, desired_generation): (Option<i64>, Option<String>, i64) =
+            sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(volume)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(marker, None, "owner-guarded resize marker released");
+        assert_eq!(marker_owner, None);
+        assert_eq!(
+            desired_generation, desired_generation_before,
+            "failed refusal must not advance desired generation"
+        );
+
+        backdate_next_retry_at(&pool, &operation_id).await;
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("post-terminal mismatch tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "terminal mismatch must never be re-dispatched"
+        );
+        let (status_after, error_code_after, _, _, _, _) = op_row(&pool, &operation_id).await;
+        assert_eq!(status_after, "Failed");
+        assert_eq!(
+            error_code_after.as_deref(),
+            Some("RESIZE_ATTACHMENT_MISMATCH")
+        );
     }
 
     #[tokio::test]
@@ -49868,6 +50435,32 @@ mod tests {
         assert_eq!(status, "Succeeded");
         assert_eq!(error_code, None);
         assert!(completed_at.is_some());
+        let state = chv_controlplane_store::DesiredStateRepository::new(pool.clone())
+            .get_volume_attachment_state(&ResourceId::new("vol-orch-att-online").unwrap())
+            .await
+            .expect("read durable attachment state")
+            .expect("volume desired state row");
+        assert_eq!(state.attached_vm_id.as_deref(), Some("vm-orch-att-online"));
+        assert_eq!(
+            state.attachment_operation_id.as_deref(),
+            Some(operation_id.as_str())
+        );
+        assert_eq!(
+            state.attachment_id.as_deref(),
+            Some("attachment-online"),
+            "successful online attach must keep the durable attachment identity"
+        );
+        let durable_image_type: Option<String> =
+            sqlx::query_scalar("SELECT image_type FROM volumes WHERE volume_id = ?")
+                .bind("vol-orch-att-online")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            durable_image_type.as_deref(),
+            Some("raw"),
+            "durable volume image_type must agree with the dispatched raw carrier"
+        );
     }
 
     #[tokio::test]
@@ -49875,57 +50468,68 @@ mod tests {
         struct Case {
             name: &'static str,
             setup: &'static [&'static str],
+            expected_code: &'static str,
             needle: &'static str,
         }
         let cases = [
             Case {
                 name: "legacy authority",
                 setup: &["UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-orch-att-refuse'"],
+                expected_code: "ATTACH_ONLINE_AUTHORITY_REFUSED",
                 needle: "online attach requires explicit 'core-managed' authority",
             },
             Case {
                 name: "NULL authority",
                 setup: &["UPDATE node_inventory SET authority_mode = NULL WHERE node_id = 'node-orch-att-refuse'"],
+                expected_code: "ATTACH_ONLINE_AUTHORITY_REFUSED",
                 needle: "online attach requires explicit 'core-managed' authority",
             },
             Case {
                 name: "withdrawn capability",
                 setup: &["DELETE FROM node_feature_capabilities WHERE node_id = 'node-orch-att-refuse'"],
+                expected_code: "FEATURE_UNAVAILABLE",
                 needle: "does not durably advertise online-volume-attach",
             },
             Case {
                 name: "malformed capability",
                 setup: &["UPDATE node_feature_capabilities SET capabilities_json = 'not-json' WHERE node_id = 'node-orch-att-refuse'"],
+                expected_code: "FEATURE_UNAVAILABLE",
                 needle: "does not durably advertise online-volume-attach",
             },
             Case {
                 name: "vm desired stopped",
                 setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-orch-att-refuse'"],
+                expected_code: "ATTACH_VM_NOT_RUNNING",
                 needle: "must be Running in both desired and observed state",
             },
             Case {
                 name: "vm observed paused",
                 setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', runtime_status = 'Paused' WHERE vm_id = 'vm-orch-att-refuse'"],
+                expected_code: "ATTACH_VM_NOT_RUNNING",
                 needle: "must be Running in both desired and observed state",
             },
             Case {
                 name: "attachment operation drift",
                 setup: &["UPDATE volume_desired_state SET attachment_operation_id = 'op-other-attach' WHERE volume_id = 'vol-orch-att-refuse'"],
+                expected_code: "ATTACH_ATTACHMENT_CONFLICT",
                 needle: "does not own the durable attachment",
             },
             Case {
                 name: "volume migratable",
                 setup: &["UPDATE volumes SET migratable = 1 WHERE volume_id = 'vol-orch-att-refuse'"],
+                expected_code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED",
                 needle: "refuses volume",
             },
             Case {
                 name: "volume qcow2",
                 setup: &["UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-orch-att-refuse'"],
+                expected_code: "ATTACH_ONLINE_VOLUME_UNQUALIFIED",
                 needle: "only qualifies raw volumes",
             },
             Case {
                 name: "malformed partial marker",
                 setup: &["UPDATE operations SET correlation_id = 'vm=vm-orch-att-refuse:attach-online=true;attachment_id=attachment-online' WHERE operation_type = 'AttachVolume'"],
+                expected_code: "ATTACH_ONLINE_FIELDS_INVALID",
                 needle: "ATTACH_ONLINE_FIELDS_INVALID",
             },
         ];
@@ -49965,9 +50569,28 @@ mod tests {
                 "{}: refused online attach must not reach agent or fall back; calls={calls:?}",
                 case.name
             );
-            let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
-            assert_eq!(status, "RetryPending", "{}", case.name);
-            assert!(completed_at.is_none(), "{}", case.name);
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(
+                status, "Failed",
+                "{}: deterministic online attach refusal must terminalise",
+                case.name
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                Some(case.expected_code),
+                "{}: truthful typed refusal code",
+                case.name
+            );
+            assert_eq!(retry_count, 0, "{}: no retry budget consumed", case.name);
+            assert!(next_retry_at.is_none(), "{}: no retry scheduled", case.name);
+            assert!(completed_at.is_some(), "{}: terminal completion", case.name);
+            assert_eq!(
+                dispatch_attempts(&pool, &operation_id).await,
+                1,
+                "{}: refusal must not accrue dispatch attempts",
+                case.name
+            );
             assert!(
                 error_message
                     .as_deref()
@@ -49977,8 +50600,182 @@ mod tests {
                 case.name,
                 case.needle
             );
+            if case.name != "attachment operation drift" {
+                let attached: Option<String> = sqlx::query_scalar(
+                    "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-orch-att-refuse'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    attached, None,
+                    "{}: terminal refusal must revert optimistic attachment pointer",
+                    case.name
+                );
+                let durable_id: Option<String> = sqlx::query_scalar(
+                    "SELECT attachment_id FROM volume_desired_state WHERE volume_id = 'vol-orch-att-refuse'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    durable_id, None,
+                    "{}: terminal refusal must clear durable attachment identity",
+                    case.name
+                );
+            }
+
+            // A later tick must never resurrect or re-dispatch the terminal
+            // refusal, even if a retry timestamp is backdated.
+            backdate_next_retry_at(&pool, &operation_id).await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("post-terminal refusal tick");
+            assert!(
+                agent.attach_calls.lock().unwrap().is_empty(),
+                "{}: terminal refusal must never be retried",
+                case.name
+            );
+            assert_eq!(
+                dispatch_attempts(&pool, &operation_id).await,
+                1,
+                "{}: terminal replay must not dispatch again",
+                case.name
+            );
+            let (status_after, error_code_after, _, _, _, _) = op_row(&pool, &operation_id).await;
+            assert_eq!(status_after, "Failed", "{}", case.name);
+            assert_eq!(
+                error_code_after.as_deref(),
+                Some(case.expected_code),
+                "{}",
+                case.name
+            );
         }
     }
+
+    #[tokio::test]
+    async fn core_online_attach_durable_identity_mismatch_and_derived_refuse_terminal() {
+        struct Case {
+            name: &'static str,
+            mutation: &'static str,
+            expected_code: &'static str,
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "durable identity disagrees with journaled identity",
+                mutation: "UPDATE volume_desired_state SET attachment_id = 'attachment-other' WHERE volume_id = 'vol-orch-att-id-refuse'",
+                expected_code: "ATTACH_ATTACHMENT_CONFLICT",
+                needle: "does not match journaled attachment_id",
+            },
+            Case {
+                name: "durable identity derived from volume id",
+                mutation: "UPDATE volume_desired_state SET attachment_id = 'vol-orch-att-id-refuse' WHERE volume_id = 'vol-orch-att-id-refuse'",
+                expected_code: "ATTACH_ONLINE_FIELDS_INVALID",
+                needle: "malformed durable attachment_id",
+            },
+        ];
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = "node-orch-att-id-refuse";
+            let volume = "vol-orch-att-id-refuse";
+            let vm = "vm-orch-att-id-refuse";
+            seed_core_orch_online_attach_volume(&pool, node, volume, vm).await;
+            let operation_id = accept_core_orch_online_attach(
+                &pool,
+                node,
+                volume,
+                "op-orch-att-id-refuse",
+                vm,
+                "attachment-online",
+            )
+            .await;
+            sqlx::query(case.mutation)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            let (_dir, pattern, agent) = spawn_mock_online_attach_agent(&pool, node).await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("durable identity refusal tick");
+            assert!(
+                agent.attach_calls.lock().unwrap().is_empty(),
+                "{}: refusal must not reach the online attach RPC",
+                case.name
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &operation_id).await;
+            assert_eq!(status, "Failed", "{}", case.name);
+            assert_eq!(
+                error_code.as_deref(),
+                Some(case.expected_code),
+                "{}",
+                case.name
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {error_message:?}",
+                case.name,
+                case.needle
+            );
+            assert_eq!(retry_count, 0, "{}", case.name);
+            assert!(next_retry_at.is_none(), "{}", case.name);
+            assert!(completed_at.is_some(), "{}", case.name);
+            assert_eq!(
+                dispatch_attempts(&pool, &operation_id).await,
+                1,
+                "{}",
+                case.name
+            );
+            let (attached, owner, durable_id): (Option<String>, Option<String>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+                     FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(volume)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                attached, None,
+                "{}: terminal refusal restores detached topology",
+                case.name
+            );
+            assert_eq!(
+                durable_id, None,
+                "{}: terminal refusal clears durable attachment identity",
+                case.name
+            );
+            assert_eq!(
+                owner.as_deref(),
+                Some(operation_id.as_str()),
+                "{}: ownership marker remains the failed operation for repair",
+                case.name
+            );
+            backdate_next_retry_at(&pool, &operation_id).await;
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("post-terminal identity refusal tick");
+            assert!(
+                agent.attach_calls.lock().unwrap().is_empty(),
+                "{}: terminal refusal must not redispatch",
+                case.name
+            );
+            assert_eq!(
+                dispatch_attempts(&pool, &operation_id).await,
+                1,
+                "{}",
+                case.name
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // ADR-053 O2c: Core-managed live NIC attach dispatch
     // -----------------------------------------------------------------------

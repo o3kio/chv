@@ -30114,6 +30114,11 @@ async fn online_resize_refuses_malformed_and_partial_fields_before_journal() {
             "non-empty safe attachment_id",
         ),
         (
+            "online derived attachment_id",
+            |r| r.attachment_id = "vol-online-bad".into(),
+            "must not be derived from volume_id",
+        ),
+        (
             "online missing attached_vm_id",
             |r| r.attached_vm_id.clear(),
             "non-empty safe attached_vm_id",
@@ -30273,6 +30278,384 @@ async fn online_resize_gate_enabled_accepts_running_attached_and_binds_online_re
         .await
         .unwrap();
     assert_eq!(op_count, 1, "refused online replays must journal nothing");
+}
+
+#[tokio::test]
+async fn online_resize_gate_enabled_accepts_durable_identity_and_refuses_mismatch_or_dangling_identity(
+) {
+    let (service, pool) = online_resize_test_service().await;
+    let service = service.with_online_volume_attach_enabled(true);
+    seed_core_online_attach_fixture(
+        &pool,
+        "node-online-id",
+        Some("core-managed"),
+        "vol-online-id",
+        "vm-online-id",
+    )
+    .await;
+
+    let attach_request = online_core_attach_request(
+        "node-online-id",
+        "vol-online-id",
+        "vm-online-id",
+        "disk-online-id",
+        "req-attach-online-id",
+    );
+    let attach_operation_id = service
+        .attach_volume(attach_request, None)
+        .await
+        .expect("qualified online attach must accept")
+        .result
+        .expect("attach ack result")
+        .operation_id;
+    let attach_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let durable_state_after_attach: (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        durable_state_after_attach,
+        (
+            Some("vm-online-id".into()),
+            Some(attach_operation_id.clone()),
+            Some("disk-online-id".into())
+        )
+    );
+    sqlx::query("UPDATE node_feature_capabilities SET capabilities_json = ? WHERE node_id = ?")
+        .bind(r#"["online-volume-attach","online-volume-resize"]"#)
+        .bind("node-online-id")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let online_resize_request = |attachment_id: &str, operation_id: &str| {
+        let mut request = online_core_resize_request(
+            "node-online-id",
+            "vol-online-id",
+            "vm-online-id",
+            attachment_id,
+            operation_id,
+            2048,
+            attach_generation as u64,
+        );
+        request.volume_spec_json = br#"{"image_type":"raw"}"#.to_vec();
+        request
+    };
+    let ops_before = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // A request attachment id that disagrees with the durable identity fails
+    // closed before journaling and never mutates the durable row.
+    let operations_before_mismatch = ops_before().await;
+    let mismatch = service
+        .resize_volume(
+            online_resize_request("disk-online-other", "req-resize-online-mismatch"),
+            None,
+        )
+        .await
+        .expect_err("mismatched durable attachment identity must fail closed");
+    assert!(
+        matches!(mismatch, ControlPlaneServiceError::FailedPrecondition(_)),
+        "expected FailedPrecondition, got {mismatch:?}"
+    );
+    assert!(
+        mismatch
+            .to_string()
+            .contains("does not match durable attachment identity 'disk-online-id'"),
+        "unexpected refusal: {mismatch}"
+    );
+    assert_eq!(ops_before().await, operations_before_mismatch);
+    let state_after_mismatch: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state_after_mismatch, durable_state_after_attach);
+
+    // A dangling owning attachment operation makes the durable identity
+    // unresolvable and is refused as malformed provenance.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-missing-attach' \
+         WHERE volume_id = 'vol-online-id'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dangling_state: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let dangling = service
+        .resize_volume(
+            online_resize_request("disk-online-id", "req-resize-online-dangling"),
+            None,
+        )
+        .await
+        .expect_err("dangling durable attachment identity must fail closed");
+    assert!(
+        matches!(dangling, ControlPlaneServiceError::FailedPrecondition(_)),
+        "expected FailedPrecondition, got {dangling:?}"
+    );
+    assert!(
+        dangling
+            .to_string()
+            .contains("references missing attachment operation 'op-missing-attach'"),
+        "unexpected refusal: {dangling}"
+    );
+    assert_eq!(ops_before().await, operations_before_mismatch);
+    let state_after_dangling: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state_after_dangling, dangling_state);
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = ? \
+         WHERE volume_id = 'vol-online-id'",
+    )
+    .bind(&attach_operation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Matching durable identity is accepted, the resize marker binds the new
+    // operation, and the durable attachment identity survives both acceptance
+    // and exact replay.
+    let request = online_resize_request("disk-online-id", "req-resize-online-id");
+    let resize_operation_id = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("matching durable online resize must accept")
+        .result
+        .expect("resize ack result")
+        .operation_id;
+    let expected_correlation = "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-online-id;online=true;attachment_id=disk-online-id";
+    let correlation: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(&resize_operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(correlation.as_deref(), Some(expected_correlation));
+    type ResizeVdsStateRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+    let state_after_accept: ResizeVdsStateRow = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                    resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state_after_accept,
+        (
+            Some("vm-online-id".into()),
+            Some(attach_operation_id.clone()),
+            Some("disk-online-id".into()),
+            Some(2048),
+            Some(resize_operation_id.clone())
+        )
+    );
+    let replay_operation_id = service
+        .resize_volume(request, None)
+        .await
+        .expect("exact durable online resize replay must accept")
+        .result
+        .expect("replay ack result")
+        .operation_id;
+    assert_eq!(replay_operation_id, resize_operation_id);
+    assert_eq!(
+        ops_before().await,
+        operations_before_mismatch + 1,
+        "resize replay must not journal a second operation"
+    );
+    let state_after_replay: ResizeVdsStateRow = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                    resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-online-id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state_after_replay, state_after_accept,
+        "exact resize replay must preserve durable identity and marker"
+    );
+}
+
+#[tokio::test]
+async fn online_resize_refuses_operation_backed_offline_attachment_identity() {
+    let (service, pool) = snapshot_family_test_service().await;
+    let service = service
+        .with_online_volume_attach_enabled(true)
+        .with_online_volume_resize_enabled(true);
+    seed_core_online_attach_fixture(
+        &pool,
+        "node-offline-resize",
+        Some("core-managed"),
+        "vol-offline-resize",
+        "vm-offline-resize",
+    )
+    .await;
+
+    // Offline attach carries no explicit identity and persists NULL durable
+    // attachment_id with the owning AttachVolume operation marker.
+    let mut attach_request = online_core_attach_request(
+        "node-offline-resize",
+        "vol-offline-resize",
+        "vm-offline-resize",
+        "",
+        "req-offline-attach",
+    );
+    attach_request.online = false;
+    attach_request.attachment_id.clear();
+    let attach_operation_id = service
+        .attach_volume(attach_request, None)
+        .await
+        .expect("offline attach must accept")
+        .result
+        .expect("attach ack result")
+        .operation_id;
+    let state_after_attach: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-offline-resize'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state_after_attach,
+        (
+            Some("vm-offline-resize".into()),
+            Some(attach_operation_id.clone()),
+            None
+        )
+    );
+
+    sqlx::query("UPDATE node_feature_capabilities SET capabilities_json = ? WHERE node_id = ?")
+        .bind(r#"["online-volume-attach","online-volume-resize"]"#)
+        .bind("node-offline-resize")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let online_resize_request = |attachment_id: &str, operation_id: &str| {
+        let mut request = online_core_resize_request(
+            "node-offline-resize",
+            "vol-offline-resize",
+            "vm-offline-resize",
+            attachment_id,
+            operation_id,
+            2048,
+            1,
+        );
+        request.volume_spec_json = br#"{"image_type":"raw"}"#.to_vec();
+        request
+    };
+
+    // Derived identity is refused by the online-resize field contract.
+    let derived = service
+        .resize_volume(
+            online_resize_request("vol-offline-resize", "req-offline-resize-derived"),
+            None,
+        )
+        .await
+        .expect_err("derived attachment_id must be refused");
+    assert!(
+        matches!(derived, ControlPlaneServiceError::InvalidArgument(_)),
+        "expected InvalidArgument, got {derived:?}"
+    );
+    assert!(
+        derived
+            .to_string()
+            .contains("must not be derived from volume_id"),
+        "unexpected refusal: {derived}"
+    );
+
+    // A caller-supplied non-derived id cannot override the resolution of the
+    // operation-backed offline attachment (resolver yields volume_id).
+    let mismatch = service
+        .resize_volume(
+            online_resize_request("disk-offline-other", "req-offline-resize-mismatch"),
+            None,
+        )
+        .await
+        .expect_err("operation-backed offline attachment must fail closed");
+    assert!(
+        matches!(mismatch, ControlPlaneServiceError::FailedPrecondition(_)),
+        "expected FailedPrecondition, got {mismatch:?}"
+    );
+    assert!(
+        mismatch
+            .to_string()
+            .contains("does not match durable attachment identity 'vol-offline-resize'"),
+        "unexpected refusal: {mismatch}"
+    );
+
+    let ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ops, 0, "refused online resize must journal no operation");
+    type OfflineResizeVdsStateRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+    let state_after_refusals: OfflineResizeVdsStateRow = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id, \
+                    resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-offline-resize'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state_after_refusals,
+        (
+            Some("vm-offline-resize".into()),
+            Some(attach_operation_id),
+            None,
+            None,
+            None
+        ),
+        "refusals must preserve the offline attachment with no resize marker"
+    );
+    let capacity: i64 = sqlx::query_scalar(
+        "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-offline-resize'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(capacity, 1024, "refusals must not change capacity");
 }
 
 #[tokio::test]
@@ -35385,8 +35768,8 @@ async fn assert_core_attach_refused_without_side_effects(
     expected_variant: &str,
     expected_needle: &str,
 ) {
-    let before: (Option<String>, Option<String>, i64) = sqlx::query_as(
-        "SELECT attached_vm_id, attachment_operation_id, desired_generation \
+    let before: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id, desired_generation \
          FROM volume_desired_state WHERE volume_id = ?",
     )
     .bind(volume_id)
@@ -35437,8 +35820,8 @@ async fn assert_core_attach_refused_without_side_effects(
         ops, ops_before,
         "{context}: refusal must journal no operation"
     );
-    let after: (Option<String>, Option<String>, i64) = sqlx::query_as(
-        "SELECT attached_vm_id, attachment_operation_id, desired_generation \
+    let after: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id, desired_generation \
          FROM volume_desired_state WHERE volume_id = ?",
     )
     .bind(volume_id)
@@ -35710,6 +36093,12 @@ async fn online_attach_refuses_unqualified_volume_ownership_and_vm_state() {
             needle: "in-flight attachment operation op-old",
         },
         Case {
+            name: "stale durable attachment identity",
+            setup: &["UPDATE volume_desired_state SET attachment_id = 'disk-stale' WHERE volume_id = 'vol-attach-refuse'"],
+            variant: "Conflict",
+            needle: "has stale durable attachment_id 'disk-stale'",
+        },
+        Case {
             name: "snapshot conflict",
             setup: &["UPDATE volume_desired_state SET snapshot_operation_id = 'op-snap' WHERE volume_id = 'vol-attach-refuse'"],
             variant: "Conflict",
@@ -35866,17 +36255,30 @@ async fn online_attach_gate_enabled_accepts_binds_online_replay_and_preserves_de
     assert_eq!(status, "Accepted");
     assert_eq!(key, "request:req-attach-ok");
     assert_eq!(dispatch_node.as_deref(), Some("node-attach-ok"));
-    // Desired attachment intent is journaled; no observed/device success is
-    // claimed by acceptance alone.
-    let (attached, owner): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT attached_vm_id, attachment_operation_id \
-         FROM volume_desired_state WHERE volume_id = 'vol-attach-ok'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    // Desired attachment intent and durable online attachment identity are
+    // journaled atomically; no observed/device success is claimed by
+    // acceptance alone.
+    let (attached, owner, durable_attachment_id): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-attach-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(attached.as_deref(), Some("vm-attach-ok"));
     assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+    assert_eq!(durable_attachment_id.as_deref(), Some("disk-attach-ok"));
+    let durable_image_type: Option<String> =
+        sqlx::query_scalar("SELECT image_type FROM volumes WHERE volume_id = 'vol-attach-ok'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        durable_image_type.as_deref(),
+        Some("raw"),
+        "durable online attachment identity must keep the explicit raw image type"
+    );
     let events: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM operation_events WHERE operation_id = ? \
          AND event_type IN ('attach.device_added', 'attach.session_opened')",
@@ -35906,6 +36308,22 @@ async fn online_attach_gate_enabled_accepts_binds_online_replay_and_preserves_de
         .await
         .unwrap();
     assert_eq!(ops, 1, "replay must not journal a second operation");
+    let replay_state: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-attach-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_state,
+        (
+            Some("vm-attach-ok".into()),
+            Some(operation_id.clone()),
+            Some("disk-attach-ok".into())
+        ),
+        "exact replay must preserve the durable attachment identity"
+    );
 
     let mut changed = request;
     changed.attachment_id = "disk-attach-other".into();
@@ -35922,6 +36340,17 @@ async fn online_attach_gate_enabled_accepts_binds_online_replay_and_preserves_de
         .await
         .unwrap();
     assert_eq!(ops, 1, "refused replay must journal nothing");
+    let unchanged_state: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT attached_vm_id, attachment_operation_id, attachment_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-attach-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        unchanged_state, replay_state,
+        "refused replay must not overwrite the durable attachment identity"
+    );
 }
 
 // ── ADR-053 O2c live NIC attach (default-off internal gate) ────────────
