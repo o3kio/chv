@@ -1412,6 +1412,7 @@ class ScenarioEvidenceRecordTests(unittest.TestCase):
             (lambda r: r["rows"][0].update(artifacts=[]), "artifacts must be"),
             (lambda r: r["rows"][0].update(artifacts=["/abs/log"]), "relative path"),
             (lambda r: r["rows"][0].update(artifacts=["../escape/log"]), "without '..'"),
+            (lambda r: r.update(not_run=[{"id": "NL-Z9", "reason": "x"}]), "not in the declared scenario manifest"),
             (lambda r: r.update(not_run=[{"id": "NL-S1", "reason": "dup"}]), "also present in rows"),
             (lambda r: r.update(non_claims=[]), "non_claims must be"),
             (lambda r: r.update(overall_status="skipped"), "overall_status must be"),
@@ -1454,6 +1455,28 @@ class ScenarioEvidenceRecordTests(unittest.TestCase):
         wrong_profile["topology_profile"] = "5-node"
         with self.assertRaisesRegex(NESTED_LAB.LabError, "NL-M5 is not declared"):
             NESTED_LAB.validate_run_record(wrong_profile)
+
+        wrong_not_run_profile = good_run_record()
+        wrong_not_run_profile["run_id"] = "2026-12-30T120000Z-5-node-53b1fa2"
+        wrong_not_run_profile["topology_profile"] = "5-node"
+        wrong_not_run_profile["rows"] = [wrong_not_run_profile["rows"][0]]
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, r"not_run\[0\]\.id NL-M6 is not declared"
+        ):
+            NESTED_LAB.validate_run_record(wrong_not_run_profile)
+
+    def test_load_run_record_rejects_invalid_utf8_as_lab_error(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        record_path = Path(tempdir.name) / "run-record.json"
+        record_path.write_bytes(b"\xff\xfe\x00")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "cannot read run record"):
+            NESTED_LAB.load_run_record(record_path)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(["validate-run-record", "--record", str(record_path)])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot read run record", stderr.getvalue())
 
     def test_run_record_artifact_base_checks_existence_and_escape(self):
         tempdir = tempfile.TemporaryDirectory()

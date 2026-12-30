@@ -550,6 +550,11 @@ def validate_run_record(
             errors.append(f"duplicate not_run id {entry_id}")
         else:
             not_run_ids.add(entry_id)
+            if profile is not None and profile not in scenario_profiles[entry_id]:
+                errors.append(
+                    f"{label}.id {entry_id} is not declared for topology profile {profile} "
+                    f"(declared: {sorted(scenario_profiles[entry_id])})"
+                )
         require_string(entry, "reason", f"{label}.reason")
 
     non_claims = record.get("non_claims")
@@ -610,7 +615,7 @@ def validate_run_record(
 def load_run_record(path: Path) -> dict:
     try:
         raw = Path(path).read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise LabError(f"cannot read run record {path}: {error}") from error
     try:
         record = json.loads(raw)
