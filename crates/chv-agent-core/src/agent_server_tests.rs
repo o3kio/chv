@@ -8836,6 +8836,8 @@ fn delete_volume_request_with_spec(
         expected_generation: 1,
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        create_reclaim_operation_id: None,
+        create_reclaim_vm_id: None,
     }
 }
 
@@ -8933,6 +8935,49 @@ async fn delete_volume_closes_destroys_and_evicts() {
     let cache = server.cache.lock().await;
     assert!(!cache.volume_handles.contains_key("vol-del-lvm"));
     assert!(!cache.volume_handles.contains_key("vol-del-bare"));
+}
+
+#[tokio::test]
+async fn legacy_delete_volume_typed_refuses_create_reclaim_without_stord_fallback() {
+    let (server, opens, _dir) = create_volume_test_server().await;
+    seed_volume_generation(&server, "vol-legacy-boot", "1").await;
+
+    let mut reclaim = delete_volume_request("vol-legacy-boot", "local");
+    reclaim.volume_kind = "boot".to_string();
+    reclaim.create_reclaim_operation_id = Some("op-create-974".to_string());
+    reclaim.create_reclaim_vm_id = Some("vm-974".to_string());
+
+    let mut half = delete_volume_request("vol-legacy-boot", "local");
+    half.volume_kind = "boot".to_string();
+    half.create_reclaim_operation_id = Some("op-create-974".to_string());
+
+    for (label, request) in [
+        ("full create-reclaim identity", reclaim),
+        ("half create-reclaim identity", half),
+    ] {
+        let status = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect_err(label);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{label}");
+        assert!(
+            status
+                .message()
+                .contains("CREATE_RECLAIM_CORE_AUTHORITY_REQUIRED"),
+            "{label}: expected typed legacy authority refusal, got {}",
+            status.message()
+        );
+    }
+    assert!(
+        opens.destroys.lock().unwrap().is_empty(),
+        "legacy authority must never fall back to a direct-stord boot delete"
+    );
+    assert!(
+        opens.events.lock().unwrap().is_empty(),
+        "typed legacy refusal must not open/close/destroy any carrier"
+    );
 }
 
 #[tokio::test]
@@ -15826,6 +15871,8 @@ async fn core_routed_delete_volume_journals_with_provenance_and_replays_terminal
         expected_generation: 7,
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        create_reclaim_operation_id: None,
+        create_reclaim_vm_id: None,
     };
 
     let first = proto::lifecycle_service_server::LifecycleService::delete_volume(
@@ -15877,6 +15924,8 @@ async fn core_routed_delete_volume_journals_with_provenance_and_replays_terminal
             migratable: None,
             owner_id: "u-operator".to_string(),
             volume_kind: "data".to_string(),
+            create_reclaim_operation_id: None,
+            create_reclaim_vm_id: None,
         }
     );
     let operation_id = entry.operation.id.clone();
@@ -15946,6 +15995,8 @@ async fn core_routed_delete_volume_refuses_unsafe_provenance_and_wrong_node() {
         expected_generation: 4,
         owner_id: "u-operator".to_string(),
         volume_kind: "data".to_string(),
+        create_reclaim_operation_id: None,
+        create_reclaim_vm_id: None,
     };
 
     let mut missing_owner = base();
@@ -16578,6 +16629,8 @@ async fn submit_status_row(
                     migratable: None,
                     owner_id: "u-operator".to_owned(),
                     volume_kind: "data".to_owned(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             )
         }

@@ -9,7 +9,7 @@ use crate::observed_state::{
     volume_vm_authoritative_clear_generation_in, volume_vm_placement_node_in,
     ObservedStateRepository, VolumeAttachmentClaimants, VolumeAttachmentRetirements,
 };
-use crate::{StoreError, StorePool};
+use crate::{StorageExportRepository, StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
@@ -253,14 +253,129 @@ pub struct TerminalCompletion {
     pub snapshot_intent: SnapshotIntentClear,
 }
 
-/// Result of terminalising a failed `CreateVm` and releasing the boot
-/// volumes that provably never materialised (#1005).
+/// Result of terminalising a failed `CreateVm` and releasing/reclaiming the
+/// boot volumes (#1005 legacy release, #974 marked create-reclaim).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateVmFailureCompletion {
     /// Whether this call won the guarded terminal transition.
     pub status_applied: bool,
-    /// How many never-materialised volume attachments this call detached.
+    /// How many never-materialised legacy/absent-authority volume attachments
+    /// this call detached. Marked create-reclaim volumes are never counted
+    /// here: they transition to the Option A `Deleting` tombstone instead.
     pub detached_volumes: u64,
+    /// Number of immutable-marker boot volumes transitioned to the
+    /// deterministic create-reclaim tombstone/operation.
+    pub reclaimed_volumes: u64,
+    /// Exact #974 marker/reclaim outcome for structured logging and tests.
+    pub create_reclaim: CreateReclaimOutcome,
+}
+
+/// #974 outcome of evaluating the immutable create-transaction marker in a
+/// terminal failed-create completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateReclaimOutcome {
+    /// No `volume_desired_state` row carries this create operation marker.
+    /// The existing #1015 unmarked/legacy behavior applies.
+    NoMarker,
+    /// Exactly one marked boot volume was transitioned to `Deleting` at a
+    /// fresh generation and one deterministic `DeleteVolume` was journaled.
+    Reclaimed,
+    /// The exact deterministic create-reclaim operation already exists; no
+    /// new generation or operation was minted.
+    Replayed,
+    /// A marked row exists but a fail-closed guard retained it unchanged.
+    Retained(CreateReclaimRetentionReason),
+}
+
+/// #974 typed reasons a marked create-reclaim candidate was retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateReclaimRetentionReason {
+    AmbiguousMarker,
+    MissingVolume,
+    MarkerMismatch,
+    MaterialisedOutcome,
+    BootDidNotExecute,
+    LeasePresent,
+    CompetingOperation,
+    DependentVolume,
+    OtherVmAttachment,
+    EnabledBackupSchedule,
+    UnsupportedBackend,
+    UnprovenProvenance,
+    NodeUnavailable,
+    ExistingDeleteOperation,
+    GenerationFailure,
+    ReclaimUpdateLost,
+}
+
+impl CreateReclaimRetentionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AmbiguousMarker => "ambiguous_marker",
+            Self::MissingVolume => "missing_volume",
+            Self::MarkerMismatch => "marker_mismatch",
+            Self::MaterialisedOutcome => "materialised_outcome",
+            Self::BootDidNotExecute => "boot_did_not_execute",
+            Self::LeasePresent => "lease_present",
+            Self::CompetingOperation => "competing_operation",
+            Self::DependentVolume => "dependent_volume",
+            Self::OtherVmAttachment => "other_vm_attachment",
+            Self::EnabledBackupSchedule => "enabled_backup_schedule",
+            Self::UnsupportedBackend => "unsupported_backend",
+            Self::UnprovenProvenance => "unproven_provenance",
+            Self::NodeUnavailable => "node_unavailable",
+            Self::ExistingDeleteOperation => "existing_delete_operation",
+            Self::GenerationFailure => "generation_failure",
+            Self::ReclaimUpdateLost => "reclaim_update_lost",
+        }
+    }
+}
+
+impl CreateReclaimOutcome {
+    pub const fn retention_reason(self) -> Option<CreateReclaimRetentionReason> {
+        match self {
+            Self::Retained(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMarker => "no_marker",
+            Self::Reclaimed => "reclaimed",
+            Self::Replayed => "replayed",
+            Self::Retained(_) => "retained",
+        }
+    }
+}
+
+/// #974 deterministic operation identity helpers shared by the store,
+/// orchestrator, and tests.
+pub const CREATE_RECLAIM_REQUESTED_BY: &str = "orchestrator";
+pub const CREATE_RECLAIM_CREATE_FAMILY_OPERATION_TYPES: [&str; 2] = ["CreateVm", "create"];
+pub const CREATE_RECLAIM_CORRELATION_PREFIX: &str = "create-reclaim:";
+
+pub fn create_reclaim_idempotency_key(create_operation_id: &str, volume_id: &str) -> String {
+    format!("create-reclaim:{create_operation_id}:{volume_id}")
+}
+
+pub fn create_reclaim_correlation(create_operation_id: &str, vm_id: &str) -> String {
+    format!("{CREATE_RECLAIM_CORRELATION_PREFIX}op={create_operation_id}:vm={vm_id}")
+}
+
+/// Parse the exact #974 create-reclaim correlation written by the store.
+/// Safe IDs cannot contain `:`, so the delimiter split is unambiguous.
+pub fn parse_create_reclaim_correlation(correlation: &str) -> Option<(&str, &str)> {
+    let rest = correlation.strip_prefix(CREATE_RECLAIM_CORRELATION_PREFIX)?;
+    let rest = rest.strip_prefix("op=")?;
+    let (create_operation_id, vm_id) = rest.split_once(":vm=")?;
+    if create_operation_id.is_empty() || vm_id.is_empty() {
+        return None;
+    }
+    if create_operation_id.contains(':') || vm_id.contains(':') {
+        return None;
+    }
+    Some((create_operation_id, vm_id))
 }
 
 /// #988 round 2: a retryable dispatch failure moves an active row straight to
@@ -672,6 +787,57 @@ WHERE operation_id = $1
   AND status = 'Succeeded'
 "#;
 
+/// #974: insert the deterministic create-reclaim `DeleteVolume` operation
+/// with its caller-observed expected generation and `ON CONFLICT DO NOTHING`
+/// idempotency. Bindings mirror `INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL`
+/// except that this insert intentionally has no admission-node liveness
+/// subquery (the same transaction has already guarded the exact volume/node).
+const INSERT_CREATE_RECLAIM_OPERATION_SQL: &str = r#"
+INSERT INTO operations (
+    operation_id,
+    idempotency_key,
+    resource_kind,
+    resource_id,
+    operation_type,
+    status,
+    requested_by,
+    updated_by,
+    desired_generation,
+    observed_generation,
+    correlation_id,
+    dispatch_node_id,
+    requested_at,
+    updated_at,
+    expected_generation
+)
+VALUES (
+    $1,
+    $2,
+    'volume',
+    $3,
+    'DeleteVolume',
+    'Accepted',
+    $4,
+    $5,
+    $6,
+    NULL,
+    $7,
+    NULL,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    $9
+)
+ON CONFLICT (idempotency_key) DO NOTHING
+"#;
+
+/// #974: exact existing deterministic operation lookup (replay).
+const SELECT_CREATE_RECLAIM_OPERATION_BY_KEY_SQL: &str = r#"
+SELECT operation_id, resource_kind, resource_id, operation_type, status,
+       desired_generation, correlation_id
+FROM operations
+WHERE idempotency_key = $1
+"#;
+
 /// #1256 Wave 9 L4a: the guarded terminal write for a succeeded Core-managed
 /// `StartVm`. Guarded to the exact operation type, VM, and a non-terminal
 /// source status so only the writer that wins the transition may attempt to
@@ -896,6 +1062,7 @@ const UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL: &str = r#"
 SELECT volume_id FROM volume_desired_state
 WHERE attached_vm_id = $1
   AND desired_status = 'Pending'
+  AND create_operation_id IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM volume_observed_state o
       WHERE o.volume_id = volume_desired_state.volume_id
@@ -6113,26 +6280,86 @@ impl OperationRepository {
             .fetch_one(&mut *tx)
             .await?;
 
-            let generation = if desired_names_vm {
-                let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
-                let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
-                    .bind(&volume_id)
-                    .bind(generation)
-                    .bind(&input.updated_by)
-                    .bind(input.updated_unix_ms)
-                    .bind(vm_id)
-                    .execute(&mut *tx)
-                    .await?;
-                if cleared.rows_affected() > 0 {
-                    detached_count += 1;
-                }
-                generation
-            } else {
-                // The volume's desired attachment belongs to another VM.
-                // Retire this VM's evidence at the durable floor without
-                // modifying the surviving VM's desired generation.
-                volume_retirement_generation_floor_in(&mut tx, &volume_id).await?
-            };
+            // #974: reclaim-before-delete ordering. When the exact #974
+            // create-reclaim tombstone/operation already owns this volume,
+            // DeleteVm completion must not overwrite its desired status or
+            // generation, mint a competing detach generation, or duplicate
+            // the DeleteVolume. It may still retire this VM's attachment
+            // evidence below.
+            let reclaim_tombstone_generation: Option<i64> = sqlx::query_scalar(
+                r#"
+                SELECT vds.desired_generation
+                FROM volume_desired_state vds
+                WHERE vds.volume_id = $1
+                  AND vds.desired_status = 'Deleting'
+                  AND vds.create_operation_id IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM operations o
+                      WHERE o.idempotency_key =
+                            'create-reclaim:' || vds.create_operation_id || ':' || vds.volume_id
+                        AND o.resource_kind = 'volume'
+                        AND o.resource_id = vds.volume_id
+                        AND o.operation_type = 'DeleteVolume'
+                        AND o.desired_generation = vds.desired_generation
+                        AND o.correlation_id =
+                            'create-reclaim:op=' || vds.create_operation_id || ':vm=' || $2
+                  )
+                "#,
+            )
+            .bind(&volume_id)
+            .bind(vm_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let (generation, cleared) =
+                if let Some(tombstone_generation) = reclaim_tombstone_generation {
+                    if desired_names_vm {
+                        sqlx::query(
+                            "UPDATE volume_desired_state \
+                         SET attached_vm_id = NULL, updated_by = $3, \
+                             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch') \
+                         WHERE volume_id = $1 AND attached_vm_id = $2 \
+                           AND desired_status = 'Deleting' \
+                           AND desired_generation = $5",
+                        )
+                        .bind(&volume_id)
+                        .bind(vm_id)
+                        .bind(&input.updated_by)
+                        .bind(input.updated_unix_ms)
+                        .bind(tombstone_generation)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    tracing::info!(
+                        vm_id,
+                        volume_id,
+                        desired_generation = tombstone_generation,
+                        "DeleteVm completion preserved the exact #974 create-reclaim tombstone"
+                    );
+                    (tombstone_generation, false)
+                } else if desired_names_vm {
+                    let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
+                    let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
+                        .bind(&volume_id)
+                        .bind(generation)
+                        .bind(&input.updated_by)
+                        .bind(input.updated_unix_ms)
+                        .bind(vm_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    if cleared.rows_affected() > 0 {
+                        detached_count += 1;
+                    }
+                    (generation, true)
+                } else {
+                    // The volume's desired attachment belongs to another VM.
+                    // Retire this VM's evidence at the durable floor without
+                    // modifying the surviving VM's desired generation.
+                    (
+                        volume_retirement_generation_floor_in(&mut tx, &volume_id).await?,
+                        false,
+                    )
+                };
 
             // The delete is authoritative for this VM only. Preserve any
             // other VM's source evidence on a shareable volume, but fence
@@ -6148,7 +6375,7 @@ impl OperationRepository {
                 input.updated_unix_ms,
             )
             .await?;
-            affected.push((volume_id, generation, desired_names_vm));
+            affected.push((volume_id, generation, cleared));
         }
 
         // #876: the agent drops detached volumes from every telemetry
@@ -6219,6 +6446,535 @@ impl OperationRepository {
 
         tx.commit().await?;
         Ok(detached_count)
+    }
+
+    /// #974: evaluate and apply the guarded create-reclaim path for a
+    /// terminal failed create. Selection is by the immutable
+    /// `volume_desired_state.create_operation_id` marker only; any guard
+    /// veto leaves the marked volume and all lease/authority/observed/audit
+    /// history untouched and returns a typed retention reason.
+    async fn reclaim_marked_create_volume(
+        conn: &mut SqliteConnection,
+        create_operation_id: &str,
+        vm_id: &str,
+        error_code: Option<&str>,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<(u64, CreateReclaimOutcome), StoreError> {
+        let marker_volume_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT volume_id FROM volume_desired_state \
+             WHERE create_operation_id = $1 ORDER BY volume_id",
+        )
+        .bind(create_operation_id)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        if marker_volume_ids.is_empty() {
+            tracing::info!(
+                create_operation_id,
+                vm_id,
+                marker = ?create_operation_id,
+                outcome = "no_marker_legacy",
+                "create-reclaim: no immutable create marker; preserving legacy release behavior"
+            );
+            return Ok((0, CreateReclaimOutcome::NoMarker));
+        }
+
+        if marker_volume_ids.len() != 1 {
+            tracing::warn!(
+                create_operation_id,
+                vm_id,
+                marker = ?create_operation_id,
+                marker_count = marker_volume_ids.len(),
+                reason = CreateReclaimRetentionReason::AmbiguousMarker.as_str(),
+                outcome = "retained",
+                "create-reclaim: multiple marked volume rows; fail closed"
+            );
+            return Ok((
+                0,
+                CreateReclaimOutcome::Retained(CreateReclaimRetentionReason::AmbiguousMarker),
+            ));
+        }
+
+        let volume_id = marker_volume_ids[0].clone();
+        let deterministic_key = create_reclaim_idempotency_key(create_operation_id, &volume_id);
+        let expected_correlation = create_reclaim_correlation(create_operation_id, vm_id);
+        let mut current_generation: Option<i64> = None;
+        let mut next_generation: Option<i64> = None;
+
+        macro_rules! retain {
+            ($reason:expr) => {{
+                let reason = $reason;
+                tracing::warn!(
+                    create_operation_id,
+                    vm_id,
+                    volume_id,
+                    marker = ?create_operation_id,
+                    current_generation = ?current_generation,
+                    next_generation = ?next_generation,
+                    deterministic_key,
+                    reason = reason.as_str(),
+                    outcome = "retained",
+                    "create-reclaim: guard retained marked boot volume"
+                );
+                return Ok((0, CreateReclaimOutcome::Retained(reason)));
+            }};
+        }
+
+        if !chv_common::is_safe_id(create_operation_id)
+            || !chv_common::is_safe_id(vm_id)
+            || !chv_common::is_safe_id(&volume_id)
+        {
+            retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+        }
+
+        type CreateReclaimVdsRow = (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let vds: Option<CreateReclaimVdsRow> = sqlx::query_as(
+            "SELECT device_name, desired_generation, desired_status, attached_vm_id, \
+                    clone_source_volume_id, clone_operation_id, snapshot_op, snapshot_name, \
+                    snapshot_operation_id, attachment_operation_id, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = $1 \
+               AND create_operation_id = $2",
+        )
+        .bind(&volume_id)
+        .bind(create_operation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((
+            device_name,
+            desired_generation,
+            desired_status,
+            attached_vm_id,
+            clone_source_volume_id,
+            clone_operation_id,
+            snapshot_op,
+            snapshot_name,
+            snapshot_operation_id,
+            attachment_operation_id,
+            resize_operation_id,
+        )) = vds
+        else {
+            retain!(CreateReclaimRetentionReason::MissingVolume);
+        };
+        current_generation = Some(desired_generation);
+
+        if device_name.as_deref() != Some("vda") {
+            retain!(CreateReclaimRetentionReason::MarkerMismatch);
+        }
+
+        type CreateReclaimVolumeRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let volume: Option<CreateReclaimVolumeRow> = sqlx::query_as(
+            "SELECT volume_id, owner_id, node_id, storage_class, image_type, migratable, \
+                    export_ref, parent_volume_id, snapshot_chain, volume_kind \
+             FROM volumes WHERE volume_id = $1",
+        )
+        .bind(&volume_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((
+            stored_volume_id,
+            owner_id,
+            node_id,
+            storage_class,
+            image_type,
+            migratable,
+            export_ref,
+            parent_volume_id,
+            snapshot_chain,
+            volume_kind,
+        )) = volume
+        else {
+            retain!(CreateReclaimRetentionReason::MissingVolume);
+        };
+        if stored_volume_id != volume_id {
+            retain!(CreateReclaimRetentionReason::MarkerMismatch);
+        }
+        if !matches!(volume_kind.as_deref(), None | Some("") | Some("boot")) {
+            retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+        }
+
+        type CreateReclaimCreatingOperationRow =
+            (String, String, Option<String>, String, Option<String>);
+        let create_operation: Option<CreateReclaimCreatingOperationRow> = sqlx::query_as(
+            "SELECT operation_type, resource_kind, resource_id, status, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(create_operation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((operation_type, resource_kind, resource_id, operation_status, stored_code)) =
+            create_operation
+        else {
+            retain!(CreateReclaimRetentionReason::MarkerMismatch);
+        };
+        if !CREATE_RECLAIM_CREATE_FAMILY_OPERATION_TYPES.contains(&operation_type.as_str())
+            || resource_kind != "vm"
+            || resource_id.as_deref() != Some(vm_id)
+            || operation_status != "Failed"
+            || stored_code.as_deref() != error_code
+        {
+            retain!(CreateReclaimRetentionReason::MarkerMismatch);
+        }
+
+        // Replay: an exact deterministic create-reclaim operation already
+        // exists. Never mint another generation or operation.
+        type CreateReclaimExistingOperationRow = (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+        );
+        let existing_reclaim: Option<CreateReclaimExistingOperationRow> =
+            sqlx::query_as(SELECT_CREATE_RECLAIM_OPERATION_BY_KEY_SQL)
+                .bind(&deterministic_key)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some((
+            existing_operation_id,
+            existing_resource_kind,
+            existing_resource_id,
+            existing_operation_type,
+            existing_status,
+            existing_desired_generation,
+            existing_correlation,
+        )) = existing_reclaim
+        {
+            let exact = existing_resource_kind == "volume"
+                && existing_resource_id.as_deref() == Some(volume_id.as_str())
+                && existing_operation_type == "DeleteVolume"
+                && existing_correlation.as_deref() == Some(expected_correlation.as_str())
+                && existing_desired_generation == Some(desired_generation)
+                && desired_status.as_deref() == Some("Deleting");
+            if exact {
+                tracing::info!(
+                    create_operation_id,
+                    vm_id,
+                    volume_id,
+                    marker = ?create_operation_id,
+                    current_generation = desired_generation,
+                    next_generation = desired_generation,
+                    deterministic_key,
+                    operation_id = %existing_operation_id,
+                    status = %existing_status,
+                    reason = "already_reclaimed",
+                    outcome = "replayed",
+                    "create-reclaim: exact deterministic DeleteVolume already exists; replay no-op"
+                );
+                return Ok((0, CreateReclaimOutcome::Replayed));
+            }
+            retain!(CreateReclaimRetentionReason::ExistingDeleteOperation);
+        }
+
+        let lease_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volume_lease WHERE volume_id = $1")
+                .bind(&volume_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if lease_rows > 0 {
+            retain!(CreateReclaimRetentionReason::LeasePresent);
+        }
+
+        if error_code == Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE) {
+            retain!(CreateReclaimRetentionReason::BootDidNotExecute);
+        }
+        // Never-materialised classification: runtime_status authority states
+        // (`Deleted` from `DeleteVm`, `Failed`, `Pending`) are non-materialised
+        // outcomes; any explicit materialised/successful VM outcome vetoes.
+        // Explicit observed power takes precedence over legacy runtime_status
+        // when runtime_status carries no authority state. Unknown/absent
+        // observations prove nothing either way and do not authorize reclaim
+        // on their own; the other guards remain fail-closed.
+        let vm_observed: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT runtime_status, observed_power_state \
+             FROM vm_observed_state WHERE vm_id = $1",
+        )
+        .bind(vm_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((runtime_status, observed_power_state)) = vm_observed {
+            let runtime = runtime_status.trim();
+            let authority_non_materialised = matches!(runtime, "Deleted" | "Failed" | "Pending");
+            if !authority_non_materialised {
+                let explicit = observed_power_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"));
+                if let Some(power) = explicit {
+                    if !matches!(power, "Failed" | "Pending" | "Deleted") {
+                        retain!(CreateReclaimRetentionReason::MaterialisedOutcome);
+                    }
+                } else if !runtime.is_empty() && !runtime.eq_ignore_ascii_case("unknown") {
+                    retain!(CreateReclaimRetentionReason::MaterialisedOutcome);
+                }
+            }
+        }
+
+        if clone_source_volume_id.is_some()
+            || clone_operation_id.is_some()
+            || snapshot_op.is_some()
+            || snapshot_name.is_some()
+            || snapshot_operation_id.is_some()
+            || attachment_operation_id.is_some()
+            || resize_operation_id.is_some()
+        {
+            retain!(CreateReclaimRetentionReason::CompetingOperation);
+        }
+        if parent_volume_id.is_some()
+            || snapshot_chain
+                .as_deref()
+                .is_some_and(|chain| !chain.trim().is_empty() && chain.trim() != "[]")
+        {
+            retain!(CreateReclaimRetentionReason::DependentVolume);
+        }
+        let child_or_dependent: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM volume_desired_state WHERE clone_source_volume_id = $1 \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM operations \
+                 WHERE resource_kind = 'volume' \
+                   AND operation_type IN ('CloneVolume', 'SnapshotVolume', 'RestoreVolume') \
+                   AND (correlation_id = 'source=' || $1 \
+                        OR correlation_id LIKE '%;source=' || $1) \
+                   AND ( \
+                       status IN ('Pending', 'Accepted', 'Running', 'RetryPending') \
+                       OR status = 'Succeeded' \
+                   ) \
+             )",
+        )
+        .bind(&volume_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if child_or_dependent {
+            retain!(CreateReclaimRetentionReason::DependentVolume);
+        }
+        let competing_operation: Option<String> = sqlx::query_scalar(
+            "SELECT operation_id FROM operations \
+             WHERE resource_kind = 'volume' \
+               AND resource_id = $1 \
+               AND idempotency_key <> $2 \
+               AND ( \
+                   operation_type = 'DeleteVolume' \
+                   OR status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict') \
+               ) \
+             LIMIT 1",
+        )
+        .bind(&volume_id)
+        .bind(&deterministic_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if competing_operation.is_some() {
+            retain!(CreateReclaimRetentionReason::CompetingOperation);
+        }
+        if attached_vm_id
+            .as_deref()
+            .is_some_and(|attached| attached != vm_id)
+        {
+            retain!(CreateReclaimRetentionReason::OtherVmAttachment);
+        }
+        let other_vm_attachment: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM volume_observed_state \
+                 WHERE volume_id = $1 \
+                   AND ( \
+                       (attached_vm_id IS NOT NULL AND attached_vm_id <> $2) \
+                       OR (legacy_attached_vm_id IS NOT NULL AND legacy_attached_vm_id <> $2) \
+                   ) \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM volume_attachment_observed_state \
+                 WHERE volume_id = $1 \
+                   AND attached_vm_id IS NOT NULL \
+                   AND attached_vm_id <> $2 \
+             )",
+        )
+        .bind(&volume_id)
+        .bind(vm_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if other_vm_attachment {
+            retain!(CreateReclaimRetentionReason::OtherVmAttachment);
+        }
+        let backup_reference: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM backup_schedules WHERE volume_id = $1 AND enabled = 1 \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM backup_jobs \
+                 WHERE volume_id = $1 AND status IN ('Pending', 'Running') \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM backup_restores \
+                 WHERE target_volume_id = $1 AND status IN ('Pending', 'Running') \
+             )",
+        )
+        .bind(&volume_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if backup_reference {
+            retain!(CreateReclaimRetentionReason::EnabledBackupSchedule);
+        }
+
+        let Some(owner_id) = owner_id.filter(|owner| chv_common::is_safe_id(owner)) else {
+            retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+        };
+        let _ = owner_id;
+        let Some(node_id) = node_id.filter(|node| chv_common::is_safe_id(node)) else {
+            retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+        };
+        let backend_class = match storage_class.as_deref() {
+            None | Some("local") => "local",
+            Some("lvm") => "lvm",
+            Some("nfs") => "nfs",
+            Some(_) => retain!(CreateReclaimRetentionReason::UnsupportedBackend),
+        };
+        if !matches!(image_type.as_str(), "raw" | "qcow2")
+            || !matches!(migratable, 0 | 1)
+            || (migratable == 1 && image_type == "qcow2")
+        {
+            retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+        }
+        if let Some(export_ref) = export_ref.as_deref() {
+            if backend_class != "nfs"
+                || export_ref.is_empty()
+                || export_ref.trim() != export_ref
+                || export_ref.contains('\0')
+            {
+                retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+            }
+        }
+        let node_removed: Option<Option<String>> =
+            sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = $1")
+                .bind(&node_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        match node_removed {
+            Some(None) => {}
+            _ => retain!(CreateReclaimRetentionReason::NodeUnavailable),
+        }
+        if backend_class == "nfs" {
+            if let Some(export_ref) = export_ref.as_deref() {
+                let node =
+                    chv_controlplane_types::domain::NodeId::new(node_id.clone()).map_err(|_| {
+                        StoreError::InvalidConfiguration {
+                            reason: format!("create-reclaim node id {node_id:?} is invalid"),
+                        }
+                    })?;
+                if StorageExportRepository::resolve_for_node_on_in_mode(
+                    &mut *conn,
+                    export_ref,
+                    &node,
+                    "create-reclaim volume delete",
+                    crate::ExportResolveMode::Cleanup,
+                )
+                .await
+                .is_err()
+                {
+                    retain!(CreateReclaimRetentionReason::UnprovenProvenance);
+                }
+            }
+        }
+
+        if desired_generation <= 0 {
+            retain!(CreateReclaimRetentionReason::GenerationFailure);
+        }
+        let new_generation = generation_to_i64(allocate_generation(&mut *conn).await?)?;
+        if new_generation <= desired_generation {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "create-reclaim allocated generation {new_generation} not above current \
+                     generation {desired_generation} for volume {volume_id}"
+                ),
+            });
+        }
+        next_generation = Some(new_generation);
+
+        let actor = updated_by.unwrap_or(CREATE_RECLAIM_REQUESTED_BY);
+        let updated = sqlx::query(
+            "UPDATE volume_desired_state SET \
+                 desired_status = 'Deleting', \
+                 desired_generation = $2, \
+                 attached_vm_id = CASE WHEN attached_vm_id = $3 THEN NULL ELSE attached_vm_id END, \
+                 updated_by = $4, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch') \
+             WHERE volume_id = $1 \
+               AND create_operation_id = $6 \
+               AND desired_generation = $7 \
+               AND (attached_vm_id IS NULL OR attached_vm_id = $3)",
+        )
+        .bind(&volume_id)
+        .bind(new_generation)
+        .bind(vm_id)
+        .bind(actor)
+        .bind(updated_unix_ms)
+        .bind(create_operation_id)
+        .bind(desired_generation)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            retain!(CreateReclaimRetentionReason::ReclaimUpdateLost);
+        }
+
+        let reclaim_operation_id = format!("op-create-reclaim-{}", uuid::Uuid::new_v4());
+        let inserted = sqlx::query(INSERT_CREATE_RECLAIM_OPERATION_SQL)
+            .bind(&reclaim_operation_id)
+            .bind(&deterministic_key)
+            .bind(&volume_id)
+            .bind(CREATE_RECLAIM_REQUESTED_BY)
+            .bind(actor)
+            .bind(new_generation)
+            .bind(&expected_correlation)
+            .bind(updated_unix_ms)
+            .bind(desired_generation)
+            .execute(&mut *conn)
+            .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict {
+                entity: "create_reclaim",
+                id: volume_id,
+                reason: format!(
+                    "deterministic create-reclaim operation key {deterministic_key} appeared \
+                     inside the serialized completion transaction"
+                ),
+            });
+        }
+
+        tracing::info!(
+            create_operation_id,
+            vm_id,
+            volume_id,
+            marker = ?create_operation_id,
+            current_generation = desired_generation,
+            next_generation = new_generation,
+            deterministic_key,
+            reclaim_operation_id = %reclaim_operation_id,
+            reason = "eligible",
+            outcome = "reclaimed",
+            "create-reclaim: journaled deterministic DeleteVolume and tombstoned boot volume"
+        );
+        Ok((1, CreateReclaimOutcome::Reclaimed))
     }
 
     /// #1005/#1015: detach the boot volumes a failed create provably never
@@ -6334,10 +7090,27 @@ impl OperationRepository {
             return Ok(CreateVmFailureCompletion {
                 status_applied: false,
                 detached_volumes: 0,
+                reclaimed_volumes: 0,
+                create_reclaim: CreateReclaimOutcome::NoMarker,
             });
         }
 
-        let detached_volumes = if create_may_release_boot_volumes(input.error_code.as_deref()) {
+        // #974: immutable-marker boot rows use the guarded create-reclaim
+        // path. Only when no marker at all exists does the unchanged #1015
+        // legacy release apply; a marked row that fails a guard never falls
+        // back to blind detach/delete.
+        let (reclaimed_volumes, create_reclaim) = Self::reclaim_marked_create_volume(
+            &mut tx,
+            input.operation_id.as_str(),
+            vm_id,
+            input.error_code.as_deref(),
+            input.updated_by.as_deref(),
+            input.updated_unix_ms,
+        )
+        .await?;
+        let detached_volumes = if create_reclaim == CreateReclaimOutcome::NoMarker
+            && create_may_release_boot_volumes(input.error_code.as_deref())
+        {
             Self::release_unmaterialized_create_volumes(
                 &mut tx,
                 vm_id,
@@ -6346,9 +7119,9 @@ impl OperationRepository {
             )
             .await?
         } else {
-            // #1036: post-materialisation boot failure. The agent retains the
-            // VMM and its open volume sessions, so leave the boot volume
-            // attached to the VM for the later delete to drain.
+            // #1036: post-materialisation boot failure or a marked row that
+            // was retained/reclaimed. The agent retains the VMM and its open
+            // volume sessions, so never detach behind it.
             0
         };
 
@@ -6356,6 +7129,8 @@ impl OperationRepository {
         Ok(CreateVmFailureCompletion {
             status_applied: true,
             detached_volumes,
+            reclaimed_volumes,
+            create_reclaim,
         })
     }
 
@@ -6424,10 +7199,23 @@ impl OperationRepository {
             return Ok(CreateVmFailureCompletion {
                 status_applied: false,
                 detached_volumes: 0,
+                reclaimed_volumes: 0,
+                create_reclaim: CreateReclaimOutcome::NoMarker,
             });
         }
 
-        let detached_volumes = if create_may_release_boot_volumes(input.error_code.as_deref()) {
+        let (reclaimed_volumes, create_reclaim) = Self::reclaim_marked_create_volume(
+            &mut tx,
+            input.operation_id.as_str(),
+            vm_id,
+            input.error_code.as_deref(),
+            input.updated_by.as_deref(),
+            input.updated_unix_ms,
+        )
+        .await?;
+        let detached_volumes = if create_reclaim == CreateReclaimOutcome::NoMarker
+            && create_may_release_boot_volumes(input.error_code.as_deref())
+        {
             Self::release_unmaterialized_create_volumes(
                 &mut tx,
                 vm_id,
@@ -6437,8 +7225,8 @@ impl OperationRepository {
             .await?
         } else {
             // #1036: the boot ran after the VMM and storage were materialised
-            // and failed. The agent retains the handles; do not detach the
-            // boot volume behind it.
+            // and failed, or a marked row was retained/reclaimed. The agent
+            // retains the handles; do not detach the boot volume behind it.
             0
         };
 
@@ -6446,6 +7234,8 @@ impl OperationRepository {
         Ok(CreateVmFailureCompletion {
             status_applied: true,
             detached_volumes,
+            reclaimed_volumes,
+            create_reclaim,
         })
     }
 
@@ -15259,5 +16049,936 @@ mod tests {
             .await
             .expect("count operations");
         assert_eq!(count, 1);
+    }
+
+    // ---- #974 immutable-marker never-materialised boot-volume reclaim ----
+
+    const MARKED_VM_ID: &str = "vm-marked-974";
+    const MARKED_OP_ID: &str = "op-create-marked-974";
+    const MARKED_VOLUME_ID: &str = "vol-boot-marked-974";
+    const MARKED_NODE_ID: &str = "node-marked-974";
+
+    async fn seed_marked_create_case(pool: &StorePool, operation_status: &str) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host-974', 'Node 974')",
+        )
+        .bind(MARKED_NODE_ID)
+        .execute(pool)
+        .await
+        .expect("seed node");
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(MARKED_VM_ID)
+            .bind(MARKED_NODE_ID)
+            .bind(MARKED_VM_ID)
+            .execute(pool)
+            .await
+            .expect("seed vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES (?, ?, 'vm', ?, 'CreateVm', ?, 'tester', 1,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(MARKED_OP_ID)
+        .bind(MARKED_OP_ID)
+        .bind(MARKED_VM_ID)
+        .bind(operation_status)
+        .execute(pool)
+        .await
+        .expect("seed create operation");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, \
+              storage_class, image_type, migratable) \
+             VALUES (?, ?, 'boot', 'owner-974', 2147483648, 'local', 'raw', 0)",
+        )
+        .bind(MARKED_VOLUME_ID)
+        .bind(MARKED_NODE_ID)
+        .execute(pool)
+        .await
+        .expect("seed marked boot volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, requested_by, \
+              attached_vm_id, device_name, read_only, create_operation_id) \
+             VALUES (?, 5, 'Pending', 'tester', ?, 'vda', 0, ?)",
+        )
+        .bind(MARKED_VOLUME_ID)
+        .bind(MARKED_VM_ID)
+        .bind(MARKED_OP_ID)
+        .execute(pool)
+        .await
+        .expect("seed marked volume desired state");
+    }
+
+    fn marked_failure_input(error_code: &str) -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new(MARKED_OP_ID.to_string()).expect("operation id"),
+            status: OperationStatus::Failed,
+            error_code: Some(error_code.to_string()),
+            error_message: Some("marked boot create failed".to_string()),
+            observed_generation: None,
+            updated_by: Some("tester".to_string()),
+            updated_unix_ms: 2_000,
+        }
+    }
+
+    async fn marked_vds_row(
+        pool: &StorePool,
+        volume_id: &str,
+    ) -> (Option<String>, String, i64, Option<String>) {
+        sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation, create_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read volume desired state")
+    }
+
+    async fn reclaim_operations(
+        pool: &StorePool,
+        volume_id: &str,
+    ) -> Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    )> {
+        sqlx::query_as(
+            "SELECT operation_id, resource_kind, operation_type, status, \
+                    desired_generation, expected_generation, correlation_id \
+             FROM operations WHERE resource_kind = 'volume' AND resource_id = ? \
+               AND operation_type = 'DeleteVolume' ORDER BY operation_id",
+        )
+        .bind(volume_id)
+        .fetch_all(pool)
+        .await
+        .expect("read reclaim operations")
+    }
+
+    #[tokio::test]
+    async fn marked_create_failure_both_completions_reclaim_to_tombstone_and_deterministic_delete()
+    {
+        for (label, completion_kind, initial_status) in [
+            ("complete_create_vm_failed", "vm", "Running"),
+            ("complete_create_effect_failed", "effect", "Succeeded"),
+        ] {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, initial_status).await;
+            // An unrelated unmarked Pending/unobserved attached boot row must
+            // never be swept by the VM-wide legacy query once a marker exists.
+            sqlx::query(
+                "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+                 VALUES ('vol-unmarked-sibling', 'sibling', 1024)",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed sibling volume");
+            sqlx::query(
+                "INSERT INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, attached_vm_id, device_name) \
+                 VALUES ('vol-unmarked-sibling', 5, 'Pending', ?, 'vda')",
+            )
+            .bind(MARKED_VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed sibling desired state");
+            let repo = OperationRepository::new(pool.clone());
+            let input = marked_failure_input("INVALID_REQUEST");
+            let completion = if completion_kind == "vm" {
+                repo.complete_create_vm_failed(&input, MARKED_VM_ID).await
+            } else {
+                repo.complete_create_effect_failed(&input, MARKED_VM_ID)
+                    .await
+            }
+            .expect("create failure completion");
+            assert!(completion.status_applied, "{label}: transition won");
+            assert_eq!(completion.detached_volumes, 0, "{label}: no blind detach");
+            assert_eq!(
+                completion.reclaimed_volumes, 1,
+                "{label}: marked row reclaimed"
+            );
+            assert_eq!(
+                completion.create_reclaim,
+                CreateReclaimOutcome::Reclaimed,
+                "{label}: typed reclaimed outcome"
+            );
+
+            let (attached, status, generation, marker) =
+                marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(attached, None, "{label}: failed VM attachment retired");
+            assert_eq!(status, "Deleting", "{label}: Option A tombstone status");
+            assert!(
+                generation > 5,
+                "{label}: fresh generation reserved: {generation}"
+            );
+            assert_eq!(
+                marker.as_deref(),
+                Some(MARKED_OP_ID),
+                "{label}: marker kept"
+            );
+
+            let sibling = marked_vds_row(&pool, "vol-unmarked-sibling").await;
+            assert_eq!(
+                (sibling.0.as_deref(), sibling.1.as_str(), sibling.2),
+                (Some(MARKED_VM_ID), "Pending", 5),
+                "{label}: unmarked sibling survives untouched"
+            );
+            assert!(
+                reclaim_operations(&pool, "vol-unmarked-sibling")
+                    .await
+                    .is_empty(),
+                "{label}: no VM-wide delete"
+            );
+
+            let ops = reclaim_operations(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(ops.len(), 1, "{label}: exactly one deterministic delete");
+            let (op_id, kind, op_type, op_status, desired, expected, correlation) = &ops[0];
+            assert_eq!(kind, "volume");
+            assert_eq!(op_type, "DeleteVolume");
+            assert_eq!(op_status, "Accepted");
+            assert_eq!(*desired, Some(generation));
+            assert_eq!(*expected, Some(5));
+            assert_eq!(
+                correlation.as_deref(),
+                Some("create-reclaim:op=op-create-marked-974:vm=vm-marked-974")
+            );
+            let (key, requested_by): (String, Option<String>) = sqlx::query_as(
+                "SELECT idempotency_key, requested_by FROM operations WHERE operation_id = ?",
+            )
+            .bind(op_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read reclaim op identity");
+            assert_eq!(
+                key,
+                "create-reclaim:op-create-marked-974:vol-boot-marked-974"
+            );
+            assert_eq!(requested_by.as_deref(), Some(CREATE_RECLAIM_REQUESTED_BY));
+            let (create_status, create_code): (String, Option<String>) =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                    .bind(MARKED_OP_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read create operation");
+            assert_eq!(create_status, "Failed");
+            assert_eq!(create_code.as_deref(), Some("INVALID_REQUEST"));
+
+            // Replay: no new generation, no second operation, no status rewrite.
+            let replay = if completion_kind == "vm" {
+                repo.complete_create_vm_failed(&input, MARKED_VM_ID).await
+            } else {
+                repo.complete_create_effect_failed(&input, MARKED_VM_ID)
+                    .await
+            }
+            .expect("replay completion");
+            assert!(!replay.status_applied, "{label}: replay is a status no-op");
+            assert_eq!(replay.reclaimed_volumes, 0);
+            assert_eq!(replay.detached_volumes, 0);
+            let after = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                after.2, generation,
+                "{label}: replay does not bump generation"
+            );
+            assert_eq!(
+                reclaim_operations(&pool, MARKED_VOLUME_ID).await.len(),
+                1,
+                "{label}: replay inserts no second delete"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn marked_reclaim_existing_exact_operation_replays_without_bump() {
+        let pool = create_test_pool().await;
+        seed_marked_create_case(&pool, "Running").await;
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET desired_generation = 9, desired_status = 'Deleting', attached_vm_id = NULL \
+             WHERE volume_id = ?",
+        )
+        .bind(MARKED_VOLUME_ID)
+        .execute(&pool)
+        .await
+        .expect("seed tombstone");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, requested_by, desired_generation, expected_generation, correlation_id) \
+             VALUES ('op-existing-reclaim', 'create-reclaim:op-create-marked-974:vol-boot-marked-974', \
+                     'volume', ?, 'DeleteVolume', 'Accepted', 'orchestrator', 9, 5, \
+                     'create-reclaim:op=op-create-marked-974:vm=vm-marked-974')",
+        )
+        .bind(MARKED_VOLUME_ID)
+        .execute(&pool)
+        .await
+        .expect("seed existing reclaim operation");
+        let repo = OperationRepository::new(pool.clone());
+        let completion = repo
+            .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+            .await
+            .expect("completion replay");
+        assert!(completion.status_applied);
+        assert_eq!(completion.detached_volumes, 0);
+        assert_eq!(completion.reclaimed_volumes, 0);
+        assert_eq!(completion.create_reclaim, CreateReclaimOutcome::Replayed);
+        let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+        assert_eq!(row.1, "Deleting");
+        assert_eq!(
+            row.2, 9,
+            "existing exact operation replay must not bump generation"
+        );
+        assert_eq!(reclaim_operations(&pool, MARKED_VOLUME_ID).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn marked_reclaim_marker_trigger_is_immutable_and_rollback_writes_no_marker() {
+        let pool = create_test_pool().await;
+        seed_marked_create_case(&pool, "Running").await;
+        for (label, sql) in [
+            ("update", "UPDATE volume_desired_state SET create_operation_id = 'op-other' WHERE volume_id = 'vol-boot-marked-974'"),
+            ("clear", "UPDATE volume_desired_state SET create_operation_id = NULL WHERE volume_id = 'vol-boot-marked-974'"),
+        ] {
+            let result = sqlx::query(sql).execute(&pool).await;
+            assert!(result.is_err(), "{label}: marker mutation must abort");
+        }
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES ('vol-legacy-null', 'legacy', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, device_name) \
+             VALUES ('vol-legacy-null', 5, 'Pending', 'vda')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy desired state");
+        let backfill = sqlx::query(
+            "UPDATE volume_desired_state SET create_operation_id = 'op-backfill' \
+             WHERE volume_id = 'vol-legacy-null'",
+        )
+        .execute(&pool)
+        .await;
+        assert!(backfill.is_err(), "NULL -> non-NULL backfill must abort");
+
+        // Same-transaction rollback: a marker written then rolled back leaves no row.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES ('vol-rolled-back', 'rolled', 1024)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert rollback volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, device_name, create_operation_id) \
+             VALUES ('vol-rolled-back', 1, 'Pending', 'vda', 'op-rolled-back')",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert rollback marked desired state");
+        tx.rollback().await.expect("rollback");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_desired_state WHERE create_operation_id = 'op-rolled-back'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count rolled back marker");
+        assert_eq!(count, 0, "rolled-back create writes no marker");
+    }
+
+    #[tokio::test]
+    async fn marked_reclaim_any_lease_state_vetoes_and_remains_untouched() {
+        let cases: [(&str, &str, bool, Option<i64>); 8] = [
+            ("held", "held", false, None),
+            ("expired_held", "held", false, Some(1)),
+            ("handoff_prepared", "handoff_prepared", false, None),
+            ("handoff_active", "handoff_active", false, None),
+            ("fenced", "fenced", false, None),
+            ("suspect", "suspect", false, None),
+            ("released", "held", true, None),
+            ("historical", "fenced", true, None),
+        ];
+        for (label, state, released, expires_override) in cases {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-lease-dest', 'h2', 'Dest')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed destination node");
+            let expires = expires_override.unwrap_or(9_999_999_999_999);
+            let handoff_dest: Option<&str> = if state == "handoff_prepared" {
+                Some("node-lease-dest")
+            } else {
+                None
+            };
+            let handoff_epoch: Option<i64> = if state == "handoff_prepared" {
+                Some(2)
+            } else {
+                None
+            };
+            let released_ms: Option<i64> = if released { Some(3) } else { None };
+            sqlx::query(
+                "INSERT INTO volume_lease \
+                 (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+                  acquired_unix_ms, renewed_unix_ms, expires_unix_ms, released_unix_ms, \
+                  release_reason, handoff_destination_node_id, handoff_epoch) \
+                 VALUES (?, ?, 1, ?, 'op-lease-974', 'write', 1, 1, ?, ?, ?, ?, ?)",
+            )
+            .bind(MARKED_VOLUME_ID)
+            .bind(MARKED_NODE_ID)
+            .bind(state)
+            .bind(expires)
+            .bind(released_ms)
+            .bind(if released { Some("history") } else { None })
+            .bind(handoff_dest)
+            .bind(handoff_epoch)
+            .execute(&pool)
+            .await
+            .expect("seed lease row");
+            let lease_before: (String, i64, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT state, epoch, released_unix_ms, release_reason \
+                 FROM volume_lease WHERE volume_id = ?",
+            )
+            .bind(MARKED_VOLUME_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("read lease before");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("completion");
+            assert_eq!(
+                completion.create_reclaim,
+                CreateReclaimOutcome::Retained(CreateReclaimRetentionReason::LeasePresent),
+                "{label}: any lease row vetoes automatic reclaim"
+            );
+            assert_eq!(completion.detached_volumes, 0, "{label}: no blind detach");
+            assert_eq!(completion.reclaimed_volumes, 0);
+            let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                (row.0.as_deref(), row.1.as_str(), row.2),
+                (Some(MARKED_VM_ID), "Pending", 5),
+                "{label}: veto leaves VDS untouched"
+            );
+            assert!(
+                reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty(),
+                "{label}: no delete operation"
+            );
+            let lease_after: (String, i64, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT state, epoch, released_unix_ms, release_reason \
+                 FROM volume_lease WHERE volume_id = ?",
+            )
+            .bind(MARKED_VOLUME_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("read lease after");
+            assert_eq!(lease_after, lease_before, "{label}: lease row untouched");
+        }
+    }
+
+    #[tokio::test]
+    async fn marked_reclaim_retention_and_provenance_guards_fail_closed() {
+        // BOOT_DID_NOT_EXECUTE retention.
+        {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(
+                    &marked_failure_input(BOOT_DID_NOT_EXECUTE_ERROR_CODE),
+                    MARKED_VM_ID,
+                )
+                .await
+                .expect("completion");
+            assert_eq!(
+                completion.create_reclaim,
+                CreateReclaimOutcome::Retained(CreateReclaimRetentionReason::BootDidNotExecute)
+            );
+            assert_eq!(completion.detached_volumes, 0);
+            let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!((row.1.as_str(), row.2), ("Pending", 5));
+            assert!(reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty());
+        }
+
+        // Materialised VM outcome veto.
+        for (label, runtime, power) in [
+            ("running-runtime", "Running", None),
+            ("completed-power", "Stopped", Some("Stopped")),
+            ("deleted-runtime-allows", "Deleted", Some("Stopped")),
+        ] {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query(
+                "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, observed_power_state) \
+                 VALUES (?, 1, ?, 'Healthy', ?)",
+            )
+            .bind(MARKED_VM_ID)
+            .bind(runtime)
+            .bind(power)
+            .execute(&pool)
+            .await
+            .expect("seed vm observed");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("completion");
+            if label == "deleted-runtime-allows" {
+                assert_eq!(completion.create_reclaim, CreateReclaimOutcome::Reclaimed);
+            } else {
+                assert_eq!(
+                    completion.create_reclaim,
+                    CreateReclaimOutcome::Retained(
+                        CreateReclaimRetentionReason::MaterialisedOutcome
+                    ),
+                    "{label}"
+                );
+                assert_eq!(
+                    completion.detached_volumes, 0,
+                    "{label}: no fallback detach"
+                );
+                assert!(reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty());
+            }
+        }
+
+        // Guard failures retain without falling back to blind detach/delete.
+        for (label, setup_sql, expected) in [
+            (
+                "unsupported-backend",
+                "UPDATE volumes SET storage_class = 'ceph' WHERE volume_id = 'vol-boot-marked-974'",
+                CreateReclaimRetentionReason::UnsupportedBackend,
+            ),
+            (
+                "unsafe-owner",
+                "UPDATE volumes SET owner_id = NULL WHERE volume_id = 'vol-boot-marked-974'",
+                CreateReclaimRetentionReason::UnprovenProvenance,
+            ),
+            (
+                "non-boot-kind",
+                "UPDATE volumes SET volume_kind = 'data' WHERE volume_id = 'vol-boot-marked-974'",
+                CreateReclaimRetentionReason::UnprovenProvenance,
+            ),
+            (
+                "wrong-device",
+                "UPDATE volume_desired_state SET device_name = 'vdb' WHERE volume_id = 'vol-boot-marked-974'",
+                CreateReclaimRetentionReason::MarkerMismatch,
+            ),
+            (
+                "missing-node",
+                "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-marked-974'",
+                CreateReclaimRetentionReason::NodeUnavailable,
+            ),
+            (
+                "enabled-backup-schedule",
+                "INSERT INTO backup_schedules \
+                 (schedule_id, vm_id, volume_id, name, cron_expression, enabled) \
+                 VALUES ('sched-974', 'vm-marked-974', 'vol-boot-marked-974', 'daily', '0 0 * * *', 1)",
+                CreateReclaimRetentionReason::EnabledBackupSchedule,
+            ),
+            (
+                "competing-operation",
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+                 VALUES ('op-competing-974', 'op-competing-974', 'volume', 'vol-boot-marked-974', \
+                         'SnapshotVolume', 'Running')",
+                CreateReclaimRetentionReason::CompetingOperation,
+            ),
+            (
+                "other-vm-attachment",
+                "INSERT INTO volume_observed_state \
+                 (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+                 VALUES ('vol-boot-marked-974', 5, 'Attached', 'healthy', 'vm-other')",
+                CreateReclaimRetentionReason::OtherVmAttachment,
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            if label == "other-vm-attachment" {
+                sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-other', 'other')")
+                    .execute(&pool)
+                    .await
+                    .expect("seed other vm");
+            }
+            sqlx::query(setup_sql).execute(&pool).await.expect("mutate guard case");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("completion");
+            assert_eq!(
+                completion.create_reclaim,
+                CreateReclaimOutcome::Retained(expected),
+                "{label}: expected typed retention"
+            );
+            assert_eq!(completion.detached_volumes, 0, "{label}: no blind detach");
+            assert_eq!(completion.reclaimed_volumes, 0, "{label}: no delete row");
+            let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                (row.1.as_str(), row.2),
+                ("Pending", 5),
+                "{label}: VDS untouched"
+            );
+            assert!(
+                reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty(),
+                "{label}: no delete operation"
+            );
+        }
+
+        // A completion for a different VM (or a mutated creating-operation
+        // resource) never wins the guarded status transition and therefore
+        // performs no reclaim/detach side effect.
+        {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-other', 'other')")
+                .execute(&pool)
+                .await
+                .expect("seed other vm");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), "vm-other")
+                .await
+                .expect("wrong vm completion");
+            assert!(!completion.status_applied);
+            assert_eq!(completion.reclaimed_volumes, 0);
+            assert_eq!(completion.detached_volumes, 0);
+            assert!(reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty());
+            let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!((row.1.as_str(), row.2), ("Pending", 5));
+        }
+
+        // Ambiguous marker (two rows share the create marker) fails closed.
+        {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query(
+                "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+                 VALUES ('vol-second-marked', 'second', 1024)",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed second volume");
+            sqlx::query(
+                "INSERT INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, attached_vm_id, device_name, create_operation_id) \
+                 VALUES ('vol-second-marked', 5, 'Pending', ?, 'vda', ?)",
+            )
+            .bind(MARKED_VM_ID)
+            .bind(MARKED_OP_ID)
+            .execute(&pool)
+            .await
+            .expect("seed second marker");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("completion");
+            assert_eq!(
+                completion.create_reclaim,
+                CreateReclaimOutcome::Retained(CreateReclaimRetentionReason::AmbiguousMarker)
+            );
+            assert_eq!(completion.detached_volumes, 0);
+            assert!(reclaim_operations(&pool, MARKED_VOLUME_ID).await.is_empty());
+            assert!(reclaim_operations(&pool, "vol-second-marked")
+                .await
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn marked_reclaim_delete_vm_ordering_and_live_volume_tombstone() {
+        // DeleteVm-first: #792 detaches at a new generation, marker survives,
+        // later correction journals once from the detached current generation.
+        {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, requested_by, desired_generation) \
+                 VALUES ('op-delete-vm-first', 'op-delete-vm-first', 'vm', ?, 'DeleteVm', \
+                         'Running', 'tester', 1)",
+            )
+            .bind(MARKED_VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed DeleteVm operation");
+            let repo = OperationRepository::new(pool.clone());
+            let delete_input = OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-delete-vm-first".to_string())
+                    .expect("operation id"),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("tester".to_string()),
+                updated_unix_ms: 3_000,
+            };
+            let detached = repo
+                .complete_delete_vm_succeeded(&delete_input, MARKED_VM_ID)
+                .await
+                .expect("DeleteVm completion");
+            assert_eq!(detached, 1, "DeleteVm #792 detach-and-retain");
+            let detached_row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(detached_row.0, None);
+            assert_eq!(detached_row.1, "Detached");
+            assert!(detached_row.2 > 5);
+            assert_eq!(
+                detached_row.3.as_deref(),
+                Some(MARKED_OP_ID),
+                "marker survives #792 detach"
+            );
+            let detached_generation = detached_row.2;
+
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("create correction after DeleteVm");
+            assert_eq!(completion.create_reclaim, CreateReclaimOutcome::Reclaimed);
+            let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(row.1, "Deleting");
+            assert!(row.2 > detached_generation);
+            let ops = reclaim_operations(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(ops.len(), 1);
+            assert_eq!(
+                ops[0].5,
+                Some(detached_generation),
+                "reclaim uses DeleteVm's current detached generation as expected_generation"
+            );
+        }
+
+        // Reclaim-first: an observed attachment still makes DeleteVm touch the
+        // row, but it must recognize the exact create-reclaim tombstone and
+        // never overwrite status/generation or duplicate DeleteVolume.
+        {
+            let pool = create_test_pool().await;
+            seed_marked_create_case(&pool, "Running").await;
+            sqlx::query(
+                "INSERT INTO volume_observed_state \
+                 (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+                 VALUES (?, 5, 'Attached', 'healthy', ?)",
+            )
+            .bind(MARKED_VOLUME_ID)
+            .bind(MARKED_VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed same-VM observed attachment evidence");
+            let repo = OperationRepository::new(pool.clone());
+            let completion = repo
+                .complete_create_vm_failed(&marked_failure_input("INVALID_REQUEST"), MARKED_VM_ID)
+                .await
+                .expect("create correction before DeleteVm");
+            assert_eq!(completion.create_reclaim, CreateReclaimOutcome::Reclaimed);
+            let before = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(before.1, "Deleting");
+            let ops_before = reclaim_operations(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(ops_before.len(), 1);
+
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, requested_by, desired_generation) \
+                 VALUES ('op-delete-vm-after', 'op-delete-vm-after', 'vm', ?, 'DeleteVm', \
+                         'Running', 'tester', 1)",
+            )
+            .bind(MARKED_VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed DeleteVm operation");
+            let delete_input = OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-delete-vm-after".to_string())
+                    .expect("operation id"),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("tester".to_string()),
+                updated_unix_ms: 4_000,
+            };
+            let detached = repo
+                .complete_delete_vm_succeeded(&delete_input, MARKED_VM_ID)
+                .await
+                .expect("DeleteVm after reclaim");
+            assert_eq!(detached, 0, "tombstone is recognized, not re-detached");
+            let after = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                after.1, "Deleting",
+                "DeleteVm must not overwrite tombstone status"
+            );
+            assert_eq!(
+                after.2, before.2,
+                "DeleteVm must not bump or overwrite tombstone generation"
+            );
+            assert_eq!(
+                reclaim_operations(&pool, MARKED_VOLUME_ID).await.len(),
+                1,
+                "DeleteVm must not duplicate DeleteVolume"
+            );
+
+            // Complete the journaled DeleteVolume through the existing
+            // lifecycle; Option A retains the row as tombstone and excludes it
+            // from live_volumes.
+            let op_id = ops_before[0].0.clone();
+            let reclaim_desired = ops_before[0].4.expect("desired generation");
+            let mutated = repo
+                .complete_volume_mutation_succeeded(
+                    &OperationStatusUpdateInput {
+                        operation_id: OperationId::new(op_id).expect("op id"),
+                        status: OperationStatus::Succeeded,
+                        error_code: None,
+                        error_message: None,
+                        observed_generation: Some(Generation::new(
+                            u64::try_from(reclaim_desired).expect("positive"),
+                        )),
+                        updated_by: Some("tester".to_string()),
+                        updated_unix_ms: 5_000,
+                    },
+                    "DeleteVolume",
+                    MARKED_VOLUME_ID,
+                    Some(Generation::new(
+                        u64::try_from(reclaim_desired).expect("positive"),
+                    )),
+                    "Available",
+                )
+                .await
+                .expect("complete DeleteVolume");
+            assert!(mutated);
+            let tombstone = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                tombstone.1, "Deleting",
+                "Option A tombstone status retained"
+            );
+            let volume_exists: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                    .bind(MARKED_VOLUME_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count volumes row");
+            assert_eq!(volume_exists, 1, "volumes row retained, not hard-deleted");
+            let live: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM live_volumes WHERE volume_id = ?")
+                    .bind(MARKED_VOLUME_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count live volumes");
+            assert_eq!(
+                live, 0,
+                "succeeded DeleteVolume excludes tombstone from live_volumes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_materialisation_routes_through_journaled_delete_and_failed_delete_retains_repair_signal(
+    ) {
+        let pool = create_test_pool().await;
+        seed_marked_create_case(&pool, "Running").await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id, device_path) \
+             VALUES (?, 5, 'Attached', 'healthy', ?, '/run/chv/vol-boot-marked-974.img')",
+        )
+        .bind(MARKED_VOLUME_ID)
+        .bind(MARKED_VM_ID)
+        .execute(&pool)
+        .await
+        .expect("seed partial materialisation observation");
+        let repo = OperationRepository::new(pool.clone());
+        let completion = repo
+            .complete_create_vm_failed(&marked_failure_input("RESOURCE_EXHAUSTED"), MARKED_VM_ID)
+            .await
+            .expect("completion");
+        assert_eq!(
+            completion.create_reclaim,
+            CreateReclaimOutcome::Reclaimed,
+            "same-VM observed/handle evidence still journals the destroy"
+        );
+        let row = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+        assert_eq!(row.1, "Deleting");
+        let ops = reclaim_operations(&pool, MARKED_VOLUME_ID).await;
+        assert_eq!(ops.len(), 1);
+
+        // A refused/failed destroy leaves the tombstone and failed operation
+        // visible for retry/repair; no row is hard-deleted or marked Succeeded.
+        let failed = repo
+            .complete_if_active(&OperationStatusUpdateInput {
+                operation_id: OperationId::new(ops[0].0.clone()).expect("op id"),
+                status: OperationStatus::Failed,
+                error_code: Some("LEASED".to_string()),
+                error_message: Some("open session refused".to_string()),
+                observed_generation: None,
+                updated_by: Some("tester".to_string()),
+                updated_unix_ms: 6_000,
+            })
+            .await
+            .expect("mark failed");
+        assert!(failed);
+        let after = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+        assert_eq!(
+            after.1, "Deleting",
+            "failed destroy retains repair-visible tombstone"
+        );
+        let volume_exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                .bind(MARKED_VOLUME_ID)
+                .fetch_one(&pool)
+                .await
+                .expect("count volume");
+        assert_eq!(volume_exists, 1);
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_volumes WHERE volume_id = ?")
+            .bind(MARKED_VOLUME_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("count live");
+        assert_eq!(
+            live, 1,
+            "failed DeleteVolume does not hide the repair-visible volume"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_marker_legacy_boot_volume_keeps_1015_release_without_delete_operation() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Running").await;
+        seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+        let completion = repo
+            .complete_create_vm_failed(&create_failure_input(), CREATE_VM_ID)
+            .await
+            .expect("completion");
+        assert_eq!(completion.create_reclaim, CreateReclaimOutcome::NoMarker);
+        assert_eq!(
+            completion.detached_volumes, 1,
+            "legacy #1015 release unchanged"
+        );
+        assert_eq!(completion.reclaimed_volumes, 0);
+        assert!(
+            reclaim_operations(&pool, "vol-boot-failed")
+                .await
+                .is_empty(),
+            "pre-marker row never uses the new delete path"
+        );
+        let row = marked_vds_row(&pool, "vol-boot-failed").await;
+        assert_eq!(row.1, "Detached");
+        assert_eq!(row.3, None, "no marker backfilled");
     }
 }

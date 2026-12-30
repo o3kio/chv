@@ -3281,6 +3281,8 @@ fn submit_delete_volume(volume: &str, op: &str) -> SubmitMutation {
             migratable: None,
             owner_id: "u-operator".to_owned(),
             volume_kind: "data".to_owned(),
+            create_reclaim_operation_id: None,
+            create_reclaim_vm_id: None,
         },
     }
 }

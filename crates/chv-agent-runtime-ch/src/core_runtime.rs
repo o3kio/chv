@@ -418,6 +418,70 @@ fn watched_path_is_strict_descendant(candidate: &Path, base: &Path) -> bool {
     candidate.starts_with(base) && candidate != base
 }
 
+/// #974: derive the exact local embedded boot locator the create path used
+/// (`{runtime_dir}/vms/{vm_id}/{volume_id}.img`) and canonicalize every
+/// existing ancestor/artifact. The VM directory must resolve to exactly the
+/// expected `base_canonical/{vm_id}` and the artifact must resolve to exactly
+/// `vm_canonical/{volume_id}.img`: a symlink to a sibling VM directory, a
+/// sibling artifact, or anywhere else is refused rather than accepting a
+/// same-tree path that could destroy another VM's boot volume. A missing
+/// artifact is valid (stord destroy is idempotent).
+fn canonical_embedded_boot_locator(
+    runtime_dir: &Path,
+    vm_id: &str,
+    volume_id: &str,
+) -> Result<String, RuntimeFailure> {
+    if !chv_common::is_safe_id(vm_id) || !chv_common::is_safe_id(volume_id) {
+        return Err(RuntimeFailure::CreateReclaimIdentityInvalid);
+    }
+    let runtime_canonical = std::fs::canonicalize(runtime_dir)
+        .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?;
+    let base_probe = runtime_dir.join("vms");
+    let base_canonical = match std::fs::symlink_metadata(&base_probe) {
+        Ok(_) => {
+            let canonical = std::fs::canonicalize(&base_probe)
+                .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?;
+            if !watched_path_is_strict_descendant(&canonical, &runtime_canonical) {
+                return Err(RuntimeFailure::CreateReclaimLocatorUnproven);
+            }
+            canonical
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => runtime_canonical.join("vms"),
+        Err(_) => return Err(RuntimeFailure::CreateReclaimLocatorUnproven),
+    };
+    let expected_vm_canonical = base_canonical.join(vm_id);
+    let vm_probe = base_probe.join(vm_id);
+    let vm_canonical = match std::fs::symlink_metadata(&vm_probe) {
+        Ok(_) => {
+            let canonical = std::fs::canonicalize(&vm_probe)
+                .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?;
+            if canonical != expected_vm_canonical {
+                return Err(RuntimeFailure::CreateReclaimLocatorUnproven);
+            }
+            canonical
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => expected_vm_canonical,
+        Err(_) => return Err(RuntimeFailure::CreateReclaimLocatorUnproven),
+    };
+    let artifact_name = format!("{volume_id}.img");
+    let expected_artifact_canonical = vm_canonical.join(&artifact_name);
+    let artifact_probe = vm_probe.join(&artifact_name);
+    match std::fs::symlink_metadata(&artifact_probe) {
+        Ok(_) => {
+            let canonical = std::fs::canonicalize(&artifact_probe)
+                .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?;
+            if canonical != expected_artifact_canonical {
+                return Err(RuntimeFailure::CreateReclaimLocatorUnproven);
+            }
+            Ok(canonical.to_string_lossy().into_owned())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(expected_artifact_canonical.to_string_lossy().into_owned())
+        }
+        Err(_) => Err(RuntimeFailure::CreateReclaimLocatorUnproven),
+    }
+}
+
 /// In-memory record of the stord/nwd handle state created for a VM.
 ///
 /// Only lifetimes in process memory: a daemon restart loses this and delete
@@ -6473,6 +6537,8 @@ impl CloudHypervisorCoreRuntime {
             migratable,
             owner_id,
             volume_kind,
+            create_reclaim_operation_id,
+            create_reclaim_vm_id,
         } = Self::request_command(&operation.request)?
         else {
             return Err(RuntimeFailure::InvalidRequest);
@@ -6488,52 +6554,137 @@ impl CloudHypervisorCoreRuntime {
             .map_err(|_| RuntimeFailure::InvalidRequest)?;
         cellhv_core_types::require_safe_id(&owner_id, "owner_id")
             .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        if volume_kind != "data" || source_generation.get() == 0 || expected_generation.get() == 0 {
+        if source_generation.get() == 0 || expected_generation.get() == 0 {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        let create_reclaim = match (
+            create_reclaim_operation_id.as_deref(),
+            create_reclaim_vm_id.as_deref(),
+        ) {
+            (None, None) => None,
+            (Some(create_operation_id), Some(create_vm_id)) => {
+                cellhv_core_types::require_safe_id(
+                    create_operation_id,
+                    "create_reclaim_operation_id",
+                )
+                .map_err(|_| RuntimeFailure::CreateReclaimIdentityInvalid)?;
+                cellhv_core_types::require_safe_id(create_vm_id, "create_reclaim_vm_id")
+                    .map_err(|_| RuntimeFailure::CreateReclaimIdentityInvalid)?;
+                if create_operation_id == operation.operation.id.as_str() {
+                    return Err(RuntimeFailure::CreateReclaimIdentityInvalid);
+                }
+                if !matches!(volume_kind.as_str(), "" | "boot") {
+                    return Err(RuntimeFailure::CreateReclaimIdentityInvalid);
+                }
+                if source_generation.get() <= expected_generation.get() {
+                    return Err(RuntimeFailure::CreateReclaimGenerationInvalid);
+                }
+                Some((create_operation_id, create_vm_id))
+            }
+            _ => return Err(RuntimeFailure::CreateReclaimIdentityInvalid),
+        };
         if !is_known_backend_class(&backend_class) {
+            return Err(if create_reclaim.is_some() {
+                RuntimeFailure::CreateReclaimLocatorUnproven
+            } else {
+                RuntimeFailure::InvalidRequest
+            });
+        }
+        if create_reclaim.is_none() && volume_kind != "data" {
             return Err(RuntimeFailure::InvalidRequest);
+        }
+        if create_reclaim.is_some() && !matches!(backend_class.as_str(), "local" | "lvm" | "nfs") {
+            return Err(RuntimeFailure::CreateReclaimLocatorUnproven);
         }
         let mut options = HashMap::new();
         let locator = if backend_class == "nfs" {
             let mount = nfs_mount_path
                 .as_deref()
-                .ok_or(RuntimeFailure::InvalidRequest)?;
-            let fsid = nfs_fsid.as_deref().ok_or(RuntimeFailure::InvalidRequest)?;
-            let format = image_type
-                .as_deref()
-                .ok_or(RuntimeFailure::InvalidRequest)?;
-            let migratable = migratable.ok_or(RuntimeFailure::InvalidRequest)?;
-            options = nfs_locator_options(mount, fsid, format, migratable)
-                .map_err(|reason| ChvError::InvalidArgument {
-                    field: "nfs".to_string(),
-                    reason,
-                })
-                .map_err(Self::map_err)?;
-            nfs_volume_locator(mount, volume_id.as_str())
-                .map_err(|reason| ChvError::InvalidArgument {
-                    field: "nfs".to_string(),
-                    reason,
-                })
-                .map_err(Self::map_err)?
-                .to_string_lossy()
-                .into_owned()
+                .ok_or(if create_reclaim.is_some() {
+                    RuntimeFailure::CreateReclaimLocatorUnproven
+                } else {
+                    RuntimeFailure::InvalidRequest
+                })?;
+            let fsid = nfs_fsid.as_deref().ok_or(if create_reclaim.is_some() {
+                RuntimeFailure::CreateReclaimLocatorUnproven
+            } else {
+                RuntimeFailure::InvalidRequest
+            })?;
+            let format = image_type.as_deref().ok_or(if create_reclaim.is_some() {
+                RuntimeFailure::CreateReclaimLocatorUnproven
+            } else {
+                RuntimeFailure::InvalidRequest
+            })?;
+            let migratable = migratable.ok_or(if create_reclaim.is_some() {
+                RuntimeFailure::CreateReclaimLocatorUnproven
+            } else {
+                RuntimeFailure::InvalidRequest
+            })?;
+            options = if create_reclaim.is_some() {
+                nfs_locator_options(mount, fsid, format, migratable)
+                    .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?
+            } else {
+                nfs_locator_options(mount, fsid, format, migratable)
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason,
+                    })
+                    .map_err(Self::map_err)?
+            };
+            let nfs_locator = if create_reclaim.is_some() {
+                nfs_volume_locator(mount, volume_id.as_str())
+                    .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?
+            } else {
+                nfs_volume_locator(mount, volume_id.as_str())
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason,
+                    })
+                    .map_err(Self::map_err)?
+            };
+            nfs_locator.to_string_lossy().into_owned()
         } else {
             if nfs_mount_path.is_some() || nfs_fsid.is_some() || migratable.is_some() {
-                return Err(RuntimeFailure::InvalidRequest);
+                return Err(if create_reclaim.is_some() {
+                    RuntimeFailure::CreateReclaimLocatorUnproven
+                } else {
+                    RuntimeFailure::InvalidRequest
+                });
             }
             if let Some(declared) = image_type.as_deref() {
-                let normalized = declared_image_type(Some(declared)).map_err(Self::map_err)?;
+                let normalized = if create_reclaim.is_some() {
+                    declared_image_type(Some(declared))
+                        .map_err(|_| RuntimeFailure::CreateReclaimLocatorUnproven)?
+                } else {
+                    declared_image_type(Some(declared)).map_err(Self::map_err)?
+                };
                 if let Some(normalized) = normalized {
                     options.insert("image_type".to_string(), normalized.to_string());
                 }
             }
             if backend_class == "lvm" {
                 lvm_locator(&self.lvm_volume_group, volume_id.as_str())
+            } else if let Some((_, create_vm_id)) = create_reclaim {
+                canonical_embedded_boot_locator(
+                    &self.runtime_dir,
+                    create_vm_id,
+                    volume_id.as_str(),
+                )?
             } else {
                 format!("{}.img", volume_id.as_str())
             }
         };
+        if let Some((create_operation_id, create_vm_id)) = create_reclaim {
+            info!(
+                volume_id = volume_id.as_str(),
+                create_operation_id,
+                create_vm_id,
+                operation_id = op_id,
+                backend_class = %backend_class,
+                locator = %locator,
+                "executing #974 create-reclaim boot-volume delete with proven locator"
+            );
+        }
         // #1080 F1 contract rule 10: the caller's explicit
         // `expected_generation` (distinct from the dispatch target
         // `source_generation`/`meta.desired_state_version`) must equal this

@@ -527,6 +527,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `failed to read CA certificate` validation instead of masking it with an
   optional edge-certificate read error. Added a real-binary startup test for
   the error ordering.
+- **Never-materialised boot-volume reclamation after failed VM create (#974, post-rc.23).**
+  When a VM create terminally fails, a boot volume carrying the immutable
+  same-transaction create-operation marker is now automatically reclaimed
+  only if every safety guard proves it never materialised: the control plane
+  reserves a fresh generation, transitions the volume to the Option A
+  tombstone (`Deleting`), and journals one deterministic `DeleteVolume`; the
+  standard `DeleteVolume` lifecycle removes any existing/partial artifact at
+  the exact create locator and retains the tombstone/history after success.
+  Unmarked/legacy rows keep the existing #1015 release behavior, while
+  observed/materialised outcomes, `BOOT_DID_NOT_EXECUTE`, any lease row,
+  competing/dependent operations or attachments, and backup references fail
+  closed and remain repair-visible. Boot-kind reclaim is limited to explicit
+  Core-managed nodes with upgraded node agents/Core runtimes, which reject
+  unmarked boot deletes fail-closed; upgrade node agents/Core runtimes before
+  the control plane emits create-reclaim operations. Adds additive CP
+  migration `0118_volume_create_operation_identity.sql` (no Core migration);
+  unit/integration tests only — not yet lab/KVM-qualified.
 - **nginx multi-node console routing and installer rerun preservation (#1347).**
   `scripts/install.sh` now routes `/ws/vms/{node_id}/...` through
   `map $request_uri $ws_backend` + `proxy_pass http://$ws_backend` (path rewrite

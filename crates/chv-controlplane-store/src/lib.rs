@@ -219,13 +219,15 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{
+    create_reclaim_correlation, create_reclaim_idempotency_key,
     media_boot_expected_generation_from_correlation, media_boot_revert_from_correlation,
-    network_attachment_revert_from_correlation, revert_volume_attachment_in,
-    snapshot_name_from_correlation, snapshot_op_for_operation_type, volume_attachment_established,
-    volume_attachment_established_in, volume_topology_revert_target, AdoptedAcceptance,
-    AttachPlacementGuard, AttachVolumeReplayRecord, AutoOperationCreateInput, AutoOperationKey,
-    BootOrderDesiredRevert, CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard,
-    CoreMigrationAcceptance, CoreMigrationAdmission, CoreMigrationOperationInput,
+    network_attachment_revert_from_correlation, parse_create_reclaim_correlation,
+    revert_volume_attachment_in, snapshot_name_from_correlation, snapshot_op_for_operation_type,
+    volume_attachment_established, volume_attachment_established_in, volume_topology_revert_target,
+    AdoptedAcceptance, AttachPlacementGuard, AttachVolumeReplayRecord, AutoOperationCreateInput,
+    AutoOperationKey, BootOrderDesiredRevert, CloneRefusalCompletion, CloneRetentionReason,
+    CloneTargetDiscard, CoreMigrationAcceptance, CoreMigrationAdmission,
+    CoreMigrationOperationInput, CreateReclaimOutcome, CreateReclaimRetentionReason,
     CreateVmFailureCompletion, MediaBootRevert, MediaDesiredRevert, NetworkAttachmentReplayRecord,
     NetworkAttachmentRevert, NodeControlFailureReconciliation, OperationCreateInput,
     OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
@@ -233,7 +235,8 @@ pub use operations::{
     ResizeVolumeReplayRecord, RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord,
     SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard,
     VmTeardownOperation, VolumePlacementGuard, VolumeTopologyRevert,
-    BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    BOOT_DID_NOT_EXECUTE_ERROR_CODE, CREATE_RECLAIM_CORRELATION_PREFIX,
+    CREATE_RECLAIM_CREATE_FAMILY_OPERATION_TYPES, CREATE_RECLAIM_REQUESTED_BY,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

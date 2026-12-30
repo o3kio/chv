@@ -250,6 +250,10 @@ pub enum LegacyVolumeMutation {
         volume_spec_json: Vec<u8>,
         owner_id: String,
         volume_kind: String,
+        /// #974: additive optional safe creating-operation/VM identity for the
+        /// deterministic never-materialised boot-volume create-reclaim.
+        create_reclaim_operation_id: Option<String>,
+        create_reclaim_vm_id: Option<String>,
     },
     /// Core-managed deletion of one named snapshot of a detached standalone
     /// volume. The operation subject is the owning volume; the snapshot name
@@ -1797,6 +1801,8 @@ pub fn adapt_legacy_volume_mutation(
             volume_spec_json,
             owner_id,
             volume_kind,
+            create_reclaim_operation_id,
+            create_reclaim_vm_id,
         } => {
             // VolumeId::new only enforces non-empty; the path-safe gate is the
             // shared Core rule so a crafted id cannot reach a destroy locator.
@@ -1818,7 +1824,76 @@ pub fn adapt_legacy_volume_mutation(
                 );
             }
             cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
-            if volume_kind != "data" {
+            let create_reclaim = match (
+                create_reclaim_operation_id.as_deref(),
+                create_reclaim_vm_id.as_deref(),
+            ) {
+                (None, None) => false,
+                (Some(create_operation_id), Some(create_vm_id)) => {
+                    cellhv_core_types::require_safe_id(
+                        create_operation_id,
+                        "create_reclaim_operation_id",
+                    )?;
+                    cellhv_core_types::require_safe_id(create_vm_id, "create_reclaim_vm_id")?;
+                    true
+                }
+                _ => {
+                    return invalid(
+                        "create_reclaim_operation_id",
+                        "create_reclaim_operation_id and create_reclaim_vm_id must be provided together",
+                    )
+                }
+            };
+            if create_reclaim {
+                if !matches!(volume_kind.as_str(), "" | "boot") {
+                    return invalid(
+                        "volume_kind",
+                        "must be boot/NULL for core-managed create-reclaim delete_volume",
+                    );
+                }
+                if !matches!(backend_class.as_str(), "local" | "lvm" | "nfs") {
+                    return invalid(
+                        "backend_class",
+                        "core-managed create-reclaim delete_volume supports only local, lvm, and nfs",
+                    );
+                }
+                if create_reclaim_operation_id.as_deref() == Some(meta.operation_id.as_str()) {
+                    return invalid(
+                        "create_reclaim_operation_id",
+                        "must not equal the delete operation_id",
+                    );
+                }
+                if desired_generation <= expected_generation.get() {
+                    return invalid(
+                        "expected_generation",
+                        "create-reclaim source_generation must be a fresh generation greater than expected_generation",
+                    );
+                }
+                let spec: serde_json::Value = if volume_spec_json.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_slice(&volume_spec_json).map_err(|error| {
+                        ChvError::InvalidArgument {
+                            field: "volume_spec_json".to_owned(),
+                            reason: format!("is not valid JSON: {error}"),
+                        }
+                    })?
+                };
+                if let Some(object) = spec.as_object() {
+                    for key in object.keys() {
+                        if !matches!(key.as_str(), "image_type" | "nfs") {
+                            return invalid(
+                                "volume_spec_json",
+                                &format!(
+                                    "create-reclaim boot delete refuses unknown/explicit locator field '{key}'"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    return invalid("volume_spec_json", "must be a JSON object");
+                }
+            } else if volume_kind != "data" {
                 return invalid(
                     "volume_kind",
                     "must be 'data' for core-managed delete_volume",
@@ -1839,6 +1914,8 @@ pub fn adapt_legacy_volume_mutation(
                     migratable,
                     owner_id,
                     volume_kind,
+                    create_reclaim_operation_id,
+                    create_reclaim_vm_id,
                 },
             )
         }
@@ -4168,6 +4245,8 @@ mod tests {
                 volume_spec_json: Vec::new(),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         )
         .expect("local volume delete must translate");
@@ -4186,6 +4265,8 @@ mod tests {
                 migratable: None,
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
             "an empty backend class must normalize to local and carry owner/kind provenance"
         );
@@ -4229,6 +4310,8 @@ mod tests {
                 volume_spec_json: Vec::new(),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         )
         .unwrap();
@@ -4393,6 +4476,8 @@ mod tests {
                 volume_spec_json: br#"{"image_type":"qcow2"}"#.to_vec(),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         )
         .expect("lvm delete must translate");
@@ -4409,6 +4494,8 @@ mod tests {
                 migratable: None,
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             }
         );
 
@@ -4431,6 +4518,8 @@ mod tests {
                 volume_spec_json: serde_json::to_vec(&nfs_spec).unwrap(),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         )
         .expect("nfs delete must translate");
@@ -4447,6 +4536,8 @@ mod tests {
                 migratable: Some(true),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             }
         );
     }
@@ -4463,6 +4554,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: String::new(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4474,6 +4567,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: "../u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4485,6 +4580,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: "u-operator".into(),
                     volume_kind: "root".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4496,6 +4593,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4507,6 +4606,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4518,6 +4619,8 @@ mod tests {
                     volume_spec_json: Vec::new(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4529,6 +4632,8 @@ mod tests {
                     volume_spec_json: b"{not json".to_vec(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4548,6 +4653,8 @@ mod tests {
                     .unwrap(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4567,6 +4674,8 @@ mod tests {
                     .unwrap(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4586,6 +4695,8 @@ mod tests {
                     .unwrap(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4605,6 +4716,8 @@ mod tests {
                     .unwrap(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4625,6 +4738,8 @@ mod tests {
                     .unwrap(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
             (
@@ -4636,6 +4751,8 @@ mod tests {
                     volume_spec_json: br#"{"image_type":"vmdk"}"#.to_vec(),
                     owner_id: "u-operator".into(),
                     volume_kind: "data".into(),
+                    create_reclaim_operation_id: None,
+                    create_reclaim_vm_id: None,
                 },
             ),
         ];
@@ -4659,9 +4776,217 @@ mod tests {
                 volume_spec_json: Vec::new(),
                 owner_id: "u-operator".into(),
                 volume_kind: "data".into(),
+                create_reclaim_operation_id: None,
+                create_reclaim_vm_id: None,
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn delete_boot_create_reclaim_requires_safe_identity_and_fresh_generation() {
+        let mut reclaim_meta = meta();
+        reclaim_meta.desired_state_version = "8".into();
+        let local = || LegacyVolumeMutation::Delete {
+            expected_generation: 7,
+            volume_id: "vol-boot".into(),
+            backend_class: "local".into(),
+            volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+            owner_id: "u-operator".into(),
+            volume_kind: "boot".into(),
+            create_reclaim_operation_id: Some("op-create-974".into()),
+            create_reclaim_vm_id: Some("vm-974".into()),
+        };
+        let intent = adapt_legacy_volume_mutation(&reclaim_meta, "node-a", local())
+            .expect("marked boot reclaim with safe identity must translate");
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::DeleteVolume {
+                volume_id: cellhv_core_types::VolumeId::new("vol-boot").unwrap(),
+                source_generation: version(8),
+                expected_generation: version(7),
+                backend_class: "local".into(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("raw".into()),
+                migratable: None,
+                owner_id: "u-operator".into(),
+                volume_kind: "boot".into(),
+                create_reclaim_operation_id: Some("op-create-974".into()),
+                create_reclaim_vm_id: Some("vm-974".into()),
+            }
+        );
+
+        let nfs = LegacyVolumeMutation::Delete {
+            expected_generation: 7,
+            volume_id: "vol-boot-nfs".into(),
+            backend_class: "nfs".into(),
+            volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                "image_type": "raw",
+                "nfs": {
+                    "mount_path": "/mnt/chv-shared",
+                    "fsid": "0x1",
+                    "image_type": "raw",
+                    "migratable": false
+                }
+            }))
+            .unwrap(),
+            owner_id: "u-operator".into(),
+            volume_kind: "boot".into(),
+            create_reclaim_operation_id: Some("op-create-nfs".into()),
+            create_reclaim_vm_id: Some("vm-nfs".into()),
+        };
+        let nfs_intent = adapt_legacy_volume_mutation(&reclaim_meta, "node-a", nfs)
+            .expect("NFS boot reclaim locator parity must translate");
+        assert!(matches!(
+            nfs_intent.submission.command,
+            MutationCommand::DeleteVolume {
+                backend_class,
+                nfs_mount_path: Some(ref mount),
+                nfs_fsid: Some(ref fsid),
+                image_type: Some(ref image),
+                migratable: Some(false),
+                volume_kind,
+                create_reclaim_operation_id: Some(ref create_operation_id),
+                create_reclaim_vm_id: Some(ref vm_id),
+                ..
+            } if backend_class == "nfs"
+                && mount == "/mnt/chv-shared"
+                && fsid == "0x1"
+                && image == "raw"
+                && volume_kind == "boot"
+                && create_operation_id == "op-create-nfs"
+                && vm_id == "vm-nfs"
+        ));
+
+        let mutate = |label: &str, mutation: LegacyVolumeMutation| (label.to_string(), mutation);
+        let cases = vec![
+            mutate("unmarked boot delete", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    create_reclaim_operation_id,
+                    create_reclaim_vm_id,
+                    ..
+                } = &mut mutation
+                {
+                    *create_reclaim_operation_id = None;
+                    *create_reclaim_vm_id = None;
+                }
+                mutation
+            }),
+            mutate("half identity pair", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    create_reclaim_vm_id,
+                    ..
+                } = &mut mutation
+                {
+                    *create_reclaim_vm_id = None;
+                }
+                mutation
+            }),
+            mutate("unsafe create operation id", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    create_reclaim_operation_id,
+                    ..
+                } = &mut mutation
+                {
+                    *create_reclaim_operation_id = Some("../op-create".into());
+                }
+                mutation
+            }),
+            mutate("unsafe create vm id", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    create_reclaim_vm_id,
+                    ..
+                } = &mut mutation
+                {
+                    *create_reclaim_vm_id = Some("../vm".into());
+                }
+                mutation
+            }),
+            mutate("self-referential create operation id", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    create_reclaim_operation_id,
+                    ..
+                } = &mut mutation
+                {
+                    *create_reclaim_operation_id = Some("op-42".into());
+                }
+                mutation
+            }),
+            mutate("identity on data kind", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete { volume_kind, .. } = &mut mutation {
+                    *volume_kind = "data".into();
+                }
+                mutation
+            }),
+            mutate("unsupported class", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete { backend_class, .. } = &mut mutation {
+                    *backend_class = "iscsi".into();
+                }
+                mutation
+            }),
+            mutate("unsupported owner", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete { owner_id, .. } = &mut mutation {
+                    *owner_id = "../owner".into();
+                }
+                mutation
+            }),
+            mutate("unknown explicit locator field", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    volume_spec_json, ..
+                } = &mut mutation
+                {
+                    *volume_spec_json = br#"{"locator":"/tmp/escape.img"}"#.to_vec();
+                }
+                mutation
+            }),
+            mutate("nfs missing export identity", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete { backend_class, .. } = &mut mutation {
+                    *backend_class = "nfs".into();
+                }
+                mutation
+            }),
+            mutate("stale equal generation", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    expected_generation,
+                    ..
+                } = &mut mutation
+                {
+                    *expected_generation = 8;
+                }
+                mutation
+            }),
+            mutate("older source generation", {
+                let mut mutation = local();
+                if let LegacyVolumeMutation::Delete {
+                    expected_generation,
+                    ..
+                } = &mut mutation
+                {
+                    *expected_generation = 9;
+                }
+                mutation
+            }),
+        ];
+        for (label, mutation) in cases {
+            let error =
+                adapt_legacy_volume_mutation(&reclaim_meta, "node-a", mutation).expect_err(&label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label}: expected InvalidArgument, got {error:?}"
+            );
+        }
     }
 
     #[test]

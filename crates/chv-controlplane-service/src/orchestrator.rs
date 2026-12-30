@@ -11,13 +11,15 @@ use crate::node_rehome::NodeRehomeService;
 use crate::overlay::OverlayManager;
 use chv_config::{AgentTransportConfig, LegacyCopyConfig};
 use chv_controlplane_store::{
-    destroy_lease_gate, snapshot_name_from_correlation, CloneRetentionReason, CloneTargetDiscard,
-    DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
-    NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
-    OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VmMediaDesiredStateRow, VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED,
-    AUTHORITY_MODE_LEGACY, BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_COPY_AUTHORITY_PREFIX,
-    VOLUME_CREATE_AUTHORITY_PREFIX,
+    create_reclaim_correlation, create_reclaim_idempotency_key, destroy_lease_gate,
+    parse_create_reclaim_correlation, snapshot_name_from_correlation, CloneRetentionReason,
+    CloneTargetDiscard, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
+    HypervisorSettingsRow, NfsMountRecord, NfsMountRepository, NodeRepository,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear,
+    StorePool, TerminalStatusGuard, VmMediaDesiredStateRow, VolumeLeaseRepository,
+    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    CREATE_RECLAIM_CORRELATION_PREFIX, CREATE_RECLAIM_CREATE_FAMILY_OPERATION_TYPES,
+    CREATE_RECLAIM_REQUESTED_BY, VOLUME_COPY_AUTHORITY_PREFIX, VOLUME_CREATE_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -167,6 +169,28 @@ fn clone_target_discard(row: &AcceptedOperationRow) -> Option<CloneTargetDiscard
         source_volume_id,
         desired_generation,
     })
+}
+
+/// #974: whether a claimed `DeleteVolume` row is a create-reclaim candidate.
+/// A candidate is identified only by the deterministic correlation/key family
+/// written inside the failed-create completion transaction; ordinary operator
+/// deletes remain on the historical data-only path.
+fn is_create_reclaim_operation_row(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "DeleteVolume"
+        && (row
+            .idempotency_key
+            .starts_with(CREATE_RECLAIM_CORRELATION_PREFIX)
+            || row.correlation_id.as_deref().is_some_and(|correlation| {
+                correlation.starts_with(CREATE_RECLAIM_CORRELATION_PREFIX)
+            }))
+}
+
+/// #974: stable typed refusal for the narrow create-reclaim dispatch path.
+fn create_reclaim_refusal(code: &str, reason: impl Into<String>) -> ChvError {
+    ChvError::Precondition {
+        code: format!("CREATE_RECLAIM_{code}"),
+        reason: reason.into(),
+    }
 }
 
 /// VM lifecycle operations whose intent is strictly ordered per VM. A
@@ -3407,7 +3431,19 @@ impl Orchestrator {
         // facts) provably never reached the agent. Those keep the generic
         // bounded-retry arm so their typed code and backoff stay visible
         // while the operator fixes the cause.
-        let delete_volume_pre_send_refusal = matches!(
+        let create_reclaim_pre_send_refusal = is_create_reclaim_operation_row(row)
+            && (matches!(
+                e,
+                ChvError::InvalidArgument { .. } | ChvError::LeaseRefused { .. }
+            ) || matches!(
+                e,
+                ChvError::Precondition { code, .. } if code.starts_with("CREATE_RECLAIM_")
+            ) || matches!(
+                e,
+                ChvError::BackendUnavailable { backend, .. }
+                    if backend == "nfs" || backend == "controlplane-store"
+            ));
+        let delete_volume_pre_send_refusal = (matches!(
             row.operation_type.as_str(),
             "DeleteVolume" | "DeleteVolumeSnapshot"
         ) && (matches!(
@@ -3416,7 +3452,7 @@ impl Orchestrator {
         ) || matches!(
             e,
             ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
-        ));
+        ))) || create_reclaim_pre_send_refusal;
         let create_volume_pre_send_refusal = row.operation_type == "CreateVolume"
             && matches!(
                 e,
@@ -5544,7 +5580,29 @@ impl Orchestrator {
                 reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
             })?;
         if completion.status_applied {
-            if completion.detached_volumes > 0 {
+            info!(
+                vm_id,
+                create_operation_id,
+                marker = create_operation_id,
+                detached_volumes = completion.detached_volumes,
+                reclaimed_volumes = completion.reclaimed_volumes,
+                create_reclaim_outcome = completion.create_reclaim.as_str(),
+                create_reclaim_reason = completion
+                    .create_reclaim
+                    .retention_reason()
+                    .map(|reason| reason.as_str()),
+                error_code,
+                "failed create corrected; create-reclaim evaluation complete"
+            );
+            if completion.reclaimed_volumes > 0 {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    reclaimed_volumes = completion.reclaimed_volumes,
+                    error_code,
+                    "failed create corrected; marked boot volume journaled for create-reclaim"
+                );
+            } else if completion.detached_volumes > 0 {
                 info!(
                     vm_id,
                     operation_id = create_operation_id,
@@ -5925,6 +5983,607 @@ impl Orchestrator {
                 "core-managed ForceStopVm was already terminal; leaving its state untouched"
             );
         }
+        Ok(())
+    }
+
+    /// #974: dispatch-time defense-in-depth qualification for the deterministic
+    /// create-reclaim `DeleteVolume` of an immutable-marked never-materialised
+    /// boot volume. Every guard is re-read from durable rows immediately before
+    /// the destructive RPC; any ambiguity is a typed pre-send refusal that
+    /// leaves the Option A tombstone/operation repair-visible.
+    async fn validate_create_reclaim_dispatch(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+        create_operation_id: &str,
+        vm_id: &str,
+        expected_generation: u64,
+        operation_generation: i64,
+    ) -> Result<(), ChvError> {
+        let volume_id = row.resource_id.as_str();
+        let deterministic_key = create_reclaim_idempotency_key(create_operation_id, volume_id);
+        let expected_correlation = create_reclaim_correlation(create_operation_id, vm_id);
+        let store_error = |context: &str, error: sqlx::Error| ChvError::BackendUnavailable {
+            backend: "controlplane-store".to_string(),
+            reason: format!("create-reclaim dispatch {context} for volume {volume_id}: {error}"),
+        };
+        macro_rules! refuse {
+            ($code:expr, $reason:expr) => {{
+                let code = format!("CREATE_RECLAIM_{}", $code);
+                let reason = $reason;
+                warn!(
+                    create_operation_id,
+                    vm_id,
+                    volume_id,
+                    marker = ?create_operation_id,
+                    current_generation = expected_generation,
+                    next_generation = operation_generation,
+                    deterministic_key,
+                    reason_code = %code,
+                    reason = %reason,
+                    outcome = "refused",
+                    "create-reclaim dispatch guard refused"
+                );
+                return Err(ChvError::Precondition { code, reason });
+            }};
+        }
+
+        if !chv_common::is_safe_id(create_operation_id)
+            || !chv_common::is_safe_id(vm_id)
+            || !chv_common::is_safe_id(volume_id)
+            || create_operation_id == row.operation_id.as_str()
+            || row.resource_kind != "volume"
+            || row.operation_type != "DeleteVolume"
+        {
+            refuse!(
+                "IDENTITY_INVALID",
+                format!(
+                    "create-reclaim operation {} has invalid identity (resource_kind='{}', volume='{}', create_operation_id='{}', vm_id='{}')",
+                    row.operation_id, row.resource_kind, volume_id, create_operation_id, vm_id
+                )
+            );
+        }
+        if row.idempotency_key != deterministic_key
+            || row.correlation_id.as_deref() != Some(expected_correlation.as_str())
+        {
+            refuse!(
+                "IDENTITY_INVALID",
+                format!(
+                    "create-reclaim operation {} key/correlation does not match the deterministic identity '{deterministic_key}'/'{expected_correlation}'",
+                    row.operation_id
+                )
+            );
+        }
+        if expected_generation == 0
+            || operation_generation <= 0
+            || operation_generation <= i64::try_from(expected_generation).unwrap_or(i64::MAX)
+        {
+            refuse!(
+                "GENERATION_INVALID",
+                format!(
+                    "create-reclaim generation pair E={} G={} is not a positive fresh generation",
+                    expected_generation, operation_generation
+                )
+            );
+        }
+        let current: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT operation_type, resource_kind, requested_by \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&row.operation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("read current operation", error))?;
+        match current {
+            Some((operation_type, resource_kind, requested_by))
+                if operation_type == "DeleteVolume"
+                    && resource_kind == "volume"
+                    && requested_by.as_deref() == Some(CREATE_RECLAIM_REQUESTED_BY) => {}
+            _ => refuse!(
+                "IDENTITY_INVALID",
+                format!(
+                    "create-reclaim operation {} is not the orchestrator-authored volume DeleteVolume row",
+                    row.operation_id
+                )
+            ),
+        }
+
+        let authority_node =
+            NodeId::new(node_id.to_string()).map_err(|error| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!("invalid create-reclaim dispatch node id {node_id:?}: {error}"),
+            })?;
+        let authority_mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&authority_node)
+            .await
+            .map_err(|error| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!(
+                    "failed to read create-reclaim authority mode for node {node_id}: {error}"
+                ),
+            })?;
+        if authority_mode.as_deref() != Some(AUTHORITY_MODE_CORE_MANAGED) {
+            refuse!(
+                "CORE_AUTHORITY_REQUIRED",
+                format!(
+                    "create-reclaim DeleteVolume on node {node_id} requires explicit 'core-managed' authority, found {}",
+                    authority_mode.as_deref().unwrap_or("<missing>")
+                )
+            );
+        }
+
+        let marker_volumes: Vec<String> = sqlx::query_scalar(
+            "SELECT volume_id FROM volume_desired_state \
+             WHERE create_operation_id = ? ORDER BY volume_id",
+        )
+        .bind(create_operation_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| store_error("read create marker rows", error))?;
+        if marker_volumes.len() != 1 || marker_volumes[0] != volume_id {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim operation {} expected exactly one marker row for volume {} under {}; found {:?}",
+                    row.operation_id, volume_id, create_operation_id, marker_volumes
+                )
+            );
+        }
+
+        type CreateReclaimDispatchVdsRow = (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let vds: Option<CreateReclaimDispatchVdsRow> = sqlx::query_as(
+            "SELECT device_name, desired_generation, desired_status, attached_vm_id, \
+                    clone_source_volume_id, clone_operation_id, snapshot_op, snapshot_name, \
+                    snapshot_operation_id, attachment_operation_id, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ? \
+               AND create_operation_id = ?",
+        )
+        .bind(volume_id)
+        .bind(create_operation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("read marked volume desired state", error))?;
+        let Some((
+            device_name,
+            desired_generation,
+            desired_status,
+            attached_vm_id,
+            clone_source_volume_id,
+            clone_operation_id,
+            snapshot_op,
+            snapshot_name,
+            snapshot_operation_id,
+            attachment_operation_id,
+            resize_operation_id,
+        )) = vds
+        else {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim operation {} has no durable marked volume_desired_state row for volume {}",
+                    row.operation_id, volume_id
+                )
+            );
+        };
+        if device_name.as_deref() != Some("vda") {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim operation {} marked volume {} does not carry the boot device_name 'vda' (found {:?})",
+                    row.operation_id, volume_id, device_name
+                )
+            );
+        }
+        if desired_status.as_deref() != Some("Deleting")
+            || desired_generation != operation_generation
+            || row.volume_desired_generation != Some(operation_generation)
+        {
+            refuse!(
+                "GENERATION_INVALID",
+                format!(
+                    "create-reclaim operation {} tombstone does not match (status={:?}, desired_generation={}, operation_generation={})",
+                    row.operation_id, desired_status, desired_generation, operation_generation
+                )
+            );
+        }
+        if clone_source_volume_id.is_some()
+            || clone_operation_id.is_some()
+            || snapshot_op.is_some()
+            || snapshot_name.is_some()
+            || snapshot_operation_id.is_some()
+            || attachment_operation_id.is_some()
+            || resize_operation_id.is_some()
+        {
+            refuse!(
+                "COMPETING_OPERATION",
+                format!(
+                    "create-reclaim volume {volume_id} still carries a competing clone/snapshot/attachment/resize marker"
+                )
+            );
+        }
+        if attached_vm_id
+            .as_deref()
+            .is_some_and(|attached| attached != vm_id)
+        {
+            refuse!(
+                "OTHER_VM_ATTACHMENT",
+                format!(
+                    "create-reclaim volume {volume_id} is attached to another VM {:?}",
+                    attached_vm_id
+                )
+            );
+        }
+
+        type CreateReclaimDispatchVolumeRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let volume: Option<CreateReclaimDispatchVolumeRow> = sqlx::query_as(
+            "SELECT volume_id, owner_id, node_id, storage_class, image_type, migratable, \
+                    export_ref, parent_volume_id, snapshot_chain, volume_kind \
+             FROM volumes WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("read volume provenance", error))?;
+        let Some((
+            stored_volume_id,
+            owner_id,
+            volume_node_id,
+            storage_class,
+            image_type,
+            migratable,
+            export_ref,
+            parent_volume_id,
+            snapshot_chain,
+            volume_kind,
+        )) = volume
+        else {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim operation {} references missing volume {volume_id}",
+                    row.operation_id
+                )
+            );
+        };
+        if stored_volume_id != volume_id
+            || row.volume_owner_id.as_deref() != owner_id.as_deref()
+            || row.volume_storage_class != storage_class
+            || row.volume_image_type.as_deref() != Some(image_type.as_str())
+            || row.volume_migratable != Some(migratable != 0)
+            || row.export_ref != export_ref
+            || row.volume_kind != volume_kind
+        {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim volume {volume_id} durable provenance changed after the operation was claimed"
+                )
+            );
+        }
+        let Some(owner_id) = owner_id.filter(|owner| chv_common::is_safe_id(owner)) else {
+            refuse!(
+                "LOCATOR_UNPROVEN",
+                format!("create-reclaim volume {volume_id} has no safe durable owner_id")
+            );
+        };
+        let Some(volume_node_id) = volume_node_id.filter(|node| chv_common::is_safe_id(node))
+        else {
+            refuse!(
+                "LOCATOR_UNPROVEN",
+                format!("create-reclaim volume {volume_id} has no safe durable node_id")
+            );
+        };
+        if volume_node_id != node_id {
+            refuse!(
+                "NODE_UNAVAILABLE",
+                format!(
+                    "create-reclaim volume {volume_id} belongs to node {volume_node_id}, not dispatch node {node_id}"
+                )
+            );
+        }
+        let backend_class = match storage_class.as_deref() {
+            None | Some("local") => "local",
+            Some("lvm") => "lvm",
+            Some("nfs") => "nfs",
+            Some(other) => {
+                refuse!(
+                    "LOCATOR_UNPROVEN",
+                    format!(
+                        "create-reclaim volume {volume_id} storage_class '{other}' has no supported boot locator"
+                    )
+                )
+            }
+        };
+        if !matches!(image_type.as_str(), "raw" | "qcow2")
+            || !matches!(migratable, 0 | 1)
+            || (migratable == 1 && image_type == "qcow2")
+            || !matches!(volume_kind.as_deref(), None | Some("") | Some("boot"))
+        {
+            refuse!(
+                "LOCATOR_UNPROVEN",
+                format!(
+                    "create-reclaim volume {volume_id} durable image_type/migratable/volume_kind ({image_type}, {migratable}, {volume_kind:?}) cannot prove a boot create locator"
+                )
+            );
+        }
+        if let Some(export_ref) = export_ref.as_deref() {
+            if backend_class != "nfs"
+                || export_ref.is_empty()
+                || export_ref.trim() != export_ref
+                || export_ref.contains('\0')
+            {
+                refuse!(
+                    "LOCATOR_UNPROVEN",
+                    format!(
+                        "create-reclaim volume {volume_id} durable export_ref is invalid for class {backend_class}"
+                    )
+                );
+            }
+        }
+        if parent_volume_id.is_some()
+            || snapshot_chain
+                .as_deref()
+                .is_some_and(|chain| !chain.trim().is_empty() && chain.trim() != "[]")
+        {
+            refuse!(
+                "DEPENDENT_VOLUME",
+                format!(
+                    "create-reclaim volume {volume_id} is a clone/restore descendant and cannot be reclaimed automatically"
+                )
+            );
+        }
+
+        type CreateReclaimDispatchCreatingOperationRow =
+            (String, String, Option<String>, String, Option<String>);
+        let create_operation: Option<CreateReclaimDispatchCreatingOperationRow> = sqlx::query_as(
+            "SELECT operation_type, resource_kind, resource_id, status, error_code \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(create_operation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("read creating operation", error))?;
+        let Some((operation_type, resource_kind, resource_id, operation_status, stored_code)) =
+            create_operation
+        else {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim marker references missing creating operation {create_operation_id}"
+                )
+            );
+        };
+        if !CREATE_RECLAIM_CREATE_FAMILY_OPERATION_TYPES.contains(&operation_type.as_str())
+            || resource_kind != "vm"
+            || resource_id.as_deref() != Some(vm_id)
+            || operation_status != "Failed"
+        {
+            refuse!(
+                "MARKER_MISMATCH",
+                format!(
+                    "create-reclaim marker creating operation {create_operation_id} is not terminal Failed for VM {vm_id} (type={operation_type}, kind={resource_kind}, resource={resource_id:?}, status={operation_status})"
+                )
+            );
+        }
+        if stored_code.as_deref() == Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE) {
+            refuse!(
+                "BOOT_DID_NOT_EXECUTE",
+                format!(
+                    "create-reclaim marker creating operation {create_operation_id} failed with BOOT_DID_NOT_EXECUTE; retaining boot volume"
+                )
+            );
+        }
+
+        let vm_observed: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT runtime_status, observed_power_state \
+             FROM vm_observed_state WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("read VM observed state", error))?;
+        if let Some((runtime_status, observed_power_state)) = vm_observed {
+            let runtime = runtime_status.trim();
+            let authority_non_materialised = matches!(runtime, "Deleted" | "Failed" | "Pending");
+            if !authority_non_materialised {
+                let explicit = observed_power_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"));
+                if let Some(power) = explicit {
+                    if !matches!(power, "Failed" | "Pending" | "Deleted") {
+                        refuse!(
+                            "MATERIALISED_OUTCOME",
+                            format!(
+                                "create-reclaim VM {vm_id} has explicit non-materialised-denying power state '{power}'"
+                            )
+                        );
+                    }
+                } else if !runtime.is_empty() && !runtime.eq_ignore_ascii_case("unknown") {
+                    refuse!(
+                        "MATERIALISED_OUTCOME",
+                        format!(
+                            "create-reclaim VM {vm_id} has runtime_status '{runtime}' that does not prove a never-materialised outcome"
+                        )
+                    );
+                }
+            }
+        }
+
+        let lease_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volume_lease WHERE volume_id = ?")
+                .bind(volume_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| store_error("count volume leases", error))?;
+        if lease_rows > 0 {
+            refuse!(
+                "LEASE_PRESENT",
+                format!(
+                    "create-reclaim volume {volume_id} has {lease_rows} volume_lease row(s) in some state; any lease vetoes automatic reclaim"
+                )
+            );
+        }
+
+        let child_or_dependent: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM volume_desired_state WHERE clone_source_volume_id = ? \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM operations \
+                 WHERE resource_kind = 'volume' \
+                   AND operation_type IN ('CloneVolume', 'SnapshotVolume', 'RestoreVolume') \
+                   AND (correlation_id = 'source=' || ? \
+                        OR correlation_id LIKE '%;source=' || ?) \
+                   AND ( \
+                       status IN ('Pending', 'Accepted', 'Running', 'RetryPending') \
+                       OR status = 'Succeeded' \
+                   ) \
+             )",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .bind(volume_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| store_error("check dependent volumes", error))?;
+        if child_or_dependent {
+            refuse!(
+                "DEPENDENT_VOLUME",
+                format!(
+                    "create-reclaim volume {volume_id} has a child clone/snapshot/restore dependency"
+                )
+            );
+        }
+        let competing_operation: Option<String> = sqlx::query_scalar(
+            "SELECT operation_id FROM operations \
+             WHERE resource_kind = 'volume' \
+               AND resource_id = ? \
+               AND idempotency_key <> ? \
+               AND ( \
+                   operation_type = 'DeleteVolume' \
+                   OR status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict') \
+               ) \
+             LIMIT 1",
+        )
+        .bind(volume_id)
+        .bind(&deterministic_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| store_error("check competing operations", error))?;
+        if let Some(competing) = competing_operation {
+            refuse!(
+                "COMPETING_OPERATION",
+                format!(
+                    "create-reclaim volume {volume_id} has another competing volume operation {competing}"
+                )
+            );
+        }
+        let other_vm_attachment: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM volume_observed_state \
+                 WHERE volume_id = ? \
+                   AND ( \
+                       (attached_vm_id IS NOT NULL AND attached_vm_id <> ?) \
+                       OR (legacy_attached_vm_id IS NOT NULL AND legacy_attached_vm_id <> ?) \
+                   ) \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM volume_attachment_observed_state \
+                 WHERE volume_id = ? \
+                   AND attached_vm_id IS NOT NULL \
+                   AND attached_vm_id <> ? \
+             )",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(volume_id)
+        .bind(vm_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| store_error("check other VM attachments", error))?;
+        if other_vm_attachment {
+            refuse!(
+                "OTHER_VM_ATTACHMENT",
+                format!(
+                    "create-reclaim volume {volume_id} has observed attachment evidence owned by another VM"
+                )
+            );
+        }
+        let backup_reference: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM backup_schedules WHERE volume_id = ? AND enabled = 1 \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM backup_jobs \
+                 WHERE volume_id = ? AND status IN ('Pending', 'Running') \
+             ) OR EXISTS ( \
+                 SELECT 1 FROM backup_restores \
+                 WHERE target_volume_id = ? AND status IN ('Pending', 'Running') \
+             )",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .bind(volume_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| store_error("check backup references", error))?;
+        if backup_reference {
+            refuse!(
+                "BACKUP_REFERENCE",
+                format!(
+                    "create-reclaim volume {volume_id} is referenced by an enabled backup schedule or active backup job/restore"
+                )
+            );
+        }
+        let node_removed: Option<Option<String>> =
+            sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+                .bind(node_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| store_error("check dispatch node", error))?;
+        if !matches!(node_removed, Some(None)) {
+            refuse!(
+                "NODE_UNAVAILABLE",
+                format!("create-reclaim dispatch node {node_id} is missing or removed")
+            );
+        }
+
+        info!(
+            create_operation_id,
+            vm_id,
+            volume_id,
+            marker = ?create_operation_id,
+            node_id,
+            backend_class,
+            owner_id = %owner_id,
+            current_generation = expected_generation,
+            next_generation = operation_generation,
+            deterministic_key,
+            outcome = "dispatch_qualified",
+            "create-reclaim dispatch guard qualified the deterministic DeleteVolume"
+        );
         Ok(())
     }
 
@@ -9337,6 +9996,68 @@ impl Orchestrator {
             // stays on the retry curve while an operator fixes a
             // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                // #974: the deterministic create-reclaim operation is the only
+                // non-data delete this arm admits, and only on explicit
+                // core-managed authority with exact durable provenance.
+                let create_reclaim_candidate = is_create_reclaim_operation_row(row);
+                let create_reclaim_identity: Option<(String, String)> = if create_reclaim_candidate
+                {
+                    let Some((create_operation_id, vm_id)) = row
+                        .correlation_id
+                        .as_deref()
+                        .and_then(parse_create_reclaim_correlation)
+                        .filter(|(create_operation_id, vm_id)| {
+                            chv_common::is_safe_id(create_operation_id)
+                                && chv_common::is_safe_id(vm_id)
+                        })
+                    else {
+                        warn!(
+                            operation_id = %row.operation_id,
+                            volume_id = %row.resource_id,
+                            correlation_id = ?row.correlation_id,
+                            reason_code = "CREATE_RECLAIM_IDENTITY_INVALID",
+                            outcome = "refused",
+                            "create-reclaim DeleteVolume has a missing or malformed deterministic correlation"
+                        );
+                        return Err(create_reclaim_refusal(
+                                "IDENTITY_INVALID",
+                                format!(
+                                    "create-reclaim operation {} has a missing or malformed deterministic correlation",
+                                    row.operation_id
+                                ),
+                            ));
+                    };
+                    let deterministic_key =
+                        create_reclaim_idempotency_key(create_operation_id, &row.resource_id);
+                    let expected_correlation =
+                        create_reclaim_correlation(create_operation_id, vm_id);
+                    if !chv_common::is_safe_id(&row.resource_id)
+                        || row.idempotency_key != deterministic_key
+                        || row.correlation_id.as_deref() != Some(expected_correlation.as_str())
+                        || create_operation_id == row.operation_id.as_str()
+                    {
+                        warn!(
+                            operation_id = %row.operation_id,
+                            volume_id = %row.resource_id,
+                            create_operation_id,
+                            vm_id,
+                            deterministic_key,
+                            reason_code = "CREATE_RECLAIM_IDENTITY_INVALID",
+                            outcome = "refused",
+                            "create-reclaim DeleteVolume deterministic identity mismatch"
+                        );
+                        return Err(create_reclaim_refusal(
+                                "IDENTITY_INVALID",
+                                format!(
+                                    "create-reclaim operation {} does not match the deterministic key/correlation for creating operation {create_operation_id} and VM {vm_id}",
+                                    row.operation_id
+                                ),
+                            ));
+                    }
+                    Some((create_operation_id.to_string(), vm_id.to_string()))
+                } else {
+                    None
+                };
                 // #1080: Core-managed delete is delete-only for standalone
                 // `data` volumes. Require durable ownership/kind provenance at
                 // dispatch and forward it to the agent, which re-validates it
@@ -9345,22 +10066,47 @@ impl Orchestrator {
                     .volume_owner_id
                     .as_deref()
                     .filter(|owner| {
+                        if create_reclaim_candidate {
+                            return chv_common::is_safe_id(owner);
+                        }
                         let owner = *owner;
                         !owner.trim().is_empty()
                             && owner != "."
                             && owner != ".."
                             && !owner.contains(['/', '\\', '\0'])
                     })
-                    .ok_or_else(|| ChvError::InvalidArgument {
-                        field: "owner_id".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} has no safe owner_id provenance; refusing the destroy",
-                            row.operation_id
-                        ),
+                    .ok_or_else(|| {
+                        if create_reclaim_candidate {
+                            create_reclaim_refusal(
+                                "LOCATOR_UNPROVEN",
+                                format!(
+                                    "create-reclaim DeleteVolume operation {} has no safe durable owner_id provenance",
+                                    row.operation_id
+                                ),
+                            )
+                        } else {
+                            ChvError::InvalidArgument {
+                                field: "owner_id".to_string(),
+                                reason: format!(
+                                    "DeleteVolume operation {} has no safe owner_id provenance; refusing the destroy",
+                                    row.operation_id
+                                ),
+                            }
+                        }
                     })?
                     .to_string();
                 let volume_kind = row.volume_kind.as_deref().unwrap_or_default();
-                if volume_kind != "data" {
+                if create_reclaim_candidate {
+                    if !matches!(volume_kind, "" | "boot") {
+                        return Err(create_reclaim_refusal(
+                            "MARKER_MISMATCH",
+                            format!(
+                                "create-reclaim DeleteVolume operation {} targets volume_kind '{}', but only boot/NULL lineage is authorized",
+                                row.operation_id, volume_kind
+                            ),
+                        ));
+                    }
+                } else if volume_kind != "data" {
                     return Err(ChvError::InvalidArgument {
                         field: "volume_kind".to_string(),
                         reason: format!(
@@ -9379,12 +10125,24 @@ impl Orchestrator {
                     .expected_generation
                     .and_then(|generation| u64::try_from(generation).ok())
                     .filter(|generation| *generation > 0)
-                    .ok_or_else(|| ChvError::InvalidArgument {
-                        field: "expected_generation".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} has no expected_generation; refusing the destroy",
-                            row.operation_id
-                        ),
+                    .ok_or_else(|| {
+                        if create_reclaim_candidate {
+                            create_reclaim_refusal(
+                                "GENERATION_INVALID",
+                                format!(
+                                    "create-reclaim DeleteVolume operation {} has no positive expected_generation",
+                                    row.operation_id
+                                ),
+                            )
+                        } else {
+                            ChvError::InvalidArgument {
+                                field: "expected_generation".to_string(),
+                                reason: format!(
+                                    "DeleteVolume operation {} has no expected_generation; refusing the destroy",
+                                    row.operation_id
+                                ),
+                            }
+                        }
                     })?;
                 // #1080 F1: recheck the durable tombstone and generation
                 // expectations at dispatch time, not only at BFF accept.
@@ -9401,20 +10159,42 @@ impl Orchestrator {
                 let operation_generation = row
                     .desired_generation
                     .filter(|generation| *generation > 0)
-                    .ok_or_else(|| ChvError::InvalidArgument {
-                        field: "desired_generation".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} has no positive desired_generation",
-                            row.operation_id
-                        ),
+                    .ok_or_else(|| {
+                        if create_reclaim_candidate {
+                            create_reclaim_refusal(
+                                "GENERATION_INVALID",
+                                format!(
+                                    "create-reclaim DeleteVolume operation {} has no positive desired_generation",
+                                    row.operation_id
+                                ),
+                            )
+                        } else {
+                            ChvError::InvalidArgument {
+                                field: "desired_generation".to_string(),
+                                reason: format!(
+                                    "DeleteVolume operation {} has no positive desired_generation",
+                                    row.operation_id
+                                ),
+                            }
+                        }
                     })?;
                 if operation_generation <= i64::try_from(expected_generation).unwrap_or(i64::MAX) {
-                    return Err(ChvError::InvalidArgument {
-                        field: "expected_generation".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} expected_generation {} must be older than its tombstone desired_generation {}",
-                            row.operation_id, expected_generation, operation_generation
-                        ),
+                    return Err(if create_reclaim_candidate {
+                        create_reclaim_refusal(
+                            "GENERATION_INVALID",
+                            format!(
+                                "create-reclaim DeleteVolume operation {} expected_generation {} must be older than its tombstone desired_generation {}",
+                                row.operation_id, expected_generation, operation_generation
+                            ),
+                        )
+                    } else {
+                        ChvError::InvalidArgument {
+                            field: "expected_generation".to_string(),
+                            reason: format!(
+                                "DeleteVolume operation {} expected_generation {} must be older than its tombstone desired_generation {}",
+                                row.operation_id, expected_generation, operation_generation
+                            ),
+                        }
                     });
                 }
                 let desired_row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
@@ -9431,29 +10211,61 @@ impl Orchestrator {
                     ),
                 })?;
                 let (desired_status, desired_generation) =
-                    desired_row.ok_or_else(|| ChvError::InvalidArgument {
-                        field: "volume_desired_state".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} has no volume_desired_state tombstone row",
-                            row.operation_id
-                        ),
+                    desired_row.ok_or_else(|| {
+                        if create_reclaim_candidate {
+                            create_reclaim_refusal(
+                                "GENERATION_INVALID",
+                                format!(
+                                    "create-reclaim DeleteVolume operation {} has no volume_desired_state tombstone row",
+                                    row.operation_id
+                                ),
+                            )
+                        } else {
+                            ChvError::InvalidArgument {
+                                field: "volume_desired_state".to_string(),
+                                reason: format!(
+                                    "DeleteVolume operation {} has no volume_desired_state tombstone row",
+                                    row.operation_id
+                                ),
+                            }
+                        }
                     })?;
                 if desired_status.as_deref() != Some("Deleting") {
-                    return Err(ChvError::InvalidArgument {
-                        field: "volume_desired_state.desired_status".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} requires desired_status 'Deleting', found {:?}",
-                            row.operation_id, desired_status
-                        ),
+                    return Err(if create_reclaim_candidate {
+                        create_reclaim_refusal(
+                            "GENERATION_INVALID",
+                            format!(
+                                "create-reclaim DeleteVolume operation {} requires desired_status 'Deleting', found {:?}",
+                                row.operation_id, desired_status
+                            ),
+                        )
+                    } else {
+                        ChvError::InvalidArgument {
+                            field: "volume_desired_state.desired_status".to_string(),
+                            reason: format!(
+                                "DeleteVolume operation {} requires desired_status 'Deleting', found {:?}",
+                                row.operation_id, desired_status
+                            ),
+                        }
                     });
                 }
                 if desired_generation != Some(operation_generation) {
-                    return Err(ChvError::InvalidArgument {
-                        field: "volume_desired_state.desired_generation".to_string(),
-                        reason: format!(
-                            "DeleteVolume operation {} tombstone desired_generation {:?} does not match operation desired_generation {}",
-                            row.operation_id, desired_generation, operation_generation
-                        ),
+                    return Err(if create_reclaim_candidate {
+                        create_reclaim_refusal(
+                            "GENERATION_INVALID",
+                            format!(
+                                "create-reclaim DeleteVolume operation {} tombstone desired_generation {:?} does not match operation desired_generation {}",
+                                row.operation_id, desired_generation, operation_generation
+                            ),
+                        )
+                    } else {
+                        ChvError::InvalidArgument {
+                            field: "volume_desired_state.desired_generation".to_string(),
+                            reason: format!(
+                                "DeleteVolume operation {} tombstone desired_generation {:?} does not match operation desired_generation {}",
+                                row.operation_id, desired_generation, operation_generation
+                            ),
+                        }
                     });
                 }
                 // D-CL1 / contract §4 rule 10 defense in depth: the BFF
@@ -9474,48 +10286,62 @@ impl Orchestrator {
                 // `fenced`/`suspect`/handoff rows refuse regardless of
                 // expiry; only an expired `held` row clears, and the reliance
                 // is logged. No other arm checks leases.
-                let volume_id =
-                    ResourceId::new(row.resource_id.clone()).map_err(|e| ChvError::Internal {
-                        reason: format!("invalid volume id {}: {e}", row.resource_id),
-                    })?;
-                let live_lease = VolumeLeaseRepository::new(self.pool.clone())
-                    .get(&volume_id)
-                    .await
-                    .map_err(|e| ChvError::BackendUnavailable {
-                        backend: "controlplane-store".to_string(),
-                        reason: format!(
-                            "volume lease re-check for delete of {} failed: {e}",
-                            row.resource_id
-                        ),
-                    })?;
-                if let Some(lease) = live_lease {
-                    match destroy_lease_gate(
-                        &row.resource_id,
-                        Some(DestroyLeaseRow::from(&lease)),
-                        now_unix_ms(),
-                    ) {
-                        Ok(DestroyLeaseClearance::Expired) => {
-                            warn!(
-                                volume_id = %row.resource_id,
-                                operation_id = %row.operation_id,
-                                "live volume lease expired; dispatching the destroy per contract rule 10"
-                            );
+                if create_reclaim_identity.is_none() {
+                    let volume_id = ResourceId::new(row.resource_id.clone()).map_err(|e| {
+                        ChvError::Internal {
+                            reason: format!("invalid volume id {}: {e}", row.resource_id),
                         }
-                        Ok(_) => {}
-                        Err(refusal) => {
-                            warn!(
-                                volume_id = %row.resource_id,
-                                operation_id = %row.operation_id,
-                                code = refusal.code,
-                                "refusing DeleteVolume dispatch under a live volume lease"
-                            );
-                            return Err(ChvError::LeaseRefused {
-                                code: refusal.code.to_string(),
-                                volume_id: row.resource_id.clone(),
-                                message: refusal.message,
-                            });
+                    })?;
+                    let live_lease = VolumeLeaseRepository::new(self.pool.clone())
+                        .get(&volume_id)
+                        .await
+                        .map_err(|e| ChvError::BackendUnavailable {
+                            backend: "controlplane-store".to_string(),
+                            reason: format!(
+                                "volume lease re-check for delete of {} failed: {e}",
+                                row.resource_id
+                            ),
+                        })?;
+                    if let Some(lease) = live_lease {
+                        match destroy_lease_gate(
+                            &row.resource_id,
+                            Some(DestroyLeaseRow::from(&lease)),
+                            now_unix_ms(),
+                        ) {
+                            Ok(DestroyLeaseClearance::Expired) => {
+                                warn!(
+                                    volume_id = %row.resource_id,
+                                    operation_id = %row.operation_id,
+                                    "live volume lease expired; dispatching the destroy per contract rule 10"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(refusal) => {
+                                warn!(
+                                    volume_id = %row.resource_id,
+                                    operation_id = %row.operation_id,
+                                    code = refusal.code,
+                                    "refusing DeleteVolume dispatch under a live volume lease"
+                                );
+                                return Err(ChvError::LeaseRefused {
+                                    code: refusal.code.to_string(),
+                                    volume_id: row.resource_id.clone(),
+                                    message: refusal.message,
+                                });
+                            }
                         }
                     }
+                } else if let Some((create_operation_id, vm_id)) = create_reclaim_identity.as_ref()
+                {
+                    self.validate_create_reclaim_dispatch(
+                        row,
+                        node_id,
+                        create_operation_id,
+                        vm_id,
+                        expected_generation,
+                        operation_generation,
+                    )
+                    .await?;
                 }
                 let nfs_spec = self
                     .nfs_dispatch_spec(
@@ -9582,6 +10408,12 @@ impl Orchestrator {
                         expected_generation,
                         &owner_id,
                         &volume_kind,
+                        create_reclaim_identity
+                            .as_ref()
+                            .map(|(create_operation_id, _)| create_operation_id.as_str()),
+                        create_reclaim_identity
+                            .as_ref()
+                            .map(|(_, vm_id)| vm_id.as_str()),
                     )
                     .await
             }
@@ -10816,7 +11648,30 @@ impl Orchestrator {
             applied = completion.status_applied;
             if completion.status_applied {
                 let error_code = status_update.error_code.as_deref().unwrap_or("");
-                if completion.detached_volumes > 0 {
+                info!(
+                    operation_id = %row.operation_id,
+                    create_operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    marker = %row.operation_id,
+                    detached_volumes = completion.detached_volumes,
+                    reclaimed_volumes = completion.reclaimed_volumes,
+                    create_reclaim_outcome = completion.create_reclaim.as_str(),
+                    create_reclaim_reason = completion
+                        .create_reclaim
+                        .retention_reason()
+                        .map(|reason| reason.as_str()),
+                    error_code,
+                    "VM create failed; create-reclaim evaluation complete"
+                );
+                if completion.reclaimed_volumes > 0 {
+                    info!(
+                        operation_id = %row.operation_id,
+                        vm_id = %row.resource_id,
+                        reclaimed_volumes = completion.reclaimed_volumes,
+                        error_code,
+                        "VM create failed; marked boot volume journaled for create-reclaim"
+                    );
+                } else if completion.detached_volumes > 0 {
                     info!(
                         operation_id = %row.operation_id,
                         vm_id = %row.resource_id,
@@ -22790,6 +23645,662 @@ mod tests {
         assert_eq!(status, "Failed", "the terminal row stays terminal");
         assert_eq!(retry_count, 0);
         assert_eq!(next_retry_at, None);
+    }
+
+    fn spawn_lifecycle_and_reconcile_agent(
+        pattern: &str,
+        node_id: &str,
+        lifecycle: MockLifecycleAgent,
+        reconcile: MockReconcileAgent,
+    ) {
+        let socket = pattern.replace("{node_id}", node_id);
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        let lifecycle_service =
+            proto::lifecycle_service_server::LifecycleServiceServer::new(lifecycle);
+        let reconcile_service =
+            proto::reconcile_service_server::ReconcileServiceServer::new(reconcile);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(lifecycle_service)
+                .add_service(reconcile_service)
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+    }
+
+    /// #974: seed one durable create-reclaim candidate with the exact
+    /// deterministic identity/key, Option A tombstone (E=3, G=4), marked
+    /// boot volume, and terminal-Failed creating operation. Tests mutate one
+    /// durable fact to exercise a specific dispatch-time guard.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_create_reclaim_dispatch_rows(
+        pool: &StorePool,
+        node_id: &str,
+        vm_id: &str,
+        create_operation_id: &str,
+        reclaim_operation_id: &str,
+        volume_id: &str,
+        marker: &str,
+    ) {
+        sqlx::query("INSERT OR IGNORE INTO vms (vm_id, display_name) VALUES (?, ?)")
+            .bind(vm_id)
+            .bind(format!("VM {vm_id}"))
+            .execute(pool)
+            .await
+            .expect("seed vms row");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind) \
+             VALUES (?, ?, ?, 'u-owner-974', 1024, 'local', 'raw', 0, 'boot')",
+        )
+        .bind(volume_id)
+        .bind(node_id)
+        .bind(format!("Vol {volume_id}"))
+        .execute(pool)
+        .await
+        .expect("seed boot volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, error_code, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'CreateVm', 'Failed', 1, 'RUNTIME_UNAVAILABLE', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(create_operation_id)
+        .bind(format!("idem-{create_operation_id}"))
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("seed failed creating operation");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, device_name, \
+              read_only, create_operation_id) \
+             VALUES (?, 4, 'Deleting', NULL, 'vda', 0, ?)",
+        )
+        .bind(volume_id)
+        .bind(marker)
+        .execute(pool)
+        .await
+        .expect("seed marked Option A tombstone");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, desired_generation, expected_generation, correlation_id, \
+              requested_at, updated_at) \
+             VALUES (?, ?, 'volume', ?, 'DeleteVolume', 'Accepted', 'orchestrator', 4, 3, ?, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(reclaim_operation_id)
+        .bind(create_reclaim_idempotency_key(
+            create_operation_id,
+            volume_id,
+        ))
+        .bind(volume_id)
+        .bind(create_reclaim_correlation(create_operation_id, vm_id))
+        .execute(pool)
+        .await
+        .expect("seed deterministic create-reclaim operation");
+    }
+
+    async fn seed_core_create_reclaim_fixture(
+        pool: &StorePool,
+        node_id: &str,
+        vm_id: &str,
+        create_operation_id: &str,
+        reclaim_operation_id: &str,
+        volume_id: &str,
+    ) {
+        seed_node(pool, node_id).await;
+        set_node_authority(pool, node_id, AUTHORITY_MODE_CORE_MANAGED).await;
+        seed_create_reclaim_dispatch_rows(
+            pool,
+            node_id,
+            vm_id,
+            create_operation_id,
+            reclaim_operation_id,
+            volume_id,
+            create_operation_id,
+        )
+        .await;
+    }
+
+    /// #974: exact Core-managed create-reclaim dispatch carries the durable
+    /// create/VM identity, caller generation, owner, boot kind, and performs
+    /// the standard generation backfill before the lifecycle delete RPC. The
+    /// Option A tombstone survives terminal success.
+    #[tokio::test]
+    async fn create_reclaim_dispatch_qualifies_core_managed_and_backfills_generation() {
+        let pool = create_test_pool().await;
+        seed_core_create_reclaim_fixture(
+            &pool,
+            "node-cr-disp",
+            "vm-cr-disp",
+            "op-create-cr-disp",
+            "op-reclaim-cr-disp",
+            "vol-boot-cr-disp",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = mock_lifecycle_agent();
+        let reconcile = MockReconcileAgent::default();
+        spawn_lifecycle_and_reconcile_agent(
+            &pattern,
+            "node-cr-disp",
+            lifecycle.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let observations = reconcile
+            .volume_generation_observations
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            observations.len(),
+            1,
+            "one generation backfill before delete"
+        );
+        assert_eq!(observations[0].node_id, "node-cr-disp");
+        assert_eq!(observations[0].volume_id, "vol-boot-cr-disp");
+        assert_eq!(observations[0].generation, 3);
+        assert_eq!(
+            observations[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("3"),
+            "backfill uses the creating-reclaim expected_generation E"
+        );
+
+        let calls = lifecycle.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one create-reclaim delete dispatch");
+        let request = &calls[0];
+        assert_eq!(request.node_id, "node-cr-disp");
+        assert_eq!(request.volume_id, "vol-boot-cr-disp");
+        assert_eq!(request.backend_class, "local");
+        assert_eq!(request.owner_id, "u-owner-974");
+        assert_eq!(request.volume_kind, "boot");
+        assert_eq!(request.expected_generation, 3);
+        assert_eq!(
+            request.create_reclaim_operation_id.as_deref(),
+            Some("op-create-cr-disp")
+        );
+        assert_eq!(request.create_reclaim_vm_id.as_deref(), Some("vm-cr-disp"));
+        assert_eq!(
+            request
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("4"),
+            "the operation dispatches at the tombstone generation G"
+        );
+        assert!(request.volume_spec_json.is_empty());
+
+        let (status, ..) = op_row(&pool, "op-reclaim-cr-disp").await;
+        assert_eq!(status, "Succeeded");
+        let (desired_status, desired_generation, marker): (Option<String>, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT desired_status, desired_generation, create_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-boot-cr-disp'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("Option A tombstone");
+        assert_eq!(desired_status.as_deref(), Some("Deleting"));
+        assert_eq!(desired_generation, 4);
+        assert_eq!(marker.as_deref(), Some("op-create-cr-disp"));
+    }
+
+    /// #974: lexical/absent authority never routes a create-reclaim boot
+    /// delete to the legacy direct-stord path; it is a typed pre-send refusal
+    /// that stays retry/repair-visible with no agent RPC.
+    #[tokio::test]
+    async fn create_reclaim_dispatch_refuses_non_core_managed_authority() {
+        let pool = create_test_pool().await;
+        seed_core_create_reclaim_fixture(
+            &pool,
+            "node-cr-legacy",
+            "vm-cr-legacy",
+            "op-create-cr-legacy",
+            "op-reclaim-cr-legacy",
+            "vol-boot-cr-legacy",
+        )
+        .await;
+        set_node_authority(&pool, "node-cr-legacy", AUTHORITY_MODE_LEGACY).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = mock_lifecycle_agent();
+        let reconcile = MockReconcileAgent::default();
+        spawn_lifecycle_and_reconcile_agent(
+            &pattern,
+            "node-cr-legacy",
+            lifecycle.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            lifecycle.delete_calls.lock().unwrap().is_empty(),
+            "legacy authority must never receive a boot create-reclaim delete"
+        );
+        assert!(
+            reconcile
+                .volume_generation_observations
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "refusal happens before any generation backfill RPC"
+        );
+        let (status, _, error_message, retry_count, _, _) =
+            op_row(&pool, "op-reclaim-cr-legacy").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(retry_count, 1);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("CREATE_RECLAIM_CORE_AUTHORITY_REQUIRED"),
+            "typed authority refusal must ride the operation error: {error_message:?}"
+        );
+    }
+
+    /// #974: forged/unmarked/non-data boot deletes stay refused before any
+    /// agent RPC even on a Core-managed node.
+    #[tokio::test]
+    async fn create_reclaim_dispatch_refuses_forged_identity_and_unmarked_boot_delete() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-forge").await;
+        set_node_authority(&pool, "node-cr-forge", AUTHORITY_MODE_CORE_MANAGED).await;
+
+        // Ordinary non-data boot DeleteVolume: not a create-reclaim row.
+        seed_volume(&pool, "vol-forged-boot", "node-cr-forge").await;
+        sqlx::query(
+            "UPDATE volumes SET owner_id = 'u-owner-974', storage_class = 'local', \
+             image_type = 'raw', migratable = 0, volume_kind = 'boot' \
+             WHERE volume_id = 'vol-forged-boot'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp forged boot provenance");
+        seed_accepted_op(
+            &pool,
+            "op-forged-boot",
+            "Volume",
+            "vol-forged-boot",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        // Candidate key with malformed deterministic correlation.
+        seed_volume(&pool, "vol-forge-corrupt", "node-cr-forge").await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, expected_generation, correlation_id, requested_at, updated_at) \
+             VALUES ('op-forge-corrupt', 'create-reclaim:op=op-create-forge:vol-forge-corrupt', \
+                     'volume', 'vol-forge-corrupt', 'DeleteVolume', 'Accepted', 4, 3, \
+                     'create-reclaim:op=malformed', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed corrupt create-reclaim identity");
+
+        // Candidate correlation/key mismatch.
+        seed_volume(&pool, "vol-forge-key", "node-cr-forge").await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, expected_generation, correlation_id, requested_at, updated_at) \
+             VALUES ('op-forge-key', 'not-the-deterministic-key', \
+                     'volume', 'vol-forge-key', 'DeleteVolume', 'Accepted', 4, 3, \
+                     'create-reclaim:op=op-create-forge2:vm=vm-forge2', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed mismatched create-reclaim identity");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = mock_lifecycle_agent();
+        let reconcile = MockReconcileAgent::default();
+        spawn_lifecycle_and_reconcile_agent(
+            &pattern,
+            "node-cr-forge",
+            lifecycle.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            lifecycle.delete_calls.lock().unwrap().is_empty(),
+            "forged/unmarked boot deletes must never reach the agent"
+        );
+        assert!(
+            reconcile
+                .volume_generation_observations
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "no pre-send refusal may issue a generation backfill"
+        );
+        let expectations = [
+            ("op-forged-boot", "volume_kind"),
+            ("op-forge-corrupt", "CREATE_RECLAIM_IDENTITY_INVALID"),
+            ("op-forge-key", "CREATE_RECLAIM_IDENTITY_INVALID"),
+        ];
+        for (operation_id, needle) in expectations {
+            let (status, _, error_message, retry_count, _, _) = op_row(&pool, operation_id).await;
+            assert_eq!(status, "RetryPending", "{operation_id}");
+            assert_eq!(retry_count, 1, "{operation_id}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{operation_id}: expected {needle}, got {error_message:?}"
+            );
+        }
+    }
+
+    /// #974: every §4.1 dispatch recheck refuses a guard-violating candidate
+    /// before the agent RPC: any lease row, marker/device mismatch, stale
+    /// generation, materialised VM outcome, competing op, dependency, other-VM
+    /// attachment, and backup reference.
+    #[tokio::test]
+    async fn create_reclaim_dispatch_rechecks_all_durable_guards() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-guard").await;
+        set_node_authority(&pool, "node-cr-guard", AUTHORITY_MODE_CORE_MANAGED).await;
+
+        let cases = [
+            ("lease", "CREATE_RECLAIM_LEASE_PRESENT"),
+            ("marker", "CREATE_RECLAIM_MARKER_MISMATCH"),
+            ("device", "CREATE_RECLAIM_MARKER_MISMATCH"),
+            ("generation", "CREATE_RECLAIM_GENERATION_INVALID"),
+            ("materialised", "CREATE_RECLAIM_MATERIALISED_OUTCOME"),
+            ("competing", "CREATE_RECLAIM_COMPETING_OPERATION"),
+            ("dependent", "CREATE_RECLAIM_DEPENDENT_VOLUME"),
+            ("other-vm", "CREATE_RECLAIM_OTHER_VM_ATTACHMENT"),
+            ("backup", "CREATE_RECLAIM_BACKUP_REFERENCE"),
+        ];
+        for (case, _) in cases {
+            let vm_id = format!("vm-guard-{case}");
+            let create_op = format!("op-create-guard-{case}");
+            let reclaim_op = format!("op-reclaim-guard-{case}");
+            let volume_id = format!("vol-guard-{case}");
+            let marker = if case == "marker" {
+                "op-create-guard-other".to_string()
+            } else {
+                create_op.clone()
+            };
+            seed_create_reclaim_dispatch_rows(
+                &pool,
+                "node-cr-guard",
+                &vm_id,
+                &create_op,
+                &reclaim_op,
+                &volume_id,
+                &marker,
+            )
+            .await;
+        }
+
+        // Lease: a historical/released-looking row still vetoes.
+        sqlx::query(
+            "INSERT INTO volume_lease \
+             (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+              acquired_unix_ms, renewed_unix_ms, expires_unix_ms, released_unix_ms, release_reason) \
+             VALUES ('vol-guard-lease', 'node-cr-guard', 1, 'held', 'op-lease', 'write', \
+                     0, 0, 0, 123, 'released')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed lease row");
+        // Device defence-in-depth mismatch.
+        sqlx::query(
+            "UPDATE volume_desired_state SET device_name = 'vdb' \
+             WHERE volume_id = 'vol-guard-device'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mutate device name");
+        // Generation pair not fresh (G == E).
+        sqlx::query(
+            "UPDATE operations SET expected_generation = 4 \
+             WHERE operation_id = 'op-reclaim-guard-generation'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mutate generation pair");
+        // Explicit materialised VM outcome.
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, node_id) \
+             VALUES ('vm-guard-materialised', 1, 'Running', 'node-cr-guard')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed materialised VM observation");
+        // Competing Succeeded volume operation.
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_at, updated_at) \
+             VALUES ('op-competing-attach', 'idem-competing-attach', 'volume', \
+                     'vol-guard-competing', 'AttachVolume', 'Succeeded', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed competing operation");
+        // Restored/clone descendant lineage.
+        sqlx::query(
+            "UPDATE volumes SET parent_volume_id = 'vol-parent' \
+             WHERE volume_id = 'vol-guard-dependent'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp descendant parent");
+        // Observed attachment owned by a different VM.
+        sqlx::query("INSERT OR IGNORE INTO vms (vm_id, display_name) VALUES ('vm-other', 'Other')")
+            .execute(&pool)
+            .await
+            .expect("seed other VM");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-guard-other-vm', 1, 'Attached', 'vm-other')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed other-VM observation");
+        // Enabled backup schedule reference.
+        sqlx::query(
+            "INSERT INTO backup_schedules \
+             (schedule_id, vm_id, volume_id, name, cron_expression, enabled) \
+             VALUES ('sch-guard-backup', 'vm-guard-backup', 'vol-guard-backup', \
+                     'backup', '0 * * * *', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed backup schedule");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = mock_lifecycle_agent();
+        let reconcile = MockReconcileAgent::default();
+        spawn_lifecycle_and_reconcile_agent(
+            &pattern,
+            "node-cr-guard",
+            lifecycle.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            lifecycle.delete_calls.lock().unwrap().is_empty(),
+            "every guard-violating candidate must be refused pre-send"
+        );
+        assert!(
+            reconcile
+                .volume_generation_observations
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "dispatch guards run before the generation backfill RPC"
+        );
+        for (case, expected_code) in cases {
+            let operation_id = format!("op-reclaim-guard-{case}");
+            let (status, _, error_message, retry_count, _, _) = op_row(&pool, &operation_id).await;
+            assert_eq!(status, "RetryPending", "{case}");
+            assert_eq!(retry_count, 1, "{case}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected_code),
+                "{case}: expected {expected_code}, got {error_message:?}"
+            );
+        }
+    }
+
+    /// #974: NFS create-reclaim dispatch resolves the cleanup export identity
+    /// (including a disabled export with matching identity) and carries the
+    /// exact create-side NFS block plus the create-reclaim identity.
+    #[tokio::test]
+    async fn create_reclaim_nfs_dispatch_uses_cleanup_export_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-nfs").await;
+        set_node_authority(&pool, "node-cr-nfs", AUTHORITY_MODE_CORE_MANAGED).await;
+        seed_nfs_facts(
+            &pool,
+            "node-cr-nfs",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-cr-nfs",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        seed_create_reclaim_dispatch_rows(
+            &pool,
+            "node-cr-nfs",
+            "vm-cr-nfs",
+            "op-create-cr-nfs",
+            "op-reclaim-cr-nfs",
+            "vol-boot-cr-nfs",
+            "op-create-cr-nfs",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs', image_type = 'raw', \
+             migratable = 1, export_ref = 'exp-cr-nfs' \
+             WHERE volume_id = 'vol-boot-cr-nfs'",
+        )
+        .execute(&pool)
+        .await
+        .expect("shape NFS boot volume");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lifecycle = mock_lifecycle_agent();
+        let reconcile = MockReconcileAgent::default();
+        spawn_lifecycle_and_reconcile_agent(
+            &pattern,
+            "node-cr-nfs",
+            lifecycle.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let observations = reconcile
+            .volume_generation_observations
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].generation, 3);
+        let calls = lifecycle.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one NFS create-reclaim delete dispatch");
+        let request = &calls[0];
+        assert_eq!(request.backend_class, "nfs");
+        assert_eq!(request.volume_kind, "boot");
+        assert_eq!(request.expected_generation, 3);
+        assert_eq!(
+            request.create_reclaim_operation_id.as_deref(),
+            Some("op-create-cr-nfs")
+        );
+        assert_eq!(request.create_reclaim_vm_id.as_deref(), Some("vm-cr-nfs"));
+        assert_eq!(
+            request.volume_spec_json,
+            br#"{"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#
+                .to_vec(),
+            "the cleanup dispatch must carry the exact create-side export identity"
+        );
+        let (status, ..) = op_row(&pool, "op-reclaim-cr-nfs").await;
+        assert_eq!(status, "Succeeded");
     }
 
     // ============================================================

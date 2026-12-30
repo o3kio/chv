@@ -1576,6 +1576,8 @@ impl NodeClient {
         expected_generation: u64,
         owner_id: &str,
         volume_kind: &str,
+        create_reclaim_operation_id: Option<&str>,
+        create_reclaim_vm_id: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::DeleteVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1592,6 +1594,8 @@ impl NodeClient {
             expected_generation,
             owner_id: owner_id.to_string(),
             volume_kind: volume_kind.to_string(),
+            create_reclaim_operation_id: create_reclaim_operation_id.map(str::to_owned),
+            create_reclaim_vm_id: create_reclaim_vm_id.map(str::to_owned),
         };
         let method = "delete_volume";
         let span = tracing::info_span!("delete_volume", operation_id);

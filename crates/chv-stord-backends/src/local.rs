@@ -2032,6 +2032,90 @@ impl LocalFileBackend {
                 });
             }
         }
+        // #974: an interrupted/partial create or conversion at this exact
+        // locator can leave publisher temp siblings (`{dest}.{pid}.part` is
+        // actually `.{dest}.{pid}.part`) or the qcow2->raw conversion temp
+        // (`{dest}.raw` via `with_extension("img.raw")`). Remove only those
+        // exact-locator residues; an absent carrier above is still success.
+        let cleanup_path = path.clone();
+        let cleanup_volume_id = volume_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), ChvError> {
+            let volume_id = cleanup_volume_id.as_str();
+            let dest_file = cleanup_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if dest_file.is_empty() {
+                return Ok(());
+            }
+            let prefix = format!(".{dest_file}.");
+            let directory = cleanup_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut residues = Vec::new();
+            match std::fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with(&prefix)
+                            && name.ends_with(".part")
+                            && entry
+                                .file_type()
+                                .map(|kind| kind.is_file())
+                                .unwrap_or(false)
+                        {
+                            residues.push(entry.path());
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to scan volume directory {} for partial residue: {}",
+                            directory.display(),
+                            error
+                        ),
+                    });
+                }
+            }
+            let convert_temp = cleanup_path.with_extension("img.raw");
+            if convert_temp != cleanup_path {
+                residues.push(convert_temp);
+            }
+            for residue in residues {
+                match std::fs::remove_file(&residue) {
+                    Ok(()) => {
+                        info!(
+                            volume_id,
+                            path = %residue.display(),
+                            "removed partial volume residue at the exact destroy locator"
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!(
+                                "failed to remove partial volume residue {}: {}",
+                                residue.display(),
+                                error
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error while cleaning partial residue: {error}"),
+        })??;
         // A destroy leaves no open handle behind by contract (stord
         // refuses while a session exists), but drop any dirty tracker
         // keyed on this volume's handle shape anyway so a stale tracker
@@ -7117,6 +7201,57 @@ mod tests {
             .await
             .unwrap();
         assert!(!img.exists());
+    }
+
+    #[tokio::test]
+    async fn local_backend_destroy_removes_exact_partial_and_conversion_residue() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let img = dir.path().join("vol-part.img");
+        let part = dir.path().join(".vol-part.img.4242.part");
+        let convert = dir.path().join("vol-part.img.raw");
+        let unrelated = dir.path().join("other.img");
+        let unrelated_temp = dir.path().join(".vol-part.img.4242.tmp");
+        std::fs::write(&img, b"partial carrier").unwrap();
+        std::fs::write(&part, b"partial publish").unwrap();
+        std::fs::write(&convert, b"partial conversion").unwrap();
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        std::fs::write(&unrelated_temp, b"unrelated temp").unwrap();
+
+        backend
+            .destroy("vol-part", &carrier_locator("vol-part"))
+            .await
+            .unwrap();
+        assert!(!img.exists(), "the exact-locator carrier must be removed");
+        assert!(
+            !part.exists(),
+            "the exact-locator publisher .part must be removed"
+        );
+        assert!(
+            !convert.exists(),
+            "the exact-locator conversion temp must be removed"
+        );
+        assert!(
+            unrelated.exists(),
+            "destroy must not widen beyond the exact destroy locator"
+        );
+        assert!(
+            unrelated_temp.exists(),
+            "only the exact publisher .part shape is residue"
+        );
+
+        // Residue-only create failure: the carrier itself is absent, but the
+        // exact partial artifacts still converge through idempotent destroy.
+        let residue_part = dir.path().join(".vol-residue.img.99.part");
+        let residue_convert = dir.path().join("vol-residue.img.raw");
+        std::fs::write(&residue_part, b"partial publish").unwrap();
+        std::fs::write(&residue_convert, b"partial conversion").unwrap();
+        backend
+            .destroy("vol-residue", &carrier_locator("vol-residue"))
+            .await
+            .unwrap();
+        assert!(!residue_part.exists());
+        assert!(!residue_convert.exists());
     }
 
     #[tokio::test]

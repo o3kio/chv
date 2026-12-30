@@ -38,6 +38,17 @@ pub enum RuntimeFailure {
     /// #1080 F1: the caller's `expected_generation` did not match this node's
     /// authoritative last-observed volume generation (or none was observed).
     VolumeGenerationMismatch,
+    /// #974: the optional boot-reclaim identity pair is absent/mismatched/
+    /// unsafe for a boot/NULL-kind delete, or present on an ordinary delete.
+    CreateReclaimIdentityInvalid,
+    /// #974: the durable create locator shape for a boot-reclaim delete cannot
+    /// be proven (unsupported class, unsafe/escaping path, incomplete export
+    /// identity, or explicit/unknown locator).
+    CreateReclaimLocatorUnproven,
+    /// #974: the create-reclaim generation pair is not a fresh tombstone
+    /// (source/desired generation must be strictly greater than the caller's
+    /// expected/current generation).
+    CreateReclaimGenerationInvalid,
     /// B3: an attached-volume resize must carry the durable attached VM id
     /// when attachment evidence names an owner.
     ResizeAttachmentRequired,
@@ -290,6 +301,9 @@ impl RuntimeFailure {
             Self::SnapshotInUse => "SNAPSHOT_IN_USE",
             Self::VolumeInUse => "VOLUME_IN_USE",
             Self::VolumeGenerationMismatch => "VOLUME_GENERATION_MISMATCH",
+            Self::CreateReclaimIdentityInvalid => "CREATE_RECLAIM_IDENTITY_INVALID",
+            Self::CreateReclaimLocatorUnproven => "CREATE_RECLAIM_LOCATOR_UNPROVEN",
+            Self::CreateReclaimGenerationInvalid => "CREATE_RECLAIM_GENERATION_INVALID",
             Self::ResizeAttachmentRequired => "RESIZE_ATTACHED_VM_REQUIRED",
             Self::ResizeAttachmentMismatch => "RESIZE_ATTACHED_VM_MISMATCH",
             Self::ResizeAttachmentAmbiguous => "RESIZE_ATTACHMENT_AMBIGUOUS",

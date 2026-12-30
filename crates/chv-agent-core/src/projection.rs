@@ -2646,6 +2646,8 @@ mod tests {
             migratable: None,
             owner_id: "u-operator".to_string(),
             volume_kind: "data".to_string(),
+            create_reclaim_operation_id: None,
+            create_reclaim_vm_id: None,
         }
     }
 

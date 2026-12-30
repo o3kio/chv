@@ -862,3 +862,92 @@ async fn vm_create_nfs_export_ref_refuses_unknown_disabled_and_non_nfs() {
         assert_create_journaled_nothing(&state).await;
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// #974: BFF create_vm writes the immutable create-transaction marker tying
+// the optimistic boot volume to the exact same-transaction CreateVm operation,
+// and a rolled-back create writes no marker.
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn vm_create_writes_create_operation_marker_and_rollback_writes_none() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-marked-974","image_ref":"/tmp/x.img"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm create body: {body}");
+    let (marker, operation_id, create_resource_id): (Option<String>, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT vds.create_operation_id AS marker_id, \
+                    o.operation_id AS operation_id, o.resource_id AS resource_id \
+             FROM volume_desired_state vds \
+             JOIN volumes v ON v.volume_id = vds.volume_id \
+             JOIN operations o ON o.operation_id = vds.create_operation_id \
+             WHERE v.display_name = 'vm-marked-974-disk' \
+               AND o.operation_type = 'CreateVm'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("marker points at same-transaction CreateVm operation");
+    assert_eq!(marker.as_deref(), Some(operation_id.as_str()));
+    let vm_id: String =
+        sqlx::query_scalar("SELECT vm_id FROM vms WHERE display_name = 'vm-marked-974'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("read vm id");
+    assert_eq!(create_resource_id.as_deref(), Some(vm_id.as_str()));
+
+    // Force a post-insert failure later in the same transaction (a tombstoned
+    // network reference refuses after the volume/VDS inserts). The whole
+    // transaction rolls back: no VM, volume, desired state, or marker.
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name) VALUES ('net-dead-974', 'dead-974')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed tombstoned network");
+    sqlx::query(
+        "INSERT INTO network_desired_state (network_id, desired_generation, desired_status) \
+         VALUES ('net-dead-974', 2, 'Deleting')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("mark network deleting");
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-rolled-back-974","image_ref":"/tmp/x.img","network_id":"net-dead-974"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "rollback trigger refused: {body}"
+    );
+    let rolled_back_vms: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM vms WHERE display_name = 'vm-rolled-back-974'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("count rolled back vm");
+    assert_eq!(rolled_back_vms, 0);
+    let rolled_back_markers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_desired_state vds \
+         JOIN volumes v ON v.volume_id = vds.volume_id \
+         WHERE v.display_name = 'vm-rolled-back-974-disk' \
+            OR vds.create_operation_id LIKE 'create-vm-%' \
+               AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id = vds.create_operation_id)",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("count orphan markers");
+    assert_eq!(
+        rolled_back_markers, 0,
+        "rolled-back create writes no marker"
+    );
+}

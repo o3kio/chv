@@ -764,6 +764,13 @@ Maintainers recorded the plan §1.3 decision on 2026-12-29 in the
    free CP slot, coordinates with `#1256` slice 3, updates the migration
    table, and pins the immutable migration before use.
 
+Implementation slot outcome (Wave 10 L9, 2026-12-29): `#1350` claims CP `0117`;
+this slice adds only CP `0118_volume_create_operation_identity.sql` for the
+nullable immutable `volume_desired_state.create_operation_id` marker and its
+immutability trigger, with no Core migration. The migration is pinned in
+`tests/fixtures/immutable-migrations.sha256` and recorded in the Phase D
+migration table.
+
 Implementation remains a separate reviewed slice with safe
 non-materialisation proof, `DeleteVolume` lifecycle for any partially
 materialised artifact, high-risk data-protection disclosure, and

@@ -6072,6 +6072,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     volume_spec_json: inner.volume_spec_json.clone(),
                     owner_id: inner.owner_id.clone(),
                     volume_kind: inner.volume_kind.clone(),
+                    create_reclaim_operation_id: inner.create_reclaim_operation_id.clone(),
+                    create_reclaim_vm_id: inner.create_reclaim_vm_id.clone(),
                 },
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -6091,6 +6093,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     receiver_url: String::new(),
                 }),
             }));
+        }
+        // #974: the legacy direct-stord path grants no boot-reclaim
+        // authority and never falls back from a Core-managed refusal. A
+        // request carrying the additive create-reclaim identity is a typed
+        // refusal here rather than a relative-locator delete of a boot volume.
+        if inner.create_reclaim_operation_id.is_some() || inner.create_reclaim_vm_id.is_some() {
+            return Err(Status::failed_precondition(
+                "CREATE_RECLAIM_CORE_AUTHORITY_REQUIRED: create-reclaim boot-volume delete \
+                 requires explicit core-managed node authority; the legacy direct-stord path \
+                 is not authorized and will not guess an embedded locator",
+            ));
         }
         // The volume id becomes a path component of the destroy
         // locator (`{volume_id}.img` under stord's runtime dir for

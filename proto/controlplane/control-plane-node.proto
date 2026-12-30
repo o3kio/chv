@@ -551,6 +551,14 @@ message DeleteVolumeRequest {
   // deletion is delete-only for standalone data volumes and fails closed unless
   // this is exactly "data"; the legacy non-core handler ignores it.
   string volume_kind = 8;
+  // #974: additive boot-reclaim identity. Present only on the deterministic
+  // create-reclaim DeleteVolume for an immutable-marked boot volume that never
+  // materialised. Both fields travel together; absent/empty keeps every other
+  // delete byte- and behavior-compatible. Core-managed nodes accept a
+  // boot/NULL volume_kind only when this safe pair is present and matches the
+  // operation subject.
+  optional string create_reclaim_operation_id = 9;
+  optional string create_reclaim_vm_id = 10;
 }
 
 // #355 (design docs/design/issue-355-network-policy-dispatch.md, §3
