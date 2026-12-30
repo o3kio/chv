@@ -952,6 +952,10 @@ role_scripts_dir=/opt/chv/scripts
             "ADR-029",
             "[CODE-SUPPORTED, UNQUALIFIED]",
             "#1348",
+            "never copy to join-mode nodes",
+            "online join flow",
+            "chvctl node join-token create",
+            "Legacy manual bootstrap flow",
         ):
             self.assertIn(needle, banner)
 

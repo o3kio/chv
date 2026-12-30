@@ -5130,16 +5130,20 @@ Console:        /ws/vms/... -> BFF 127.0.0.1:8080 through the TLS edge,
                 pending live qualification (ADR-029, #1348).
 Database:       ${CHV_DB_PATH}
 PKI:            ${CHV_CONFIG_DIR}/pki
-Shared secret:  ${CHV_CONFIG_DIR}/jwt.secret (copy to each node, root:chv 0640)
+Shared secret:  ${CHV_CONFIG_DIR}/jwt.secret (legacy manual node flow only; never copy to join-mode nodes)
 
-Next: mint one bootstrap credential + token per node, then install the node.
-The helper paths below are absolute, so they work from this release tarball or
-a repository checkout alike.
+Next: add nodes with the online join flow (WebUI Add host, or
+chvctl node join-token create). Join-mode nodes are written with
+console_enabled = false, never receive jwt.secret, and do not materialize it.
+
+Legacy manual bootstrap flow (still supported): mint one bootstrap credential
+and token per node, then install the node. The helper paths below are absolute,
+so they work from this release tarball or a repository checkout alike.
 
   ${role_scripts_dir}/mint-node-bootstrap.sh ${CHV_CONFIG_DIR}/pki <node-id> /root/<node-id>-bootstrap
 
 That prints the certificate/key paths, a one-time token, and the exact SQLite
-insert for this control plane. Copy these to the node:
+insert for this control plane. For the legacy manual flow, copy these to the node:
 
   cp-server-ca.crt   cp-client-ca.crt
   bootstrap-<node-id>.crt

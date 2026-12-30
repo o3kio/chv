@@ -654,8 +654,9 @@ pub struct AgentServer {
     pub cache_path: Option<std::path::PathBuf>,
     pub runtime_dir: std::path::PathBuf,
     /// Shared console/boot-log security core (#1348). `None` leaves the
-    /// `ConsoleService` RPCs typed-unavailable; the production agent always
-    /// installs it and advertises the capability token.
+    /// `ConsoleService` RPCs typed-unavailable; the production agent installs
+    /// it only when `console_rpc_available()` is true and advertises the
+    /// capability token only in that case.
     console_server: Option<crate::console_server::ConsoleServer>,
     /// #379 DP5: the node's stord backend info (class + LVM volume
     /// group, from `AgentConfig.stord_config_path`) — the source the

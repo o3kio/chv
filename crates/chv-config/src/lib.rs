@@ -1626,11 +1626,12 @@ pub struct AgentConfig {
     pub nwd_config_path: Option<PathBuf>,
     #[serde(default = "default_console_bind")]
     pub console_bind: String,
-    /// Whether this agent serves the VM serial-console endpoint. Defaults to
-    /// `true` for legacy/all-in-one installs. Joined compute nodes set this to
-    /// `false`: they do not receive the shared console JWT secret, and the
-    /// console endpoint stays explicitly unavailable until per-node console
-    /// trust is rolled out (ADR-029 §6.1).
+    /// Whether this agent serves the legacy VM serial-console WebSocket
+    /// endpoint. Defaults to `true` for legacy/all-in-one installs. Joined
+    /// compute nodes set this to `false`: they do not receive the shared
+    /// console JWT secret, and the legacy listener/HS256 fallback stays
+    /// unavailable. Hardened managed console/boot-log RPCs still require
+    /// `[secrets] console_ticket_verify_key_path` (ADR-029 §6.1).
     #[serde(default = "default_console_enabled")]
     pub console_enabled: bool,
     #[serde(default = "default_agent_jwt_secret")]
@@ -1956,6 +1957,21 @@ impl AgentConfig {
     /// shared HS256 loopback/single-host compatibility mode.
     pub fn console_ticket_verify_key_path(&self) -> Option<PathBuf> {
         self.secrets.console_ticket_verify_key_path()
+    }
+
+    /// Whether this agent serves console/boot-log RPCs and advertises
+    /// `console.rpc-v1`.
+    ///
+    /// A configured per-node Ed25519 verification key enables the hardened
+    /// managed console even when the legacy WebSocket listener
+    /// (`console_enabled`) is disabled, which is the joined-node posture.
+    /// Without a verification key, only the legacy HS256 compatibility path
+    /// on an enabled single-host node is available; disabled and multi-host
+    /// nodes fail closed with typed `CONSOLE_UNAVAILABLE` and never fall back
+    /// to the shared or placeholder secret.
+    pub fn console_rpc_available(&self) -> bool {
+        self.console_ticket_verify_key_path().is_some()
+            || (self.console_enabled && self.deployment.topology != DeploymentTopology::MultiHost)
     }
 
     /// Legacy shared bearer token retained for single-host compatibility
@@ -5243,6 +5259,43 @@ nonsense = true
         );
         agent.secrets.console_ticket_verify_key_path = Some(PathBuf::new());
         assert_eq!(agent.console_ticket_verify_key_path(), None);
+    }
+
+    #[test]
+    fn console_rpc_availability_fails_closed_without_hardened_key_or_single_host_enable() {
+        // Legacy single-host default: loopback HS256 compatibility remains.
+        let agent = agent_with_master(TEST_MASTER);
+        assert!(agent.console_enabled);
+        assert!(agent.console_ticket_verify_key_path().is_none());
+        assert!(agent.console_rpc_available());
+
+        // Disabled joined node without per-node console trust: no RPC, no
+        // capability, and no fallback to the placeholder legacy secret.
+        let mut disabled = agent_with_master(TEST_MASTER);
+        disabled.console_enabled = false;
+        disabled.jwt_secret = String::new();
+        assert!(!disabled.console_rpc_available());
+
+        // Multi-host is never allowed to use the shared compatibility secret.
+        let mut multi_host_legacy = agent_with_master(TEST_MASTER);
+        multi_host_legacy.deployment.topology = DeploymentTopology::MultiHost;
+        assert!(multi_host_legacy.console_enabled);
+        assert!(!multi_host_legacy.console_rpc_available());
+
+        // Hardened per-node console trust enables the managed RPC path even
+        // when the legacy loopback listener stays disabled.
+        let mut hardened = agent_with_master(TEST_MASTER);
+        hardened.console_enabled = false;
+        hardened.jwt_secret = String::new();
+        hardened.secrets.console_ticket_verify_key_path =
+            Some(PathBuf::from("/etc/chv/certs/console-ticket-verify.pub"));
+        assert!(hardened.console_rpc_available());
+
+        let mut hardened_multi_host = hardened.clone();
+        hardened_multi_host.deployment.topology = DeploymentTopology::MultiHost;
+        assert!(hardened_multi_host.console_rpc_available());
+        hardened.secrets.console_ticket_verify_key_path = Some(PathBuf::new());
+        assert!(!hardened.console_rpc_available());
     }
 
     #[test]

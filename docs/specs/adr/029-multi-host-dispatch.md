@@ -445,7 +445,13 @@ is opened and the browser never talks to `chv-agent` directly (ADR-044).
   `/etc/chv/jwt.secret`; hardened console access requires the configured
   CP/agent console key material, never the shared symmetric secret. Skipping
   the console secret materialization is deliberate and is not a silent
-  fallback to the shared symmetric secret.
+  fallback to the shared symmetric secret. With `console_enabled = false` the
+  legacy loopback listener stays off; a configured
+  `console_ticket_verify_key_path` enables only the hardened EdDSA RPC path
+  and its `console.rpc-v1` advertisement. Without that verification key, a
+  disabled or multi-host agent installs no console service, advertises no
+  console capability, returns typed `CONSOLE_UNAVAILABLE`, and refuses the
+  legacy HS256 fallback.
 
 #### 6.2 Per-node agent dispatch credential (implemented, #1054)
 

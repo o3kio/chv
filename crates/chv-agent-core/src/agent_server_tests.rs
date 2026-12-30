@@ -25679,6 +25679,31 @@ async fn exercise_read_boot_log(
 }
 
 #[tokio::test]
+async fn console_rpc_without_installed_console_server_is_typed_unavailable() {
+    let runtime_dir = tempfile::tempdir().expect("tempdir");
+    let vm_runtime = VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default()));
+    let server = AgentServer::new(
+        Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1"))),
+        vm_runtime,
+        std::path::PathBuf::from("/run/chv/stord/api.sock"),
+        std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+        None,
+        runtime_dir.path().to_path_buf(),
+    );
+    let status = <AgentServer as proto::console_service_server::ConsoleService>::read_boot_log(
+        &server,
+        Request::new(console_log_request("vm-1", "ticket")),
+    )
+    .await
+    .expect_err("console RPC must fail closed without an installed console server");
+    assert_eq!(
+        refusal_code_of(&status),
+        Some("CONSOLE_UNAVAILABLE"),
+        "missing console service must return typed CONSOLE_UNAVAILABLE"
+    );
+}
+
+#[tokio::test]
 async fn console_rpc_read_boot_log_parity_over_uds_and_mtls() {
     let runtime_dir = tempfile::tempdir().expect("tempdir");
     write_test_boot_log(runtime_dir.path(), "vm-1", "line-1\nline-2\nline-3");

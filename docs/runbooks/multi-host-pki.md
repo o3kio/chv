@@ -220,8 +220,10 @@ no longer requires minting these files by hand on the control-plane host:
 Both paths are fresh-host-only and do not rewrite an existing control plane or
 restart cluster services. Joined nodes are configured with
 `console_enabled = false`, omit `jwt.secret`, and never materialize it; the
-serial console is explicitly unavailable until per-node console trust lands
-(ADR-029 §6.1). Managed certificates carry OU `chv-cert-class=managed` and are
+legacy serial-console listener and shared-secret fallback are unavailable, and
+the managed console stays unavailable until the operator configures
+`[secrets] console_ticket_verify_key_path` (the hardened EdDSA RPC path;
+ADR-029 §6.1). Managed certificates carry OU `chv-cert-class=managed` and are
 the only class accepted for steady-state, rotation, and report RPCs.
 Bootstrap-class certificates are accepted only for `EnrollNode`; unmarked
 legacy certificates remain accepted only while the explicit compatibility gate
@@ -352,8 +354,10 @@ advertise_address = "10.44.0.11"
 two public CP CA certificates. It never mints a certificate on the node: the
 node CA private key must stay on the control-plane host. Join-bundle/join-token
 role installs write `console_enabled = false`, omit `jwt_secret` entirely, and
-rely on the helper-staged identity generation; the console reports unavailable
-rather than loading a shared symmetric secret.
+rely on the helper-staged identity generation; without a configured
+`console_ticket_verify_key_path` the console reports typed
+`CONSOLE_UNAVAILABLE` and no `console.rpc-v1` capability rather than loading a
+shared symmetric secret.
 
 The agent refuses to start when:
 

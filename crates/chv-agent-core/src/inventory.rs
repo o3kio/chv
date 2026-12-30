@@ -88,6 +88,10 @@ pub struct InventoryReporter {
     /// not a public compatibility-matrix token and is withdrawn immediately
     /// on downgrade/absence because every inventory replaces the cached fact.
     compute_reservation_support: bool,
+    /// Whether this process actually serves the console/boot-log RPCs
+    /// (#1348). Default false so callers cannot advertise `console.rpc-v1`
+    /// without explicitly enabling a configured console service.
+    console_rpc_available: bool,
 }
 
 impl InventoryReporter {
@@ -102,6 +106,7 @@ impl InventoryReporter {
             network_features: chv_config::NetworkFeatures::default(),
             migration_tls_paths: Arc::new(RwLock::new(None)),
             compute_reservation_support: false,
+            console_rpc_available: false,
         }
     }
 
@@ -173,6 +178,14 @@ impl InventoryReporter {
     /// adapter, Core runtime and CH payload carriage may pass `true`.
     pub fn with_compute_reservation_support(mut self, supported: bool) -> Self {
         self.compute_reservation_support = supported;
+        self
+    }
+
+    /// Set whether this process actually serves console/boot-log RPCs
+    /// (#1348). Only callers that install a configured `ConsoleServer` may
+    /// pass `true`; the resulting inventory advertises `console.rpc-v1`.
+    pub fn with_console_rpc_available(mut self, available: bool) -> Self {
+        self.console_rpc_available = available;
         self
     }
 
@@ -332,14 +345,18 @@ impl InventoryReporter {
         // agents serve the Core migration lane; explicit `legacy` authority
         // advertises no migration token so a CP that understands shared mode
         // refuses dispatch instead of falling back to legacy pause-first.
-        // The console/boot-log gRPC `ConsoleService` is implemented by the
-        // shared agent listener in every authority mode (#1348). Advertising
-        // the token lets the control-plane BFF route remote consoles and boot
-        // logs over the existing mTLS/UDS listener, while old agents without
-        // the token fail closed instead of falling back to a node console
-        // port.
-        let mut feature_capabilities =
-            vec![chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string()];
+        // The console/boot-log gRPC `ConsoleService` is served by the shared
+        // agent listener (#1348) only when this process actually installed
+        // console trust. Advertising the token lets the control-plane BFF
+        // route remote consoles and boot logs over the existing mTLS/UDS
+        // listener; disabled/untrusted agents must not advertise it and old
+        // agents without the token fail closed instead of falling back to a
+        // node console port.
+        let mut feature_capabilities = Vec::new();
+        if self.console_rpc_available {
+            feature_capabilities
+                .push(chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string());
+        }
         if matches!(
             self.authority_mode,
             AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative
@@ -773,6 +790,7 @@ mod tests {
         ] {
             let versions = InventoryReporter::new("n", "h")
                 .with_authority_mode(mode.clone())
+                .with_console_rpc_available(true)
                 .build_versions();
             assert_eq!(
                 versions.feature_capabilities,
@@ -789,11 +807,46 @@ mod tests {
         assert_eq!(
             InventoryReporter::new("n", "h")
                 .with_authority_mode(AgentAuthorityMode::Legacy)
+                .with_console_rpc_available(true)
                 .build_versions()
                 .feature_capabilities,
             vec![chv_common::console_ticket::CONSOLE_RPC_CAPABILITY.to_string()],
             "legacy mode must advertise only the shared console RPC capability"
         );
+    }
+
+    #[test]
+    fn inventory_advertises_console_rpc_only_when_console_service_is_available() {
+        for mode in [
+            AgentAuthorityMode::Legacy,
+            AgentAuthorityMode::CoreManaged,
+            AgentAuthorityMode::CoreNative,
+        ] {
+            let unavailable = InventoryReporter::new("n", "h")
+                .with_authority_mode(mode.clone())
+                .build_versions();
+            assert!(
+                unavailable
+                    .feature_capabilities
+                    .iter()
+                    .all(|token| token != chv_common::console_ticket::CONSOLE_RPC_CAPABILITY),
+                "{mode:?} must not advertise console.rpc-v1 when the console service is unavailable"
+            );
+
+            let available = InventoryReporter::new("n", "h")
+                .with_authority_mode(mode.clone())
+                .with_console_rpc_available(true)
+                .build_versions();
+            assert_eq!(
+                available
+                    .feature_capabilities
+                    .iter()
+                    .filter(|token| *token == chv_common::console_ticket::CONSOLE_RPC_CAPABILITY)
+                    .count(),
+                1,
+                "{mode:?} must advertise console.rpc-v1 exactly once when the service is installed"
+            );
+        }
     }
 
     #[test]
