@@ -1,0 +1,70 @@
+{
+  "schema": "chv-nested-lab-topology-v1",
+  "lab_state_schema": "chv-nested-lab-state-v1",
+  "lab_marker": "chv-nested-lab-disposable-v1",
+  "prefixes": {
+    "bridge": "br-lab-",
+    "tap": "tap-n"
+  },
+  "protected": {
+    "interfaces": ["eth0"],
+    "cidrs": ["10.1.199.0/24"]
+  },
+  "node_defaults": {
+    "vcpus": 6,
+    "memory_gb": 8,
+    "disk_gb": 12,
+    "kernel_cmdline": "root=/dev/vda1 ro console=ttyS0"
+  },
+  "host_reserve": {
+    "vcpus": 2,
+    "memory_mib": 4096,
+    "disk_gib": 5
+  },
+  "network_order": ["management", "storage", "migration"],
+  "networks": {
+    "management": {
+      "bridge": "br-lab-mgmt",
+      "host_cidr": "192.168.122.0/24",
+      "host_address": "192.168.122.1/24",
+      "node_prefix": "192.168.122",
+      "octet_base": 10,
+      "tap_suffix": "mgmt",
+      "iface_name": "mgmt0",
+      "mac_suffix": 1,
+      "default_route": true
+    },
+    "storage": {
+      "bridge": "br-lab-storage",
+      "host_cidr": "192.168.123.0/24",
+      "host_address": "192.168.123.1/24",
+      "node_prefix": "192.168.123",
+      "octet_base": 10,
+      "tap_suffix": "stor",
+      "iface_name": "storage0",
+      "mac_suffix": 2,
+      "default_route": false
+    },
+    "migration": {
+      "bridge": "br-lab-mig",
+      "host_cidr": "10.77.0.0/24",
+      "host_address": "10.77.0.1/24",
+      "node_prefix": "10.77.0",
+      "octet_base": 10,
+      "tap_suffix": "mig",
+      "iface_name": "migration0",
+      "mac_suffix": 3,
+      "default_route": false
+    }
+  },
+  "profiles": {
+    "3-node": {
+      "node_count": 3,
+      "control_plane_node": "node2"
+    },
+    "5-node": {
+      "node_count": 5,
+      "control_plane_node": "node2"
+    }
+  }
+}

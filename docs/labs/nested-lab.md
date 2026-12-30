@@ -6,6 +6,13 @@ It is **lab infrastructure**, not a product feature and not a qualification
 lane. Nothing here makes a production, HA, NFS, or live-migration claim.
 
 - Evidence: [`docs/evidence/cluster-1.0/E12-nested-lab.md`](../evidence/cluster-1.0/E12-nested-lab.md)
+- Harness slice (#480, code/offline-test only; **no live run**):
+  [`scripts/labs/nested-lab/nested_lab.py`](../../scripts/labs/nested-lab/nested_lab.py),
+  [`topology.json`](../../scripts/labs/nested-lab/topology.json), and the
+  declared scenario/failure matrix in
+  [`nested-lab-matrix.md`](nested-lab-matrix.md). The manual runbook below is
+  the existing three-node lab path; the harness slice adds no live evidence
+  and no qualification claim.
 - Host lab root in this run: `/tmp/opencode/lab`
 - Worktree used for repo changes: `/tmp/opencode/chv-lab`
 
@@ -411,6 +418,11 @@ Keep the disk images if you want to preserve node state; delete
 
 - Lab-only, nested KVM. This is **not** bare-metal qualification and makes no
   production or KVM-qualified claim.
+- The repeatable harness slice under `scripts/labs/nested-lab/` is code and
+  offline-test only: its provision/deprovision/cleanup paths and 5-node
+  topology have **not** been live-verified, and it adds no qualification
+  claim. See [`nested-lab-matrix.md`](nested-lab-matrix.md) for the declared,
+  unrun scenario/failure matrix.
 - No NFS/shared storage, no live migration, no 3-/5-node cluster qualification.
 - Cloud Hypervisor v55 does not open qcow2 backing chains; every writable disk
   must be standalone.
