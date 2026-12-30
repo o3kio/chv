@@ -268,13 +268,13 @@ else
   echo "TLS-EDGE-NGINX-TLS-BAD" >> "\$out"
 fi
 if grep -Fq 'map \$http_upgrade \$connection_upgrade' /tmp/tls-nginx.conf \
-    && grep -Fq 'map \$request_uri \$ws_backend' /tmp/tls-nginx.conf \
-    && grep -Fq 'rewrite ^/ws/vms/[^/]+/(.*)\$ /vms/\$1 break;' /tmp/tls-nginx.conf \
-    && grep -Fq 'proxy_pass http://\$ws_backend;' /tmp/tls-nginx.conf \
+    && grep -Fq 'location ~ ^/ws/vms/[^/]+/[^/]+/console\$' /tmp/tls-nginx.conf \
+    && grep -Fq 'proxy_pass http://127.0.0.1:8080;' /tmp/tls-nginx.conf \
     && grep -Fq 'proxy_set_header Upgrade \$http_upgrade;' /tmp/tls-nginx.conf \
     && grep -Fq 'proxy_set_header Connection \$connection_upgrade;' /tmp/tls-nginx.conf \
-    && grep -Fq 'location ~ ^/ws/vms/' /tmp/tls-nginx.conf \
-    && grep -Fq 'proxy_set_header X-Forwarded-Proto \$scheme;' /tmp/tls-nginx.conf; then
+    && grep -Fq 'proxy_set_header X-Forwarded-Proto \$scheme;' /tmp/tls-nginx.conf \
+    && ! grep -Fq 'rewrite ^/ws/vms/' /tmp/tls-nginx.conf \
+    && ! grep -Fq 'proxy_pass http://\$ws_backend;' /tmp/tls-nginx.conf; then
   echo "TLS-EDGE-WSS-PROXY-OK" >> "\$out"
 else
   echo "TLS-EDGE-WSS-PROXY-BAD" >> "\$out"

@@ -460,44 +460,53 @@ policy above applies. Verify the VM's state before issuing another NMI.
   Destructive confirmation is required (typed snapshot id or `--yes`). Delete
   is synchronous and returns no `task_id`: no polling occurs, no task id is
   fabricated, and `--timeout` is still validated when `--wait` is set.
-- `chvctl vm console <vm_id>` — interactive serial console over the node
-  agent WebSocket. The CLI fetches `GET /v1/vms/{vm_id}/console-url`
-  (`{vm_id, node_id, url, token, expires_at}`), resolves relative proxied URLs
-  against the configured BFF base (`http`→`ws`, `https`→`wss`), and connects
-  with the short-lived token as the WebSocket subprotocol (`Sec-WebSocket-
-  Protocol`), never in the URL/query string. Stdin bytes are relayed as binary
-  frames and PTY output is written raw to stdout; `Ctrl-]` (`0x1D`) detaches
-  cleanly (also closes on stdin EOF). Non-TTY/simple stdin is supported; raw
-  terminal mode is used only when stdin is a TTY. `--output json|yaml` is
-  refused locally with a usage error (stdout would be raw console data); use
-  `vm boot-log` for machine-readable output. Connection failures include a
-  hint to check that the VM is running and the node agent/address is
-  reachable. There is no BFF `/ws/vms/...` proxy route in this tree, so
-  relative proxied URLs require an external proxy to be configured.
+- `chvctl vm console <vm_id>` — interactive serial console. The CLI fetches
+  `GET /v1/vms/{vm_id}/console-url` (`{vm_id, node_id, url, token, expires_at}`),
+  resolves relative same-origin URLs against the configured BFF base
+  (`http`→`ws`, `https`→`wss`), and connects with the short-lived,
+  single-use, node-scoped console ticket as the WebSocket subprotocol
+  (`Sec-WebSocket-Protocol`), never in the URL/query string. The BFF route
+  `/ws/vms/{node_id}/{vm_id}/console` is served on the existing HTTP listener
+  behind the TLS edge; the BFF authenticates the session, enforces
+  `require_vm_owner`, validates the path `node_id` against `live_vms`, and
+  bridges over the existing control-plane → agent mTLS gRPC (`[agent.grpc]`,
+  default `:9443`) on multi-host or the existing Unix socket on single-host.
+  There is **no new node port**; `console_bind = "127.0.0.1:8444"` remains
+  the loopback default for all-in-one and node roles and must never be
+  exposed. Only the existing management mTLS `:9443` may be reachable from
+  the control plane to nodes, restricted to the control-plane/management
+  network; never open `8444` remotely for this feature. The agent revalidates
+  the ticket and its mTLS/credential identity. The managed relay is gated on
+  hardened ticket signing keys and the owning node advertising
+  `console.rpc-v1`; old agents fail closed with typed
+  `CONSOLE_ROUTE_UNAVAILABLE` and never fall back to `:8444`. Stdin bytes are
+  relayed as binary frames and PTY output is written raw to stdout; `Ctrl-]`
+  (`0x1D`) detaches cleanly (also closes on stdin EOF). Non-TTY/simple stdin
+  is supported; raw terminal mode is used only when stdin is a TTY.
+  `--output json|yaml` is refused locally with a usage error (stdout would be
+  raw console data); use `vm boot-log` for machine-readable output.
+  Connection failures include a hint to check that the VM is running and the
+  owning node/agent is reachable.
 - `chvctl vm boot-log <vm_id> [--follow] [--interval <secs>]` — fetch the
   tailed serial console log via `POST /v1/vms/console` (`{"vm_id": ...}`,
-  response `{vm_id, content, lines}`). For a VM owned by a node with a
-  routable agent address the BFF fetches `GET /vms/{vm_id}/console-log` from
-  that owning agent over its console listener (tries `agent_ws_address`, then
-  `agent_advertise_addr`, then `agent_grpc_address`, using the first parseable
-  usable endpoint and skipping blank or unparseable values; paths stripped;
-  explicit http/ws port 80, https/wss port 443, scheme-less 8444)
-  using a short-lived single-use read-only `chv:console-log` bearer token and
-  reads the JSON body with a 2 MiB cap. The local runtime directory is only a
-  fallback for legacy VMs with no owning node or live `agent_transport =
-  'unix'` nodes with all endpoint columns blank. Remote route failures
-  (unreachable agent, non-2xx, invalid/oversized response), nodes with at
-  least one nonblank endpoint column but no parseable usable endpoint, and
-  `tcp` (or other non-`unix`) nodes without a parseable endpoint return a typed
-  `503 CONSOLE_ROUTE_UNAVAILABLE`; removed nodes are refused and never fall
-  back to a stale local file. Absent/deleted VMs are `404` for
-  admins and the VM owner; non-admin non-owners receive `403` because the
-  ownership check runs first. For multi-host boot logs each remote node must
-  set `agent.toml` `console_bind` to a management-reachable address/port
-  (default remains `127.0.0.1:8444` pending #1348), and a non-default console
-  port must be encoded in `agent_ws_address` because the advertise/grpc
-  fallbacks assume 8444. Without `--follow`, `table` prints the
-  raw content and `json`/`yaml` emits the response as one machine document.
+  response `{vm_id, content, lines}`). Boot-log reads are owner-authorized
+  (session authentication + `require_vm_owner`) and bounded, and read the
+  owning node's `console.log` tail through the agent over the existing
+  control-plane → agent mTLS gRPC (`:9443`) or Unix socket — it is no longer
+  a control-plane-local filesystem read. The BFF mints a separate
+  short-lived, single-use, node-scoped `aud = "chv:console-log"` ticket
+  (keeping the interactive ticket `jti` single-use) and requires the response
+  `vm_id` to match; the agent bounds the response (at most 256 KiB raw /
+  500 lines) and reports truncation metadata. Route, unreachable-agent,
+  invalid-response, removed-node, or missing-capability failures return typed
+  `503 CONSOLE_ROUTE_UNAVAILABLE` and never fall back to `:8444` or a stale
+  local file. Absent/deleted VMs are `404` for admins and the VM owner;
+  non-admin non-owners receive `403` because the ownership check runs first.
+  For the managed path keep `console_bind = "127.0.0.1:8444"` (loopback
+  default, must not be exposed) and restrict only the existing management
+  mTLS `:9443` to the control-plane/management network; never open `8444`
+  remotely for this feature. Without `--follow`, `table` prints the raw
+  content and `json`/`yaml` emits the response as one machine document.
   `--follow` polls every `--interval` seconds (default `2`; `0` is rejected
   locally), prints appended content or the whole changed tail, prints a
   polling (not streaming) notice to stderr, and stops cleanly on `Ctrl-C`.
@@ -2058,10 +2067,10 @@ quarantine directory manually after confirming the path.
 ### Web UI Blank or API Errors
 | Symptom | Fix |
 |---------|-----|
-| Blank page | Verify `index.html` exists in the configured UI dir (`/opt/chv/ui/` for manual installs, `/usr/share/chv/ui/` for packages); since #447 the control plane binary serves the tree — check `[webui] enabled = true` and matching `dir` in `/etc/chv/controlplane.toml`, then `journalctl -u chv-controlplane` (the startup line names the dir; a missing dir warns). Check the served `Content-Security-Policy` and browser console: the binary emits per-build inline-bootstrap hashes, so restart `chv-controlplane` after replacing the UI tree; never fix it with an nginx `root`/CSP-hash override. Basic WebUI/API access does not require nginx (binary `[http_tls]` works); nginx is only for the `/ws/` console proxy |
+| Blank page | Verify `index.html` exists in the configured UI dir (`/opt/chv/ui/` for manual installs, `/usr/share/chv/ui/` for packages); since #447 the control plane binary serves the tree — check `[webui] enabled = true` and matching `dir` in `/etc/chv/controlplane.toml`, then `journalctl -u chv-controlplane` (the startup line names the dir; a missing dir warns). Check the served `Content-Security-Policy` and browser console: the binary emits per-build inline-bootstrap hashes, so restart `chv-controlplane` after replacing the UI tree; never fix it with an nginx `root`/CSP-hash override. Basic WebUI/API access and the same-origin BFF `/ws/vms/...` console bridge do not require nginx (binary `[http_tls]` works); nginx is an optional proxy-only TLS edge. |
 | JSON parse error | Ensure the nginx `proxy_pass` has NO trailing slash after the port |
 | 502 Bad Gateway | Verify control plane is running: `systemctl status chv-controlplane` |
-| Console disconnected | Check the edge's WebSocket `/ws/` proxy config (the binary does not proxy `/ws/`); on `install.sh` hosts verify `/etc/nginx/conf.d/chv-console-backends.conf` maps the node's `node_id` to a reachable agent console `IP:port` literal (default `127.0.0.1:8444`; hostname values fail with 502 `no resolver defined`, and PCRE metacharacters in the node id must be escaped — `.` for installer-minted ids, all metacharacters for hand-minted ids) and run `nginx -t`; verify agent PTY process is running |
+| Console disconnected | Check that nginx or the binary TLS edge proxies `/ws/vms/{node_id}/{vm_id}/console` **unchanged** to the BFF on `127.0.0.1:8080` (not to agent `:8444`) with `Upgrade`/`Connection` headers and long read/send timeouts, and that `/internal/` returns 404. Verify hardened console-ticket signing is configured, the owning node advertises `console.rpc-v1`, the path `node_id` matches the VM's live node, and the existing management mTLS gRPC `:9443` (or single-host Unix socket) is reachable. Old agents return typed `503 CONSOLE_ROUTE_UNAVAILABLE`; never work around it by exposing `console_bind`/`:8444`, which stays `127.0.0.1:8444` loopback-only. Legacy `/etc/nginx/conf.d/chv-console-backends.conf` `$ws_backend` `IP:port` mappings are deprecated and not required by the managed path. Verify the agent PTY process is running. |
 | Browser shows CA warning / curl `SSL certificate problem` | The default edge cert is CHV-CA-signed: trust `/etc/chv/certs/ca.crt` (or `/etc/chv/pki/cp-server-ca.crt` on a multi-host `--role=control-plane` host) or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`. Verify with `curl --cacert /etc/chv/certs/ca.crt https://127.0.0.1/` (use the role CA path on a role host; never use `-k`) |
 | `:80` returns 301 to HTTPS | Expected under the D7 default. A plaintext deployment requires the explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install |
 | Secure cookie missing after login | Confirm `/etc/chv/webui.env` contains `CHV_COOKIE_SECURE=1` and the unit loads `EnvironmentFile=-/etc/chv/webui.env`; `CHV_COOKIE_SECURE=1` is required for `Secure` on session/logout cookies |
@@ -2506,8 +2515,8 @@ still pending"; only the current `phase` and placement tell you what happened.
 # Check cert files exist and are readable
 ls -la /etc/chv/certs/node.pem /etc/chv/certs/node-key.pem /etc/chv/certs/ca.pem
 
-# Test TLS handshake to a peer
-openssl s_client -connect <PEER_IP>:8444 \
+# Test TLS handshake to a peer (existing management mTLS listener)
+openssl s_client -connect <PEER_IP>:9443 \
   -cert /etc/chv/certs/node.pem \
   -key /etc/chv/certs/node-key.pem \
   -CAfile /etc/chv/certs/ca.pem
@@ -3094,9 +3103,16 @@ sudo systemctl start chv-controlplane
   redirect, and the binary-served `[webui]`/quick-install path via `[http_tls]`
   on `0.0.0.0:443`. Plaintext requires the explicit
   `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install (logged warning;
-  removes `/etc/chv/webui.env`). Keep firewall exposure restricted to `80/443`
-  plus the mTLS gRPC port as designed; never expose `8080`, `8443`, `8444`, or
-  the metrics ports beyond loopback/management networks.
+  removes `/etc/chv/webui.env`). Remote serial console and boot-log use the
+  existing control-plane → agent mTLS gRPC transport (`[agent.grpc]`, default
+  `:9443`) on multi-host and the existing Unix socket on single-host, bridged
+  by the BFF behind the TLS edge; there is **no new node port**. Keep firewall
+  exposure restricted to `80/443` plus the existing management mTLS port
+  (`:9443`, restricted to the control-plane/management network); never expose
+  `8080`, `8443`, `8444`, or the metrics ports beyond loopback/management
+  networks. `console_bind = "127.0.0.1:8444"` remains the loopback default for
+  all-in-one and node roles and must not be exposed; direct `:8444` access is
+  legacy/opt-in and requires explicit operator action.
 - **Edge certificate handling:** `/etc/chv/certs/edge.crt` is `0644 root:root`,
   `/etc/chv/certs/edge.key` is `0600 root:root` (nginx) or `0640 root:chv`
   (binary listener), and the private key is never logged. Operator-supplied
@@ -3187,19 +3203,33 @@ SELECT scope, COUNT(*) FROM api_tokens GROUP BY scope;
 
 Fix or recreate any row whose scope is not `full` or `readonly`.
 
-**Console tickets are audience-bound and out-of-URL.** Console tickets are
-minted with `aud: "chv:console"` and a 60-second TTL; session JWTs carry
-`aud: "chv:session"`. Each side enforces its own audience, so a session JWT
-or API token cannot open a console and a console ticket cannot be replayed
-against the session API. The agent reads the ticket from the
-`Sec-WebSocket-Protocol` handshake header, not from `?token=`. The BFF
-returns the URL and ticket separately; the UI calls
-`new WebSocket(url, [ticket])`. nginx forwards the subprotocol header by
-default. Read-only boot-log tickets use a separate
-`aud: "chv:console-log"` audience, a 5-second clock-skew leeway with `nbf`
-validation, and are single-use; the agent rejects each audience on the other
-endpoint. The agent console listener is plain HTTP/WS only (no built-in TLS);
-TLS/WSS must be terminated by an external proxy/LB in front of it.
+**Console tickets are audience-bound, node-scoped, and out-of-URL.** User
+session authentication plus `require_vm_owner` authorize console issuance;
+the browser receives a short-lived, single-use, node-scoped console ticket
+carried only in the `Sec-WebSocket-Protocol` handshake header, never in the
+URL/query string. Console tickets carry `aud: "chv:console"` (or
+`aud: "chv:console-log"` for boot-log), a short TTL with a small clock-skew
+leeway and `nbf` validation, a unique single-use `jti`, and a node binding;
+session JWTs carry `aud: "chv:session"`. Each side enforces its own audience,
+so a session JWT or API token cannot open a console and a console ticket
+cannot be replayed against the session API. The BFF resolves/validates the
+owning `node_id` from `live_vms` and refuses a path node mismatch with a typed
+error; the UI calls `new WebSocket(url, [ticket])`; nginx forwards the
+subprotocol header by default. The agent revalidates the ticket together with
+its mTLS/per-node credential identity, rejecting each audience on the other
+endpoint. Hardened Ed25519 per-node signing is required for the managed
+relay; legacy HS256 compatibility stays behind the legacy gate. Boot-log reads
+through `POST /v1/vms/console` are owner-authorized and bounded and read the
+owning node's `console.log` tail through the agent, not a control-plane-local
+filesystem read. `console_bind = "127.0.0.1:8444"` remains loopback-default
+and must not be exposed; legacy `agent_ws_address` and
+`/etc/nginx/conf.d/chv-console-backends.conf` direct-agent mappings are
+preserved only for explicit compatibility and are not required or configured
+by default. Multi-host console/boot-log via the managed bridge is
+`[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists;
+only the existing management mTLS `:9443` may be reachable from the control
+plane to nodes, restricted to the control-plane/management network; never
+open `8444` remotely for this feature.
 
 ---
 

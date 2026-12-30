@@ -3929,22 +3929,31 @@ map $http_upgrade $connection_upgrade {
 EOF
     chmod 0644 "${CHV_NGINX_DIR}/conf.d/chv-websocket-map.conf"
 
-    # Per-node serial-console backend map. Created once when absent and never
-    # overwritten on installer reruns: operator node_id -> backend mappings
-    # live here, while the site template below is installer-managed and
-    # rewritten on every run. It must stay in http context (conf.d is included
-    # before sites-enabled) and contain exactly one map $request_uri
-    # $ws_backend block. Fresh installs keep the single-host loopback default.
+    # LEGACY create-once drop-in: old direct-to-agent console map.
+    #
+    # The managed console/boot-log path proxies /ws/vms/... unchanged to the
+    # BFF on 127.0.0.1:8080 and routes over the existing agent mTLS gRPC/UDS
+    # channel; it does NOT reference $ws_backend or require per-node :8444
+    # entries. This file is still created only when absent and preserved on
+    # installer reruns so operators who still rely on legacy direct-agent
+    # routing do not lose mappings. Marked deprecated: remove it once no
+    # legacy mapping depends on it. Keep exactly one map block here (valid in
+    # nginx http context) so legacy configurations remain syntactically valid.
     local console_backends_conf="${CHV_NGINX_DIR}/conf.d/chv-console-backends.conf"
     if [ ! -e "$console_backends_conf" ] && [ ! -L "$console_backends_conf" ]; then
         cat > "$console_backends_conf" <<'EOF'
-# CHV serial-console backend map for nginx (managed by scripts/install.sh).
-# Created once when absent; installer reruns never overwrite operator mappings.
+# CHV LEGACY serial-console backend map for nginx (managed by install.sh).
+# DEPRECATED: the managed /ws/vms/... path now proxies to the BFF at
+# 127.0.0.1:8080 and routes to the owning agent over the existing mTLS/UDS
+# gRPC channel. This create-once file is preserved across installer reruns
+# for legacy direct-agent compatibility only; it is not referenced by the
+# managed site, is not required, and no per-node IP:8444 entries are required.
+# Remove it once no legacy mapping depends on it.
 #
-# Routes /ws/vms/{node_id}/... to that node's agent console backend. The
-# default is the single-host loopback agent. For multi-host, add one regex
-# entry per compute node using its nodes.node_id value and a console endpoint
-# reachable from this nginx host.
+# Old direct mode routes /ws/vms/{node_id}/... to that node's agent console
+# backend. The default remains the single-host loopback agent. For legacy
+# multi-host setups, add one regex entry per compute node using its
+# nodes.node_id value and a console endpoint reachable from this nginx host.
 #
 # Map values MUST be IP:port literals (for example 192.168.1.10:8444).
 # proxy_pass http://$ws_backend has no nginx resolver configured, so a
@@ -3962,16 +3971,15 @@ EOF
 # percent-encoded variants (for example node%2D1) do not match and fall
 # through to default.
 #
-# Security (ADR-029): nginx remains the only browser-facing surface. The
-# agent console is token-gated and must never be public. Restrict the agent
-# console port to the control-plane/nginx host or trusted management network
-# with a firewall; never expose it to untrusted clients. On a control-plane-
-# only host no local agent listens on 8444, so the loopback default is inert
-# until per-node mappings are added.
+# Security (ADR-029): console_bind remains 127.0.0.1:8444 by default and must
+# never be exposed on untrusted networks. Legacy direct-agent routing requires
+# explicit operator firewall/TLS work and is discouraged; the managed path
+# uses only the existing management mTLS port (:9443, restricted to the
+# control-plane/management network) or the single-host Unix socket.
 map $request_uri $ws_backend {
     default 127.0.0.1:8444;
 
-    # Per-node examples (uncomment and adapt; values are IP:port literals):
+    # Legacy per-node examples (uncomment and adapt; values are IP:port literals):
     # ~^/ws/vms/node-1/ 192.168.1.10:8444;
     # ~^/ws/vms/node-2/ 192.168.1.11:8444;
     # ~^/ws/vms/node\.3/ 192.168.1.12:8444;
@@ -3982,7 +3990,7 @@ EOF
             chown root:root "$console_backends_conf"
         fi
     else
-        info "Preserving existing console backend map: ${console_backends_conf}"
+        info "Preserving existing legacy console backend map: ${console_backends_conf}"
     fi
     if [ "$(id -u)" -eq 0 ]; then
         chown root:root "${CHV_NGINX_DIR}/conf.d/chv-websocket-map.conf"
@@ -3992,10 +4000,11 @@ EOF
     # ([webui] enabled in the generated controlplane.toml), so nginx is
     # a PROXY-ONLY edge — the static root, try_files/SPA fallback, and
     # Cache-Control locations now live in the binary
-    # (crates/chv-controlplane-service/src/api/router.rs). The /ws/
-    # serial-console proxy stays here: the binary does not proxy /ws/
-    # (the #447 decision — documented in docs/DEPLOYMENT.md, not
-    # implemented; maintainer-ratified 2026-10-07).
+    # (crates/chv-controlplane-service/src/api/router.rs). The same-origin
+    # /ws/vms/... browser route is also served by the BFF on the existing
+    # HTTP listener and bridged to the owning agent over the existing mTLS
+    # gRPC (:9443) or single-host Unix socket — no new node port and no
+    # per-node :8444 map is needed on the managed path.
     #
     # D7 default: TLS terminates here on :443 with the installer-managed
     # edge certificate; :80 only redirects to HTTPS. The explicit plaintext
@@ -4040,27 +4049,19 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # WebSocket proxy for serial console (wss:// through this TLS edge).
-    # The BFF returns proxied paths like /ws/vms/{node_id}/{vm_id}/console;
-    # the short-lived ticket travels in the Sec-WebSocket-Protocol header
-    # (#660), not the URL. The rewrite strips the node_id and forwards
-    # /vms/{vm_id}/console (preserving query args) to the backend chosen by
-    # the $ws_backend map in /etc/nginx/conf.d/chv-console-backends.conf.
-    # That map is created once with a single-host loopback default and is
-    # preserved across installer reruns; map each node_id to its management
-    # console endpoint as an IP:port literal for multi-host (no nginx resolver
-    # is configured, so hostnames fail with 502 "no resolver defined"). Map
-    # keys are PCRE regexes matched against raw $request_uri; see the drop-in
-    # comments for node_id escaping (installer-minted ids only need '.' escaped,
-    # other hand-minted ids need all PCRE metacharacters escaped and nginx -t
-    # validation) and canonical-path rules. On a
-    # control-plane-only role no local agent listens on 8444, so the default
-    # is intentionally inert until mapped. Never expose agent consoles to
-    # untrusted networks (ADR-029).
-    location ~ ^/ws/vms/([^/]+)/(.*)$ {
-        rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;
-
-        proxy_pass http://$ws_backend;
+    # Same-origin WebSocket bridge for the VM serial console (wss:// through
+    # this TLS edge). The BFF returns /ws/vms/{node_id}/{vm_id}/console and
+    # carries the short-lived single-use node-scoped ticket in the
+    # Sec-WebSocket-Protocol header (#660), never in the URL. Forward the URI
+    # UNCHANGED to the BFF on the existing HTTP listener: do not rewrite or
+    # strip the node id, and do not route directly to agent :8444. The BFF
+    # validates the ticket and VM ownership, resolves the owning node, and
+    # streams to the agent over the existing mTLS gRPC (:9443, restricted to
+    # the control-plane/management network) or single-host Unix socket.
+    # console_bind remains 127.0.0.1:8444 by default and must never be
+    # exposed; the legacy chv-console-backends.conf map is not used here.
+    location ~ ^/ws/vms/[^/]+/[^/]+/console$ {
+        proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -4101,27 +4102,17 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # WebSocket proxy for serial console.
-    # The BFF returns proxied paths like /ws/vms/{node_id}/{vm_id}/console;
-    # the short-lived ticket travels in the Sec-WebSocket-Protocol header
-    # (#660), not the URL. The rewrite strips the node_id and forwards
-    # /vms/{vm_id}/console (preserving query args) to the backend chosen by
-    # the $ws_backend map in /etc/nginx/conf.d/chv-console-backends.conf.
-    # That map is created once with a single-host loopback default and is
-    # preserved across installer reruns; map each node_id to its management
-    # console endpoint as an IP:port literal for multi-host (no nginx resolver
-    # is configured, so hostnames fail with 502 "no resolver defined"). Map
-    # keys are PCRE regexes matched against raw $request_uri; see the drop-in
-    # comments for node_id escaping (installer-minted ids only need '.' escaped,
-    # other hand-minted ids need all PCRE metacharacters escaped and nginx -t
-    # validation) and canonical-path rules. On a
-    # control-plane-only role no local agent listens on 8444, so the default
-    # is intentionally inert until mapped. Never expose agent consoles to
-    # untrusted networks (ADR-029).
-    location ~ ^/ws/vms/([^/]+)/(.*)$ {
-        rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;
-
-        proxy_pass http://$ws_backend;
+    # Same-origin WebSocket bridge for the VM serial console. The BFF returns
+    # /ws/vms/{node_id}/{vm_id}/console and carries the short-lived single-use
+    # node-scoped ticket in Sec-WebSocket-Protocol (#660), never in the URL.
+    # Forward the URI UNCHANGED to the BFF on the existing HTTP listener; do
+    # not rewrite/strip the node id or route directly to agent :8444. The BFF
+    # validates ticket/ownership and streams to the owning agent over the
+    # existing mTLS gRPC (:9443) or single-host Unix socket. console_bind
+    # remains 127.0.0.1:8444 by default and must never be exposed; the legacy
+    # chv-console-backends.conf map is not used here.
+    location ~ ^/ws/vms/[^/]+/[^/]+/console$ {
+        proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -5127,21 +5118,15 @@ Agents dial:    ${cp_address}:${cp_port}
 Web UI:         $(edge_tls_enabled && printf 'https' || printf 'http')://${cp_address}/
 $(if edge_tls_enabled; then echo "TLS edge:       :443 (HTTP :80 redirects to HTTPS; cert ${CHV_CONFIG_DIR}/certs/edge.crt)"; else echo "TLS edge:       DISABLED (plaintext :80 via INSTALL_CHV_PLAINTEXT_HTTP=1 — INSECURE)"; fi)
 $(if edge_tls_enabled && [ -z "$INSTALL_CHV_TLS_CERT" ]; then echo "TLS trust CA:   ${CHV_CONFIG_DIR}/pki/cp-server-ca.crt (signs edge.crt; also the node --control-plane-ca-cert)"; elif edge_tls_enabled; then echo "TLS trust CA:   issuer of the operator-supplied edge cert (INSTALL_CHV_TLS_CERT)"; else echo "Node trust CA:  ${CHV_CONFIG_DIR}/pki/cp-server-ca.crt (node --control-plane-ca-cert)"; fi)
-Console routes: ${CHV_NGINX_DIR}/conf.d/chv-console-backends.conf
-                (created once and preserved on reruns; default 127.0.0.1:8444 is
-                inert on this control-plane-only host. Add one map entry per
-                node using its nodes.node_id, for example
-                "~^/ws/vms/<node-id>/ <node-mgmt-ip>:8444;". Values MUST be
-                IP:port literals (no nginx resolver; hostnames fail with 502
-                "no resolver defined"). Map keys are PCRE regexes over raw
-                \$request_uri. Installer-minted node ids use
-                [A-Za-z0-9._-] (escape '.' as '\.'); escape all PCRE
-                metacharacters for other hand-minted ids and validate with
-                nginx -t. Use canonical unencoded node ids. Restrict agent
-                console ports to the trusted management network/firewall;
-                never expose them publicly (ADR-029). The node role still binds
-                the console to loopback by default; cross-host relay is tracked
-                in #1348.)
+Console:        /ws/vms/... -> BFF 127.0.0.1:8080 through the TLS edge,
+                bridged over the existing agent mTLS gRPC :9443 (no new node port;
+                restrict :9443 to the control-plane/management network
+                firewall). console_bind stays 127.0.0.1:8444 loopback-only;
+                never expose :8444. Legacy map
+                ${CHV_NGINX_DIR}/conf.d/chv-console-backends.conf is created
+                once/preserved but deprecated and not required. Multi-host
+                console/boot-log bridge is [CODE-SUPPORTED, UNQUALIFIED]
+                pending live qualification (ADR-029, #1348).
 Database:       ${CHV_DB_PATH}
 PKI:            ${CHV_CONFIG_DIR}/pki
 Shared secret:  ${CHV_CONFIG_DIR}/jwt.secret (copy to each node, root:chv 0640)
@@ -6049,12 +6034,14 @@ Node ID:        ${CHV_NODE_ID}
 Web UI:         $(edge_tls_enabled && printf 'https' || printf 'http')://${LOCAL_IP}/
 API:            http://127.0.0.1:8080/ (loopback)
 $(if edge_tls_enabled; then echo "TLS edge:       :443 (HTTP :80 redirects to HTTPS; HSTS + Secure cookies enabled)"; else echo "TLS edge:       DISABLED (plaintext :80 via INSTALL_CHV_PLAINTEXT_HTTP=1 — INSECURE)"; fi)
-Console routes: ${CHV_NGINX_DIR}/conf.d/chv-console-backends.conf (create-once
-                \$ws_backend map; single-host default 127.0.0.1:8444; multi-node
-                values are IP:port literals; map keys are PCRE regexes over raw
-                \$request_uri — escape '.' in installer-minted node ids, escape
-                all PCRE metacharacters for other ids, and keep agent console
-                ports on the trusted management network/firewall — ADR-029)
+Console:        /ws/vms/... -> BFF 127.0.0.1:8080 through the TLS edge,
+                bridged over the existing single-host agent Unix socket (no new node port).
+                console_bind stays 127.0.0.1:8444 loopback-only;
+                never expose :8444. Legacy map
+                ${CHV_NGINX_DIR}/conf.d/chv-console-backends.conf is created
+                once/preserved but deprecated and not required. Restrict the
+                existing management mTLS :9443 to the control-plane/management network
+                firewall (ADR-029, #1348).
 Database:       ${CHV_DB_PATH}
 EOF
     if [ "$INSTALL_CHV_NO_BRIDGE" = "1" ]; then

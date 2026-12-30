@@ -35,7 +35,7 @@ final step.
 | `/usr/local/share/chv/migrations` (installer operational migrations) | Removed | Removed | Removed |
 | `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Removed | Not removed by script | Not removed by script |
 | `/usr/share/chv` (package UI/migrations tree) | Not touched | Removed | Removed |
-| nginx CHV site (`sites-available`/`sites-enabled`), `/etc/nginx/conf.d/chv-websocket-map.conf`, and `/etc/nginx/conf.d/chv-console-backends.conf` (including operator per-node console mappings) | Removed | Removed | Removed |
+| nginx CHV site (`sites-available`/`sites-enabled`), `/etc/nginx/conf.d/chv-websocket-map.conf`, and `/etc/nginx/conf.d/chv-console-backends.conf` (legacy/deprecated drop-in; including operator per-node console mappings) | Removed | Removed | Removed |
 | Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
 | `/run/chv` | Removed | Not removed by script | Removed |
 

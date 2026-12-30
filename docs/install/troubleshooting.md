@@ -18,7 +18,8 @@ tier. Release and path tiers are in
 | Installer aborts on arm64 | `uname -m` | Use an `x86_64` host. Published artifacts are amd64 only. [Detail](#arm64-abort) |
 | `cloud-hypervisor` off-pin warning | `cloud-hypervisor --version`; `ch-remote --version` | The default replaces a mismatched pair with v53.0. Keeping it via `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` is OFF-PIN and UNQUALIFIED. [Detail](#vmm-off-pin-warning) |
 | `install.sh` re-run refuses: `Persistent CHV data exists` | `ls -A /var/lib/chv/agent/vms /var/lib/chv/storage/localdisk` | There is no in-place upgrade. `--wipe` is destructive. `quick-install.sh` re-run semantics differ. [Detail](#installer-re-run-refuses-with-persistent-data) |
-| Console WebSocket fails with 502 and nginx log says `no resolver defined` | `/etc/nginx/conf.d/chv-console-backends.conf` (or the inline `$ws_backend` map) | Use an `IP:port` literal for the map value instead of a hostname; the edge configures no nginx `resolver`. Also escape PCRE metacharacters in the map key (`.` for installer-minted node ids, all metacharacters for hand-minted ids), validate with `nginx -t`, and use canonical unencoded node ids in `/ws/vms/{node_id}/...`. |
+| Console WebSocket fails or returns typed `CONSOLE_ROUTE_UNAVAILABLE` | `sudo nginx -T \| grep -nE 'location ~ \^/ws/vms/\|proxy_pass'`; confirm the edge forwards `/ws/vms/{node_id}/{vm_id}/console` unchanged to `127.0.0.1:8080` with `Upgrade`/`Connection` and long timeouts; check hardened console-ticket signing keys and node `console.rpc-v1`. Old agents fail closed with no `:8444` fallback; never expose `console_bind`/`:8444` (loopback default `127.0.0.1:8444`) and restrict only existing management mTLS `:9443` to the control-plane/management network. Verify the path `node_id` matches the live owning node. |
+| Legacy direct console map fails with 502 and nginx log says `no resolver defined` | `/etc/nginx/conf.d/chv-console-backends.conf` (or an inline legacy `$ws_backend` map) | Applies only to deprecated legacy/direct mappings: use an `IP:port` literal instead of a hostname; the edge configures no nginx `resolver`. Also escape PCRE metacharacters in the map key (`.` for installer-minted node ids, all metacharacters for hand-minted ids), validate with `nginx -t`, and use canonical unencoded node ids in `/ws/vms/{node_id}/{vm_id}/console`. The managed path does not require this map. |
 | `quick-install.sh` refuses a release below `0.4.0` | The resolved version in the error text | Pin `--version 0.4.0-rc.23` or use `install.sh`. `0.3.0` has no binary-served UI or `:9103`. [Detail](#quick-install-refuses-a-release-below-040) |
 | VMs fail with `Couldn't open /dev/net/tun: Operation not permitted` | `systemctl cat chv-agent \| grep DeviceAllow`; `lsmod \| grep '^tun'` | The unit needs both `DeviceAllow` entries; load the `tun` module; containers need the device passed through. [Detail](#vms-fail-with-devnettun) |
 | A service exits on an explicit `[secrets]` value that is short or the placeholder, or on an unreadable certificate path | `journalctl -u chv-controlplane -n 100`; `journalctl -u chv-agent -n 100` | Set explicit secrets to at least 32 characters and fix certificate paths. `production = true` refuses the development bypass. [Detail](#services-crash-on-secrets-or-certificates) |
@@ -128,7 +129,8 @@ sudo ss -ltnp | grep -E ':(80|443|8080|8443|8444|9101|9102|9103|9901)\b'
 | 443 | nginx TLS edge (`0.0.0.0`) | binary `[http_tls]` listener (`0.0.0.0`) |
 | 8080 | control plane, `127.0.0.1` (plaintext upstream) | explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out or preserved pre-D7 config (`0.0.0.0`) |
 | 8443 | control-plane gRPC, loopback | same |
-| 8444 | agent console, loopback (nginx `$ws_backend` default backend) | same |
+| 8444 | legacy agent console, loopback `console_bind = "127.0.0.1:8444"` (must not be exposed; not the managed remote path) | same |
+| 9443 | multi-host agent management mTLS (`[agent.grpc]`; restrict to control-plane/management network; no new node port for console/boot-log) | not used (local Unix socket) |
 | 9103 / 9901 / 9101 / 9102 | control plane / agent / stord / nwd metrics, loopback | same |
 
 Stop the conflicting service, or change the listener in the relevant config
@@ -158,7 +160,7 @@ If this host uses the nginx edge (`install.sh` or a manual package edge), also
 inspect the proxy and certificate configuration and verify nginx accepts it:
 
 ```bash
-sudo nginx -T | grep -nE 'proxy_pass|ssl_certificate|listen 443|ws_backend'
+sudo nginx -T | grep -nE 'proxy_pass|ssl_certificate|listen 443|location ~ \^/ws/vms/'
 sudo nginx -t
 ```
 

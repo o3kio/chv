@@ -256,16 +256,23 @@ class CellHvCorePackagingTests(unittest.TestCase):
             'return 301 https://$host$request_uri;',
             'location ^~ /internal/ {',
             'map $http_upgrade $connection_upgrade',
-            'map $request_uri $ws_backend',
-            'rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;',
-            'proxy_pass http://$ws_backend;',
             'chv-console-backends.conf',
+            'DEPRECATED',
+            'location ~ ^/ws/vms/[^/]+/[^/]+/console$ {',
+            'proxy_pass http://127.0.0.1:8080;',
+            'proxy_set_header Upgrade $http_upgrade;',
+            'proxy_set_header Connection $connection_upgrade;',
             'proxy_set_header X-Forwarded-Proto $scheme;',
+            'proxy_read_timeout 3600s;',
+            'proxy_send_timeout 3600s;',
+            'console_bind = "127.0.0.1:8444"',
             'CHV_COOKIE_SECURE=1',
             'rm -f "$env_file"',
         ):
             self.assertIn(needle, installer)
         self.assertNotIn("proxy_pass http://127.0.0.1:8444", installer)
+        self.assertNotIn("rewrite ^/ws/vms/", installer)
+        self.assertNotIn("proxy_pass http://$ws_backend;", installer)
 
         quick = (ROOT / "scripts/quick-install.sh").read_text()
         for needle in (
@@ -333,37 +340,48 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 for line in conf.splitlines()
                 if re.match(r"\s*map\s+\$request_uri\s+\$ws_backend\s*\{", line)
             ]
-            self.assertEqual(len(active_maps), 1, relative)
-            self.assertRegex(
-                conf, r"(?m)^\s*default\s+127\.0\.0\.1:8444;\s*$", relative
-            )
-            self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$ {", conf, relative)
+            self.assertEqual(len(active_maps), 0, relative)
             self.assertIn(
-                "rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;", conf, relative
+                "location ~ ^/ws/vms/[^/]+/[^/]+/console$ {", conf, relative
             )
-            self.assertIn("proxy_pass http://$ws_backend;", conf, relative)
+            self.assertIn("proxy_pass http://127.0.0.1:8080;", conf, relative)
             self.assertNotIn("proxy_pass http://127.0.0.1:8444", conf, relative)
+            self.assertNotIn("rewrite ^/ws/vms/", conf, relative)
+            self.assertNotIn("proxy_pass http://$ws_backend;", conf, relative)
             for needle in (
-                "IP:port literals",
-                "no resolver",
-                '502 "no resolver defined"',
-                "PCRE regexes",
-                "raw $request_uri",
-                "Node ids accepted by the installers",
-                "NodeId/enrollment path does not enforce",
-                "hand-minted node id",
-                "escape every PCRE metacharacter",
-                "percent-encoded variants",
-                "node\\.3",
+                "new node port",
+                "mTLS gRPC",
+                ":9443",
+                "Unix socket",
+                "127.0.0.1:8444",
+                "Never expose",
+                "Sec-WebSocket-Protocol",
+                "boot-log",
+                "Legacy direct mode",
+                "CODE-SUPPORTED, UNQUALIFIED",
+                "ADR-029",
             ):
                 self.assertIn(needle, conf_flat, relative)
 
         example = (ROOT / "packaging/nginx/chv-example.conf").read_text()
         self.assertIn("map $http_upgrade $connection_upgrade", example)
         docs_readme = (ROOT / "docs/examples/nginx/README.md").read_text()
-        for needle in ("does **not** require nginx", "proxy-only", "Content-Security-Policy"):
+        for needle in (
+            "does **not** require nginx",
+            "proxy-only",
+            "Content-Security-Policy",
+            "new node port",
+            "mTLS gRPC",
+            "Unix socket",
+            "127.0.0.1:8444",
+            "Sec-WebSocket-Protocol",
+            "boot-log",
+            "Legacy / Direct Mode",
+            "CODE-SUPPORTED, UNQUALIFIED",
+            "ADR-029",
+        ):
             self.assertIn(needle, docs_readme)
-        self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$", example)
+        self.assertIn("location ~ ^/ws/vms/[^/]+/[^/]+/console$", example)
 
         controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
         grpc_tls = controlplane_example.split("\n[tls]\n", 1)[1].split("\n[", 1)[0]
@@ -374,7 +392,7 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertNotIn("client_ca_path", http_tls)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_install_nginx_routes_console_through_create_once_backend_map(self):
+    def test_install_nginx_routes_console_through_bff_and_preserves_legacy_map(self):
         installer = ROOT / "scripts/install.sh"
         for plaintext in (False, True):
             with tempfile.TemporaryDirectory() as td:
@@ -390,22 +408,29 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 enabled = nginx_dir / "sites-enabled" / "chv"
                 self.assertTrue(enabled.is_symlink())
                 self.assertEqual(enabled.resolve(), site_path.resolve())
-                self.assertIn("location ~ ^/ws/vms/([^/]+)/(.*)$ {", site)
+                self.assertIn("location ^~ /internal/ {", site)
                 self.assertIn(
-                    "rewrite ^/ws/vms/[^/]+/(.*)$ /vms/$1 break;", site
+                    "location ~ ^/ws/vms/[^/]+/[^/]+/console$ {", site
                 )
-                self.assertIn("proxy_pass http://$ws_backend;", site)
+                self.assertIn("proxy_pass http://127.0.0.1:8080;", site)
                 self.assertNotIn("proxy_pass http://127.0.0.1:8444", site)
+                self.assertNotIn("rewrite ^/ws/vms/", site)
+                self.assertNotIn("proxy_pass http://$ws_backend;", site)
                 for header in (
                     "proxy_set_header Upgrade $http_upgrade;",
                     "proxy_set_header Connection $connection_upgrade;",
                     "proxy_set_header Host $host;",
                     "proxy_set_header X-Forwarded-Proto $scheme;",
+                    "proxy_read_timeout 3600s;",
+                    "proxy_send_timeout 3600s;",
                 ):
                     self.assertIn(header, site)
 
                 backends_path = nginx_dir / "conf.d" / "chv-console-backends.conf"
                 backends = backends_path.read_text()
+                self.assertIn("LEGACY", backends)
+                self.assertIn("DEPRECATED", backends)
+                self.assertIn("not required", backends)
                 active_maps = [
                     line
                     for line in backends.splitlines()
@@ -445,11 +470,10 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 self.assertIn("nginx -t", calls)
                 self.assertIn("systemctl restart nginx", calls)
 
-                # Operator mappings in the drop-in must survive a rerun while
-                # the installer-managed site template is still refreshed.
-                mapping_line = (
-                    "    ~^/ws/vms/node-x/ 127.0.0.1:18444;"
-                )
+                # Operator mappings in the legacy create-once drop-in must
+                # survive a rerun while the managed site is refreshed and still
+                # targets the BFF, never the map.
+                mapping_line = "    ~^/ws/vms/node-x/ 127.0.0.1:18444;"
                 custom_map = backends.replace(
                     "    # ~^/ws/vms/node-1/ 192.168.1.10:8444;",
                     mapping_line,
@@ -462,10 +486,14 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(backends_path.read_text(), custom_map)
                 self.assertIn(mapping_line, backends_path.read_text())
-                self.assertIn("proxy_pass http://$ws_backend;", site_path.read_text())
+                refreshed = site_path.read_text()
+                self.assertIn(
+                    "proxy_pass http://127.0.0.1:8080;", refreshed
+                )
+                self.assertNotIn("proxy_pass http://$ws_backend;", refreshed)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_live_nginx_routes_console_to_mapped_and_default_backends(self):
+    def test_live_nginx_routes_console_unchanged_to_bff(self):
         nginx_bin = shutil.which("nginx")
         if not nginx_bin and os.access("/usr/sbin/nginx", os.X_OK):
             nginx_bin = "/usr/sbin/nginx"
@@ -476,12 +504,9 @@ class CellHvCorePackagingTests(unittest.TestCase):
             )
 
         installer = ROOT / "scripts/install.sh"
-        mapped_records = []
-        default_records = []
-        mapped_server = _start_mock_backend("backend-x", mapped_records)
-        default_server = _start_mock_backend("default-backend", default_records)
-        mapped_port = mapped_server.server_address[1]
-        default_port = default_server.server_address[1]
+        bff_records = []
+        bff_server = _start_mock_backend("bff", bff_records)
+        bff_port = bff_server.server_address[1]
         proc = None
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -492,42 +517,26 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+                # Keep the legacy drop-in present and valid; the managed site
+                # must not route through it.
                 backends_path = (
                     nginx_dir / "conf.d" / "chv-console-backends.conf"
                 )
-                backends = backends_path.read_text()
-                backends, default_substitutions = re.subn(
-                    r"(?m)^(\s*default\s+)127\.0\.0\.1:8444;",
-                    rf"\g<1>127.0.0.1:{default_port};",
-                    backends,
-                )
-                self.assertEqual(default_substitutions, 1, backends)
-                mapping_lines = (
-                    f"    ~^/ws/vms/node-x/ 127.0.0.1:{mapped_port};\n"
-                    f"    ~^/ws/vms/edge\\.2/ 127.0.0.1:{mapped_port};\n"
-                )
-                anchor = "    # ~^/ws/vms/node-1/ 192.168.1.10:8444;\n"
-                self.assertIn(anchor, backends)
-                operator_map = backends.replace(anchor, mapping_lines + anchor)
-                backends_path.write_text(operator_map)
-
-                # Installer reruns must preserve the operator's actual mapping
-                # entries, not just comment edits.
-                result, _ = _run_stubbed_install_nginx(
-                    installer, nginx_dir, plaintext=True
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(backends_path.read_text(), operator_map)
+                self.assertIn("DEPRECATED", backends_path.read_text())
 
                 edge_port = _free_loopback_port()
                 site_path = nginx_dir / "sites-available" / "chv"
                 site = site_path.read_text()
                 self.assertEqual(site.count("listen 80;"), 1)
-                site_path.write_text(
-                    site.replace(
-                        "listen 80;", f"listen 127.0.0.1:{edge_port};", 1
-                    )
+                site = site.replace(
+                    "listen 80;", f"listen 127.0.0.1:{edge_port};", 1
                 )
+                self.assertIn("proxy_pass http://127.0.0.1:8080;", site)
+                site = site.replace(
+                    "proxy_pass http://127.0.0.1:8080;",
+                    f"proxy_pass http://127.0.0.1:{bff_port};",
+                )
+                site_path.write_text(site)
 
                 prefix = root / "nginx-prefix"
                 for temp_name in (
@@ -615,50 +624,36 @@ class CellHvCorePackagingTests(unittest.TestCase):
                         "Sec-WebSocket-Protocol": "ticket-abc",
                     },
                 )
-                self.assertEqual((status, body), (200, "backend-x"))
-                self.assertEqual(len(mapped_records), 1)
+                self.assertEqual((status, body), (200, "bff"))
+                self.assertEqual(len(bff_records), 1)
+                # The full same-origin path (including node id and query) is
+                # forwarded unchanged to the BFF; never rewritten to /vms/...
                 self.assertEqual(
-                    mapped_records[0]["path"], "/vms/vm-1/console?a=b"
+                    bff_records[0]["path"],
+                    "/ws/vms/node-x/vm-1/console?a=b",
                 )
                 self.assertEqual(
-                    mapped_records[0]["headers"].get(
+                    bff_records[0]["headers"].get(
                         "sec-websocket-protocol"
                     ),
                     "ticket-abc",
                 )
                 self.assertEqual(
-                    mapped_records[0]["headers"].get("upgrade", "").lower(),
+                    bff_records[0]["headers"].get("upgrade", "").lower(),
                     "websocket",
                 )
 
                 status, body = get("/ws/vms/unmapped-node/vm-2/console?x=1")
-                self.assertEqual((status, body), (200, "default-backend"))
+                self.assertEqual((status, body), (200, "bff"))
                 self.assertEqual(
-                    default_records[0]["path"], "/vms/vm-2/console?x=1"
+                    bff_records[1]["path"],
+                    "/ws/vms/unmapped-node/vm-2/console?x=1",
                 )
-                self.assertEqual(len(mapped_records), 1)
+                self.assertEqual(len(bff_records), 2)
 
-                # Escaping '.' in the regex key makes edge.2 match only its
-                # own node id, not an arbitrary character at that position.
-                status, body = get("/ws/vms/edge.2/vm-3/console")
-                self.assertEqual((status, body), (200, "backend-x"))
-                self.assertEqual(mapped_records[1]["path"], "/vms/vm-3/console")
-                status, body = get("/ws/vms/edgeX2/vm-4/console")
-                self.assertEqual((status, body), (200, "default-backend"))
-                self.assertEqual(
-                    default_records[1]["path"], "/vms/vm-4/console"
-                )
-
-                # The map matches raw $request_uri, so a percent-encoded node
-                # segment falls through to default rather than matching the
-                # canonical node id.
-                status, body = get("/ws/vms/node%2Dx/vm-5/console")
-                self.assertEqual((status, body), (200, "default-backend"))
-                self.assertEqual(
-                    default_records[2]["path"], "/vms/vm-5/console"
-                )
-                self.assertEqual(len(mapped_records), 2)
-                self.assertEqual(len(default_records), 3)
+                status, _body = get("/internal/bootstrap-token")
+                self.assertEqual(status, 404)
+                self.assertEqual(len(bff_records), 2)
         finally:
             if proc is not None:
                 if proc.poll() is None:
@@ -671,9 +666,8 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 for stream in (proc.stdout, proc.stderr):
                     if stream is not None:
                         stream.close()
-            for server in (mapped_server, default_server):
-                server.shutdown()
-                server.server_close()
+            bff_server.shutdown()
+            bff_server.server_close()
 
     def test_webui_smoke_exercises_tls_edge_contract(self):
         smoke = (ROOT / "scripts/package/smoke-webui.sh").read_text()
@@ -826,10 +820,10 @@ SCRIPT_DIR=/opt/chv
 role_scripts_dir=/opt/chv/scripts
 """
         for marker, expected_literals in (
-            ("CHV Multi-Host Control Plane Ready", ("$request_uri",)),
+            ("CHV Multi-Host Control Plane Ready", ("127.0.0.1:8080", "127.0.0.1:8444")),
             (
                 "CHV All-in-One Installation Complete!",
-                ("$ws_backend", "$request_uri"),
+                ("127.0.0.1:8080", "127.0.0.1:8444"),
             ),
         ):
             heredoc = extract_banner(marker)
@@ -845,7 +839,7 @@ role_scripts_dir=/opt/chv/scripts
                 0,
                 f"{marker} banner failed under bash -eu: {result.stderr}",
             )
-            self.assertIn("Console routes:", result.stdout)
+            self.assertIn("Console:", result.stdout)
             for literal in expected_literals:
                 self.assertIn(literal, result.stdout)
 
@@ -857,14 +851,21 @@ role_scripts_dir=/opt/chv/scripts
         self.assertIn("${CHV_CONFIG_DIR}/pki/cp-server-ca.crt", banner)
         self.assertIn("signs edge.crt", banner)
         self.assertIn("node --control-plane-ca-cert", banner)
-        self.assertIn("chv-console-backends.conf", banner)
-        self.assertIn("nodes.node_id", banner)
-        self.assertIn("~^/ws/vms/<node-id>/ <node-mgmt-ip>:8444;", banner)
-        self.assertIn("IP:port literals", banner)
-        self.assertIn("PCRE", banner)
-        self.assertIn("management network/firewall", banner)
-        self.assertIn("ADR-029", banner)
-        self.assertIn("#1348", banner)
+        for needle in (
+            "chv-console-backends.conf",
+            "/ws/vms/... -> BFF 127.0.0.1:8080",
+            "mTLS gRPC :9443",
+            "no new node port",
+            "127.0.0.1:8444",
+            "loopback-only",
+            "never expose :8444",
+            "deprecated and not required",
+            "control-plane/management network",
+            "ADR-029",
+            "[CODE-SUPPORTED, UNQUALIFIED]",
+            "#1348",
+        ):
+            self.assertIn(needle, banner)
 
         all_in_one = installer.split(
             "CHV All-in-One Installation Complete", 1
@@ -872,12 +873,15 @@ role_scripts_dir=/opt/chv/scripts
         for needle in (
             "chv-console-backends.conf",
             "127.0.0.1:8444",
-            "IP:port literals",
-            "map keys are PCRE regexes",
-            "installer-minted node ids",
-            "all PCRE metacharacters",
-            "management network/firewall",
+            "127.0.0.1:8080",
+            "Unix socket",
+            "no new node port",
+            "loopback-only",
+            "never expose :8444",
+            "deprecated and not required",
+            "control-plane/management network",
             "ADR-029",
+            "#1348",
         ):
             self.assertIn(needle, all_in_one)
 
@@ -892,6 +896,11 @@ role_scripts_dir=/opt/chv/scripts
         self.assertIn("/etc/chv/certs/edge.crt", role_section)
         self.assertIn("not** by the single-host all-in-one CA", role_section)
         self.assertIn("/etc/nginx/conf.d/chv-console-backends.conf", role_section)
+        self.assertIn("legacy", role_section.lower())
+        self.assertIn("no new node port", role_section.lower())
+        self.assertIn("127.0.0.1:8080", role_section)
+        self.assertIn("127.0.0.1:8444", role_section)
+        self.assertIn(":9443", role_section)
         self.assertIn("ADR-029", role_section)
         self.assertIn("#1348", role_section)
 
@@ -899,26 +908,28 @@ role_scripts_dir=/opt/chv/scripts
         multi = multi.split("\n## ", 1)[0]
         multi_flat = " ".join(multi.split())
         for needle in (
+            "no new node port",
+            "mTLS gRPC",
+            "`:9443`",
+            "Unix socket",
+            "BFF",
+            '`console_bind = "127.0.0.1:8444"`',
+            "never open `8444`",
+            "`Sec-WebSocket-Protocol`",
+            "`require_vm_owner`",
+            "`POST /v1/vms/console`",
+            "owning node",
+            "legacy",
             "/etc/nginx/conf.d/chv-console-backends.conf",
-            "creates it only when absent",
-            "never overwrites it on rerun",
-            "nginx -t",
-            "systemctl reload nginx",
-            "Control-plane-only multi-host hosts",
-            "firewall",
+            "preserved",
             "ADR-029",
             "#1348",
-            "`IP:port` literals",
+            "IP:port",
             "no nginx `resolver`",
             "502 `no resolver defined`",
             "PCRE regexes matched against the raw `$request_uri`",
-            "installers and minted by `scripts/gen-node-bootstrap-cert.sh`",
-            "among those characters only `.` is a PCRE metacharacter",
-            "control-plane `NodeId`/enrollment path does not enforce",
-            "hand-minted node id containing other PCRE metacharacters",
-            "escape every PCRE metacharacter in the map key",
             "percent-encoded variants",
-            "canonical unencoded node ids",
+            "[CODE-SUPPORTED, UNQUALIFIED]",
         ):
             self.assertIn(needle, multi_flat)
 
@@ -952,6 +963,10 @@ role_scripts_dir=/opt/chv/scripts
             "cat > \"$console_backends_conf\" <<'EOF'", 1
         )[1].split("EOF", 1)[0]
         for needle in (
+            "LEGACY",
+            "DEPRECATED",
+            "not referenced by the",
+            "no per-node IP:8444 entries are required",
             "Map values MUST be IP:port literals",
             "no nginx resolver",
             '502 "no resolver defined"',

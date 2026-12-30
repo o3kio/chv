@@ -90,9 +90,13 @@
 #     unauthenticated by design (login page); every API route keeps its auth.
 #     INSTALL_CHV_PLAINTEXT_HTTP=1 explicitly opts out to the legacy plaintext
 #     :8080 listener (logged loudly, unqualified/insecure).
-#   - The serial console (/ws/) does NOT work on this path: the control plane
-#     binary does not proxy /ws/ (the #447 decision, maintainer-ratified
-#     2026-10-07) and this path installs no edge. VM lifecycle, not console.
+#   - The BFF serves the same-origin /ws/vms/... console WebSocket route on the
+#     binary's existing HTTP(S) listener, but the managed relay stays gated off
+#     until hardened console-ticket signing keys are configured and the owning
+#     agent advertises console.rpc-v1. This installer does not generate those
+#     signing keys and installs no nginx edge; legacy direct mode is
+#     opt-in/discouraged. The node console_bind remains 127.0.0.1:8444 and
+#     must never be exposed. See docs/DEPLOYMENT.md.
 #   - Idempotency: a re-run upgrades artifacts in place. Existing config
 #     under /etc/chv, certs, the database, and the bootstrap/admin secrets
 #     are never overwritten. A pre-existing install.sh (qualified) layout is
@@ -2563,10 +2567,13 @@ print_success() {
     journalctl -u chv-controlplane -f
     journalctl -u chv-agent -f
 
-  NOTE — serial console: the /ws/ console does NOT work on this path
-  (the control plane does not proxy /ws/, and no nginx edge is installed).
-  VM lifecycle works from the WebUI; the console needs an edge proxy —
-  see docs/DEPLOYMENT.md "Serving the Web UI in package mode".
+  NOTE — serial console: the BFF serves /ws/vms/... same-origin, but the
+  managed relay stays disabled until hardened console-ticket signing keys are
+  configured and the owning agent advertises console.rpc-v1. This installer
+  does not configure those keys and installs no nginx edge; keep
+  console_bind on loopback 127.0.0.1:8444 and never expose :8444. See
+  docs/DEPLOYMENT.md for the managed-console prerequisites and legacy direct
+  mode.
 
   NOTE — qualification: this path is [CONTAINER-VERIFIED] (the rc.12
   fresh-host lane passed the quick-install leg; the default TLS edge is

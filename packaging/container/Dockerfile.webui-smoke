@@ -4,8 +4,9 @@
 # serving shape from the PACKAGED layout — the proxy-only nginx edge
 # (the packaged example conf, /usr/share/chv/examples/chv-example.conf)
 # in front of chv-controlplane with [webui] enabled, serving the
-# packaged UI tree (/usr/share/chv/ui) from its own HTTP listener, plus
-# the chv-agent console listener behind the edge's /ws/ proxy.
+# packaged UI tree (/usr/share/chv/ui) and the same-origin BFF console
+# WebSocket route from its own HTTP listener. The edge proxies /ws/vms/...
+# unchanged to the BFF on 127.0.0.1:8080 (no direct agent :8444 routing).
 #
 # It is built FROM the .deb packages (not from build-tree artifacts) so
 # the leg proves the packaging contract, the same tier discipline as
@@ -65,10 +66,9 @@ COPY webui-smoke-entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh
 
 # The single operator-facing front door is the TLS edge on :443 (:80 only
-# redirects to HTTPS; everything — UI + API — proxies to the binary on
-# 127.0.0.1:8080; /ws/ proxies to the agent console on 127.0.0.1:8444).
-# 8080/8443/8444 are loopback-only inside the container by design: the
-# converged shape has ONE front door (D7 default).
+# redirects to HTTPS; everything — UI + API + /ws/vms/... — proxies to the
+# binary on 127.0.0.1:8080). 8080/8443/8444 are loopback-only inside the
+# container by design: the converged shape has ONE front door (D7 default).
 EXPOSE 80 443
 
 ENTRYPOINT ["/entrypoint.sh"]
