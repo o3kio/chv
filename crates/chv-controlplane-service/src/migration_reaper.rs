@@ -233,10 +233,11 @@ impl MigrationReaper {
                   AND l.handoff_operation_id IS NOT NULL
                   AND NOT EXISTS (
                         SELECT 1 FROM migrations m
-                         WHERE m.operation_id = l.handoff_operation_id
-                           AND (m.phase NOT IN
-                                    ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
-                                OR COALESCE(m.migration_lane, '') != 'legacy')
+                         WHERE (m.destination_core_operation_id = l.handoff_operation_id
+                                OR (m.operation_id = l.handoff_operation_id
+                                    AND (m.phase NOT IN
+                                             ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                                         OR COALESCE(m.migration_lane, '') != 'legacy')))
                   )"#,
         )
         .fetch_all(&self.pool)
@@ -294,12 +295,14 @@ impl MigrationReaper {
                   AND handoff_operation_id = ?
                   AND NOT EXISTS (
                         SELECT 1 FROM migrations m
-                         WHERE m.operation_id = ?
-                           AND (m.phase NOT IN
-                                    ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
-                                OR COALESCE(m.migration_lane, '') != 'legacy')
+                         WHERE (m.destination_core_operation_id = ?
+                                OR (m.operation_id = ?
+                                    AND (m.phase NOT IN
+                                             ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')
+                                         OR COALESCE(m.migration_lane, '') != 'legacy')))
                   )"#,
         )
+        .bind(operation_id)
         .bind(operation_id)
         .bind(operation_id)
         .fetch_all(&mut *tx)
@@ -316,13 +319,15 @@ impl MigrationReaper {
                       AND released_unix_ms IS NULL
                       AND state = 'handoff_prepared'
                       AND handoff_destination_node_id = ?
-                      AND handoff_epoch = ?"#,
+                      AND handoff_epoch = ?
+                      AND handoff_operation_id = ?"#,
             )
             .bind(now_ms)
             .bind("orphaned handoff ticket sweep")
             .bind(&volume_id)
             .bind(&destination)
             .bind(epoch)
+            .bind(operation_id)
             .execute(&mut *tx)
             .await?;
             released += usize::try_from(result.rows_affected()).unwrap_or(0);
@@ -1293,12 +1298,13 @@ impl MigrationReaper {
 
         // Re-check the durable pre-send boundary before the CP-local ticket
         // release: a concurrent send/receiver marker always wins.
-        let (fresh, _fences) = self.revalidate_core_cancel_pre_send(record).await?;
+        let (fresh, fences) = self.revalidate_core_cancel_pre_send(record).await?;
+        let handoff_owner = &fences.destination_handoff_owner;
 
         let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(self.pool.clone());
         let released = lease_repo
             .release_prepared_handoffs(
-                &fresh.operation_id,
+                handoff_owner,
                 chv_common::now_unix_ms(),
                 "core migration cancel pre-send cleanup",
             )
@@ -1312,27 +1318,22 @@ impl MigrationReaper {
                  cancellation cleanup"
             );
         }
-        let live_tickets: i64 = sqlx::query_scalar(
-            r#"SELECT COUNT(*)
-                 FROM volume_lease
-                WHERE released_unix_ms IS NULL
-                  AND state = 'handoff_prepared'
-                  AND handoff_released_unix_ms IS NULL
-                  AND handoff_operation_id = ?"#,
+        crate::migration_shared::verify_core_cleanup_handoff_ticket_absence(
+            &self.pool,
+            handoff_owner,
+            &fresh.operation_id,
+            &fresh.destination_node_id,
+            fences.handoff_epoch,
         )
-        .bind(&fresh.operation_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| format!("verifying prepared handoff ticket absence failed: {e}"))?;
-        if live_tickets != 0 {
-            return Err(format!(
-                "{live_tickets} live prepared handoff ticket(s) remain owned by operation {}",
-                fresh.operation_id
-            ));
-        }
+        .await?;
 
         let dest_observation = self
-            .observe_core_vm(&mut dest_client, &fresh, &fresh.destination_node_id)
+            .observe_core_vm(
+                &mut dest_client,
+                &fresh,
+                &fresh.destination_node_id,
+                Some((&fresh.migration_id, handoff_owner.as_str())),
+            )
             .await
             .map_err(|e| format!("destination Core VM observation failed: {e}"))?;
         let dest_version = validate_destination_core_observation(
@@ -1340,11 +1341,12 @@ impl MigrationReaper {
             &fresh.operation_id,
             &fresh.destination_node_id,
             &fresh.vm_id,
+            &fresh.migration_id,
             chv_common::now_unix_ms(),
         )
         .map_err(|e| format!("destination staging/tombstone observation rejected: {e}"))?;
         let source_observation = self
-            .observe_core_vm(&mut source_client, &fresh, &fresh.source_node_id)
+            .observe_core_vm(&mut source_client, &fresh, &fresh.source_node_id, None)
             .await
             .map_err(|e| format!("source Core VM observation failed: {e}"))?;
         validate_source_core_observation(
@@ -2695,12 +2697,13 @@ impl MigrationReaper {
         // the fresh durable pre-send proof immediately before the CP-local
         // destructive ticket release: fresh progress or a send/receiver marker
         // written while the RPCs were in flight wins with no ticket mutation.
-        let (fresh, _fences) = self.revalidate_claimed_core_pre_send(record).await?;
+        let (fresh, fences) = self.revalidate_claimed_core_pre_send(record).await?;
+        let handoff_owner = &fences.destination_handoff_owner;
 
         let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(self.pool.clone());
         let released = lease_repo
             .release_prepared_handoffs(
-                &fresh.operation_id,
+                handoff_owner,
                 chv_common::now_unix_ms(),
                 "core migration pre-send reaper cleanup",
             )
@@ -2713,27 +2716,22 @@ impl MigrationReaper {
                 "migration reaper: released Core migration prepared handoff tickets during pre-send cleanup"
             );
         }
-        let live_tickets: i64 = sqlx::query_scalar(
-            r#"SELECT COUNT(*)
-                 FROM volume_lease
-                WHERE released_unix_ms IS NULL
-                  AND state = 'handoff_prepared'
-                  AND handoff_released_unix_ms IS NULL
-                  AND handoff_operation_id = ?"#,
+        crate::migration_shared::verify_core_cleanup_handoff_ticket_absence(
+            &self.pool,
+            handoff_owner,
+            &fresh.operation_id,
+            &fresh.destination_node_id,
+            fences.handoff_epoch,
         )
-        .bind(&fresh.operation_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| format!("verifying prepared handoff ticket absence failed: {e}"))?;
-        if live_tickets != 0 {
-            return Err(format!(
-                "{live_tickets} live prepared handoff ticket(s) remain owned by operation {}",
-                fresh.operation_id
-            ));
-        }
+        .await?;
 
         let dest_observation = self
-            .observe_core_vm(&mut dest_client, &fresh, &fresh.destination_node_id)
+            .observe_core_vm(
+                &mut dest_client,
+                &fresh,
+                &fresh.destination_node_id,
+                Some((&fresh.migration_id, handoff_owner.as_str())),
+            )
             .await
             .map_err(|e| format!("destination Core VM observation failed: {e}"))?;
         let dest_version = validate_destination_core_observation(
@@ -2741,12 +2739,13 @@ impl MigrationReaper {
             &fresh.operation_id,
             &fresh.destination_node_id,
             &fresh.vm_id,
+            &fresh.migration_id,
             chv_common::now_unix_ms(),
         )
         .map_err(|e| format!("destination staging/tombstone observation rejected: {e}"))?;
 
         let source_observation = self
-            .observe_core_vm(&mut source_client, &fresh, &fresh.source_node_id)
+            .observe_core_vm(&mut source_client, &fresh, &fresh.source_node_id, None)
             .await
             .map_err(|e| format!("source Core VM observation failed: {e}"))?;
         validate_source_core_observation(
@@ -2845,18 +2844,37 @@ impl MigrationReaper {
         client: &mut NodeClient,
         record: &MigrationRecord,
         node_id: &str,
+        staging_scope: Option<(&str, &str)>,
     ) -> Result<node_proto::ObserveVmCoreStateResponse, String> {
-        match tokio::time::timeout(
-            self.pending_cancel_timeout,
-            client.observe_vm_core_state(
-                node_id,
-                &record.vm_id,
-                &record.operation_id,
-                Some("migration_reaper"),
-            ),
-        )
-        .await
-        {
+        let result = match staging_scope {
+            Some((migration_id, destination_operation_id)) => {
+                tokio::time::timeout(
+                    self.pending_cancel_timeout,
+                    client.observe_vm_core_state_for_destination_migration(
+                        node_id,
+                        &record.vm_id,
+                        &record.operation_id,
+                        Some("migration_reaper"),
+                        migration_id,
+                        destination_operation_id,
+                    ),
+                )
+                .await
+            }
+            None => {
+                tokio::time::timeout(
+                    self.pending_cancel_timeout,
+                    client.observe_vm_core_state(
+                        node_id,
+                        &record.vm_id,
+                        &record.operation_id,
+                        Some("migration_reaper"),
+                    ),
+                )
+                .await
+            }
+        };
+        match result {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(e)) => Err(format!("observe RPC failed: {e}")),
             Err(_) => Err(format!(
@@ -3350,6 +3368,7 @@ struct CoreReaperFences {
     destination_expected_vm_version: u64,
     placement_generation: u64,
     handoff_epoch: u64,
+    destination_handoff_owner: String,
 }
 
 /// Which durable boundary condition the guarded Core terminal UPDATE must
@@ -3511,6 +3530,7 @@ fn validate_core_reaper_fences(record: &MigrationRecord) -> Result<CoreReaperFen
         destination_expected_vm_version,
         placement_generation,
         handoff_epoch,
+        destination_handoff_owner: ids.destination,
     })
 }
 
@@ -5772,6 +5792,9 @@ mod tests {
                         requested_power_state: self.state.observe_power.clone(),
                         observed_power_state: self.state.observe_power.clone(),
                         observed_at_ms: self.state.observed_at_ms,
+                        staging_migration_id: inner.staging_migration_id,
+                        staging_operation_id: inner.staging_operation_id,
+                        staging_role: inner.staging_role,
                     }))
                 }
 
@@ -6126,6 +6149,12 @@ mod tests {
         volume
     }
 
+    fn core_destination_handoff_owner(migration_id: &str) -> String {
+        crate::migration_core::core_operation_ids(migration_id)
+            .expect("derive deterministic Core operation ids")
+            .destination
+    }
+
     #[tokio::test]
     async fn core_pre_send_reap_cleans_up_and_confirms_cancel_from_observation() {
         let test_db = TestDb::new().await;
@@ -6134,7 +6163,8 @@ mod tests {
         seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
         let operation_id = format!("op-{id}");
         let vm_id = format!("vm-{id}");
-        let volume = seed_prepared_ticket(&pool, "vol-core-presend", &vm_id, &operation_id).await;
+        let handoff_owner = core_destination_handoff_owner(id);
+        let volume = seed_prepared_ticket(&pool, "vol-core-presend", &vm_id, &handoff_owner).await;
 
         let observed_ms = chv_common::now_unix_ms();
         let source_state = FakeCoreNodeState::source(observed_ms);
@@ -6240,6 +6270,400 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_pre_send_reap_accepts_not_tracked_destination_and_retry_is_noop() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-presend-not-tracked";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-core-presend-not-tracked",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = Arc::new(FakeCoreNodeState {
+            node_id: "source-node".to_string(),
+            observe_status: proto::ObserveVmCoreStateStatus::Found as i32,
+            observe_version: 11,
+            observe_power: "running".to_string(),
+            observed_at_ms: observed_ms,
+            cancel_cancelled: false,
+            cancel_outcome: "not_tracked".to_string(),
+            cancel_requests: Mutex::new(Vec::new()),
+            observe_requests: Mutex::new(Vec::new()),
+            resume_requests: Mutex::new(Vec::new()),
+        });
+        let dest_state = Arc::new(FakeCoreNodeState {
+            node_id: "dest-node".to_string(),
+            observe_status: proto::ObserveVmCoreStateStatus::Absent as i32,
+            observe_version: 0,
+            observe_power: String::new(),
+            observed_at_ms: observed_ms,
+            cancel_cancelled: false,
+            cancel_outcome: "not_tracked".to_string(),
+            cancel_requests: Mutex::new(Vec::new()),
+            observe_requests: Mutex::new(Vec::new()),
+            resume_requests: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("destination-absent not_tracked cleanup must converge");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "RolledBack");
+        assert_eq!(record.core_cleanup_pending, 0);
+        assert_eq!(record.core_cleanup_error, None);
+        assert_eq!(record.core_cancel_state, "confirmed");
+        let expected_observed_at = observed_ms_to_rfc3339(observed_ms).expect("format timestamp");
+        assert_eq!(
+            record.core_cancel_observed_at.as_deref(),
+            Some(expected_observed_at.as_str())
+        );
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert_eq!(core_observe_requests(&source_state).len(), 1);
+        assert_eq!(core_observe_requests(&dest_state).len(), 1);
+        assert_eq!(
+            core_cancel_requests(&source_state)[0].operation_id,
+            operation_id
+        );
+        assert_eq!(
+            core_cancel_requests(&dest_state)[0].operation_id,
+            operation_id
+        );
+        assert_eq!(
+            core_observe_requests(&source_state)[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            Some(operation_id.as_str()),
+            "observation metadata keeps the CP row operation id"
+        );
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(lease.state, chv_controlplane_store::LeaseState::Held);
+        assert!(lease.handoff_destination_node_id.is_none());
+        let released_at = lease.handoff_released_unix_ms;
+
+        // Restart/retry after convergence is a no-op: terminal rows are not
+        // re-cleaned and no further cancel/observe RPCs are issued.
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("second reap after convergence");
+        reaper
+            .drain_pending_core_cleanup()
+            .await
+            .expect("cleanup drain after convergence");
+        let record_after = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record_after.phase, "RolledBack");
+        assert_eq!(record_after.core_cancel_state, "confirmed");
+        assert_eq!(record_after.core_cleanup_pending, 0);
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert_eq!(core_observe_requests(&source_state).len(), 1);
+        assert_eq!(core_observe_requests(&dest_state).len(), 1);
+        let lease_after = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(lease_after.state, chv_controlplane_store::LeaseState::Held);
+        assert_eq!(lease_after.handoff_released_unix_ms, released_at);
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_pre_send_cleanup_detects_pre_fix_cp_owned_ticket_and_fails_closed() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-pre-fix-owner";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        // Pre-fix CP prepared the ticket under the control-plane operation id,
+        // not the canonical deterministic Core destination owner. Advance the
+        // source lease to epoch 7 so the prepared ticket carries the durable
+        // Core handoff epoch 8.
+        let volume_id = "vol-core-pre-fix-owner";
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES (?, ?, 4096, 'nfs', 'raw', 1)",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .execute(&pool)
+        .await
+        .expect("insert volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) \
+             VALUES (?, 1, ?)",
+        )
+        .bind(volume_id)
+        .bind(&vm_id)
+        .execute(&pool)
+        .await
+        .expect("attach volume");
+        let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        let volume = chv_controlplane_types::domain::ResourceId::new(volume_id).unwrap();
+        let source_node = chv_controlplane_types::domain::NodeId::new("source-node").unwrap();
+        let dest_node = chv_controlplane_types::domain::NodeId::new("dest-node").unwrap();
+        for epoch in 1..=7u64 {
+            let lease = lease_repo
+                .acquire(
+                    &volume,
+                    &source_node,
+                    &format!("seed-pre-fix-source-{epoch}"),
+                    chv_controlplane_store::LeasePurpose::Write,
+                    chv_common::now_unix_ms(),
+                )
+                .await
+                .expect("source lease");
+            assert_eq!(lease.epoch, epoch);
+            if epoch < 7 {
+                lease_repo
+                    .release(
+                        &volume,
+                        &source_node,
+                        epoch,
+                        chv_common::now_unix_ms(),
+                        "advance pre-fix test source epoch",
+                    )
+                    .await
+                    .expect("release source lease");
+            }
+        }
+        lease_repo
+            .prepare_handoff_batch(
+                std::slice::from_ref(&volume),
+                &dest_node,
+                &operation_id,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("prepare pre-fix ticket");
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = FakeCoreNodeState::destination(observed_ms);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("pre-fix owner cleanup parks fail-closed");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cancel_observed_at, None);
+        let cleanup_error = record
+            .core_cleanup_error
+            .as_deref()
+            .expect("manual-disposition cleanup error");
+        assert!(
+            cleanup_error.contains("manual disposition required")
+                && cleanup_error.contains(&operation_id),
+            "{cleanup_error}"
+        );
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "pre-fix CP-owned ticket must not be released or adopted"
+        );
+        assert_eq!(
+            lease.handoff_operation_id.as_deref(),
+            Some(operation_id.as_str())
+        );
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        // The cleanup fails after the cancel RPCs but before observations.
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_pre_send_cleanup_detects_pre_fix_cp_owned_ticket_with_mismatched_destination_and_epoch(
+    ) {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-pre-fix-owner-mismatch";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        let volume_id = "vol-core-pre-fix-owner-mismatch";
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES (?, ?, 4096, 'nfs', 'raw', 1)",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .execute(&pool)
+        .await
+        .expect("insert volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, attached_vm_id) \
+             VALUES (?, 1, ?)",
+        )
+        .bind(volume_id)
+        .bind(&vm_id)
+        .execute(&pool)
+        .await
+        .expect("attach volume");
+        let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone());
+        let volume = chv_controlplane_types::domain::ResourceId::new(volume_id).unwrap();
+        let source_node = chv_controlplane_types::domain::NodeId::new("source-node").unwrap();
+        let dest_node = chv_controlplane_types::domain::NodeId::new("dest-node").unwrap();
+        lease_repo
+            .acquire(
+                &volume,
+                &source_node,
+                "seed-pre-fix-mismatch-source",
+                chv_controlplane_store::LeasePurpose::Write,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("source lease");
+        lease_repo
+            .prepare_handoff_batch(
+                std::slice::from_ref(&volume),
+                &dest_node,
+                &operation_id,
+                chv_common::now_unix_ms(),
+            )
+            .await
+            .expect("prepare pre-fix ticket");
+        // A pre-fix ticket can carry stale/mismatched destination or epoch
+        // metadata. Ownership by the CP operation id alone must still make
+        // cleanup fail closed rather than mask the live prepared ticket.
+        sqlx::query(
+            "UPDATE volume_lease SET handoff_destination_node_id = 'source-node', \
+             handoff_epoch = 1 WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(&pool)
+        .await
+        .expect("corrupt pre-fix ticket destination/epoch metadata");
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = FakeCoreNodeState::destination(observed_ms);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("mismatched pre-fix owner cleanup parks fail-closed");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cancel_observed_at, None);
+        let cleanup_error = record
+            .core_cleanup_error
+            .as_deref()
+            .expect("manual-disposition cleanup error");
+        assert!(
+            cleanup_error.contains("manual disposition required")
+                && cleanup_error.contains(&operation_id),
+            "{cleanup_error}"
+        );
+        let lease = lease_repo
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "mismatched pre-fix CP-owned ticket must remain untouched"
+        );
+        assert_eq!(
+            lease.handoff_operation_id.as_deref(),
+            Some(operation_id.as_str())
+        );
+        assert_eq!(
+            lease
+                .handoff_destination_node_id
+                .as_ref()
+                .map(|node| node.as_str()),
+            Some("source-node")
+        );
+        assert_eq!(lease.handoff_epoch, Some(1));
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
     async fn core_pre_send_cleanup_failure_parks_needs_attention_without_cancel_confirmation() {
         let test_db = TestDb::new().await;
         let pool = test_db.pool.clone();
@@ -6247,8 +6671,9 @@ mod tests {
         seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
         let operation_id = format!("op-{id}");
         let vm_id = format!("vm-{id}");
+        let handoff_owner = core_destination_handoff_owner(id);
         let _volume =
-            seed_prepared_ticket(&pool, "vol-core-cleanup-fail", &vm_id, &operation_id).await;
+            seed_prepared_ticket(&pool, "vol-core-cleanup-fail", &vm_id, &handoff_owner).await;
 
         let observed_ms = chv_common::now_unix_ms();
         let source_state = FakeCoreNodeState::source(observed_ms);
@@ -6340,7 +6765,7 @@ mod tests {
                 &pool,
                 &format!("vol-{id}"),
                 &format!("vm-{id}"),
-                &format!("op-{id}"),
+                &core_destination_handoff_owner(id),
             )
             .await;
         }
@@ -6673,7 +7098,15 @@ mod tests {
             &pool,
             "vol-core-orphan",
             "vm-core-terminal",
-            "op-core-terminal",
+            &core_destination_handoff_owner("core-terminal"),
+        )
+        .await;
+        seed_core_migration(&pool, "core-live", "Prepared", -10_800, -3_600).await;
+        let core_live_volume = seed_prepared_ticket(
+            &pool,
+            "vol-core-live-orphan",
+            "vm-core-live",
+            &core_destination_handoff_owner("core-live"),
         )
         .await;
         seed_raw_unknown_lane_migration(&pool, "unknown-terminal", "Failed", -10_800, -3_600).await;
@@ -6707,6 +7140,21 @@ mod tests {
             "Core rows are never released by the legacy orphan sweep"
         );
         assert!(core_lease.handoff_destination_node_id.is_some());
+        let core_live_lease = lease_repo
+            .get(&core_live_volume)
+            .await
+            .expect("read live Core lease")
+            .expect("live Core lease exists");
+        assert_eq!(
+            core_live_lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "live Core canonical tickets are never released by the legacy orphan sweep"
+        );
+        let live_core_owner = core_destination_handoff_owner("core-live");
+        assert_eq!(
+            core_live_lease.handoff_operation_id.as_deref(),
+            Some(live_core_owner.as_str())
+        );
         let unknown_lease = lease_repo
             .get(&unknown_volume)
             .await
@@ -6728,8 +7176,9 @@ mod tests {
         seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
         let operation_id = format!("op-{id}");
         let vm_id = format!("vm-{id}");
+        let handoff_owner = core_destination_handoff_owner(id);
         let volume =
-            seed_prepared_ticket(&pool, "vol-core-cancel-presend", &vm_id, &operation_id).await;
+            seed_prepared_ticket(&pool, "vol-core-cancel-presend", &vm_id, &handoff_owner).await;
 
         // A second, unrelated Core preparation owns its own ticket. The
         // owner-scoped cleanup must never release it.
@@ -6739,7 +7188,7 @@ mod tests {
             &pool,
             "vol-core-cancel-other",
             &format!("vm-{other_id}"),
-            &format!("op-{other_id}"),
+            &core_destination_handoff_owner(other_id),
         )
         .await;
 
@@ -6838,7 +7287,7 @@ mod tests {
                 &pool,
                 &format!("vol-{id}"),
                 &format!("vm-{id}"),
-                &format!("op-{id}"),
+                &core_destination_handoff_owner(id),
             )
             .await;
             let outcome = crate::migration::request_migration_cancel(&pool, id)
@@ -6957,7 +7406,7 @@ mod tests {
             &pool,
             "vol-core-cleanup-fail-cancel",
             &failing_vm,
-            &failing_operation,
+            &core_destination_handoff_owner(failing_id),
         )
         .await;
         let outcome = crate::migration::request_migration_cancel(&pool, failing_id)
@@ -7045,7 +7494,7 @@ mod tests {
             &pool,
             "vol-core-cleanup-retry-cancel",
             &retry_vm,
-            &retry_operation,
+            &core_destination_handoff_owner(retry_id),
         )
         .await;
         sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
@@ -7229,8 +7678,13 @@ mod tests {
             .await
             .expect("seed node row");
         }
-        let volume =
-            seed_prepared_ticket(&pool, "vol-core-bad-fence-cancel", &vm_id, &operation_id).await;
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-core-bad-fence-cancel",
+            &vm_id,
+            &core_destination_handoff_owner("core-bad-fence-cancel"),
+        )
+        .await;
 
         let observed_ms = chv_common::now_unix_ms();
         let source_state = FakeCoreNodeState::source(observed_ms);

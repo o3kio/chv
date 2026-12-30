@@ -257,13 +257,17 @@ pub(crate) fn validate_source_core_observation(
 /// Validate the destination observation for synchronous read-only preflight.
 ///
 /// Destination must be absent (`expected_vm_version = 1`) or a provenance-bound
-/// clean staging tombstone (`expected_vm_version = observed version`). A live
-/// destination or normal tombstone conflicts.
+/// clean staging tombstone (`expected_vm_version = observed version`). A clean
+/// staging tombstone is accepted only when its echoed provenance names this
+/// migration and its canonical destination operation with the Destination role;
+/// missing, foreign, or mismatched provenance is refused. A live destination or
+/// normal tombstone conflicts.
 pub(crate) fn validate_destination_core_observation(
     response: &proto::ObserveVmCoreStateResponse,
     expected_operation_id: &str,
     expected_node_id: &str,
     expected_vm_id: &str,
+    expected_migration_id: &str,
     now_ms: i64,
 ) -> Result<CorePreflightVersion, ChvError> {
     validate_observation_envelope(
@@ -303,6 +307,43 @@ pub(crate) fn validate_destination_core_observation(
                     reason: format!(
                         "clean staging tombstone for destination Core VM {expected_vm_id} has no \
                          positive resource version"
+                    ),
+                });
+            }
+            let expected_migration_id =
+                MigrationId::new(expected_migration_id).map_err(|error| {
+                    ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot bind clean staging tombstone for destination Core VM \
+                         {expected_vm_id} to invalid migration id {expected_migration_id:?}: \
+                         {error}"
+                        ),
+                    }
+                })?;
+            let expected_destination_operation =
+                migration_operation_id(&expected_migration_id, MigrationRole::Destination)
+                    .map_err(|error| ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot derive canonical destination operation id for migration \
+                             {expected_migration_id}: {error}"
+                        ),
+                    })?;
+            if response.staging_migration_id != expected_migration_id.as_str()
+                || response.staging_operation_id != expected_destination_operation.as_str()
+                || response.staging_role != proto::MigrationRole::Destination as i32
+            {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "clean staging tombstone for destination Core VM {expected_vm_id} lacks \
+                         exact provenance for migration {expected_migration_id} destination \
+                         operation {expected_destination_operation} (response migration={:?} \
+                         operation={:?} role={})",
+                        response.staging_migration_id,
+                        response.staging_operation_id,
+                        response.staging_role
                     ),
                 });
             }
@@ -2075,6 +2116,7 @@ pub(crate) mod tests {
             requested_power_state: "running".to_string(),
             observed_power_state: "running".to_string(),
             observed_at_ms,
+            ..Default::default()
         }
     }
 
@@ -2135,6 +2177,8 @@ pub(crate) mod tests {
             "MIGRATION_VM_UNHEALTHY",
         );
 
+        let migration_id = "mig-dst";
+        let destination_operation = "migration:mig-dst:destination";
         let absent = observe_response(
             "op-dst",
             "node-b",
@@ -2144,12 +2188,19 @@ pub(crate) mod tests {
             now,
         );
         assert_eq!(
-            validate_destination_core_observation(&absent, "op-dst", "node-b", "vm-1", now)
-                .unwrap()
-                .expected_vm_version,
+            validate_destination_core_observation(
+                &absent,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap()
+            .expected_vm_version,
             1
         );
-        let tombstone = observe_response(
+        let exact_tombstone = observe_response(
             "op-dst",
             "node-b",
             "vm-1",
@@ -2157,11 +2208,77 @@ pub(crate) mod tests {
             4,
             now,
         );
+        let mut tombstone = exact_tombstone.clone();
+        tombstone.staging_migration_id = migration_id.to_string();
+        tombstone.staging_operation_id = destination_operation.to_string();
+        tombstone.staging_role = proto::MigrationRole::Destination as i32;
         assert_eq!(
-            validate_destination_core_observation(&tombstone, "op-dst", "node-b", "vm-1", now)
-                .unwrap()
-                .expected_vm_version,
+            validate_destination_core_observation(
+                &tombstone,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap()
+            .expected_vm_version,
             4
+        );
+        expect_core_code(
+            validate_destination_core_observation(
+                &exact_tombstone,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut foreign_tombstone = tombstone.clone();
+        foreign_tombstone.staging_migration_id = "mig-foreign".to_string();
+        foreign_tombstone.staging_operation_id = "migration:mig-foreign:destination".to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &foreign_tombstone,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut mismatched_operation = tombstone.clone();
+        mismatched_operation.staging_operation_id = "migration:mig-dst:source".to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &mismatched_operation,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut mismatched_role = tombstone.clone();
+        mismatched_role.staging_role = proto::MigrationRole::Source as i32;
+        expect_core_code(
+            validate_destination_core_observation(
+                &mismatched_role,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
         );
         let found = observe_response(
             "op-dst",
@@ -2172,8 +2289,15 @@ pub(crate) mod tests {
             now,
         );
         expect_core_code(
-            validate_destination_core_observation(&found, "op-dst", "node-b", "vm-1", now)
-                .unwrap_err(),
+            validate_destination_core_observation(
+                &found,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
             "MIGRATION_DEST_CONFLICT",
         );
         let absent_with_version = observe_response(
@@ -2190,6 +2314,7 @@ pub(crate) mod tests {
                 "op-dst",
                 "node-b",
                 "vm-1",
+                migration_id,
                 now,
             )
             .unwrap_err(),
