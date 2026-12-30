@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod cache;
+pub mod console;
 pub mod correlation_middleware;
 pub mod csrf_middleware;
 pub mod error;
@@ -13,6 +14,10 @@ pub mod router;
 
 pub use auth::BearerToken;
 pub use cache::BffCache;
+pub use console::{
+    BootLogRequest, BootLogResponse, ConsoleAttachRequest, ConsoleClientFrame, ConsoleServerFrame,
+    ConsoleSession, ConsoleSink, ConsoleSource, ConsoleTransport,
+};
 pub use error::BffError;
 pub use mutations::MutationService;
 pub use router::{bff_router, bff_router_unaudited, AppState, NotificationChannels};

@@ -352,6 +352,7 @@ async fn build_state(t0: time::OffsetDateTime) -> TestState {
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-console-secret".to_string(),
         console_ticket_signer: None,
+        console_transport: None,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
         agent_runtime_dir: std::path::PathBuf::from("/var/lib/chv/agent"),

@@ -240,6 +240,7 @@ async fn build_state(mutations: Arc<RecordingMutations>, agent_runtime_dir: &str
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-secret".to_string(),
         console_ticket_signer: None,
+        console_transport: None,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
         agent_runtime_dir: std::path::PathBuf::from(agent_runtime_dir),

@@ -144,6 +144,40 @@ impl ConsoleTicketSigner {
         }
     }
 
+    /// Derive a verifier for `node_id` from this signer's key material.
+    ///
+    /// The BFF holds only the signing key on the control plane; deriving the
+    /// public verifier here lets it validate self-minted tickets before
+    /// forwarding them without shipping a second public-key copy in config.
+    /// The derived verifier is the exact same mode as the signer: an Ed25519
+    /// signer yields a hardened Ed25519 verifier (never accepting HS256) and
+    /// the legacy signer yields a legacy HS256 verifier.
+    pub fn verifier(
+        &self,
+        node_id: impl Into<String>,
+    ) -> Result<ConsoleTicketVerifier, ConsoleTicketError> {
+        let node_id = node_id.into();
+        match &self.mode {
+            SigningMode::Ed25519(key) => {
+                use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+                let key_pair = Ed25519KeyPair::from_pkcs8(key.as_bytes())
+                    .map_err(|e| ConsoleTicketError::InvalidKey(e.to_string()))?;
+                let public_key = key_pair.public_key().as_ref();
+                Ok(ConsoleTicketVerifier {
+                    node_id,
+                    mode: VerifyingMode::Ed25519(jsonwebtoken::DecodingKey::from_ed_der(
+                        public_key,
+                    )),
+                })
+            }
+            SigningMode::LegacyHs256(secret) => {
+                let secret = std::str::from_utf8(secret)
+                    .map_err(|e| ConsoleTicketError::InvalidKey(e.to_string()))?;
+                ConsoleTicketVerifier::legacy_hs256(secret, node_id)
+            }
+        }
+    }
+
     /// Encode an explicit claim set. Used by [`Self::mint`] and tests.
     pub fn sign_claims(&self, claims: &ConsoleTicketClaims) -> Result<String, ConsoleTicketError> {
         let (alg, encoding_key) = match &self.mode {
@@ -609,6 +643,74 @@ MC4CAQAwBQYDK2VwBCIEIGXK1W0ww1H4cW/CAnTSHQl2teQGO4FDikpa5GtxTkrg\n\
             .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
             .unwrap();
         assert!(legacy_verifier()
+            .validate(&hardened_token, crate::CONSOLE_AUDIENCE)
+            .is_err());
+    }
+
+    #[test]
+    fn signer_derived_verifier_accepts_own_ticket_and_rejects_forgery() {
+        let signer = ConsoleTicketSigner::from_ed25519_pem(TEST_ED_PRIVATE_PEM).unwrap();
+        let verifier = signer.verifier(TEST_NODE).unwrap();
+        assert!(verifier.is_hardened());
+        assert_eq!(verifier.node_id(), TEST_NODE);
+
+        let token = signer
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .unwrap();
+        let claims = verifier.validate(&token, crate::CONSOLE_AUDIENCE).unwrap();
+        assert_eq!(claims.sub, "vm-1");
+        assert_eq!(claims.node_id, TEST_NODE);
+
+        // Wrong node binding, wrong audience, expired, and legacy tickets are
+        // all refused by the derived hard verifier.
+        let other_node = signer.verifier("node-b").unwrap();
+        assert!(other_node
+            .validate(&token, crate::CONSOLE_AUDIENCE)
+            .is_err());
+        assert!(verifier
+            .validate(&token, crate::CONSOLE_LOG_AUDIENCE)
+            .is_err());
+        let expired = ConsoleTicketClaims {
+            sub: "vm-1".into(),
+            username: "admin".into(),
+            aud: crate::CONSOLE_AUDIENCE.into(),
+            exp: crate::now_unix_secs().saturating_sub(30),
+            jti: "jti-expired-derived".into(),
+            node_id: TEST_NODE.into(),
+        };
+        let expired_token = signer.sign_claims(&expired).unwrap();
+        assert!(verifier
+            .validate(&expired_token, crate::CONSOLE_AUDIENCE)
+            .is_err());
+        let legacy_token = legacy_signer()
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .unwrap();
+        assert!(verifier
+            .validate(&legacy_token, crate::CONSOLE_AUDIENCE)
+            .is_err());
+
+        let other_signer =
+            ConsoleTicketSigner::from_ed25519_pem(TEST_OTHER_ED_PRIVATE_PEM).unwrap();
+        let forged = other_signer
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .unwrap();
+        assert!(verifier.validate(&forged, crate::CONSOLE_AUDIENCE).is_err());
+    }
+
+    #[test]
+    fn legacy_signer_derived_verifier_is_legacy_only() {
+        let signer = legacy_signer();
+        let verifier = signer.verifier(TEST_NODE).unwrap();
+        assert!(!verifier.is_hardened());
+        let token = signer
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .unwrap();
+        assert!(verifier.validate(&token, crate::CONSOLE_AUDIENCE).is_ok());
+        let hardened = ConsoleTicketSigner::from_ed25519_pem(TEST_ED_PRIVATE_PEM).unwrap();
+        let hardened_token = hardened
+            .mint("vm-1", "admin", TEST_NODE, crate::CONSOLE_AUDIENCE)
+            .unwrap();
+        assert!(verifier
             .validate(&hardened_token, crate::CONSOLE_AUDIENCE)
             .is_err());
     }

@@ -411,6 +411,8 @@ pub struct NodeClient {
         proto::migration_control_service_client::MigrationControlServiceClient<Channel>,
     /// #1208: separate additive ImageService on the same channel.
     image: proto::image_service_client::ImageServiceClient<Channel>,
+    /// #1348: node-bound serial console and boot-log RPCs on the same channel.
+    console: proto::console_service_client::ConsoleServiceClient<Channel>,
     circuit_breaker: Arc<CircuitBreaker>,
     /// Per-dispatch agent authentication material: the node-bound credential
     /// (#1054) and, only on the single-host compatibility path, the legacy
@@ -707,6 +709,7 @@ impl NodeClient {
                 proto::migration_control_service_client::MigrationControlServiceClient::new(
                     channel.clone(),
                 ),
+            console: proto::console_service_client::ConsoleServiceClient::new(channel.clone()),
             image: proto::image_service_client::ImageServiceClient::new(channel),
             circuit_breaker,
             auth,
@@ -783,6 +786,104 @@ impl NodeClient {
             check_image_result_meta(response.result.as_ref(), method)?;
             Ok(response)
         });
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// #1348: open one serial-console stream on the owning agent over the
+    /// existing mTLS/UDS gRPC channel. The caller supplies the already-
+    /// ordered client frame stream (first frame MUST be `attach`); this
+    /// attaches dispatch auth metadata, applies the administrative RPC
+    /// deadline to stream establishment, and maps agent console refusals to
+    /// typed errors preserving their `CONSOLE_*` code.
+    pub async fn attach_console<S>(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        frames: S,
+    ) -> Result<tonic::Streaming<proto::ConsoleServerFrame>, ChvError>
+    where
+        S: futures::Stream<Item = proto::ConsoleClientFrame> + Send + 'static,
+    {
+        let method = "attach_console";
+        let span = tracing::info_span!("attach_console", node_id, vm_id);
+        self.circuit_breaker.check(method)?;
+        let mut request = tonic::Request::new(frames);
+        self.auth.apply(request.metadata_mut());
+        let result = timeout(
+            ADMINISTRATIVE_RPC_TIMEOUT,
+            self.console.attach_console(request),
+        )
+        .instrument(span)
+        .await
+        .map_err(|_| ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: format!(
+                "{method} timed out after {}s",
+                ADMINISTRATIVE_RPC_TIMEOUT.as_secs()
+            ),
+        })?
+        .map_err(map_console_status)
+        .map(|response| response.into_inner());
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// #1348: read a bounded boot-log tail from the owning agent over the
+    /// existing mTLS/UDS gRPC channel.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_boot_log(
+        &mut self,
+        node_id: &str,
+        vm_id: &str,
+        ticket: &str,
+        max_bytes: u32,
+        max_lines: u32,
+        operation_id: &str,
+        requested_by: &str,
+    ) -> Result<proto::ReadBootLogResponse, ChvError> {
+        let method = "read_boot_log";
+        let span = tracing::info_span!("read_boot_log", node_id, vm_id);
+        self.circuit_breaker.check(method)?;
+        let req = proto::ReadBootLogRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            vm_id: vm_id.to_string(),
+            ticket: ticket.to_string(),
+            max_bytes,
+            max_lines,
+        };
+        let mut request = tonic::Request::new(req);
+        self.auth.apply(request.metadata_mut());
+        let result = timeout(
+            ADMINISTRATIVE_RPC_TIMEOUT,
+            self.console.read_boot_log(request),
+        )
+        .instrument(span)
+        .await
+        .map_err(|_| ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: format!(
+                "{method} timed out after {}s",
+                ADMINISTRATIVE_RPC_TIMEOUT.as_secs()
+            ),
+        })?
+        .map_err(map_console_status)
+        .map(|response| response.into_inner());
         match &result {
             Ok(_) => self.circuit_breaker.record_success(method),
             Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
@@ -3970,6 +4071,54 @@ pub(crate) fn node_identity_revoked(node_id: &str) -> ChvError {
             "NODE_IDENTITY_REVOKED: the node-server certificate presented by node {node_id} is \
              denylisted; re-enrollment with a fresh bootstrap token is required (ADR-029 §3)"
         ),
+    }
+}
+
+/// Map an agent `ConsoleService` status to a typed error. Console refusals
+/// carry their stable `CONSOLE_*` code in refusal metadata; preserve it so
+/// the BFF can surface the exact typed code without matching message text.
+pub(crate) fn map_console_status(status: tonic::Status) -> ChvError {
+    if let Some(code) = status
+        .metadata()
+        .get(REFUSAL_CODE_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !code.is_empty() {
+            return ChvError::Precondition {
+                code: code.to_string(),
+                reason: status.message().to_string(),
+            };
+        }
+    }
+    match status.code() {
+        tonic::Code::Unimplemented => ChvError::Unimplemented {
+            reason: format!("agent console RPC failed: {status}"),
+        },
+        tonic::Code::InvalidArgument => ChvError::InvalidArgument {
+            field: "agent console RPC".to_string(),
+            reason: status.message().to_string(),
+        },
+        tonic::Code::Unauthenticated => ChvError::Unauthorized {
+            reason: status.message().to_string(),
+        },
+        tonic::Code::PermissionDenied => ChvError::AccessDenied {
+            resource: "console".to_string(),
+            reason: status.message().to_string(),
+        },
+        tonic::Code::ResourceExhausted => ChvError::ResourceExhausted {
+            reason: status.message().to_string(),
+        },
+        tonic::Code::NotFound => ChvError::NotFound {
+            resource: "console".to_string(),
+            id: status.message().to_string(),
+        },
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => ChvError::BackendUnavailable {
+            backend: "agent".to_string(),
+            reason: status.message().to_string(),
+        },
+        _ => ChvError::Internal {
+            reason: format!("agent console RPC failed: {status}"),
+        },
     }
 }
 

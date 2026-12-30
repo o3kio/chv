@@ -1588,6 +1588,7 @@ fn build_state(
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-secret".to_string(),
         console_ticket_signer: None,
+        console_transport: None,
         agent_runtime_dir,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),

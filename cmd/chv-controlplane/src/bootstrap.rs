@@ -758,6 +758,13 @@ pub async fn build_service(
         jwt_secret: config.effective_user_jwt_secret(),
         console_jwt_secret: config.effective_console_jwt_secret(),
         console_ticket_signer,
+        console_transport: Some(Arc::new(
+            chv_controlplane_service::ControlPlaneConsoleTransport::new(
+                node_client_pool.clone(),
+                node_repo.clone(),
+                agent_transport.clone(),
+            ),
+        )),
         agent_runtime_dir: config.agent_runtime_dir.clone(),
         cache: chv_webui_bff::BffCache::new(5),
         clock: Arc::new(chv_common::SystemClock),

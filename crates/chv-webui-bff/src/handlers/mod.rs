@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auth;
 pub mod backups;
 pub mod clusters;
+pub mod console;
 pub mod events;
 pub mod exports;
 pub mod health;

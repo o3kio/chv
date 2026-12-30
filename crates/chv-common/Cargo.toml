@@ -15,6 +15,7 @@ thiserror = { workspace = true }
 hmac = "0.13"
 time = { workspace = true }
 jsonwebtoken = { workspace = true }
+aws-lc-rs = "1"
 
 [lints]
 workspace = true

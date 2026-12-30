@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 tower = { workspace = true }
 tower-http = { workspace = true }
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["multipart", "ws"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chv-webui-bff-api = { path = "../../gen/rust/chv-webui-bff-api" }
@@ -46,6 +46,7 @@ rand = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 async-trait = { workspace = true }
+futures-util = "0.3"
 jsonwebtoken = { workspace = true }
 bcrypt = { workspace = true }
 time = { workspace = true }
@@ -54,10 +55,6 @@ tokio-util = { version = "0.7.18", features = ["io"] }
 moka = { workspace = true }
 # Notification test events carry a fresh uuid (PR-6).
 uuid = { workspace = true }
-# Internal HTTP fetch of remote node boot logs from the owning agent console
-# endpoint. Plain HTTP to the node agent (TLS is terminated at the UI edge);
-# same reqwest line as chv-controlplane-service (rustls, no default features).
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
 [dev-dependencies]
 chv-controlplane-store = { path = "../chv-controlplane-store", features = ["test-util"] }
@@ -71,6 +68,9 @@ chv-webui-bff = { path = ".", features = ["test-http"] }
 # Mock NetBox for the dry-run wire tests (same version as
 # chv-controlplane-service's wiremock suites).
 wiremock = "0.6"
+# Real loopback WebSocket client for the managed console bridge tests
+# (#1348). Same pinned crate/features as `chvctl vm console`.
+tokio-tungstenite = { version = "0.30", features = ["connect", "handshake"] }
 
 [features]
 # Test-only passthrough of the adapter's plain-HTTP client constructor

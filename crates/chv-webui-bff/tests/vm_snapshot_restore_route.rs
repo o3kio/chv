@@ -306,6 +306,7 @@ async fn build_state_with_runtime_dir(
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-secret".to_string(),
         console_ticket_signer: None,
+        console_transport: None,
         monitoring: None,
         monitoring_health: chv_webui_bff::MonitoringHealth::new(),
         agent_runtime_dir,
