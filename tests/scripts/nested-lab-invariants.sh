@@ -10,6 +10,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HARNESS="${REPO_ROOT}/scripts/labs/nested-lab/nested_lab.py"
 TOPOLOGY="${REPO_ROOT}/scripts/labs/nested-lab/topology.json"
+SCENARIOS="${REPO_ROOT}/scripts/labs/nested-lab/scenarios.json"
 MATRIX_DOC="${REPO_ROOT}/docs/labs/nested-lab-matrix.md"
 PYTHON="${PYTHON:-python3}"
 rc=0
@@ -38,6 +39,12 @@ else
     fail "missing topology definition: $TOPOLOGY"
 fi
 
+if [ -f "$SCENARIOS" ]; then
+    pass "scenario manifest exists"
+else
+    fail "missing scenario manifest: $SCENARIOS"
+fi
+
 if [ -f "$MATRIX_DOC" ] \
     && grep -qi 'No live' "$MATRIX_DOC" \
     && grep -q 'declared — unrun' "$MATRIX_DOC" \
@@ -63,6 +70,9 @@ required_source_guards=(
     'fd-relative validated identity required'
     'require_lab_link'
     'ownership_nonce'
+    'chv-nested-lab-scenario-manifest-v1'
+    'chv-nested-lab-run-record-v1'
+    'failure preservation'
 )
 for guard in "${required_source_guards[@]}"; do
     if grep -Eq -- "$guard" "$HARNESS"; then
@@ -131,6 +141,13 @@ if [ "$rc5" -eq 0 ] \
     pass "5-node topology CLI is parameterized without implying live coverage"
 else
     fail "5-node topology CLI output changed (rc=${rc5})"
+fi
+
+if [ -f "$SCENARIOS" ] \
+    && "$PYTHON" -B "$HARNESS" validate-scenarios --manifest "$SCENARIOS" >/dev/null 2>&1; then
+    pass "scenario manifest validates offline against the declared matrix contract"
+else
+    fail "scenario manifest failed offline validation"
 fi
 
 # ---------------------------------------------------------------------------
@@ -322,6 +339,66 @@ elif [ -e "$fresh_root" ] || [ -s "$host_log" ]; then
     fail "provision without --execute created a lab root or invoked host commands"
 else
     pass "provision requires --execute and touches nothing without it"
+fi
+
+# Offline run-record validation accepts a valid record, rejects a hidden
+# failure, and invokes no host command.
+record_good="${tmp}/run-record-good.json"
+record_bad="${tmp}/run-record-bad.json"
+"$PYTHON" -B - "$record_good" "$record_bad" <<'PY'
+import json
+import sys
+
+record = {
+    "schema": "chv-nested-lab-run-record-v1",
+    "run_id": "2026-12-30T120000Z-3-node-53b1fa2",
+    "topology_profile": "3-node",
+    "commit": "53b1fa23",
+    "host_facts": {
+        "nested_kvm": True,
+        "kernel": "fixture",
+        "cloud_hypervisor": "cloud-hypervisor v55.0",
+    },
+    "inputs": {
+        key: {"path": f"/lab/{key}", "sha256": "a" * 64}
+        for key in ("base_image", "ch_binary", "kernel", "initramfs")
+    },
+    "package_versions": {"chv-node": "0.4.0"},
+    "rows": [
+        {"id": "NL-S1", "status": "pass", "artifacts": ["artifacts/nl-s1.log"]}
+    ],
+    "not_run": [],
+    "non_claims": ["fixture only; no qualification claim"],
+    "overall_status": "pass",
+}
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(record, handle)
+bad = dict(record)
+bad["rows"] = [
+    {
+        "id": "NL-S1",
+        "status": "fail",
+        "failure_reason": "retained failure",
+        "artifacts": ["artifacts/nl-s1.log"],
+    }
+]
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump(bad, handle)
+PY
+: > "$host_log"
+if run_offline validate-run-record --record "$record_good" >/dev/null 2>&1 \
+    && [ ! -s "$host_log" ]; then
+    pass "validate-run-record accepts a valid record with zero host commands"
+else
+    fail "validate-run-record rejected a valid record or invoked host commands"
+fi
+record_err="${tmp}/run-record-bad.err"
+if run_offline validate-run-record --record "$record_bad" >/dev/null 2>"$record_err"; then
+    fail "validate-run-record accepted a hidden failure as overall pass"
+elif grep -q 'failure preservation' "$record_err" && [ ! -s "$host_log" ]; then
+    pass "validate-run-record rejects hidden failures without host commands"
+else
+    fail "validate-run-record did not fail closed on a hidden failure"
 fi
 
 # Deprovision/cleanup dry-runs may only issue read-only probes (ip link show,
