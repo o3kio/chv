@@ -416,31 +416,46 @@ The upstream `main` OpenAPI contains capabilities absent from the pinned
 v53.0. The 2026-12-29 maintainer decision
 ([`2026-12-29-wave9-maintainer-decisions.md`](../../plans/2026-12-29-wave9-maintainer-decisions.md)
 §3.7) folds per-row evaluation into the next deliberate `#1246` candidate/re-pin
-decision, records each row's current disposition here as adopt/defer/won't-do,
-and authorizes no independent `#1262` code lane or feature implementation now.
-No row is adopted now; every row below is **defer** pending that next
-deliberate re-pin evaluation and must receive a final adopt/defer/won't-do
-disposition with rationale at that decision.
+decision, records each row's final disposition here as adopt/defer/won't-do,
+and authorizes no independent `#1262` code lane or feature implementation.
 
-| Upstream feature (post-v53.0) | Value for CHV | Recorded disposition (2026-12-29) |
+**Candidate/re-pin decision — 2026-12-30 r4:** the patched v54.2 candidate
+completed the r4 six-leg campaign at leg/harness tier, including the fixed
+M4.2 clean-install leg and adapter/runtime-level live migration TLS, but the
+full `#1246` L1 exit criteria are **not** satisfied (no live full-stack
+CP-orchestrated TLS preflight/journaling, rotation/CSR/advertise ordering, or
+dedicated D-CL7 cross-host migration) and the production-default pin remains
+**v53.0**. See the
+[r4 evidence record](../../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md).
+Because the candidate is not qualified and the pin does not move, **no row is
+adopted** at this decision. The table below records the final per-row
+disposition (adopt/defer/won't-do) at this candidate/re-pin decision with
+rationale and non-claims. `Defer` rows require a future qualified re-pin
+decision and named operator need before any implementation is scheduled;
+`Won't-do` rows are rejected for the CHV product surface at this decision.
+No independent `#1262` code lane or feature implementation is authorized.
+
+| Upstream feature (post-v53.0) | Value for CHV | Final disposition at 2026-12-30 r4 candidate/re-pin decision |
 |---|---|---|
-| `GET /vm.balloon-stats` | Guest memory pressure metrics; complements the balloon (#1254) | **Defer** to next re-pin evaluation; no balloon-stats claim now. |
-| `PUT /vm.cancel-migration` | Clean operator cancel for E09 (#871), instead of relying on timeout | **Defer** to next re-pin evaluation; E09 remains gated on its prerequisites. |
-| `SendMigrationData.memory_mode = MemFDs` + `preserve_source` | Fast same-node VMM upgrade/handoff; relevant to rolling upgrade (#872) | **Defer**; E10 waits for qualified E09. |
-| `VmSnapshotConfig.mode = Delta` | Incremental VM snapshots; relevant to backup (#873) | **Defer**; E11 route fence retained and not implemented. |
-| `MemoryRestoreMode = CopyOnWrite`, `OnDemandNoBackgroundFetchPages` | Faster clones from snapshot | **Defer** to next re-pin evaluation; no clone/restore performance claim now. |
-| Console modes `Tcp`, `Tee` | Tee keeps the durable console log while serving interactive I/O | **Defer** to next re-pin evaluation; no console-mode change now. |
-| `CpusConfig.profile`, `x-cpuid-overrides` | Stable CPU model across heterogeneous hosts, for a migration-compatibility baseline | **Defer** to next re-pin evaluation; no CPU-model compatibility claim now. |
-| `cpus.kvm_hint_realtime` | Latency-sensitive guests | **Defer** to next re-pin evaluation; no realtime claim now. |
-| `platform.vm_type = SevSnp`, extended SMBIOS fields | Replaces deprecated `sev_snp`; richer identity | **Defer**; `#1261` AMD SEV-SNP remains deferred pending hardware/firmware lab and product decision. |
-| `MemoryZoneConfig.snapshot_policy = Skip` | Exclude zones from snapshots | **Defer** to next re-pin evaluation; no snapshot-policy claim now. |
-| `ImageType.FlatVmdk`, `LockGranularity` | VMware import (#186), safer shared-disk locking | **Defer**; `#186` VMware adoption is deferred and shared-disk locking is not adopted now. |
-| `DiskConfig.guest_block_size`, `pci_device_id` | 4K-native disks, stable PCI addressing | **Defer** to next re-pin evaluation; no 4K/PCI-identity claim now. |
+| `GET /vm.balloon-stats` | Guest memory pressure metrics; complements the balloon (#1254) | **Defer** — not present in pinned v53.0; complement to balloon #1254 is not a qualified need yet. No balloon-stats API/capability/claim now. |
+| `PUT /vm.cancel-migration` | Clean operator cancel for E09 (#871), instead of relying on timeout | **Defer** — not present in pinned v53.0; E09 remains gated on its prerequisites and a qualified live migration baseline. No cancel-migration surface/claim now. |
+| `SendMigrationData.memory_mode = MemFDs` + `preserve_source` | Fast same-node VMM upgrade/handoff; relevant to rolling upgrade (#872) | **Defer** — not present in pinned v53.0; E10 waits for qualified E09 and migration TLS qualification. No MemFDs/preserve-source handoff claim. |
+| `VmSnapshotConfig.mode = Delta` | Incremental VM snapshots; relevant to backup (#873) | **Defer** — not present in pinned v53.0; E11 route fence retained and incremental snapshot backup is not implemented. No delta-snapshot claim. |
+| `MemoryRestoreMode = CopyOnWrite`, `OnDemandNoBackgroundFetchPages` | Faster clones from snapshot | **Defer** — not present in pinned v53.0; no qualified clone/restore performance need or evidence. No CoW/on-demand restore claim or default change. |
+| Console modes `Tcp`, `Tee` | Tee keeps the durable console log while serving interactive I/O | **Defer** — not present in pinned v53.0; existing BFF console relay/boot-log path is unchanged. No console `Tcp`/`Tee` adoption or capability advertisement. |
+| `CpusConfig.profile`, `x-cpuid-overrides` | Stable CPU model across heterogeneous hosts, for a migration-compatibility baseline | **Defer** — not present in pinned v53.0 and requires a qualified cross-host migration baseline and named operator need. No CPU-model compatibility claim. |
+| `cpus.kvm_hint_realtime` | Latency-sensitive guests | **Won't-do** — rejected for the CHV product surface at this decision: no named operator requirement or realtime host-qualification plan, and it would add host latency-tuning coupling. Revisit only with a separate named need, ADR, and qualification plan; no realtime claim. |
+| `platform.vm_type = SevSnp`, extended SMBIOS fields | Replaces deprecated `sev_snp`; richer identity | **Defer** — not present in pinned v53.0; `#1261` AMD SEV-SNP remains deferred pending hardware/firmware lab and product decision. No SEV-SNP or extended-SMBIOS claim. |
+| `MemoryZoneConfig.snapshot_policy = Skip` | Exclude zones from snapshots | **Defer** — not present in pinned v53.0; snapshot-policy zones are not adopted and slice 4 NUMA/zones remains deferred. No snapshot-policy feature claim. |
+| `ImageType.FlatVmdk`, `LockGranularity` | VMware import (#186), safer shared-disk locking | **Defer** — neither is present in pinned v53.0; `#186` VMware adoption remains deferred after the baseline, and shared-disk locking is not adopted now. No VMDK-import or lock-granularity claim. |
+| `DiskConfig.guest_block_size`, `pci_device_id` | 4K-native disks, stable PCI addressing | **Defer** — not present in pinned v53.0; no named operator need or migration/PCI-identity qualification evidence. No 4K-disk or PCI-identity claim. |
 
 These rows are tracking notes only: no feature is advertised, implemented, or
 qualified by this section, and any future adopted row requires its own
 implementation issue, ADR/qualification plan, and evidence before a capability
-claim.
+claim. The `#1262` umbrella remains open for tracking; no independent `#1262`
+code lane is authorized, and no feature work starts from these dispositions
+without a qualified re-pin decision.
 
 ## CHV dual VM boot model (ADR-022 / boot contract v1)
 

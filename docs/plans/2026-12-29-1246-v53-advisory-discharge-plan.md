@@ -1,13 +1,14 @@
 # Issue #1246: v53.0 advisory-discharge plan
 
-**Date:** 2026-12-29
-**Status:** Plan recorded. Pinned Cloud Hypervisor remains v53.0 with visible advisory exposure; no pin move, qualification, or advisory closure is claimed.
-**Baseline:** `origin/main@1eb1894697658f72e1a795c7190639d9fc77ef3a` (merge of PR `#1362`).
+**Date:** 2026-12-29 (status updated 2026-12-30 after the r4 campaign)
+**Status:** Plan in force. The r4 fixed-baseline six-leg campaign passed at leg/harness tier on candidate `a806cf8b`, but full `#1246` L1 exit criteria (live full-stack CP-orchestrated production-default TLS preflight/rotation and dedicated D-CL7 cross-host migration) are not satisfied. Pinned Cloud Hypervisor remains v53.0 with visible advisory exposure; no pin move, qualification, or advisory closure is claimed.
+**Baseline:** `origin/main@1eb1894697658f72e1a795c7190639d9fc77ef3a` (merge of PR `#1362`); r4 campaign recorded on `2026-12-30` against fixed qualification baseline `a806cf8b085022e7529bc6cf26ab5ebf81b99ec8` (recording baseline `abefae39e7e1409d8e030d26c5b902dffbb054a5`).
 **Authority:** [Wave 9 maintainer decisions §3.1](2026-12-29-wave9-maintainer-decisions.md), [ADR-056](../specs/adr/056-migration-memory-stream-tls.md), and the `#1246` evidence records below.
 
 This plan is the written advisory-discharge fallback required by Wave 9
 decision §3.1 item 5 after the patched v54.2 r2 six-leg campaign failed
-qualification. It changes no code, configuration, pin, capability token, or
+qualification, and it remains in force after the r4 campaign passed only at
+leg/harness tier. It changes no code, configuration, pin, capability token, or
 release status, and it does not close `#1246`.
 
 ## 1. Current pin and scope
@@ -22,9 +23,11 @@ The pin stays unchanged until a reviewed candidate passes the full `#448`
 D6-(b) six-leg campaign on a clean fixed baseline, including the fixed M4.2
 clean-install leg, plus advisory/CVE re-check and production-default TLS
 qualification per ADR-056. `#1246` stays open until those criteria pass.
-`#1262` post-v53 feature rows remain `defer` pending the next deliberate re-pin
-decision recorded in the [Cloud Hypervisor reference](../specs/ops/cloud-hypervisor-reference.md);
-no independent `#1262` code lane is opened.
+At the 2026-12-30 r4 candidate/re-pin decision the pin does not move; final
+per-row `#1262` dispositions are recorded in the
+[Cloud Hypervisor reference](../specs/ops/cloud-hypervisor-reference.md#post-v53-upstream-feature-tracking-1262)
+(no row adopted; eleven rows deferred and `cpus.kvm_hint_realtime` won't-do),
+and no independent `#1262` code lane is opened.
 
 ## 2. Trigger and context
 
@@ -55,14 +58,31 @@ no independent `#1262` code lane is opened.
 - **Packaging fix:** PR `#1362`, merged at `1eb18946`, added
   `client_ca_path = "/etc/chv/certs/ca.crt"` to
   [docs/examples/controlplane.toml](../examples/controlplane.toml) and added
-  packaging assertions covering both `[tls]` and `[http_tls]`. No requalified
-  campaign has run on that fixed baseline; M4.2 Leg B must be re-run cleanly in
-  the next campaign.
+  packaging assertions covering both `[tls]` and `[http_tls]`. The r4 campaign
+  re-ran M4.2 Leg B cleanly on fixed baseline `a806cf8b` and it passed
+  (50 PASS / 0 FAIL / 0 WARN, `NRestarts=2`, typed
+  `failed to read CA certificate: No such file or directory (os error 2)`).
+- **r4 fixed-baseline campaign (2026-12-30):** recorded under
+  [v54.2-restart-syscall-patched-requal-r4](../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md).
+  All six `#448` D6-(b) legs passed on `a806cf8b`, including M4.2, M4.3, M4.4
+  (on attempt 2 after a preserved harness-only console-rotation race), M4.5,
+  M4.6, serial re-check (E3 socket-late residual remains open), and the
+  security regression. Adapter/runtime-level live migration TLS qualification
+  passed for root and non-root (`uid 997`) × shared TCP, `local_precopy` TCP,
+  and `unix:` with PCAP/raw-scan TLS proof and zero plaintext hits. **Full L1
+  exit criteria are still not satisfied:** the live TLS harness did not run
+  full `chvctl → BFF → CP → agent → stord/nwd` orchestration, live CP
+  preflight-before-journaling/`migration_intent`, CP-orchestrated
+  rotation/CSR/advertise ordering, or a dedicated D-CL7 cross-host migration
+  over a real inter-host path. Therefore the pin stays v53.0 and this plan
+  remains in force.
 
 ## 3. Visible advisory table and CHV exposure rationale
 
 Fresh upstream advisory snapshots on 2026-12-29 (preserved in the
 [leg 06 security-regression record](../evidence/vmm-requalification/v54.2-restart-syscall-patched/06-security-regression.md))
+and again on 2026-12-30 (r4
+[leg 06 security-regression record](../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/06-security-regression.md))
 list two high-severity advisories that affect pinned v53.0:
 
 | Advisory | Class | Affected | Patched | Pinned v53.0 status |
@@ -73,9 +93,11 @@ list two high-severity advisories that affect pinned v53.0:
 Older advisories in the snapshot (`GHSA-f47p-p25q-83rh` /
 `CVE-2026-45782` and `GHSA-jmr4-g2hv-mjj6` / `CVE-2026-27211`) are patched
 before v53.0. Both post-v53.0 advisories remain open against the pin; the v54.2
-patched candidate lies outside their recorded vulnerable ranges, but no
-advisory-closure or CVE-runtime claim is made because the campaign did not pass
-and the runtime security-regression leg did not establish closure.
+patched candidate lies outside their recorded vulnerable ranges, and the r4
+runtime security-regression checks completed rc=0, but no advisory-closure or
+CVE-runtime claim is made because the candidate is not qualified (full L1/TLS
+gates not satisfied), the pin stays v53.0, and the runtime checks do not
+establish closure.
 
 **CHV exposure rationale:**
 
@@ -170,6 +192,18 @@ advisory, or candidate appears, and record the result without closing exposure.
 6. If any gate fails, stop, keep pinned v53.0 and this plan in force, record the
    failure, and make no partial closure or pin move.
 
+**r4 exit-criteria status (2026-12-30):** criteria 1 and 2 are satisfied at the
+leg/harness tier on fixed baseline `a806cf8b` (all six legs completed and
+passed, M4.2 clean-install fixed, provenance and hashes recorded, fresh
+advisory snapshot and runtime security checks completed). Criterion 3 is not
+claimed as closure. Criterion 4 is only partially met: production-default TLS
+passed at **adapter/runtime** tier for root and non-root, but live full-stack
+CP-orchestrated preflight-before-journaling/`migration_intent`,
+rotation/CSR/advertise ordering, and dedicated D-CL7 cross-host migration were
+not exercised. Because criterion 4 is not fully met, the stop rule in item 6
+applies: pinned v53.0 and this plan remain in force, with no partial closure
+or pin move.
+
 ## 6. Explicit non-claims
 
 - No Cloud Hypervisor pin move; pinned v53.0 and its digest are unchanged.
@@ -184,9 +218,14 @@ advisory, or candidate appears, and record the result without closing exposure.
 - No capability/token enablement, default change, seccomp weakening, release
   status change, or `CHANGELOG` change.
 - No `#1246` closure and no `#1262` feature adoption; no independent `#1262`
-  code lane.
-- No claim that the `#1362` packaging fix is qualified until the next clean
-  M4.2 Leg B re-run passes.
+  code lane. At the 2026-12-30 r4 decision no `#1262` row is adopted
+  (eleven deferred, `cpus.kvm_hint_realtime` won't-do).
+- No claim that the r4 campaign qualifies the candidate at full L1: the live
+  TLS run is adapter/runtime-level, not full-stack CP-orchestrated, and no
+  dedicated D-CL7 cross-host migration was executed.
+- No claim that the missing r4 archive manifest/scripts/final host guard/root
+  `tls-local` host guard exist.
+- No claim that the serial E3 socket-late residual is fixed.
 
 ## 7. References
 
@@ -202,4 +241,6 @@ advisory, or candidate appears, and record the result without closing exposure.
 - [Earlier patched v54.2 campaign record](../evidence/vmm-requalification/v54.2-restart-syscall-patched/README.md)
 - [Earlier patched campaign leg 05 smokes](../evidence/vmm-requalification/v54.2-restart-syscall-patched/05-smokes.md)
 - [Earlier patched campaign leg 06 security regression](../evidence/vmm-requalification/v54.2-restart-syscall-patched/06-security-regression.md)
+- [r4 fixed-baseline six-leg campaign record](../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md)
+- [r4 live TLS qualification record](../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/07-migration-tls-qualification.md)
 - [Packaged control-plane config](../examples/controlplane.toml)
