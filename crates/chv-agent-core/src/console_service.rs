@@ -369,3 +369,216 @@ impl proto::console_service_server::ConsoleService for AgentServer {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeCache, VmRuntime};
+    use chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter;
+    use std::sync::Arc;
+
+    fn test_agent_server(node_id: &str) -> AgentServer {
+        let cache = NodeCache::new(node_id);
+        AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            std::path::PathBuf::from("/var/lib/chv/agent"),
+        )
+    }
+
+    fn assert_no_sensitive_leak(status: &Status, sensitive: &str) {
+        let message = status.message();
+        assert!(
+            !message.contains(sensitive),
+            "status leaked input detail: {message:?}"
+        );
+        assert!(
+            !message.contains("eyJ"),
+            "status leaked a ticket-like token: {message:?}"
+        );
+        assert!(
+            !message.contains("/etc/chv"),
+            "status leaked a host path: {message:?}"
+        );
+        assert!(
+            !message.contains("jwt.secret"),
+            "status leaked a secret path: {message:?}"
+        );
+    }
+
+    fn assert_status_code(status: &Status, grpc: tonic::Code, refusal: &'static str) {
+        assert_eq!(status.code(), grpc, "status: {status:?}");
+        assert!(
+            status.message().starts_with(&format!("{refusal}: ")),
+            "status message must carry the stable code prefix: {status:?}"
+        );
+        let metadata = status
+            .metadata()
+            .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+            .and_then(|value| value.to_str().ok());
+        assert_eq!(metadata, Some(refusal), "refusal metadata: {status:?}");
+    }
+
+    #[test]
+    fn console_status_maps_every_refusal_class_to_typed_grpc_codes() {
+        let cases: &[(&'static str, tonic::Code)] = &[
+            ("CONSOLE_INVALID_VM_ID", tonic::Code::InvalidArgument),
+            ("CONSOLE_INVALID_ARGUMENT", tonic::Code::InvalidArgument),
+            ("CONSOLE_STREAM_PROTOCOL", tonic::Code::InvalidArgument),
+            ("CONSOLE_TICKET_INVALID", tonic::Code::Unauthenticated),
+            ("CONSOLE_TICKET_REPLAYED", tonic::Code::Unauthenticated),
+            ("CONSOLE_RATE_LIMITED", tonic::Code::ResourceExhausted),
+            ("CONSOLE_REPLAY_SET_FULL", tonic::Code::ResourceExhausted),
+            ("CONSOLE_CAPACITY_EXCEEDED", tonic::Code::ResourceExhausted),
+            ("CONSOLE_VM_UNAVAILABLE", tonic::Code::NotFound),
+            ("CONSOLE_BOOT_LOG_REFUSED", tonic::Code::PermissionDenied),
+            ("CONSOLE_NODE_MISMATCH", tonic::Code::PermissionDenied),
+            ("CONSOLE_UNAVAILABLE", tonic::Code::Unimplemented),
+            ("CONSOLE_UNKNOWN_FUTURE_CODE", tonic::Code::Internal),
+        ];
+        for (code, grpc) in cases {
+            let status = console_status(code, "detail-only");
+            assert_status_code(&status, *grpc, code);
+            // `console_status` formats a caller-supplied body-free detail;
+            // external-input refusal tests below verify callers never echo
+            // ticket/path input into it.
+            assert_eq!(status.message(), format!("{code}: detail-only"));
+        }
+    }
+
+    #[tokio::test]
+    async fn console_target_validation_refuses_sensitive_input_with_fixed_messages() {
+        let server = test_agent_server("node-1");
+        let sensitive =
+            "node-2/eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ2bS0xIn0.signature/etc/chv/jwt.secret";
+        let matching_meta = proto::RequestMeta {
+            operation_id: "op-1".into(),
+            requested_by: "test".into(),
+            target_node_id: sensitive.into(),
+            desired_state_version: String::new(),
+            request_unix_ms: 0,
+        };
+        let mismatched_meta = proto::RequestMeta {
+            target_node_id: "other-node".into(),
+            ..matching_meta.clone()
+        };
+
+        for method in ["attach_console", "read_boot_log"] {
+            let missing = validate_console_request_target(&server, None, sensitive, method)
+                .await
+                .expect_err("missing meta must be refused");
+            assert_status_code(
+                &missing,
+                tonic::Code::InvalidArgument,
+                "CONSOLE_INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                missing.message(),
+                format!("CONSOLE_INVALID_ARGUMENT: missing request meta for {method}")
+            );
+            assert_no_sensitive_leak(&missing, sensitive);
+
+            let empty = validate_console_request_target(&server, Some(&matching_meta), "", method)
+                .await
+                .expect_err("empty node_id must be refused");
+            assert_status_code(
+                &empty,
+                tonic::Code::InvalidArgument,
+                "CONSOLE_INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                empty.message(),
+                "CONSOLE_INVALID_ARGUMENT: node_id must be non-empty"
+            );
+            assert_no_sensitive_leak(&empty, sensitive);
+
+            let meta_mismatch =
+                validate_console_request_target(&server, Some(&mismatched_meta), sensitive, method)
+                    .await
+                    .expect_err("meta target mismatch must be refused");
+            assert_status_code(
+                &meta_mismatch,
+                tonic::Code::InvalidArgument,
+                "CONSOLE_INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                meta_mismatch.message(),
+                "CONSOLE_INVALID_ARGUMENT: meta.target_node_id must match node_id"
+            );
+            assert_no_sensitive_leak(&meta_mismatch, sensitive);
+
+            let node_mismatch =
+                validate_console_request_target(&server, Some(&matching_meta), sensitive, method)
+                    .await
+                    .expect_err("foreign node id must be refused");
+            assert_status_code(
+                &node_mismatch,
+                tonic::Code::PermissionDenied,
+                "CONSOLE_NODE_MISMATCH",
+            );
+            assert_eq!(
+                node_mismatch.message(),
+                "CONSOLE_NODE_MISMATCH: request node_id does not match this agent's enrolled identity"
+            );
+            assert_no_sensitive_leak(&node_mismatch, sensitive);
+        }
+    }
+
+    #[test]
+    fn console_initial_and_resize_dimensions_enforce_bounds() {
+        assert_eq!(validate_initial_size(0, 0).expect("0/0 sentinel"), None);
+        assert_eq!(
+            validate_initial_size(80, 24).expect("valid initial size"),
+            Some((80, 24))
+        );
+        for (cols, rows) in [
+            (0, 24),
+            (80, 0),
+            (1001, 24),
+            (80, 1001),
+            (u32::MAX, 24),
+            (80, u32::MAX),
+        ] {
+            let status = validate_initial_size(cols, rows)
+                .expect_err("out-of-range initial size must be refused");
+            assert_status_code(
+                &status,
+                tonic::Code::InvalidArgument,
+                "CONSOLE_INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                status.message(),
+                "CONSOLE_INVALID_ARGUMENT: terminal size must be 1..=1000 on both axes, or 0/0 to keep current"
+            );
+        }
+
+        assert_eq!(
+            validate_resize_dimensions(120, 40).expect("valid resize"),
+            (120, 40)
+        );
+        for (cols, rows) in [
+            (0, 0),
+            (0, 24),
+            (80, 0),
+            (1001, 24),
+            (80, 1001),
+            (u32::MAX, 24),
+            (80, u32::MAX),
+        ] {
+            let status = validate_resize_dimensions(cols, rows)
+                .expect_err("out-of-range resize must be refused");
+            assert_status_code(
+                &status,
+                tonic::Code::InvalidArgument,
+                "CONSOLE_INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                status.message(),
+                "CONSOLE_INVALID_ARGUMENT: resize dimensions must be 1..=1000 on both axes"
+            );
+        }
+    }
+}

@@ -871,4 +871,171 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn console_refusal_mapping_is_typed_and_fail_closed() {
+        let cases: &[(&str, u16, &str)] = &[
+            ("CONSOLE_TICKET_INVALID", 401, "CONSOLE_TICKET_INVALID"),
+            ("CONSOLE_TICKET_REPLAYED", 401, "CONSOLE_TICKET_REPLAYED"),
+            ("CONSOLE_NODE_MISMATCH", 403, "CONSOLE_NODE_MISMATCH"),
+            ("CONSOLE_BOOT_LOG_REFUSED", 403, "CONSOLE_BOOT_LOG_REFUSED"),
+            ("CONSOLE_RATE_LIMITED", 429, "CONSOLE_RATE_LIMITED"),
+            ("CONSOLE_REPLAY_SET_FULL", 429, "CONSOLE_REPLAY_SET_FULL"),
+            (
+                "CONSOLE_CAPACITY_EXCEEDED",
+                429,
+                "CONSOLE_CAPACITY_EXCEEDED",
+            ),
+            ("CONSOLE_INVALID_VM_ID", 400, "CONSOLE_INVALID_VM_ID"),
+            ("CONSOLE_INVALID_ARGUMENT", 400, "CONSOLE_INVALID_ARGUMENT"),
+            ("CONSOLE_STREAM_PROTOCOL", 400, "CONSOLE_STREAM_PROTOCOL"),
+            ("CONSOLE_VM_UNAVAILABLE", 404, "CONSOLE_VM_UNAVAILABLE"),
+            ("CONSOLE_UNAVAILABLE", 503, "CONSOLE_ROUTE_UNAVAILABLE"),
+            (
+                "CONSOLE_UNKNOWN_FUTURE_CODE",
+                503,
+                "CONSOLE_UNKNOWN_FUTURE_CODE",
+            ),
+        ];
+        for (code, status, expected) in cases {
+            let mapped = map_console_code((*code).into(), "detail".into());
+            assert_cluster_error(&mapped, *status, expected);
+        }
+
+        let transport_cases: Vec<(ChvError, u16, &str)> = vec![
+            (
+                ChvError::Precondition {
+                    code: "CONSOLE_TICKET_INVALID".into(),
+                    reason: "expired".into(),
+                },
+                401,
+                "CONSOLE_TICKET_INVALID",
+            ),
+            (
+                ChvError::Unimplemented {
+                    reason: "old agent".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::BackendUnavailable {
+                    backend: "agent".into(),
+                    reason: "down".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::Unauthorized {
+                    reason: "node auth".into(),
+                },
+                403,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::AccessDenied {
+                    resource: "node".into(),
+                    reason: "revoked".into(),
+                },
+                403,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::InvalidArgument {
+                    field: "vm_id".into(),
+                    reason: "bad".into(),
+                },
+                400,
+                "CONSOLE_INVALID_ARGUMENT",
+            ),
+            (
+                ChvError::NotFound {
+                    resource: "vm".into(),
+                    id: "vm-1".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::ResourceExhausted {
+                    reason: "busy".into(),
+                },
+                429,
+                "CONSOLE_CAPACITY_EXCEEDED",
+            ),
+            (
+                ChvError::Conflict {
+                    resource: "vm".into(),
+                    id: "vm-1".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+        ];
+        for (error, status, expected) in transport_cases {
+            let mapped = map_transport_error("node-1", error);
+            assert_cluster_error(&mapped, status, expected);
+        }
+
+        let stream_cases: Vec<(ChvError, u16, &str)> = vec![
+            (
+                ChvError::Precondition {
+                    code: "CONSOLE_NODE_MISMATCH".into(),
+                    reason: "wrong node".into(),
+                },
+                403,
+                "CONSOLE_NODE_MISMATCH",
+            ),
+            (
+                ChvError::Unimplemented {
+                    reason: "old agent".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::BackendUnavailable {
+                    backend: "agent".into(),
+                    reason: "stream interrupted".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::Unauthorized {
+                    reason: "bad ticket".into(),
+                },
+                401,
+                "CONSOLE_TICKET_INVALID",
+            ),
+            (
+                ChvError::AccessDenied {
+                    resource: "node".into(),
+                    reason: "revoked".into(),
+                },
+                403,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+            (
+                ChvError::ResourceExhausted {
+                    reason: "busy".into(),
+                },
+                429,
+                "CONSOLE_CAPACITY_EXCEEDED",
+            ),
+            (
+                ChvError::Conflict {
+                    resource: "vm".into(),
+                    id: "vm-1".into(),
+                },
+                503,
+                "CONSOLE_ROUTE_UNAVAILABLE",
+            ),
+        ];
+        for (error, status, expected) in stream_cases {
+            let mapped = map_stream_error(error);
+            assert_cluster_error(&mapped, status, expected);
+        }
+    }
 }
