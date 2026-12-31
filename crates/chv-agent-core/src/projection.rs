@@ -1482,7 +1482,7 @@ mod tests {
         ObservedPowerState, Operation, OperationId, OperationKind, OperationRequestMetadata,
         OperationStatus, RequestedPowerState, ResourceVersion, VmDefinition, VmId,
     };
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1920,6 +1920,15 @@ mod tests {
             locator: None,
             qos: None,
         }
+    }
+
+    fn definition_with_volume(vm_id: &str, volume_id: &str) -> VmDefinition {
+        let mut def = definition(vm_id);
+        let mut disk = observed_storage_attachment();
+        disk.attachment_id = format!("disk-{volume_id}");
+        disk.storage_ref = volume_id.to_string();
+        def.storage = vec![disk];
+        def
     }
 
     #[tokio::test]
@@ -3006,6 +3015,133 @@ mod tests {
                 .map(String::as_str),
             Some("5")
         );
+    }
+
+    #[tokio::test]
+    async fn migrate_source_then_destination_back_with_changed_disks_replaces_association() {
+        use cellhv_core_types::MigrationRole;
+        let f = fixture();
+        let mut source = definition_with_volume("vm-mig-roundtrip", "vol-old");
+        source.requested_power_state = RequestedPowerState::Running;
+        source.observed_power_state = ObservedPowerState::Running;
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &source,
+                "5".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+            assert_eq!(
+                cache.vm_volume_associations.get("vm-mig-roundtrip"),
+                Some(&BTreeSet::from(["vol-old".to_string()]))
+            );
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(entry(
+                OperationKind::MigrateVm,
+                "vm-mig-roundtrip",
+                envelope(migrate_command(MigrationRole::Source, "vm-mig-roundtrip")),
+            ))
+            .await
+            .unwrap();
+        {
+            let cache = f.cache.lock().await;
+            assert!(!cache
+                .vm_volume_associations
+                .contains_key("vm-mig-roundtrip"));
+            assert_eq!(
+                cache
+                    .source_migration_volume_reminders
+                    .get("vm-mig-roundtrip"),
+                Some(&BTreeSet::from(["vol-old".to_string()])),
+                "source forget retains the exact old source disks"
+            );
+            assert_eq!(
+                cache.vm_gate_volumes("vm-mig-roundtrip"),
+                vec!["vol-old".to_string()]
+            );
+            assert_eq!(
+                cache.vm_source_handoff_volumes("vm-mig-roundtrip"),
+                vec!["vol-old".to_string()]
+            );
+        }
+
+        let mut destination = definition_with_volume("vm-mig-roundtrip", "vol-new");
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.storage[0].attachment_id = "disk-new".to_string();
+        let (_auth_dir, authority, join) =
+            running_authority_fixture("vm-mig-roundtrip", destination, Some(9000)).await;
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let mut destination_entry = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-roundtrip",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-roundtrip",
+            )),
+        );
+        destination_entry
+            .request_metadata
+            .as_mut()
+            .unwrap()
+            .legacy_generation = Some(9000);
+        wrapper
+            .execute(destination_entry)
+            .await
+            .expect("destination projection succeeds");
+        {
+            let cache = f.cache.lock().await;
+            assert!(
+                !cache
+                    .source_migration_volume_reminders
+                    .contains_key("vm-mig-roundtrip"),
+                "returning as an authoritative destination clears the old source reminder"
+            );
+            assert_eq!(
+                cache.vm_volume_associations.get("vm-mig-roundtrip"),
+                Some(&BTreeSet::from(["vol-new".to_string()])),
+                "current membership is replaced with the destination disk set"
+            );
+            assert_eq!(
+                cache
+                    .vm_attachment_state("vm-mig-roundtrip")
+                    .unwrap()
+                    .volume_ids,
+                vec!["vol-new".to_string()]
+            );
+            assert_eq!(
+                cache.vm_associated_volumes("vm-mig-roundtrip"),
+                vec!["vol-new".to_string()],
+                "the old source disk is no longer associated with the VM"
+            );
+            assert_eq!(
+                cache.vm_gate_volumes("vm-mig-roundtrip"),
+                vec!["vol-new".to_string()]
+            );
+            assert_eq!(
+                cache.vm_source_handoff_volumes("vm-mig-roundtrip"),
+                vec!["vol-new".to_string()]
+            );
+            cache.validate_projection_invariants().unwrap();
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted.vm_volume_associations.get("vm-mig-roundtrip"),
+            Some(&BTreeSet::from(["vol-new".to_string()]))
+        );
+        assert!(!persisted
+            .source_migration_volume_reminders
+            .contains_key("vm-mig-roundtrip"));
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     #[tokio::test]

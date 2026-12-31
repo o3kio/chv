@@ -808,10 +808,18 @@ async fn start_core_native(
                 "core-native startup projection: cannot read durable Core projection generations: {error}"
             )
         })?;
+    let authority_vms: &[cellhv_core_types::VmDefinition] = match &startup_vms {
+        Ok(vms) => vms.as_slice(),
+        Err(_) => projection_vms.as_slice(),
+    };
     cache
         .lock()
         .await
-        .rebuild_from_core_with_generations(&projection_vms, &projection_generations);
+        .rebuild_from_core_with_generations_and_authority(
+            &projection_vms,
+            &projection_generations,
+            authority_vms,
+        );
     let volume_leases = core_native_volume_leases(config, &cache).await;
     // Adoption never re-opens volumes for VMs that survived the restart.
     // Rebuild live-open authority from the restored hints and the projection
@@ -1937,11 +1945,22 @@ async fn load_core_native_cache(
             // restart (the executor oracle would find no fence and admit it,
             // with no CP authorization check in that path).
             cache.lease_fenced_vms = saved.lease_fenced_vms;
+            // #1395: this dedicated hint file is the only durable NodeCache
+            // copy in core-native (the live cache.json is forbidden). Restore
+            // the explicit source reminders and the pre-rebuild VM
+            // projection/association evidence needed to seed them before the
+            // authority-aware startup rebuild clears the VM axis.
+            cache.source_migration_volume_reminders = saved.source_migration_volume_reminders;
+            cache.vm_attachments = saved.vm_attachments;
+            cache.vm_volume_associations = saved.vm_volume_associations;
+            cache.vm_fragments = saved.vm_fragments;
+            cache.vm_generations = saved.vm_generations;
             info!(
                 path = %hint_path.display(),
                 leases = cache.volume_leases.len(),
                 fences = cache.lease_fenced_vms.len(),
-                "restored core-native volume lease hints and enforcement fences"
+                reminders = cache.source_migration_volume_reminders.len(),
+                "restored core-native volume lease hints, enforcement fences, and source reminders"
             );
         }
         Err(ChvError::NotFound { .. }) => {}
@@ -7160,6 +7179,93 @@ mod tests {
             cache.lease_fence("vm-1").is_some(),
             "a durable enforcement fence must survive a core-native restart"
         );
+        assert!(!config.cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn core_native_restart_restores_source_reminder_for_authority_known_omitted_source() {
+        use cellhv_core_types::StorageAttachmentRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            cache_path: dir.path().join("node-cache.json"),
+            node_id: "node-native".to_string(),
+            ..AgentConfig::default()
+        };
+        let hint_path = core_native_lease_hint_path(&config);
+        let mut source = startup_vm_definition("vm-source");
+        source.storage.push(StorageAttachmentRef {
+            attachment_id: "disk-vol-source".to_string(),
+            storage_ref: "vol-source".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: Some("nfs".to_string()),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+            qos: None,
+        });
+        let explicit = startup_vm_definition("vm-explicit");
+
+        let mut saved = NodeCache::new("node-native");
+        saved.project_vm_with_generation(
+            &source,
+            "5".to_string(),
+            "test".to_string(),
+            "cp".to_string(),
+        );
+        saved.source_migration_volume_reminders.insert(
+            "vm-explicit".to_string(),
+            std::collections::BTreeSet::from(["vol-explicit".to_string()]),
+        );
+        saved.save(&hint_path).await.unwrap();
+
+        let cache = load_core_native_cache(&config).await.unwrap();
+        let mut cache = cache.lock().await;
+        assert_eq!(
+            cache.source_migration_volume_reminders.get("vm-explicit"),
+            Some(&std::collections::BTreeSet::from([
+                "vol-explicit".to_string()
+            ])),
+            "the dedicated hint file restores explicit source reminders"
+        );
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-source")
+                .map(|state| state.volume_ids.clone()),
+            Some(vec!["vol-source".to_string()]),
+            "the dedicated hint file restores pre-rebuild projection evidence"
+        );
+
+        let authority = vec![source.clone(), explicit];
+        cache.rebuild_from_core_with_generations_and_authority(
+            &[],
+            &std::collections::BTreeMap::new(),
+            &authority,
+        );
+        assert_eq!(
+            cache.source_migration_volume_reminders.get("vm-source"),
+            Some(&std::collections::BTreeSet::from(
+                ["vol-source".to_string()]
+            )),
+            "authority-aware rebuild seeds the omitted source reminder from restored evidence"
+        );
+        assert_eq!(
+            cache.source_migration_volume_reminders.get("vm-explicit"),
+            Some(&std::collections::BTreeSet::from([
+                "vol-explicit".to_string()
+            ])),
+            "restored explicit reminder survives the authority-aware rebuild"
+        );
+        assert_eq!(
+            cache.vm_source_handoff_volumes("vm-source"),
+            vec!["vol-source".to_string()]
+        );
+        assert!(!cache.vm_volume_associations.contains_key("vm-source"));
         assert!(!config.cache_path.exists());
     }
 

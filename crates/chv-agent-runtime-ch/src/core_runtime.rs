@@ -11314,6 +11314,38 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Retire the source's cached epoch hints after a durable source
+    /// completion (E09, `live-migration-cluster-spec` §5.6). The CP has
+    /// committed the handoff, so the source's epoch is intentionally stale;
+    /// marking only keeps renewal/cleanup from treating that expected staleness
+    /// as authority loss or issuing a stale release over the destination.
+    async fn retire_source_migration_volume_leases(&self, migration_id: &str, vm_id: &str) {
+        match self
+            .resources
+            .mark_migration_source_volume_leases_handed_off(vm_id)
+            .await
+        {
+            Ok(marked) => {
+                if marked > 0 {
+                    info!(
+                        migration_id,
+                        vm_id,
+                        marked,
+                        "retired source volume lease hints after completed migration handoff"
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(
+                    migration_id,
+                    vm_id,
+                    error = %error,
+                    "failed to mark source volume lease hints handed off after completed migration; renewal cleanup will retry through normal retirement"
+                );
+            }
+        }
+    }
+
     async fn migrate_vm_source(
         &self,
         operation: &OperationJournalEntry,
@@ -11335,6 +11367,8 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
+                self.retire_source_migration_volume_leases(migration_id.as_str(), vm_id.as_str())
+                    .await;
                 let result = self
                     .drain_completed_migration_cancellation(&authority, &operation_id)
                     .await;
@@ -11377,6 +11411,11 @@ impl CloudHypervisorCoreRuntime {
             };
             match completion {
                 Ok(_) => {
+                    self.retire_source_migration_volume_leases(
+                        migration_id.as_str(),
+                        vm_id.as_str(),
+                    )
+                    .await;
                     if let Err(error) = self
                         .consume_pending_cancellation_authority(
                             &authority,
@@ -11968,6 +12007,8 @@ impl CloudHypervisorCoreRuntime {
                         )
                         .await);
                 }
+                self.retire_source_migration_volume_leases(migration_id.as_str(), vm_id.as_str())
+                    .await;
                 self.run_migration_completed_cancellation_gate().await;
                 if let Err(error) = self
                     .consume_pending_cancellation_authority(

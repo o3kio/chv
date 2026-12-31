@@ -552,6 +552,82 @@ pub struct StordClient {
     observed_routes: std::sync::Mutex<Vec<(StordMethod, bool)>>,
 }
 
+/// Build the canonical `OpenVolumeRequest` shared by ordinary opens,
+/// standby opens, online attaches, and witness promotion.
+#[allow(clippy::too_many_arguments)]
+fn build_open_volume_request(
+    volume_id: &str,
+    backend_class: &str,
+    locator: &str,
+    mut options: std::collections::HashMap<String, String>,
+    lease: Option<VolumeLeaseGrant>,
+    standby: bool,
+    operation_id: Option<&str>,
+    attachment_id: Option<&str>,
+) -> OpenVolumeRequest {
+    options
+        .entry("volume_id".to_string())
+        .or_insert_with(|| volume_id.to_string());
+    OpenVolumeRequest {
+        meta: Some(chv_stord_api::chv_stord_api::Meta {
+            operation_id: operation_id.unwrap_or("").to_string(),
+            request_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+        }),
+        volume_id: volume_id.to_string(),
+        backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
+            backend_class: backend_class.to_string(),
+            locator: locator.to_string(),
+            options,
+        }),
+        policy: None,
+        // E07.3: a class-`nfs` open must carry the committed CP grant;
+        // non-`nfs` callers pass `None` and keep the historical bytes.
+        lease,
+        // E09: a migration destination's standby create presents NO grant
+        // and sets this flag so stord never compares/writes the witness
+        // epoch (a `E+1` epoch here would fence the live source).
+        standby,
+        // ADR-053 O2b: empty preserves the historical backend-derived
+        // attachment handle byte-for-byte.
+        attachment_id: attachment_id.unwrap_or_default().to_string(),
+    }
+}
+
+/// Recover a stable `NFS_*` witness contract code from stord's in-band
+/// human summary. stord renders the code as the first token of its resource or
+/// reason text, while the generic error display may prepend a class phrase, so
+/// match the stable token at a word boundary rather than assuming a prefix.
+fn stord_nfs_lease_contract_code(human_summary: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "NFS_LEASE_FENCED",
+        "NFS_LEASE_STALE",
+        "NFS_EXPORT_IDENTITY_MISMATCH",
+        "NFS_LEASE_INVALID",
+        "NFS_LEASE_UNAVAILABLE",
+    ];
+    CODES.iter().copied().find(|code| {
+        let bytes = human_summary.as_bytes();
+        let needle = code.as_bytes();
+        let mut start = 0usize;
+        while let Some(offset) = human_summary[start..].find(code) {
+            let index = start + offset;
+            let before_ok = index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+            let end = index + needle.len();
+            let after_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            start = end;
+        }
+        false
+    })
+}
+
 impl StordClient {
     pub async fn connect(socket_path: &Path) -> Result<Self, ChvError> {
         let inner = StorageServiceClient::new(
@@ -780,41 +856,22 @@ impl StordClient {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
-        mut options: std::collections::HashMap<String, String>,
+        options: std::collections::HashMap<String, String>,
         lease: Option<VolumeLeaseGrant>,
         standby: bool,
         operation_id: Option<&str>,
         attachment_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
-        options
-            .entry("volume_id".to_string())
-            .or_insert_with(|| volume_id.to_string());
-        let req = OpenVolumeRequest {
-            meta: Some(chv_stord_api::chv_stord_api::Meta {
-                operation_id: operation_id.unwrap_or("").to_string(),
-                request_unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64,
-            }),
-            volume_id: volume_id.to_string(),
-            backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
-                backend_class: backend_class.to_string(),
-                locator: locator.to_string(),
-                options,
-            }),
-            policy: None,
-            // E07.3: a class-`nfs` open must carry the committed CP grant;
-            // non-`nfs` callers pass `None` and keep the historical bytes.
+        let req = build_open_volume_request(
+            volume_id,
+            backend_class,
+            locator,
+            options,
             lease,
-            // E09: a migration destination's standby create presents NO grant
-            // and sets this flag so stord never compares/writes the witness
-            // epoch (a `E+1` epoch here would fence the live source).
             standby,
-            // ADR-053 O2b: empty preserves the historical backend-derived
-            // attachment handle byte-for-byte.
-            attachment_id: attachment_id.unwrap_or_default().to_string(),
-        };
+            operation_id,
+            attachment_id,
+        );
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
             .client_for(StordMethod::OpenVolume)
@@ -855,6 +912,95 @@ impl StordClient {
             }
         }
         Ok((resp.volume_id, resp.attachment_handle, resp.export_path))
+    }
+
+    /// Promote/reconcile the export-side lease witness with a control-plane
+    /// committed write grant (`live-migration-cluster-spec` §5.6 item 6).
+    ///
+    /// This replays stord's lease-confirmed `OpenVolume` with the exact
+    /// committed `(holder, epoch, operation)` grant. stord's witness acquire
+    /// is idempotent at the same epoch and overwrites a strictly older held
+    /// witness with the committed grant; it never invents authority from the
+    /// request alone. Recognized witness contract refusals are preserved as
+    /// typed [`ChvError::LeaseRefused`] codes instead of being flattened into
+    /// an ambiguous backend outage.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_volume_lease_witness(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: std::collections::HashMap<String, String>,
+        grant: VolumeLeaseGrant,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if grant.lease_epoch == 0
+            || grant.lease_holder_node_id.trim().is_empty()
+            || grant.lease_operation_id.trim().is_empty()
+        {
+            return Err(ChvError::LeaseRefused {
+                code: "NFS_LEASE_INVALID".to_string(),
+                volume_id: volume_id.to_string(),
+                message:
+                    "witness promotion requires a positive epoch, holder node id, and operation id"
+                        .to_string(),
+            });
+        }
+        let req = build_open_volume_request(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            Some(grant),
+            false,
+            operation_id,
+            None,
+        );
+        let span = tracing::info_span!(
+            "promote_volume_lease_witness",
+            operation_id = operation_id.unwrap_or("")
+        );
+        let resp = self
+            .client_for(StordMethod::OpenVolume)
+            .open_volume(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        if let Some(ref res) = resp.result {
+            if !res.status.eq_ignore_ascii_case("ok")
+                && !res.status.eq_ignore_ascii_case("0")
+                && !res.status.is_empty()
+            {
+                if let Some(code) = stord_nfs_lease_contract_code(&res.human_summary) {
+                    return Err(ChvError::LeaseRefused {
+                        code: code.to_string(),
+                        volume_id: volume_id.to_string(),
+                        message: res.human_summary.clone(),
+                    });
+                }
+                if res
+                    .error_code
+                    .eq_ignore_ascii_case(ErrorCode::INVALID_ARGUMENT)
+                {
+                    return Err(ChvError::InvalidArgument {
+                        field: "open_volume".to_string(),
+                        reason: res.human_summary.clone(),
+                    });
+                }
+                return Err(ChvError::BackendUnavailable {
+                    backend: "stord".to_string(),
+                    reason: format!(
+                        "stord witness promotion failed (code {}): {}",
+                        res.error_code, res.human_summary
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Release the export-side lease witness for `volume_id` at `epoch`.
@@ -5090,6 +5236,180 @@ mod tests {
             }
             other => panic!("expected BackendUnavailable, got {other:?}"),
         }
+    }
+
+    /// Issue #1395: witness promotion reuses stord's lease-confirmed
+    /// `OpenVolume` with the exact committed control-plane grant and preserves
+    /// stord's stable `NFS_*` refusal codes as typed `LeaseRefused` errors.
+    #[tokio::test]
+    async fn promote_volume_lease_witness_sends_committed_grant_and_preserves_refusal_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let open_error: SharedOpenError = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service = MockStord {
+                capture_open: Some(captured.clone()),
+                open_error: Some(open_error.clone()),
+                ..MockStord::default()
+            };
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            service,
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let mut client = StordClient::connect(&socket).await.unwrap();
+        let grant = VolumeLeaseGrant {
+            lease_epoch: 2,
+            lease_holder_node_id: "node2".to_string(),
+            lease_operation_id: "op-destination".to_string(),
+            lease_expires_unix_ms: 1_700_000_030_000,
+        };
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "raw".to_string());
+        options.insert("nfs_fsid".to_string(), "0x5f3a1c2b0000000a".to_string());
+
+        client
+            .promote_volume_lease_witness(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options.clone(),
+                grant.clone(),
+                Some("op-destination"),
+            )
+            .await
+            .expect("witness promotion open succeeds");
+        let request = captured.lock().unwrap().clone().expect("open captured");
+        let sent_grant = request.lease.expect("promotion must carry the grant");
+        assert_eq!(sent_grant.lease_epoch, 2);
+        assert_eq!(sent_grant.lease_holder_node_id, "node2");
+        assert_eq!(sent_grant.lease_operation_id, "op-destination");
+        assert_eq!(sent_grant.lease_expires_unix_ms, 1_700_000_030_000);
+        assert!(
+            !request.standby,
+            "witness promotion is a committed-epoch open, not a standby open"
+        );
+        assert_eq!(request.attachment_id, "");
+        assert_eq!(
+            request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some("op-destination")
+        );
+        let backend = request.backend.expect("backend locator");
+        assert_eq!(backend.backend_class, "nfs");
+        assert_eq!(backend.locator, "/mnt/chv-shared/vol-1.img");
+        assert_eq!(
+            backend.options.get("image_type").map(String::as_str),
+            Some("raw")
+        );
+        assert_eq!(
+            backend.options.get("nfs_fsid").map(String::as_str),
+            Some("0x5f3a1c2b0000000a")
+        );
+        assert_eq!(
+            backend.options.get("volume_id").map(String::as_str),
+            Some("vol-1"),
+            "the shared request builder keeps the canonical volume_id option"
+        );
+
+        // An incomplete grant is refused locally without inventing authority.
+        let invalid = client
+            .promote_volume_lease_witness(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options.clone(),
+                VolumeLeaseGrant {
+                    lease_epoch: 0,
+                    ..grant.clone()
+                },
+                None,
+            )
+            .await
+            .expect_err("epoch 0 is not a committed grant");
+        match invalid {
+            ChvError::LeaseRefused { code, .. } => assert_eq!(code, "NFS_LEASE_INVALID"),
+            other => panic!("expected LeaseRefused, got {other:?}"),
+        }
+
+        for (summary, expected_code) in [
+            (
+                "NFS_LEASE_FENCED: volume lease witness is held at epoch 3",
+                "NFS_LEASE_FENCED",
+            ),
+            (
+                "volume lease witness refused: NFS_LEASE_STALE: holder node1",
+                "NFS_LEASE_STALE",
+            ),
+            (
+                "NFS_EXPORT_IDENTITY_MISMATCH: fsid differs",
+                "NFS_EXPORT_IDENTITY_MISMATCH",
+            ),
+            (
+                "NFS_LEASE_INVALID: witness grant is malformed",
+                "NFS_LEASE_INVALID",
+            ),
+            (
+                "NFS_LEASE_UNAVAILABLE: witness io failed",
+                "NFS_LEASE_UNAVAILABLE",
+            ),
+        ] {
+            *open_error.lock().unwrap() =
+                Some(("FAILED_PRECONDITION".to_string(), summary.to_string()));
+            let error = client
+                .promote_volume_lease_witness(
+                    "vol-1",
+                    "nfs",
+                    "/mnt/chv-shared/vol-1.img",
+                    options.clone(),
+                    grant.clone(),
+                    Some("op-destination"),
+                )
+                .await
+                .expect_err("witness refusal must fail promotion");
+            match error {
+                ChvError::LeaseRefused {
+                    code,
+                    volume_id,
+                    message,
+                } => {
+                    assert_eq!(code, expected_code);
+                    assert_eq!(volume_id, "vol-1");
+                    assert_eq!(message, summary);
+                }
+                other => panic!("expected LeaseRefused {expected_code}, got {other:?}"),
+            }
+        }
+
+        // A token that only shares a prefix is not a witness refusal and keeps
+        // the generic backend-failure shape.
+        *open_error.lock().unwrap() = Some((
+            ErrorCode::INTERNAL.to_string(),
+            "NFS_LEASE_FENCED_EXTRA: unrelated error".to_string(),
+        ));
+        let error = client
+            .promote_volume_lease_witness(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options,
+                grant,
+                Some("op-destination"),
+            )
+            .await
+            .expect_err("unmatched stord error is still a failure");
+        assert!(
+            matches!(error, ChvError::BackendUnavailable { .. }),
+            "expected BackendUnavailable, got {error:?}"
+        );
     }
 
     #[test]

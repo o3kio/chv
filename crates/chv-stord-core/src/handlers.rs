@@ -8748,6 +8748,107 @@ mod tests {
         assert_eq!(read_witness(dir.path()).epoch, 3);
     }
 
+    /// Issue #1395: after shared-storage migration activation the destination
+    /// reconciles the export witness by replaying its lease-confirmed
+    /// `OpenVolume` with the committed `E+1` grant. That must advance a live
+    /// source witness at `E` to the destination holder, and same-epoch replays
+    /// must require the exact committed operation id.
+    #[tokio::test]
+    async fn nfs_lease_confirmed_open_promotes_older_source_witness_to_destination_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+
+        let source = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node1", "op-source")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            source.result.as_ref().unwrap().status,
+            "OK",
+            "source open: {}",
+            source.result.as_ref().unwrap().human_summary
+        );
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node1");
+        assert_eq!(record.epoch, 1);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+
+        let promotion = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node2", "op-destination")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            promotion.result.as_ref().unwrap().status,
+            "OK",
+            "destination witness promotion: {}",
+            promotion.result.as_ref().unwrap().human_summary
+        );
+        let record = read_witness(dir.path());
+        assert_eq!(
+            record.owner_node, "node2",
+            "the committed destination grant must own the witness"
+        );
+        assert_eq!(record.epoch, 2);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+
+        // Same-epoch replay with a different operation is refused as stale and
+        // never rewrites the committed witness.
+        let stale_replay = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node2", "op-wrong")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(stale_replay.result.as_ref().unwrap());
+        assert_ne!(status, "OK");
+        assert!(
+            summary.contains("NFS_LEASE_STALE:"),
+            "same-epoch wrong operation must be refused stale: {summary}"
+        );
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node2");
+        assert_eq!(record.epoch, 2);
+
+        // Exact same-epoch replay is idempotent and still leaves the witness at
+        // the committed destination epoch.
+        let exact_replay = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node2", "op-destination")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            exact_replay.result.as_ref().unwrap().status,
+            "OK",
+            "idempotent witness replay: {}",
+            exact_replay.result.as_ref().unwrap().human_summary
+        );
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node2");
+        assert_eq!(record.epoch, 2);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+    }
+
     #[tokio::test]
     async fn release_volume_lease_marks_the_witness_released_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
