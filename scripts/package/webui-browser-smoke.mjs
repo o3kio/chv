@@ -53,6 +53,7 @@ const isConnectSrcViolation = (violation) =>
 
 const failures = [];
 let browser;
+let wsProbe = null;
 try {
   browser = await chromium.launch();
   const context = await browser.newContext({
@@ -116,7 +117,6 @@ try {
   // 1a-ws. Same-origin console WebSocket under the emitted CSP. An invalid
   // ticket / unconfigured relay route is expected to fail the handshake; a
   // connect-src CSP violation is a failure. Keep connect-src 'self' intact.
-  let wsProbe = null;
   let wsProbeViolationStart = -1;
   if (!navigationFailed) {
     wsProbeViolationStart = await page.evaluate(
