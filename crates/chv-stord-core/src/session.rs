@@ -33,7 +33,10 @@ pub struct Session {
     /// default all three fields to empty and preserve legacy empty/absent
     /// attachment_id replay only; explicit-id replay stays strict.
     pub backend_locator: String,
-    /// Canonical serialization of the requested open options map.
+    /// Canonical serialization of the requested open options map. Replay
+    /// accepts a request omitting `seed_from` when this session recorded a
+    /// non-empty initial seed source and all other options match; explicit
+    /// conflicting or newly added `seed_from` still fails closed.
     pub open_options: String,
     /// Canonical serialization of the requested device policy.
     pub device_policy: String,

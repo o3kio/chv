@@ -67,6 +67,13 @@ fn is_local_carrier_class(class: &str) -> bool {
     matches!(class, "local" | "local-file" | "localdisk")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenOptionsReplayMatch {
+    Exact,
+    OmittedSeedFrom,
+    Mismatch,
+}
+
 /// Canonicalize `path`, resolving symlinks. If the path does not exist
 /// yet (the common case for not-yet-created volume files), canonicalize
 /// the nearest existing ancestor and re-append the missing components
@@ -883,6 +890,106 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         serde_json::to_string(&sorted).unwrap_or_default()
     }
 
+    /// Replay identity for `open_options`.
+    ///
+    /// Every option must match the stored session exactly, with one narrow
+    /// compatibility rule for `seed_from`: it is an initial-materialization
+    /// hint that is inert once the carrier exists, and a session originally
+    /// created with `seed_from` is reopened by migration/standby replay with
+    /// only the persisted volume identity and format/size options. Accept
+    /// that omitted `seed_from` only when the request omits the key entirely,
+    /// all other options match exactly, and the stored value was non-empty.
+    /// An explicit different, empty, or newly added `seed_from` is still a
+    /// Conflict. Callers must prove the carrier already exists before
+    /// accepting the omitted-seed compatibility.
+    fn open_options_replay_match(stored: &str, requested: &str) -> OpenOptionsReplayMatch {
+        if stored.is_empty() {
+            return OpenOptionsReplayMatch::Mismatch;
+        }
+        if stored == requested {
+            return OpenOptionsReplayMatch::Exact;
+        }
+        let Ok(mut stored_options) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(stored)
+        else {
+            return OpenOptionsReplayMatch::Mismatch;
+        };
+        let Ok(requested_options) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(requested)
+        else {
+            return OpenOptionsReplayMatch::Mismatch;
+        };
+        if requested_options.contains_key("seed_from") {
+            return OpenOptionsReplayMatch::Mismatch;
+        }
+        let Some(seed_from) = stored_options.remove("seed_from") else {
+            return OpenOptionsReplayMatch::Mismatch;
+        };
+        if !seed_from.trim().is_empty() && stored_options == requested_options {
+            OpenOptionsReplayMatch::OmittedSeedFrom
+        } else {
+            OpenOptionsReplayMatch::Mismatch
+        }
+    }
+
+    fn carrier_file_exists(path: &str) -> bool {
+        !path.is_empty()
+            && std::fs::metadata(path)
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false)
+    }
+
+    fn session_targets_canonical_locator(
+        session: &Session,
+        backend_class: &str,
+        canonical_locator: &str,
+    ) -> bool {
+        if !session.backend_locator.is_empty() && session.backend_locator == canonical_locator {
+            return true;
+        }
+        if (is_local_carrier_class(backend_class) || backend_class == "nfs")
+            && !session.export_path.is_empty()
+        {
+            return canonicalize_or_ancestor(std::path::Path::new(&session.export_path))
+                .is_ok_and(|path| path.to_string_lossy().as_ref() == canonical_locator);
+        }
+        false
+    }
+
+    /// Find an existing session that a request omitting `seed_from` is
+    /// replaying on the same volume/carrier/class. Any such request must not
+    /// enter a backend create-on-open path: either its carrier is proven to
+    /// exist and the backend is forced not to materialize, or the open is
+    /// refused before the backend is called.
+    fn omitted_seed_from_replay_session(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        canonical_locator: &str,
+        requested_open_options: &str,
+    ) -> Option<Session> {
+        let requested = serde_json::from_str::<std::collections::BTreeMap<String, String>>(
+            requested_open_options,
+        )
+        .ok()?;
+        if requested.contains_key("seed_from") {
+            return None;
+        }
+        self.sessions.list().into_iter().find(|session| {
+            session.volume_id == volume_id
+                && session.backend_class == locator.backend_class
+                && Self::session_targets_canonical_locator(
+                    session,
+                    &locator.backend_class,
+                    canonical_locator,
+                )
+                && serde_json::from_str::<std::collections::BTreeMap<String, String>>(
+                    &session.open_options,
+                )
+                .is_ok_and(|stored| stored.contains_key("seed_from"))
+        })
+    }
+
     fn canonical_device_policy(policy: &DevicePolicy) -> String {
         serde_json::json!({
             "read_bps": policy.read_bps,
@@ -924,7 +1031,10 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     /// a new OpenVolume. Any mismatch is a typed Conflict. Pre-upgrade rows
     /// with all new replay-identity columns empty preserve the historical
     /// empty/absent-attachment_id replay contract, while explicit-id replays
-    /// and rows carrying any new identity field are checked strictly.
+    /// and rows carrying any new identity field are checked strictly. The
+    /// only open-option compatibility is an omitted request `seed_from` for a
+    /// stored non-empty initial seed source; every other option and any
+    /// explicit conflicting/new `seed_from` remains strictly compared.
     #[allow(clippy::too_many_arguments)]
     fn validate_open_replay_identity(
         &self,
@@ -997,7 +1107,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 session.backend_locator, canonical_locator
             )));
         }
-        if session.open_options.is_empty() || session.open_options != open_options {
+        let open_options_match = if session.open_options.is_empty() {
+            OpenOptionsReplayMatch::Mismatch
+        } else {
+            Self::open_options_replay_match(&session.open_options, open_options)
+        };
+        if open_options_match == OpenOptionsReplayMatch::Mismatch {
             return Err(conflict(format!(
                 "session open options '{}' do not match requested '{}'",
                 session.open_options, open_options
@@ -1039,6 +1154,20 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                     session.export_path,
                     export_canonical.display(),
                     canonical_locator
+                )));
+            }
+        }
+        if open_options_match == OpenOptionsReplayMatch::OmittedSeedFrom {
+            if !(is_local_carrier_class(&session.backend_class) || session.backend_class == "nfs") {
+                return Err(conflict(format!(
+                    "cannot prove carrier existence for omitted seed_from replay on backend class '{}'",
+                    session.backend_class
+                )));
+            }
+            if !Self::carrier_file_exists(&session.export_path) {
+                return Err(conflict(format!(
+                    "session carrier '{}' is missing; omitted seed_from replay requires an existing carrier",
+                    session.export_path
                 )));
             }
         }
@@ -2243,9 +2372,62 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         }
 
-        let export = match self.backend.open(&req.volume_id, &locator, &policy).await {
+        let relaxed_seed_replay = self.omitted_seed_from_replay_session(
+            &req.volume_id,
+            &locator,
+            &canonical_locator,
+            &open_options_identity,
+        );
+        let mut backend_locator = locator.clone();
+        if let Some(session) = &relaxed_seed_replay {
+            if !Self::carrier_file_exists(&session.export_path) {
+                let e = ChvError::Conflict {
+                    resource: "volume open replay".to_string(),
+                    id: format!(
+                        "volume {}: session carrier '{}' is missing; omitted seed_from replay requires an existing carrier",
+                        req.volume_id, session.export_path
+                    ),
+                };
+                return Ok(Response::new(proto::OpenVolumeResponse {
+                    result: Some(e.to_proto_result()),
+                    volume_id: req.volume_id,
+                    attachment_handle: String::new(),
+                    export_kind: String::new(),
+                    export_path: String::new(),
+                }));
+            }
+            if is_local_carrier_class(&locator.backend_class) || locator.backend_class == "nfs" {
+                // The carrier was proven to exist above. Keep a vanished
+                // carrier race from falling into LocalFileBackend's sparse
+                // create-on-open path; NotFound is translated to Conflict.
+                backend_locator
+                    .options
+                    .insert("create_if_missing".to_string(), "false".to_string());
+            }
+        }
+        let export = match self
+            .backend
+            .open(&req.volume_id, &backend_locator, &policy)
+            .await
+        {
             Ok(e) => e,
             Err(e) => {
+                let e = if relaxed_seed_replay.is_some() && matches!(&e, ChvError::NotFound { .. })
+                {
+                    ChvError::Conflict {
+                        resource: "volume open replay".to_string(),
+                        id: format!(
+                            "volume {}: session carrier '{}' is missing; omitted seed_from replay requires an existing carrier",
+                            req.volume_id,
+                            relaxed_seed_replay
+                                .as_ref()
+                                .map(|session| session.export_path.as_str())
+                                .unwrap_or("<unknown>")
+                        ),
+                    }
+                } else {
+                    e
+                };
                 return Ok(Response::new(proto::OpenVolumeResponse {
                     result: Some(e.to_proto_result()),
                     volume_id: req.volume_id,
@@ -8591,6 +8773,26 @@ mod tests {
         (svc, backend)
     }
 
+    fn make_real_nfs_witness_service(
+        runtime_dir: &std::path::Path,
+    ) -> StorageServiceImpl<LocalFileBackend> {
+        let backend = Arc::new(
+            LocalFileBackend::new(runtime_dir.to_path_buf())
+                .with_nfs_statfs(|_| Ok((0x6969_i64, 0x0123_4567_89ab_cdef_u64))),
+        );
+        StorageServiceImpl::new(
+            backend,
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            runtime_dir.to_path_buf(),
+            vec!["nfs".to_string(), "local".to_string()],
+            vec![runtime_dir.to_path_buf()],
+            vec![],
+            vec![],
+            None,
+        )
+    }
+
     fn nfs_locator(mount: &std::path::Path) -> proto::BackendLocator {
         proto::BackendLocator {
             backend_class: "nfs".to_string(),
@@ -9913,6 +10115,791 @@ mod tests {
             );
             assert!(explicit.attachment_handle.is_empty());
             assert_eq!(svc.sessions().list().len(), 1);
+        }
+    }
+
+    /// #1396: a migration destination standby replay reopens a persisted nfs
+    /// session whose stored `open_options` recorded the initial `seed_from`
+    /// source, while the migration definition intentionally omits `seed_from`
+    /// because the shared volume already exists. The hydrated session must
+    /// accept the omitted key only while the carrier exists, return the stored
+    /// session without calling backend.open, and leave both witness and stored
+    /// identity untouched. A missing carrier must conflict and never recreate
+    /// the file.
+    #[tokio::test]
+    async fn standby_migration_replay_accepts_omitted_seed_from_for_hydrated_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stord.db");
+        let mount = dir.path().to_string_lossy().to_string();
+        let locator = dir.path().join("vol-1.img").to_string_lossy().to_string();
+        let carrier = dir.path().join("vol-1.img");
+        let seed = dir.path().join("lab-guest.qcow2");
+        std::fs::write(&seed, b"seed-image").unwrap();
+        let seed = seed.to_string_lossy().to_string();
+        let base_options = || {
+            std::collections::HashMap::from([
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "true".to_string()),
+                ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+                ("nfs_mount_path".to_string(), mount.clone()),
+                ("seed_from".to_string(), seed.clone()),
+                ("size_bytes".to_string(), "6442450944".to_string()),
+                ("volume_id".to_string(), "vol-1".to_string()),
+            ])
+        };
+        let request = |options: std::collections::HashMap<String, String>,
+                       lease: Option<proto::VolumeLeaseGrant>,
+                       standby: bool,
+                       op: &str| proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: op.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: "vol-1".to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "nfs".to_string(),
+                locator: locator.clone(),
+                options,
+            }),
+            policy: None,
+            lease,
+            standby,
+            attachment_id: String::new(),
+        };
+
+        let (mut creator, creator_backend) = make_witness_service(dir.path());
+        creator.set_store(crate::store::SessionStore::new(&db).unwrap());
+        let created = proto::storage_service_server::StorageService::open_volume(
+            &creator,
+            Request::new(request(
+                base_options(),
+                Some(lease_grant(1, "node-a", "op-create")),
+                false,
+                "op-create",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            created.result.as_ref().unwrap().status,
+            "OK",
+            "{:?}",
+            created.result
+        );
+        assert_eq!(creator_backend.opens(), 1);
+        // The mock backend models the already-materialized shared carrier.
+        std::fs::write(&carrier, b"payload").unwrap();
+        let handle = created.attachment_handle.clone();
+        let export_path = created.export_path.clone();
+
+        let stored = crate::store::SessionStore::new(&db)
+            .unwrap()
+            .list()
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(
+            stored[0].open_options.contains("\"seed_from\""),
+            "initial session must persist seed_from: {}",
+            stored[0].open_options
+        );
+        let stored_options = stored[0].open_options.clone();
+
+        let (rehydrated, rehydrated_backend) = make_witness_service(dir.path());
+        for session in stored {
+            rehydrated.sessions().upsert(session);
+        }
+        let witness_before = std::fs::read(witness_path(dir.path())).unwrap();
+        // Replay must not depend on the original seed source.
+        std::fs::remove_file(&seed).unwrap();
+        let mut replay_options = base_options();
+        replay_options.remove("seed_from");
+        let replayed = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                replay_options.clone(),
+                None,
+                true,
+                "op-migration-standby",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replayed.result.as_ref().unwrap().status,
+            "OK",
+            "standby migration replay must accept omitted seed_from: {:?}",
+            replayed.result
+        );
+        assert_eq!(replayed.attachment_handle, handle);
+        assert_eq!(replayed.export_path, export_path);
+        assert_eq!(
+            rehydrated_backend.opens(),
+            0,
+            "replay shortcut must not reopen the backend"
+        );
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before,
+            "standby replay must not rewrite the witness"
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].open_options, stored_options,
+            "replay must not rewrite the stored identity"
+        );
+
+        // An explicit conflicting seed_from on the same standby replay path
+        // must still fail closed and leave the stored session untouched.
+        let mut conflicting_options = base_options();
+        conflicting_options.insert(
+            "seed_from".to_string(),
+            dir.path()
+                .join("other-guest.qcow2")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let refused = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                conflicting_options,
+                None,
+                true,
+                "op-migration-standby-conflict",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let refused_result = refused.result.as_ref().expect("result");
+        assert_eq!(refused_result.status, "error", "{refused_result:?}");
+        assert_eq!(
+            refused_result.error_code,
+            ErrorCode::CONFLICT,
+            "{refused_result:?}"
+        );
+        assert!(refused.attachment_handle.is_empty());
+        assert_eq!(rehydrated_backend.opens(), 0);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before,
+            "refused standby replay must not rewrite the witness"
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].open_options, stored_options);
+
+        // A missing carrier is not proof the seed is inert: omitted seed_from
+        // replay must refuse and must not create a replacement carrier.
+        std::fs::remove_file(&carrier).unwrap();
+        let missing = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                replay_options,
+                None,
+                true,
+                "op-migration-standby-missing-carrier",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let missing_result = missing.result.as_ref().expect("result");
+        assert_eq!(missing_result.status, "error", "{missing_result:?}");
+        assert_eq!(
+            missing_result.error_code,
+            ErrorCode::CONFLICT,
+            "{missing_result:?}"
+        );
+        assert!(missing.attachment_handle.is_empty());
+        assert!(
+            !carrier.exists(),
+            "missing-carrier standby replay must not create a replacement carrier"
+        );
+        assert_eq!(rehydrated_backend.opens(), 0);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before,
+            "missing-carrier standby refusal must not rewrite the witness"
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].open_options, stored_options);
+    }
+
+    /// #1396: the ordinary local replay path also accepts a request that
+    /// omits the stored initial `seed_from` only while the carrier exists: it
+    /// must not re-seed, depend on the original seed source, or recreate a
+    /// missing carrier for either relative or absolute locators.
+    #[tokio::test]
+    async fn local_open_replay_accepts_omitted_seed_from_without_reseeding() {
+        for absolute in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+            let volume_id = if absolute {
+                "vol-seed-replay-abs"
+            } else {
+                "vol-seed-replay-rel"
+            };
+            let relative_locator = format!("{volume_id}.img");
+            let carrier = dir.path().join(&relative_locator);
+            let locator = if absolute {
+                carrier.to_string_lossy().to_string()
+            } else {
+                relative_locator
+            };
+            let seed = dir.path().join("base.img");
+            std::fs::write(&seed, vec![0xAA; 4096]).unwrap();
+            let seed = seed.to_string_lossy().to_string();
+            let base_options = || {
+                std::collections::HashMap::from([
+                    ("image_type".to_string(), "raw".to_string()),
+                    ("seed_from".to_string(), seed.clone()),
+                    ("size_bytes".to_string(), "8192".to_string()),
+                    ("volume_id".to_string(), volume_id.to_string()),
+                ])
+            };
+            let request = |options: std::collections::HashMap<String, String>,
+                           attachment_id: &str,
+                           op: &str| proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: op.to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: locator.clone(),
+                    options,
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+                attachment_id: attachment_id.to_string(),
+            };
+
+            let opened = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(request(base_options(), "", "op-seed-initial")),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                opened.result.as_ref().unwrap().status,
+                "OK",
+                "absolute={absolute}: {:?}",
+                opened.result
+            );
+            let handle = opened.attachment_handle.clone();
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&carrier)
+                    .unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(b"RESIDUE-MUST-SURVIVE").unwrap();
+                file.flush().unwrap();
+            }
+            // Replay must not depend on the initial seed source at all.
+            std::fs::remove_file(&seed).unwrap();
+
+            let mut replay_options = base_options();
+            replay_options.remove("seed_from");
+            let replayed = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(request(replay_options.clone(), "", "op-seed-replay")),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                replayed.result.as_ref().unwrap().status,
+                "OK",
+                "absolute={absolute}: local replay must accept omitted seed_from: {:?}",
+                replayed.result
+            );
+            assert_eq!(replayed.attachment_handle, handle);
+            let sessions = svc.sessions().list();
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].open_options.contains("\"seed_from\""));
+            let stored_options = sessions[0].open_options.clone();
+            let content = std::fs::read(&carrier).unwrap();
+            assert_eq!(content.len(), 8192);
+            assert!(content.starts_with(b"RESIDUE-MUST-SURVIVE"));
+
+            // Once the carrier disappears, omitted seed_from replay is no
+            // longer safe: refuse with CONFLICT and never create a new file.
+            std::fs::remove_file(&carrier).unwrap();
+            let missing = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(request(replay_options, "", "op-seed-missing-carrier")),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let missing_result = missing.result.as_ref().expect("result");
+            assert_eq!(
+                missing_result.status, "error",
+                "absolute={absolute}: {missing_result:?}"
+            );
+            assert_eq!(
+                missing_result.error_code,
+                ErrorCode::CONFLICT,
+                "absolute={absolute}: {missing_result:?}"
+            );
+            assert!(missing.attachment_handle.is_empty());
+            assert!(
+                !carrier.exists(),
+                "absolute={absolute}: missing-carrier replay must not recreate the carrier"
+            );
+            let sessions = svc.sessions().list();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].attachment_handle, handle);
+            assert_eq!(sessions[0].open_options, stored_options);
+        }
+    }
+
+    /// #1396: lease-bearing NFS opens still reach the backend to honor the
+    /// witness, but omitted `seed_from` replay must require an existing
+    /// carrier and force the backend away from create-on-open. This uses the
+    /// real local backend with the NFS statfs seam so a missing carrier would
+    /// actually be materialized if the guard regressed.
+    #[tokio::test]
+    async fn lease_bearing_nfs_replay_rejects_omitted_seed_from_when_carrier_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_real_nfs_witness_service(dir.path());
+        let mount = dir.path().to_string_lossy().to_string();
+        let volume_id = "vol-1";
+        let locator = dir.path().join("vol-1.img").to_string_lossy().to_string();
+        let carrier = dir.path().join("vol-1.img");
+        let seed = dir.path().join("base.img");
+        std::fs::write(&seed, vec![0xAA; 4096]).unwrap();
+        let seed = seed.to_string_lossy().to_string();
+        let base_options = || {
+            std::collections::HashMap::from([
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "true".to_string()),
+                ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+                ("nfs_mount_path".to_string(), mount.clone()),
+                ("seed_from".to_string(), seed.clone()),
+                ("size_bytes".to_string(), "8192".to_string()),
+                ("volume_id".to_string(), volume_id.to_string()),
+            ])
+        };
+        let request = |options: std::collections::HashMap<String, String>,
+                       lease: Option<proto::VolumeLeaseGrant>,
+                       op: &str| proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: op.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "nfs".to_string(),
+                locator: locator.clone(),
+                options,
+            }),
+            policy: None,
+            lease,
+            standby: false,
+            attachment_id: String::new(),
+        };
+
+        let opened = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(request(
+                base_options(),
+                Some(lease_grant(1, "node-a", "op-create")),
+                "op-create",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            opened.result.as_ref().unwrap().status,
+            "OK",
+            "{:?}",
+            opened.result
+        );
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 8192);
+        let handle = opened.attachment_handle.clone();
+        let stored_options = svc.sessions().list().pop().expect("session").open_options;
+        assert!(stored_options.contains("\"seed_from\""));
+        std::fs::remove_file(&seed).unwrap();
+
+        let mut replay_options = base_options();
+        replay_options.remove("seed_from");
+        let replayed = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(request(
+                replay_options.clone(),
+                Some(lease_grant(2, "node-a", "op-replay")),
+                "op-replay",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replayed.result.as_ref().unwrap().status,
+            "OK",
+            "lease-bearing replay with existing carrier must succeed: {:?}",
+            replayed.result
+        );
+        assert_eq!(replayed.attachment_handle, handle);
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 8192);
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].open_options, stored_options);
+
+        std::fs::remove_file(&carrier).unwrap();
+        let refused = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(request(
+                replay_options,
+                Some(lease_grant(3, "node-a", "op-replay-missing")),
+                "op-replay-missing",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let refused_result = refused.result.as_ref().expect("result");
+        assert_eq!(refused_result.status, "error", "{refused_result:?}");
+        assert_eq!(
+            refused_result.error_code,
+            ErrorCode::CONFLICT,
+            "{refused_result:?}"
+        );
+        assert!(refused.attachment_handle.is_empty());
+        assert!(
+            !carrier.exists(),
+            "missing-carrier lease replay must not recreate the carrier"
+        );
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].open_options, stored_options);
+    }
+
+    /// #1396: omitted `seed_from` compatibility is narrow. Explicit
+    /// conflicting/new/empty `seed_from`, missing, changed, or extra open
+    /// options must still fail closed with CONFLICT and leave the stored
+    /// session/carrier intact. The loop covers both relative post-open replay
+    /// and absolute pre-open shortcut replay.
+    #[tokio::test]
+    async fn open_replay_rejects_explicit_seed_from_conflicts_and_other_option_mismatches() {
+        for absolute in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+            let volume_id = if absolute {
+                "vol-seed-conflict-abs"
+            } else {
+                "vol-seed-conflict-rel"
+            };
+            let relative_locator = format!("{volume_id}.img");
+            let carrier = dir.path().join(&relative_locator);
+            let locator = if absolute {
+                carrier.to_string_lossy().to_string()
+            } else {
+                relative_locator
+            };
+            let seed = dir.path().join("base.img");
+            std::fs::write(&seed, vec![0xAA; 4096]).unwrap();
+            let seed = seed.to_string_lossy().to_string();
+            let other_seed = dir.path().join("other.img").to_string_lossy().to_string();
+            let base_options = || {
+                std::collections::HashMap::from([
+                    ("image_type".to_string(), "raw".to_string()),
+                    ("migratable".to_string(), "true".to_string()),
+                    ("seed_from".to_string(), seed.clone()),
+                    ("size_bytes".to_string(), "8192".to_string()),
+                    ("volume_id".to_string(), volume_id.to_string()),
+                ])
+            };
+            let request = |options: std::collections::HashMap<String, String>, op: &str| {
+                proto::OpenVolumeRequest {
+                    meta: Some(proto::Meta {
+                        operation_id: op.to_string(),
+                        request_unix_ms: 0,
+                    }),
+                    volume_id: volume_id.to_string(),
+                    backend: Some(proto::BackendLocator {
+                        backend_class: "local".to_string(),
+                        locator: locator.clone(),
+                        options,
+                    }),
+                    policy: None,
+                    lease: None,
+                    standby: false,
+                    attachment_id: String::new(),
+                }
+            };
+
+            let opened = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(request(base_options(), "op-seed-conflict-initial")),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(opened.result.as_ref().unwrap().status, "OK");
+            let handle = opened.attachment_handle.clone();
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&carrier)
+                    .unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(b"RESIDUE-MUST-SURVIVE").unwrap();
+                file.flush().unwrap();
+            }
+            let before_session = svc.sessions().list().pop().expect("session");
+
+            let explicit_conflict = {
+                let mut options = base_options();
+                options.insert("seed_from".to_string(), other_seed);
+                options
+            };
+            let explicit_empty_seed = {
+                let mut options = base_options();
+                options.insert("seed_from".to_string(), String::new());
+                options
+            };
+            let explicit_whitespace_seed = {
+                let mut options = base_options();
+                options.insert("seed_from".to_string(), "   ".to_string());
+                options
+            };
+            let changed_size = {
+                let mut options = base_options();
+                options.remove("seed_from");
+                options.insert("size_bytes".to_string(), "16384".to_string());
+                options
+            };
+            let changed_format_option = {
+                let mut options = base_options();
+                options.remove("seed_from");
+                options.insert("migratable".to_string(), "false".to_string());
+                options
+            };
+            let extra_option = {
+                let mut options = base_options();
+                options.remove("seed_from");
+                options.insert("unexpected_option".to_string(), "1".to_string());
+                options
+            };
+            let missing_option = {
+                let mut options = base_options();
+                options.remove("seed_from");
+                options.remove("migratable");
+                options
+            };
+
+            for (label, options) in [
+                ("explicit conflicting seed_from", explicit_conflict),
+                ("explicit empty seed_from", explicit_empty_seed),
+                ("explicit whitespace seed_from", explicit_whitespace_seed),
+                ("changed size_bytes", changed_size),
+                ("changed migratable", changed_format_option),
+                ("extra open option", extra_option),
+                ("missing non-seed_from option", missing_option),
+            ] {
+                let label = format!("absolute={absolute} {label}");
+                let response = proto::storage_service_server::StorageService::open_volume(
+                    &svc,
+                    Request::new(request(options, "op-seed-conflict-refused")),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                let result = response.result.as_ref().expect("result");
+                assert_eq!(result.status, "error", "{label}: {result:?}");
+                assert_eq!(
+                    result.error_code,
+                    ErrorCode::CONFLICT,
+                    "{label}: {result:?}"
+                );
+                assert!(
+                    response.attachment_handle.is_empty(),
+                    "{label}: conflict must not return a handle"
+                );
+                let sessions = svc.sessions().list();
+                assert_eq!(sessions.len(), 1, "{label}: conflict must not add sessions");
+                assert_eq!(
+                    sessions[0].open_options, before_session.open_options,
+                    "{label}: conflict must not mutate stored identity"
+                );
+                let content = std::fs::read(&carrier).unwrap();
+                assert_eq!(content.len(), 8192, "{label}: conflict must not resize");
+                assert!(
+                    content.starts_with(b"RESIDUE-MUST-SURVIVE"),
+                    "{label}: conflict must not re-seed"
+                );
+            }
+
+            // A request that explicitly repeats the stored seed_from still
+            // matches exactly and must remain idempotent.
+            let same_seed = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(request(base_options(), "op-seed-same")),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                same_seed.result.as_ref().unwrap().status,
+                "OK",
+                "absolute={absolute}: {:?}",
+                same_seed.result
+            );
+            assert_eq!(same_seed.attachment_handle, handle);
+        }
+
+        // Adding seed_from to a session originally opened without it is also
+        // a conflicting new option and must fail closed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let svc2 = make_service(dir2.path(), vec![dir2.path().to_path_buf()]);
+        let volume_id2 = "vol-no-seed";
+        let locator2 = format!("{volume_id2}.img");
+        let seed2 = dir2.path().join("base.img");
+        std::fs::write(&seed2, vec![0xAA; 4096]).unwrap();
+        let seed2 = seed2.to_string_lossy().to_string();
+        let request2 = |options: std::collections::HashMap<String, String>, op: &str| {
+            proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: op.to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id2.to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: locator2.clone(),
+                    options,
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+                attachment_id: String::new(),
+            }
+        };
+        let baseline = std::collections::HashMap::from([
+            ("size_bytes".to_string(), "8192".to_string()),
+            ("volume_id".to_string(), volume_id2.to_string()),
+        ]);
+        let opened2 = proto::storage_service_server::StorageService::open_volume(
+            &svc2,
+            Request::new(request2(baseline.clone(), "op-no-seed-initial")),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(opened2.result.as_ref().unwrap().status, "OK");
+        let mut added_seed = baseline;
+        added_seed.insert("seed_from".to_string(), seed2);
+        let refused2 = proto::storage_service_server::StorageService::open_volume(
+            &svc2,
+            Request::new(request2(added_seed, "op-no-seed-added")),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let result2 = refused2.result.as_ref().expect("result");
+        assert_eq!(result2.status, "error", "{result2:?}");
+        assert_eq!(result2.error_code, ErrorCode::CONFLICT, "{result2:?}");
+        assert!(refused2.attachment_handle.is_empty());
+        assert_eq!(svc2.sessions().list().len(), 1);
+    }
+
+    /// #1396: a stored empty/whitespace `seed_from` is not a usable seed
+    /// source and must never authorize omitted-seed replay. The request must
+    /// conflict and leave the existing carrier untouched.
+    #[tokio::test]
+    async fn open_replay_rejects_omitted_seed_from_when_stored_seed_was_blank() {
+        for absolute in [false, true] {
+            for (index, stored_seed) in ["", "   "].into_iter().enumerate() {
+                let dir = tempfile::tempdir().unwrap();
+                let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+                let volume_id = format!("vol-blank-seed-{absolute}-{index}");
+                let relative_locator = format!("{volume_id}.img");
+                let carrier = dir.path().join(&relative_locator);
+                let locator = if absolute {
+                    carrier.to_string_lossy().to_string()
+                } else {
+                    relative_locator
+                };
+                let base_options = || {
+                    std::collections::HashMap::from([
+                        ("image_type".to_string(), "raw".to_string()),
+                        ("seed_from".to_string(), stored_seed.to_string()),
+                        ("size_bytes".to_string(), "4096".to_string()),
+                        ("volume_id".to_string(), volume_id.clone()),
+                    ])
+                };
+                let request = |options: std::collections::HashMap<String, String>, op: &str| {
+                    proto::OpenVolumeRequest {
+                        meta: Some(proto::Meta {
+                            operation_id: op.to_string(),
+                            request_unix_ms: 0,
+                        }),
+                        volume_id: volume_id.clone(),
+                        backend: Some(proto::BackendLocator {
+                            backend_class: "local".to_string(),
+                            locator: locator.clone(),
+                            options,
+                        }),
+                        policy: None,
+                        lease: None,
+                        standby: false,
+                        attachment_id: String::new(),
+                    }
+                };
+                let opened = proto::storage_service_server::StorageService::open_volume(
+                    &svc,
+                    Request::new(request(base_options(), "op-blank-seed-initial")),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                assert_eq!(
+                    opened.result.as_ref().unwrap().status,
+                    "OK",
+                    "absolute={absolute} stored_seed={stored_seed:?}: {:?}",
+                    opened.result
+                );
+                assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 4096);
+                let before_session = svc.sessions().list().pop().expect("session");
+                let mut replay_options = base_options();
+                replay_options.remove("seed_from");
+                let refused = proto::storage_service_server::StorageService::open_volume(
+                    &svc,
+                    Request::new(request(replay_options, "op-blank-seed-replay")),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                let result = refused.result.as_ref().expect("result");
+                assert_eq!(
+                    result.status, "error",
+                    "absolute={absolute} stored_seed={stored_seed:?}: {result:?}"
+                );
+                assert_eq!(
+                    result.error_code,
+                    ErrorCode::CONFLICT,
+                    "absolute={absolute} stored_seed={stored_seed:?}: {result:?}"
+                );
+                assert!(refused.attachment_handle.is_empty());
+                assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 4096);
+                let sessions = svc.sessions().list();
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].open_options, before_session.open_options);
+            }
         }
     }
 
