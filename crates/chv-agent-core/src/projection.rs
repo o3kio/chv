@@ -17,12 +17,27 @@
 use crate::cache::NodeCache;
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
-    AuthorityHandle, CanonicalRequest, MutationCommand, OperationJournalEntry,
+    AuthorityActorError, AuthorityHandle, CanonicalRequest, ErrorClass, MutationCommand,
+    OperationJournalEntry,
 };
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tracing::warn;
+use tokio::sync::{Mutex, Notify};
+use tracing::{error, warn};
+
+/// Maximum repair attempts before a pending destination projection is
+/// dead-lettered in the durable marker (retained for inspection/restart, never
+/// silently discarded).
+const REPAIR_MAX_ATTEMPTS: u32 = 6;
+/// Initial transient-error backoff for projection repairs.
+const REPAIR_INITIAL_BACKOFF_MS: u64 = 100;
+/// Backoff cap for projection repairs and marker persistence retries.
+const REPAIR_MAX_BACKOFF_MS: u64 = 30_000;
 
 /// Wraps a single Core effector and projects Succeeded outcomes into NodeCache.
 ///
@@ -39,7 +54,642 @@ pub struct ProjectingCoreRuntime {
     /// post-execution projection can read the authoritative VM definition
     /// (including runtime-persisted `observed_power_state`) instead of
     /// projecting the request's stale/Unknown definition.
-    authority: std::sync::Mutex<Option<AuthorityHandle>>,
+    authority: Arc<std::sync::Mutex<Option<AuthorityHandle>>>,
+    /// Destination migrations whose post-success authoritative read or
+    /// durable-generation lookup failed, or whose projection was a
+    /// lower-generation no-op. The executor outcome is already Succeeded and
+    /// is never rewritten; each projection gap is retried independently in the
+    /// background and persisted in a sibling marker file so a restart can
+    /// repair it.
+    pending_repairs: Arc<Mutex<PendingRepairState>>,
+    repair_load_error: Arc<std::sync::Mutex<Option<String>>>,
+    repair_wake: Arc<Notify>,
+    repair_scheduled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingDestinationProjection {
+    operation_id: String,
+    vm_id: String,
+    #[serde(default)]
+    generation: Option<String>,
+    updated_at: String,
+    updated_by: String,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_attempt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dead_letter_at: Option<String>,
+    /// In-memory only: projection was applied and saved, but the marker has
+    /// not yet been durably updated to remove the completed obligation.
+    #[serde(skip)]
+    completed: bool,
+}
+
+impl PendingDestinationProjection {
+    fn new(
+        operation_id: String,
+        vm_id: String,
+        generation: Option<String>,
+        updated_at: String,
+        updated_by: String,
+    ) -> Self {
+        Self {
+            operation_id,
+            vm_id,
+            generation,
+            updated_at,
+            updated_by,
+            attempts: 0,
+            next_attempt_at_ms: None,
+            last_error: None,
+            dead_letter_at: None,
+            completed: false,
+        }
+    }
+
+    fn is_dead_lettered(&self) -> bool {
+        self.dead_letter_at.is_some()
+    }
+}
+
+#[derive(Default)]
+struct PendingRepairState {
+    items: Vec<PendingDestinationProjection>,
+    persist_dirty: bool,
+    persist_attempts: u32,
+    persist_next_attempt_at_ms: Option<u64>,
+    last_persist_error: Option<String>,
+}
+
+impl PendingRepairState {
+    fn has_active_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| !item.completed && !item.is_dead_lettered())
+    }
+
+    fn persisted_items(&self) -> Vec<PendingDestinationProjection> {
+        self.items
+            .iter()
+            .filter(|item| !item.completed)
+            .cloned()
+            .collect()
+    }
+}
+
+enum RepairAttemptOutcome {
+    Applied,
+    Remove,
+    DeadLetter(String),
+    Retry(String),
+    NoAuthority,
+}
+
+enum RepairWorkerAction {
+    Process(Vec<String>),
+    Sleep(u64),
+    WakeOnly,
+}
+
+fn now_unix_ms_u64() -> u64 {
+    u64::try_from(chv_common::now_unix_ms()).unwrap_or(0)
+}
+
+fn repair_backoff_ms(attempts: u32, initial_ms: u64, max_ms: u64) -> u64 {
+    let exponent = attempts.saturating_sub(1).min(16);
+    initial_ms
+        .saturating_mul(1u64 << exponent)
+        .min(max_ms)
+        .max(1)
+}
+
+fn projection_repair_marker_path(cache_path: &Path) -> PathBuf {
+    cache_path.with_extension("projection-pending.json")
+}
+
+fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(parent)?.sync_all()
+}
+
+fn quarantine_pending_repair_marker(path: &Path) -> Option<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = path.file_name()?.to_string_lossy();
+    let quarantine = parent.join(format!("{}.corrupt-{}", file_name, uuid::Uuid::new_v4()));
+    match fs::rename(path, &quarantine) {
+        Ok(()) => {
+            if let Err(error) = sync_parent_directory(path) {
+                warn!(
+                    path = %parent.display(),
+                    error = %error,
+                    "projection: could not sync directory after quarantining pending-repair marker"
+                );
+            }
+            Some(quarantine)
+        }
+        Err(error) => {
+            error!(
+                path = %path.display(),
+                error = %error,
+                "projection: could not quarantine pending-repair marker; preserving original file"
+            );
+            None
+        }
+    }
+}
+
+/// Load the durable pending-repair marker. A corrupt or unreadable marker is
+/// quarantined (renamed, never deleted) and its error is surfaced rather than
+/// silently discarding the repair obligation.
+fn load_pending_repairs(cache_path: &Path) -> (PendingRepairState, Option<String>) {
+    let path = projection_repair_marker_path(cache_path);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<PendingDestinationProjection>>(&bytes) {
+            Ok(items) => (
+                PendingRepairState {
+                    items,
+                    ..Default::default()
+                },
+                None,
+            ),
+            Err(error) => {
+                let quarantined = quarantine_pending_repair_marker(&path);
+                let message = format!(
+                    "unreadable/corrupt pending-repair marker {}: {error}; quarantined={:?}",
+                    path.display(),
+                    quarantined
+                );
+                error!(
+                    path = %path.display(),
+                    quarantine = ?quarantined,
+                    error = %error,
+                    "projection: quarantined corrupt pending-repair marker; obligation retained for operator recovery"
+                );
+                (PendingRepairState::default(), Some(message))
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (PendingRepairState::default(), None)
+        }
+        Err(error) => {
+            let quarantined = quarantine_pending_repair_marker(&path);
+            let message = format!(
+                "could not read pending-repair marker {}: {error}; quarantined={:?}",
+                path.display(),
+                quarantined
+            );
+            error!(
+                path = %path.display(),
+                quarantine = ?quarantined,
+                error = %error,
+                "projection: unreadable pending-repair marker quarantined/preserved; obligation not discarded"
+            );
+            (PendingRepairState::default(), Some(message))
+        }
+    }
+}
+
+/// Atomically replace the pending-repair marker (temp file + fsync + rename)
+/// so a crash mid-write cannot leave a truncated marker that startup would
+/// quarantine, losing the post-success projection repair obligation.
+fn write_pending_repairs_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pending-repair marker path has no file name",
+        )
+    })?;
+    let temp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| {
+        let mut temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)?;
+        temp.write_all(bytes)?;
+        temp.flush()?;
+        temp.sync_all()?;
+        fs::rename(&temp_path, path)?;
+        sync_parent_directory(path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn persist_pending_repairs(
+    cache_path: &Path,
+    pending: &[PendingDestinationProjection],
+) -> Result<(), String> {
+    let path = projection_repair_marker_path(cache_path);
+    if pending.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not remove pending-repair marker {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        sync_parent_directory(&path).map_err(|error| {
+            format!(
+                "could not sync pending-repair marker directory {}: {error}",
+                path.display()
+            )
+        })?;
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(pending)
+        .map_err(|error| format!("could not encode pending-repair marker: {error}"))?;
+    write_pending_repairs_atomically(&path, &bytes).map_err(|error| {
+        format!(
+            "could not persist pending-repair marker {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn try_persist_state(cache_path: &Path, state: &mut PendingRepairState) -> bool {
+    let snapshot = state.persisted_items();
+    match persist_pending_repairs(cache_path, &snapshot) {
+        Ok(()) => {
+            state.persist_dirty = false;
+            state.persist_attempts = 0;
+            state.persist_next_attempt_at_ms = None;
+            state.last_persist_error = None;
+            true
+        }
+        Err(error) => {
+            state.persist_dirty = true;
+            state.persist_attempts = state.persist_attempts.saturating_add(1);
+            let delay = repair_backoff_ms(
+                state.persist_attempts,
+                REPAIR_INITIAL_BACKOFF_MS,
+                REPAIR_MAX_BACKOFF_MS,
+            );
+            state.persist_next_attempt_at_ms = Some(now_unix_ms_u64().saturating_add(delay));
+            state.last_persist_error = Some(error.clone());
+            error!(
+                error = %error,
+                attempts = state.persist_attempts,
+                retry_in_ms = delay,
+                "projection: pending-repair marker persistence failed; in-memory obligation retained for retry"
+            );
+            false
+        }
+    }
+}
+
+fn record_repair_retry(item: &mut PendingDestinationProjection, error: String, now_ms: u64) {
+    item.attempts = item.attempts.saturating_add(1);
+    item.last_error = Some(error.clone());
+    if item.attempts >= REPAIR_MAX_ATTEMPTS {
+        let reason = format!(
+            "repair attempts exhausted after {} attempts: {error}",
+            item.attempts
+        );
+        item.dead_letter_at = Some(now_ms.to_string());
+        item.next_attempt_at_ms = None;
+        item.last_error = Some(reason.clone());
+        error!(
+            operation_id = %item.operation_id,
+            vm_id = %item.vm_id,
+            attempts = item.attempts,
+            error = %reason,
+            "projection repair exhausted attempts; dead-lettered obligation retained in marker"
+        );
+    } else {
+        let delay = repair_backoff_ms(
+            item.attempts,
+            REPAIR_INITIAL_BACKOFF_MS,
+            REPAIR_MAX_BACKOFF_MS,
+        );
+        item.next_attempt_at_ms = Some(now_ms.saturating_add(delay));
+        warn!(
+            operation_id = %item.operation_id,
+            vm_id = %item.vm_id,
+            attempts = item.attempts,
+            retry_in_ms = delay,
+            error = %error,
+            "projection repair failed transiently; will retry with backoff"
+        );
+    }
+}
+
+fn record_repair_dead_letter(item: &mut PendingDestinationProjection, reason: String, now_ms: u64) {
+    item.attempts = item.attempts.saturating_add(1);
+    item.last_error = Some(reason.clone());
+    item.dead_letter_at = Some(now_ms.to_string());
+    item.next_attempt_at_ms = None;
+    error!(
+        operation_id = %item.operation_id,
+        vm_id = %item.vm_id,
+        attempts = item.attempts,
+        error = %reason,
+        "projection repair hit a permanent/terminal failure; dead-lettered obligation retained in marker"
+    );
+}
+
+/// Attempt one repair for a destination migration projection.
+///
+/// Classification is intentionally conservative:
+/// - a permanently missing/deleted authoritative VM is dead-lettered in the
+///   durable marker (the obligation is retained for operator recovery; an
+///   already-Succeeded executor outcome is never rewritten),
+/// - invalid or mismatched VM ids preserve the established cleanup behavior
+///   and remove the obligation,
+/// - authority/generation/save failures are transient and retried with capped
+///   exponential backoff up to the attempt bound before dead-lettering.
+///
+/// Migration projections require the durable Core journal generation; a
+/// failed/missing lookup never falls back to the small per-VM resource
+/// version, and a lower-generation no-op is treated as an unsuccessful
+/// attempt rather than refreshing/saving the cache.
+async fn process_destination_repair(
+    cache: &Arc<Mutex<NodeCache>>,
+    cache_path: &Path,
+    authority: &Arc<std::sync::Mutex<Option<AuthorityHandle>>>,
+    item: &PendingDestinationProjection,
+) -> RepairAttemptOutcome {
+    let authority_handle = match authority.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let Some(authority_handle) = authority_handle else {
+        return RepairAttemptOutcome::NoAuthority;
+    };
+    let Ok(vm_id) = cellhv_core_types::VmId::new(item.vm_id.clone()) else {
+        // Preserve the established invalid-id cleanup behavior.
+        return RepairAttemptOutcome::Remove;
+    };
+    let definition = match authority_handle.vm(vm_id.clone()).await {
+        Ok(definition) if definition.id == vm_id => definition,
+        Ok(_) => {
+            // Preserve the established wrong-vm-id cleanup behavior.
+            return RepairAttemptOutcome::Remove;
+        }
+        Err(AuthorityActorError::Service(error)) if error.class() == ErrorClass::NotFound => {
+            return RepairAttemptOutcome::DeadLetter(format!(
+                "authoritative VM {} not found (permanently deleted?): {error}",
+                vm_id.as_str()
+            ));
+        }
+        Err(error) => {
+            return RepairAttemptOutcome::Retry(format!(
+                "authoritative VM read failed for {}: {error}",
+                vm_id.as_str()
+            ));
+        }
+    };
+    // Destination migration projection/repair requires the durable Core
+    // journal generation. Never fall back to the small per-VM resource
+    // version; a failed/missing lookup retains the obligation for retry.
+    let generations = match authority_handle.projection_generations().await {
+        Ok(generations) => generations,
+        Err(error) => {
+            return RepairAttemptOutcome::Retry(format!(
+                "durable projection generation query failed for {}: {error}",
+                vm_id.as_str()
+            ));
+        }
+    };
+    let durable = generations
+        .get(vm_id.as_str())
+        .copied()
+        .filter(|generation| *generation > 0)
+        .map(|generation| generation.to_string());
+    let Some(durable) = durable else {
+        return RepairAttemptOutcome::Retry(format!(
+            "durable projection generation missing for {}",
+            vm_id.as_str()
+        ));
+    };
+    let generation = match item.generation.as_deref() {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if value > 0 => raw.to_string(),
+            _ => {
+                return RepairAttemptOutcome::Retry(format!(
+                    "pending repair generation {raw:?} for {} is not a positive integer",
+                    vm_id.as_str()
+                ));
+            }
+        },
+        None => durable,
+    };
+    let mut cache_guard = cache.lock().await;
+    if !cache_guard.project_vm_with_generation(
+        &definition,
+        generation.clone(),
+        item.updated_at.clone(),
+        item.updated_by.clone(),
+    ) {
+        drop(cache_guard);
+        return RepairAttemptOutcome::Retry(format!(
+            "projection at generation {} for {} was a lower-generation no-op against the cache",
+            generation,
+            vm_id.as_str()
+        ));
+    }
+    if let Err(error) = cache_guard.save(cache_path).await {
+        drop(cache_guard);
+        return RepairAttemptOutcome::Retry(format!(
+            "NodeCache save failed after projecting {}: {error}",
+            vm_id.as_str()
+        ));
+    }
+    drop(cache_guard);
+    RepairAttemptOutcome::Applied
+}
+
+async fn run_projection_repairs(
+    cache: Arc<Mutex<NodeCache>>,
+    cache_path: PathBuf,
+    authority: Arc<std::sync::Mutex<Option<AuthorityHandle>>>,
+    pending: Arc<Mutex<PendingRepairState>>,
+    wake: Arc<Notify>,
+    scheduled: Arc<AtomicBool>,
+) {
+    loop {
+        let action = {
+            let mut state = pending.lock().await;
+            if state.persist_dirty {
+                let now = now_unix_ms_u64();
+                if state.persist_next_attempt_at_ms.unwrap_or(0) <= now
+                    && try_persist_state(&cache_path, &mut state)
+                {
+                    state.items.retain(|item| !item.completed);
+                }
+            }
+            let now = now_unix_ms_u64();
+            let due_ids: Vec<String> = state
+                .items
+                .iter()
+                .filter(|item| {
+                    !item.completed
+                        && !item.is_dead_lettered()
+                        && item.next_attempt_at_ms.unwrap_or(0) <= now
+                })
+                .map(|item| item.operation_id.clone())
+                .collect();
+            let has_active = state.has_active_items();
+            let dirty = state.persist_dirty;
+            if due_ids.is_empty() && !has_active && !dirty {
+                state.items.retain(|item| !item.completed);
+                // Set scheduled=false while holding the queue lock so an
+                // enqueue either lands before this check or schedules a new
+                // worker after we release the lock.
+                scheduled.store(false, Ordering::SeqCst);
+                return;
+            }
+            let authority_available = match authority.lock() {
+                Ok(guard) => guard.is_some(),
+                Err(poisoned) => poisoned.into_inner().is_some(),
+            };
+            if due_ids.is_empty() {
+                let mut wait_ms: Option<u64> = None;
+                if dirty {
+                    let remaining = state
+                        .persist_next_attempt_at_ms
+                        .unwrap_or(0)
+                        .saturating_sub(now)
+                        .max(1);
+                    wait_ms = Some(wait_ms.map_or(remaining, |current| current.min(remaining)));
+                }
+                for item in state
+                    .items
+                    .iter()
+                    .filter(|item| !item.completed && !item.is_dead_lettered())
+                {
+                    let remaining = item
+                        .next_attempt_at_ms
+                        .unwrap_or(0)
+                        .saturating_sub(now)
+                        .max(1);
+                    wait_ms = Some(wait_ms.map_or(remaining, |current| current.min(remaining)));
+                }
+                match wait_ms {
+                    Some(wait_ms) => RepairWorkerAction::Sleep(wait_ms),
+                    None => RepairWorkerAction::WakeOnly,
+                }
+            } else if !authority_available {
+                if dirty {
+                    let remaining = state
+                        .persist_next_attempt_at_ms
+                        .unwrap_or(0)
+                        .saturating_sub(now)
+                        .max(1);
+                    RepairWorkerAction::Sleep(remaining)
+                } else {
+                    // Do not burn attempts/CPU without an authority; bind
+                    // notifies the worker when the authority becomes ready.
+                    RepairWorkerAction::WakeOnly
+                }
+            } else {
+                RepairWorkerAction::Process(due_ids)
+            }
+        };
+
+        match action {
+            RepairWorkerAction::Sleep(wait_ms) => {
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                }
+            }
+            RepairWorkerAction::WakeOnly => {
+                wake.notified().await;
+            }
+            RepairWorkerAction::Process(due_ids) => {
+                for operation_id in due_ids {
+                    let current = {
+                        let state = pending.lock().await;
+                        state
+                            .items
+                            .iter()
+                            .find(|item| {
+                                item.operation_id == operation_id
+                                    && !item.completed
+                                    && !item.is_dead_lettered()
+                            })
+                            .cloned()
+                    };
+                    let Some(current) = current else {
+                        continue;
+                    };
+                    let outcome =
+                        process_destination_repair(&cache, &cache_path, &authority, &current).await;
+                    if matches!(outcome, RepairAttemptOutcome::NoAuthority) {
+                        break;
+                    }
+                    let mut state = pending.lock().await;
+                    let now = now_unix_ms_u64();
+                    match outcome {
+                        RepairAttemptOutcome::NoAuthority => unreachable!(),
+                        RepairAttemptOutcome::Applied => {
+                            if let Some(item) = state
+                                .items
+                                .iter_mut()
+                                .find(|item| item.operation_id == operation_id)
+                            {
+                                item.completed = true;
+                                item.next_attempt_at_ms = None;
+                                item.last_error = None;
+                            }
+                            if try_persist_state(&cache_path, &mut state) {
+                                state.items.retain(|item| !item.completed);
+                            }
+                        }
+                        RepairAttemptOutcome::Remove => {
+                            state.items.retain(|item| item.operation_id != operation_id);
+                            try_persist_state(&cache_path, &mut state);
+                        }
+                        RepairAttemptOutcome::DeadLetter(reason) => {
+                            if let Some(item) = state
+                                .items
+                                .iter_mut()
+                                .find(|item| item.operation_id == operation_id)
+                            {
+                                record_repair_dead_letter(item, reason, now);
+                            }
+                            try_persist_state(&cache_path, &mut state);
+                        }
+                        RepairAttemptOutcome::Retry(reason) => {
+                            if let Some(item) = state
+                                .items
+                                .iter_mut()
+                                .find(|item| item.operation_id == operation_id)
+                            {
+                                record_repair_retry(item, reason, now);
+                            }
+                            try_persist_state(&cache_path, &mut state);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ProjectingCoreRuntime {
@@ -48,12 +698,37 @@ impl ProjectingCoreRuntime {
         cache: Arc<Mutex<NodeCache>>,
         cache_path: PathBuf,
     ) -> Self {
+        let (pending_repairs, repair_load_error) = load_pending_repairs(&cache_path);
         Self {
             inner,
             cache,
             cache_path,
-            authority: std::sync::Mutex::new(None),
+            authority: Arc::new(std::sync::Mutex::new(None)),
+            pending_repairs: Arc::new(Mutex::new(pending_repairs)),
+            repair_load_error: Arc::new(std::sync::Mutex::new(repair_load_error)),
+            repair_wake: Arc::new(Notify::new()),
+            repair_scheduled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Surface a corrupt/unreadable pending-repair marker load error (the
+    /// original marker is quarantined, never silently deleted).
+    pub fn pending_repair_load_error(&self) -> Option<String> {
+        match self.repair_load_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Return the latest durable marker persistence error, if any. The
+    /// in-memory repair obligation remains pending and is retried until the
+    /// marker write/remove succeeds.
+    pub async fn pending_repair_persistence_error(&self) -> Option<String> {
+        self.pending_repairs.lock().await.last_persist_error.clone()
+    }
+
+    pub async fn pending_repair_persistence_dirty(&self) -> bool {
+        self.pending_repairs.lock().await.persist_dirty
     }
 
     fn bound_authority(&self) -> Option<AuthorityHandle> {
@@ -61,6 +736,148 @@ impl ProjectingCoreRuntime {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Resolve the durable lifecycle generation for a VM from the Core
+    /// operation journal when the operation's request metadata does not carry
+    /// an explicit generation. The Core `resource_version` is only a small
+    /// per-VM CAS counter and must never lower a converged CP generation.
+    async fn durable_projection_generation(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        vm_id: &cellhv_core_types::VmId,
+    ) -> Option<String> {
+        let authority = self.bound_authority()?;
+        match authority.projection_generations().await {
+            Ok(generations) => generations
+                .get(vm_id.as_str())
+                .filter(|generation| **generation > 0)
+                .map(|generation| generation.to_string()),
+            Err(error) => {
+                warn!(
+                    operation_id = %operation_id,
+                    vm_id = %vm_id.as_str(),
+                    error = %error,
+                    "projection: durable projection generation could not be read"
+                );
+                None
+            }
+        }
+    }
+
+    async fn resolve_projection_generation(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        vm_id: &cellhv_core_types::VmId,
+        explicit: Option<String>,
+        fallback: impl FnOnce() -> String,
+    ) -> String {
+        if let Some(explicit) = explicit {
+            return explicit;
+        }
+        if let Some(durable) = self
+            .durable_projection_generation(operation_id, vm_id)
+            .await
+        {
+            return durable;
+        }
+        // Non-migration commands retain their historical fallback (the
+        // destination migration lane below never uses this fallback).
+        fallback()
+    }
+
+    /// Destination migration projection/repair requires the durable Core
+    /// journal generation. The lookup is fail-closed: unavailable or missing
+    /// journal state is an error, never the small per-VM `resource_version`.
+    async fn resolve_destination_projection_generation(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        vm_id: &cellhv_core_types::VmId,
+        explicit: Option<String>,
+    ) -> Result<String, String> {
+        let authority = self.bound_authority().ok_or_else(|| {
+            format!(
+                "operation {} destination projection requires a bound Core authority",
+                operation_id
+            )
+        })?;
+        let generations = authority.projection_generations().await.map_err(|error| {
+            format!(
+                "durable projection generation query failed for {}: {error}",
+                vm_id.as_str()
+            )
+        })?;
+        if !generations
+            .get(vm_id.as_str())
+            .is_some_and(|generation| *generation > 0)
+        {
+            return Err(format!(
+                "durable projection generation missing for {}",
+                vm_id.as_str()
+            ));
+        }
+        match explicit {
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(value) if value > 0 => Ok(raw),
+                _ => Err(format!(
+                    "migration projection generation {raw:?} for {} is not a positive integer",
+                    vm_id.as_str()
+                )),
+            },
+            None => Ok(generations[vm_id.as_str()].to_string()),
+        }
+    }
+
+    fn ensure_repair_task(&self) {
+        if self
+            .repair_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.repair_wake.notify_one();
+            return;
+        }
+        let cache = Arc::clone(&self.cache);
+        let cache_path = self.cache_path.clone();
+        let authority = Arc::clone(&self.authority);
+        let pending = Arc::clone(&self.pending_repairs);
+        let wake = Arc::clone(&self.repair_wake);
+        let scheduled = Arc::clone(&self.repair_scheduled);
+        tokio::spawn(run_projection_repairs(
+            cache, cache_path, authority, pending, wake, scheduled,
+        ));
+    }
+
+    async fn enqueue_destination_projection_repair(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        vm_id: &cellhv_core_types::VmId,
+        generation: Option<String>,
+        updated_at: String,
+        updated_by: String,
+    ) {
+        let item = PendingDestinationProjection::new(
+            operation_id.as_str().to_string(),
+            vm_id.as_str().to_string(),
+            generation,
+            updated_at,
+            updated_by,
+        );
+        {
+            let mut state = self.pending_repairs.lock().await;
+            if !state
+                .items
+                .iter()
+                .any(|existing| existing.operation_id == item.operation_id)
+            {
+                state.items.push(item);
+                // Persistence failure keeps the in-memory obligation pending
+                // and schedules a background marker-write retry; it is never
+                // treated as success.
+                try_persist_state(&self.cache_path, &mut state);
+            }
+        }
+        self.ensure_repair_task();
     }
 
     /// Resolve the post-execution authoritative VM definition for projection.
@@ -76,24 +893,44 @@ impl ProjectingCoreRuntime {
     /// used when no authority is bound or the read fails. Authoritative reads
     /// are projected verbatim, including a legitimate fail-closed `Unknown`
     /// persisted by the runtime's observation refresh.
+    async fn authoritative_vm_definition(
+        &self,
+        operation_id: &cellhv_core_types::OperationId,
+        vm_id: &cellhv_core_types::VmId,
+    ) -> Option<cellhv_core_types::VmDefinition> {
+        let authority = self.bound_authority()?;
+        match authority.vm(vm_id.clone()).await {
+            Ok(definition) => Some(definition),
+            Err(error) => {
+                warn!(
+                    operation_id = %operation_id,
+                    vm_id = %vm_id.as_str(),
+                    error = %error,
+                    "projection: authoritative VM definition could not be read after execution"
+                );
+                None
+            }
+        }
+    }
+
     async fn authoritative_definition(
         &self,
         operation_id: &cellhv_core_types::OperationId,
         request_definition: &cellhv_core_types::VmDefinition,
     ) -> Option<cellhv_core_types::VmDefinition> {
-        let authority = self.bound_authority()?;
-        match authority.vm(request_definition.id.clone()).await {
-            Ok(definition) => Some(definition),
-            Err(error) => {
-                warn!(
-                    operation_id = %operation_id,
-                    vm_id = %request_definition.id.as_str(),
-                    error = %error,
-                    "projection: authoritative VM definition could not be read after execution; falling back to request definition"
-                );
-                None
-            }
+        let definition = self
+            .authoritative_vm_definition(operation_id, &request_definition.id)
+            .await?;
+        if definition.id != request_definition.id {
+            warn!(
+                operation_id = %operation_id,
+                expected_vm_id = %request_definition.id.as_str(),
+                actual_vm_id = %definition.id.as_str(),
+                "projection: authoritative VM definition id disagrees with the request; falling back to request definition"
+            );
+            return None;
         }
+        Some(definition)
     }
 
     /// Parse the operation request into the canonical envelope, or `None` (with
@@ -284,9 +1121,15 @@ impl ProjectingCoreRuntime {
                     .authoritative_definition(&entry.operation.id, definition)
                     .await
                     .unwrap_or_else(|| definition.clone());
+                let generation = self
+                    .resolve_projection_generation(
+                        &entry.operation.id,
+                        authoritative_id,
+                        legacy_generation,
+                        || definition.resource_version.get().to_string(),
+                    )
+                    .await;
                 let mut cache = self.cache.lock().await;
-                let generation = legacy_generation
-                    .unwrap_or_else(|| definition.resource_version.get().to_string());
                 cache.project_vm_with_generation(
                     &projected_definition,
                     generation,
@@ -414,9 +1257,15 @@ impl ProjectingCoreRuntime {
                     .authoritative_definition(&entry.operation.id, definition)
                     .await
                     .unwrap_or_else(|| definition.clone());
+                let generation = self
+                    .resolve_projection_generation(
+                        &entry.operation.id,
+                        authoritative_id,
+                        legacy_generation,
+                        || definition.resource_version.get().to_string(),
+                    )
+                    .await;
                 let mut cache = self.cache.lock().await;
-                let generation = legacy_generation
-                    .unwrap_or_else(|| definition.resource_version.get().to_string());
                 cache.project_vm_update_with_generation(
                     &projected_definition,
                     generation,
@@ -425,6 +1274,95 @@ impl ProjectingCoreRuntime {
                 );
                 true
             }
+            // Issue #1246: source success forgets the migrated VM from the
+            // local compatibility projection (fragment, power, attachments,
+            // telemetry) so a stale source row cannot keep reporting; the
+            // durable source intent/fence in Core is untouched. Destination
+            // success projects the authoritative post-activation definition
+            // (promoted Running/Running at the advanced version) so telemetry
+            // and attachment evidence converge on the destination.
+            MutationCommand::MigrateVm { role, .. } => match role {
+                cellhv_core_types::MigrationRole::Source => {
+                    let mut cache = self.cache.lock().await;
+                    cache.forget_vm_projection(vm_id);
+                    true
+                }
+                cellhv_core_types::MigrationRole::Destination => {
+                    let Some(projected_definition) = self
+                        .authoritative_vm_definition(&entry.operation.id, authoritative_id)
+                        .await
+                    else {
+                        warn!(
+                            operation_id = %entry.operation.id,
+                            vm_id,
+                            "projection: authoritative destination VM definition unavailable after successful migration; scheduling durable repair without changing the Succeeded outcome"
+                        );
+                        self.enqueue_destination_projection_repair(
+                            &entry.operation.id,
+                            authoritative_id,
+                            legacy_generation.clone(),
+                            updated_at.clone(),
+                            updated_by.clone(),
+                        )
+                        .await;
+                        return false;
+                    };
+                    let generation = match self
+                        .resolve_destination_projection_generation(
+                            &entry.operation.id,
+                            authoritative_id,
+                            legacy_generation.clone(),
+                        )
+                        .await
+                    {
+                        Ok(generation) => generation,
+                        Err(error) => {
+                            warn!(
+                                operation_id = %entry.operation.id,
+                                vm_id,
+                                error = %error,
+                                "projection: destination migration durable generation unavailable; scheduling durable repair without changing the Succeeded outcome"
+                            );
+                            self.enqueue_destination_projection_repair(
+                                &entry.operation.id,
+                                authoritative_id,
+                                legacy_generation,
+                                updated_at,
+                                updated_by,
+                            )
+                            .await;
+                            return false;
+                        }
+                    };
+                    let applied = {
+                        let mut cache = self.cache.lock().await;
+                        cache.project_vm_with_generation(
+                            &projected_definition,
+                            generation.clone(),
+                            updated_at.clone(),
+                            updated_by.clone(),
+                        )
+                    };
+                    if !applied {
+                        warn!(
+                            operation_id = %entry.operation.id,
+                            vm_id,
+                            generation = %generation,
+                            "projection: destination migration projection was a lower-generation no-op; retaining durable repair obligation without saving as refreshed"
+                        );
+                        self.enqueue_destination_projection_repair(
+                            &entry.operation.id,
+                            authoritative_id,
+                            legacy_generation,
+                            updated_at,
+                            updated_by,
+                        )
+                        .await;
+                        return false;
+                    }
+                    true
+                }
+            },
             // Out-of-RC-lifecycle in M2.2a: these fail closed as Unsupported and
             // never reach a Succeeded outcome; if one somehow does, the
             // projection is a no-op (nothing to converge) rather than a failure.
@@ -437,7 +1375,6 @@ impl ProjectingCoreRuntime {
             | MutationCommand::CreateVolume { .. }
             | MutationCommand::ResizeVolume { .. }
             | MutationCommand::RestoreVolume { .. }
-            | MutationCommand::MigrateVm { .. }
             | MutationCommand::CancelMigration { .. }
             | MutationCommand::InjectNmiVm { .. }
             | MutationCommand::AttachIsoMedia { .. }
@@ -475,6 +1412,13 @@ impl CoreVmRuntime for ProjectingCoreRuntime {
             }
         }
         self.inner.bind_migration_authority(authority).await;
+        let has_pending = {
+            let state = self.pending_repairs.lock().await;
+            state.has_active_items() || state.persist_dirty
+        };
+        if has_pending {
+            self.ensure_repair_task();
+        }
     }
 
     async fn execute(
@@ -534,9 +1478,9 @@ fn command_projects_non_none_result(command: &MutationCommand) -> bool {
 mod tests {
     use super::*;
     use cellhv_core_types::{
-        BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, Operation, OperationId,
-        OperationKind, OperationRequestMetadata, OperationStatus, RequestedPowerState,
-        ResourceVersion, VmDefinition, VmId,
+        BootSpec, ComputeSpec, HostId, IdempotencyKey, MigrationId, MigrationMode, MigrationRole,
+        ObservedPowerState, Operation, OperationId, OperationKind, OperationRequestMetadata,
+        OperationStatus, RequestedPowerState, ResourceVersion, VmDefinition, VmId,
     };
     use std::collections::VecDeque;
     use std::os::unix::fs::PermissionsExt;
@@ -837,6 +1781,127 @@ mod tests {
         let (authority, join) = AuthorityActor::spawn(service, 32).unwrap();
         let entry = authority.operation(update_op_id).await.unwrap();
         (dir, authority, join, entry)
+    }
+
+    fn migrate_command(role: MigrationRole, vm_id: &str) -> MutationCommand {
+        MutationCommand::MigrateVm {
+            migration_id: MigrationId::new("m-projection").unwrap(),
+            vm_id: VmId::new(vm_id).unwrap(),
+            role,
+            peer_node_id: HostId::new("peer-node-2").unwrap(),
+            mode: MigrationMode::SharedStorageMemory,
+            expected_placement_generation: ResourceVersion::new(7).unwrap(),
+            handoff_epoch: ResourceVersion::ONE,
+            receiver_url: "tcp://10.0.0.2:49152".to_string(),
+            destination_vm_definition: None,
+            downtime_ms: None,
+            timeout_s: None,
+            timeout_strategy: None,
+            connections: None,
+            stream_security: 0,
+            migration_tls_ca_sha256: String::new(),
+        }
+    }
+
+    async fn running_authority_fixture(
+        vm_id: &str,
+        definition: VmDefinition,
+        durable_generation: Option<u64>,
+    ) -> (
+        tempfile::TempDir,
+        AuthorityHandle,
+        cellhv_core_operations::AuthorityActorJoin,
+    ) {
+        running_authority_fixture_with_history(
+            vm_id,
+            definition,
+            durable_generation,
+            durable_generation,
+            None,
+        )
+        .await
+    }
+
+    async fn running_authority_fixture_with_history(
+        vm_id: &str,
+        definition: VmDefinition,
+        create_generation: Option<u64>,
+        start_generation: Option<u64>,
+        pause_generation: Option<u64>,
+    ) -> (
+        tempfile::TempDir,
+        AuthorityHandle,
+        cellhv_core_operations::AuthorityActorJoin,
+    ) {
+        use cellhv_core_operations::{AuthorityActor, OperationService, SubmitMutation};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = |generation: Option<u64>| OperationRequestMetadata {
+            requested_by: "integration-requester".to_string(),
+            external_operation_id: "external-seed".to_string(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: generation,
+        };
+        let create_id = OperationId::new(format!("seed-{vm_id}-create")).unwrap();
+        let mut service = OperationService::create_new(
+            &dir.path().join("core.db"),
+            &cellhv_core_types::HostIdentity {
+                id: HostId::new("node-1").unwrap(),
+                resource_version: ResourceVersion::ONE,
+            },
+        )
+        .unwrap();
+        service
+            .submit(SubmitMutation {
+                operation_id: create_id.clone(),
+                idempotency_scope: "test".to_string(),
+                idempotency_key: IdempotencyKey::new(create_id.as_str()).unwrap(),
+                expected_vm_version: Some(ResourceVersion::ONE),
+                metadata: metadata(create_generation),
+                command: MutationCommand::CreateVm {
+                    definition: definition.clone(),
+                },
+            })
+            .unwrap();
+        service
+            .persist_observed_vm_state(&definition.id, ObservedPowerState::Running)
+            .unwrap();
+        let start_id = OperationId::new(format!("seed-{vm_id}-start")).unwrap();
+        service
+            .submit(SubmitMutation {
+                operation_id: start_id.clone(),
+                idempotency_scope: "test".to_string(),
+                idempotency_key: IdempotencyKey::new(start_id.as_str()).unwrap(),
+                expected_vm_version: Some(ResourceVersion::ONE),
+                metadata: metadata(start_generation),
+                command: MutationCommand::StartVm {
+                    vm_id: definition.id.clone(),
+                },
+            })
+            .unwrap();
+        let current = service.vm(&definition.id).unwrap();
+        assert_eq!(current.resource_version, ResourceVersion::new(2).unwrap());
+        assert_eq!(current.requested_power_state, RequestedPowerState::Running);
+        assert_eq!(current.observed_power_state, ObservedPowerState::Running);
+        if let Some(generation) = pause_generation {
+            let pause_id = OperationId::new(format!("seed-{vm_id}-pause")).unwrap();
+            service
+                .submit(SubmitMutation {
+                    operation_id: pause_id.clone(),
+                    idempotency_scope: "test".to_string(),
+                    idempotency_key: IdempotencyKey::new(pause_id.as_str()).unwrap(),
+                    expected_vm_version: Some(current.resource_version),
+                    metadata: metadata(Some(generation)),
+                    command: MutationCommand::PauseVm {
+                        vm_id: definition.id.clone(),
+                    },
+                })
+                .unwrap();
+            let _ = service.vm(&definition.id).unwrap();
+        }
+        let (authority, join) = AuthorityActor::spawn(service, 32).unwrap();
+        (dir, authority, join)
     }
 
     fn observed_storage_attachment() -> cellhv_core_types::StorageAttachmentRef {
@@ -1810,6 +2875,1205 @@ mod tests {
         assert!(!cache.get_fragment("vm", "vm-a").is_some());
         assert!(!cache.vm_attachment_state("vm-a").is_some());
         assert!(!cache.get_generation("vm", "vm-a").is_some());
+    }
+
+    #[tokio::test]
+    async fn migrate_source_succeeded_projection_forgets_vm_state_and_is_idempotent() {
+        let f = fixture();
+        let mut source = definition("vm-mig-source");
+        source.requested_power_state = RequestedPowerState::Running;
+        source.observed_power_state = ObservedPowerState::Running;
+        source.storage = vec![observed_storage_attachment()];
+        let other = definition("vm-keep");
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &source,
+                "5".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+            cache.observe_vm_attachment("vm-mig-source", &["vol-observed".to_string()], &[]);
+            cache.project_vm_with_generation(
+                &other,
+                "3".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+            cache.record_migration_intent("vm-mig-source", "op-source", "node-2", 1);
+            cache.record_lease_fence(
+                "vm-mig-source",
+                crate::cache::LeaseFence {
+                    volume_id: "vol-observed".to_string(),
+                    epoch: 7,
+                    action: crate::cache::LeaseFenceAction::Paused,
+                    at_unix_ms: 1_700_000_000_000,
+                    authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
+                },
+            );
+            cache.remember_pre_existing_volumes("vm-mig-source", &["vol-observed".to_string()]);
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        for _ in 0..2 {
+            let outcome = wrapper
+                .execute(entry(
+                    OperationKind::MigrateVm,
+                    "vm-mig-source",
+                    envelope(migrate_command(MigrationRole::Source, "vm-mig-source")),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                outcome.is_none(),
+                "projection must preserve the Succeeded outcome across normal and replay runs"
+            );
+        }
+        assert_eq!(stub.calls(), 2);
+        {
+            let cache = f.cache.lock().await;
+            assert!(cache.get_fragment("vm", "vm-mig-source").is_none());
+            assert!(cache.get_generation("vm", "vm-mig-source").is_none());
+            assert!(cache.vm_attachment_state("vm-mig-source").is_none());
+            assert!(cache.vm_power_state_evidence("vm-mig-source").is_none());
+            assert!(
+                cache.get_fragment("vm", "vm-keep").is_some(),
+                "an unrelated projected VM must survive source migration forgetting"
+            );
+            assert!(
+                cache.migration_intent("vm-mig-source").is_some(),
+                "source forget must preserve the durable migration intent"
+            );
+            assert!(
+                cache.lease_fence("vm-mig-source").is_some(),
+                "source forget must preserve the local lease-fence safety marker"
+            );
+            assert_eq!(
+                cache
+                    .pre_existing_volume_generations
+                    .get("vm-mig-source")
+                    .and_then(|markers| markers.get("vol-observed"))
+                    .map(String::as_str),
+                Some("5"),
+                "source forget must preserve pre-existing volume safety state"
+            );
+            let volume_telemetry = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+            assert!(
+                !volume_telemetry.contains_key("vol-observed"),
+                "the handed-off source VM attachment must stop being reported"
+            );
+            cache.validate_projection_invariants().unwrap();
+        }
+        let rec = crate::reconcile::Reconciler::new_observe_only(
+            f.cache.clone(),
+            crate::vm_runtime::VmRuntime::new(Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            PathBuf::from("/tmp/fake-stord.sock"),
+            PathBuf::from("/tmp/fake-nwd.sock"),
+            Arc::new(crate::migration_registry::MigrationTaskRegistry::new()),
+        )
+        .await;
+        let reported_ids: Vec<String> = rec
+            .reported_vms()
+            .await
+            .into_iter()
+            .map(|vm| vm.vm_id)
+            .collect();
+        assert_eq!(
+            reported_ids,
+            vec!["vm-keep".to_string()],
+            "source telemetry must stop reporting the handed-off VM"
+        );
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert!(persisted.get_fragment("vm", "vm-mig-source").is_none());
+        assert!(persisted.get_generation("vm", "vm-mig-source").is_none());
+        assert!(persisted.vm_attachment_state("vm-mig-source").is_none());
+        assert!(persisted.vm_power_state_evidence("vm-mig-source").is_none());
+        assert!(persisted.get_fragment("vm", "vm-keep").is_some());
+        assert!(persisted.migration_intent("vm-mig-source").is_some());
+        assert!(persisted.lease_fence("vm-mig-source").is_some());
+        assert_eq!(
+            persisted
+                .pre_existing_volume_generations
+                .get("vm-mig-source")
+                .and_then(|markers| markers.get("vol-observed"))
+                .map(String::as_str),
+            Some("5")
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_source_failure_non_none_and_cancel_leave_projection_unchanged() {
+        let f = fixture();
+        let mut source = definition("vm-mig-stale");
+        source.requested_power_state = RequestedPowerState::Running;
+        source.observed_power_state = ObservedPowerState::Running;
+        source.storage = vec![observed_storage_attachment()];
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &source,
+                "5".to_string(),
+                "0".to_string(),
+                "core".to_string(),
+            );
+        }
+        let source_command = migrate_command(MigrationRole::Source, "vm-mig-stale");
+
+        // Failed execution returns the runtime failure unchanged and keeps the
+        // prior source projection untouched.
+        let stub = Arc::new(StubRuntime::new(vec![Err(
+            RuntimeFailure::RuntimeUnavailable,
+        )]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(entry(
+                OperationKind::MigrateVm,
+                "vm-mig-stale",
+                envelope(source_command.clone()),
+            ))
+            .await;
+        assert!(matches!(outcome, Err(RuntimeFailure::RuntimeUnavailable)));
+        assert!(!f.cache_path.exists());
+        {
+            let cache = f.cache.lock().await;
+            assert!(cache.get_fragment("vm", "vm-mig-stale").is_some());
+            assert_eq!(
+                cache.get_generation("vm", "vm-mig-stale"),
+                Some(&"5".to_string())
+            );
+            assert!(cache.vm_attachment_state("vm-mig-stale").is_some());
+            assert_eq!(
+                cache
+                    .vm_power_state_evidence("vm-mig-stale")
+                    .unwrap()
+                    .observed_power_state,
+                "running"
+            );
+        }
+
+        // MigrateVm does not project a non-null result; the outcome and cache
+        // pass through untouched.
+        let payload = serde_json::json!({"unexpected": "migration-result"});
+        let stub = Arc::new(StubRuntime::new(vec![Ok(Some(payload.clone()))]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(entry(
+                OperationKind::MigrateVm,
+                "vm-mig-stale",
+                envelope(source_command),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(payload));
+        assert!(!f.cache_path.exists());
+        assert!(f
+            .cache
+            .lock()
+            .await
+            .get_fragment("vm", "vm-mig-stale")
+            .is_some());
+
+        // CancelMigration remains a projection no-op even on Succeeded.
+        let migration_id = MigrationId::new("m-cancel-projection").unwrap();
+        let target_operation_id =
+            cellhv_core_types::migration_operation_id(&migration_id, MigrationRole::Source)
+                .unwrap();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(entry(
+                OperationKind::CancelMigration,
+                "vm-mig-stale",
+                envelope(MutationCommand::CancelMigration {
+                    migration_id,
+                    vm_id: VmId::new("vm-mig-stale").unwrap(),
+                    target_role: MigrationRole::Source,
+                    target_operation_id,
+                    expected_placement_generation: ResourceVersion::new(7).unwrap(),
+                    handoff_epoch: ResourceVersion::ONE,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert!(!f.cache_path.exists());
+        let cache = f.cache.lock().await;
+        assert!(cache.get_fragment("vm", "vm-mig-stale").is_some());
+        assert_eq!(
+            cache.get_generation("vm", "vm-mig-stale"),
+            Some(&"5".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_destination_projection_refreshes_converged_row_and_telemetry_at_global_generation(
+    ) {
+        let f = fixture();
+        let mut destination = definition("vm-mig-destination-telemetry");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join) = running_authority_fixture(
+            "vm-mig-destination-telemetry",
+            destination.clone(),
+            Some(9000),
+        )
+        .await;
+        // Simulate the CP-converged destination row already present at the
+        // migration global generation with placeholder/stale telemetry.
+        let mut stale = definition("vm-mig-destination-telemetry");
+        stale.compute = ComputeSpec::new(1, 512).unwrap();
+        stale.requested_power_state = RequestedPowerState::Stopped;
+        stale.observed_power_state = ObservedPowerState::Unknown;
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &stale,
+                "9000".to_string(),
+                "converged".to_string(),
+                "cp".to_string(),
+            );
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let mut journal = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-destination-telemetry",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-destination-telemetry",
+            )),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = Some(9000);
+        assert!(journal
+            .request_metadata
+            .as_ref()
+            .unwrap()
+            .legacy_generation
+            .is_some());
+        assert!(matches!(journal.request, serde_json::Value::Object(_)));
+        // Placement and global migration generations stay separate domains.
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert!(outcome.is_none());
+        {
+            let cache = f.cache.lock().await;
+            let fragment = cache
+                .get_fragment("vm", "vm-mig-destination-telemetry")
+                .expect("destination projection fragment");
+            assert_eq!(fragment.generation, "9000");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&fragment.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!((spec.cpus, spec.memory_bytes), (4, 4096));
+            assert_eq!(spec.desired_state, "Running");
+            let evidence = cache
+                .vm_power_state_evidence("vm-mig-destination-telemetry")
+                .expect("destination power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "running");
+            let attachments = cache
+                .vm_attachment_state("vm-mig-destination-telemetry")
+                .expect("destination attachment projection");
+            assert_eq!(attachments.volume_ids, vec!["vol-observed".to_string()]);
+            assert_eq!(
+                attachments.volume_generations.get("vol-observed"),
+                Some(&"9000".to_string()),
+                "destination attachment generation must match the migration generation"
+            );
+            let volume_telemetry = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+            assert_eq!(
+                volume_telemetry
+                    .get("vol-observed")
+                    .map(|state| state.observed_generation.as_str()),
+                Some("9000"),
+                "volume telemetry must converge in the same global generation domain"
+            );
+            assert_eq!(
+                volume_telemetry
+                    .get("vol-observed")
+                    .and_then(|state| state.attached_vm_id.as_deref()),
+                Some("vm-mig-destination-telemetry")
+            );
+            cache.validate_projection_invariants().unwrap();
+        }
+        let rec = crate::reconcile::Reconciler::new_observe_only(
+            f.cache.clone(),
+            crate::vm_runtime::VmRuntime::new(Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            PathBuf::from("/tmp/fake-stord.sock"),
+            PathBuf::from("/tmp/fake-nwd.sock"),
+            Arc::new(crate::migration_registry::MigrationTaskRegistry::new()),
+        )
+        .await;
+        let reported = rec.reported_vms().await;
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].vm_id, "vm-mig-destination-telemetry");
+        assert_eq!(reported[0].observed_generation, "9000");
+        assert_eq!(reported[0].runtime_status, "Running");
+        assert_eq!(reported[0].cpus, 4);
+        assert_eq!(reported[0].memory_bytes, 4096);
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted
+                .vm_attachment_state("vm-mig-destination-telemetry")
+                .expect("persisted destination attachment")
+                .volume_generations
+                .get("vol-observed"),
+            Some(&"9000".to_string())
+        );
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destination_projection_authority_read_failure_is_durably_repaired_without_rewriting_outcome(
+    ) {
+        let f = fixture();
+        let mut destination = definition("vm-mig-repair");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dead_dir, dead_authority, dead_join) =
+            running_authority_fixture("vm-mig-repair", destination.clone(), Some(9000)).await;
+        dead_authority.shutdown().await.unwrap();
+        dead_join.join().await.unwrap();
+
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(dead_authority).await;
+        let mut journal = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-repair",
+            envelope(migrate_command(MigrationRole::Destination, "vm-mig-repair")),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = None;
+
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert!(
+            outcome.is_none(),
+            "the already-Succeeded executor outcome must be preserved"
+        );
+        assert_eq!(stub.calls(), 1);
+        assert!(
+            f.cache
+                .lock()
+                .await
+                .get_fragment("vm", "vm-mig-repair")
+                .is_none(),
+            "the initial authoritative read failed, so no projection was applied yet"
+        );
+        let marker_path = projection_repair_marker_path(&f.cache_path);
+        assert!(
+            marker_path.exists(),
+            "the failed post-success projection must leave a durable pending marker"
+        );
+
+        // Re-binding the now-readable authority repairs the projection in the
+        // background without re-executing the operation or operator action.
+        let (_dir, working_authority, working_join) =
+            running_authority_fixture("vm-mig-repair", destination.clone(), Some(9000)).await;
+        wrapper
+            .bind_migration_authority(working_authority.clone())
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cache = f.cache.lock().await;
+            if cache
+                .get_fragment("vm", "vm-mig-repair")
+                .is_some_and(|fragment| fragment.generation == "9000")
+            {
+                assert_eq!(
+                    cache
+                        .vm_attachment_state("vm-mig-repair")
+                        .and_then(|state| state.volume_generations.get("vol-observed"))
+                        .map(String::as_str),
+                    Some("9000")
+                );
+                break;
+            }
+            drop(cache);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending destination projection repair did not converge"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            stub.calls(),
+            1,
+            "repair must not re-execute the inner runtime"
+        );
+        assert!(
+            !marker_path.exists(),
+            "the pending marker must be cleared after successful repair"
+        );
+
+        // Restart path: a persisted pending marker is reloaded by a new
+        // wrapper and repaired when the authority is bound, using the durable
+        // journal generation rather than the Core resource_version.
+        let f2 = fixture();
+        persist_pending_repairs(
+            &f2.cache_path,
+            &[PendingDestinationProjection::new(
+                "op-restart-repair".to_string(),
+                "vm-mig-repair".to_string(),
+                None,
+                "1".to_string(),
+                "cp".to_string(),
+            )],
+        )
+        .expect("persist pending marker");
+        let restarted_stub = Arc::new(StubRuntime::new(vec![]));
+        let restarted = Arc::new(ProjectingCoreRuntime::new(
+            restarted_stub.clone(),
+            f2.cache.clone(),
+            f2.cache_path.clone(),
+        ));
+        restarted
+            .bind_migration_authority(working_authority.clone())
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cache = f2.cache.lock().await;
+            if cache
+                .get_fragment("vm", "vm-mig-repair")
+                .is_some_and(|fragment| fragment.generation == "9000")
+            {
+                break;
+            }
+            drop(cache);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restarted pending destination projection repair did not converge"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(restarted_stub.calls(), 0);
+        assert!(!projection_repair_marker_path(&f2.cache_path).exists());
+        let persisted = NodeCache::load(&f2.cache_path).await.unwrap();
+        assert_eq!(
+            persisted.get_generation("vm", "vm-mig-repair"),
+            Some(&"9000".to_string())
+        );
+        drop(f);
+        drop(f2);
+        working_authority.shutdown().await.unwrap();
+        working_join.join().await.unwrap();
+    }
+
+    #[test]
+    fn projection_repair_backoff_grows_and_is_bounded() {
+        assert_eq!(repair_backoff_ms(0, 100, 30_000), 100);
+        assert_eq!(repair_backoff_ms(1, 100, 30_000), 100);
+        assert_eq!(repair_backoff_ms(2, 100, 30_000), 200);
+        assert_eq!(repair_backoff_ms(3, 100, 30_000), 400);
+        assert_eq!(repair_backoff_ms(64, 100, 30_000), 30_000);
+        assert!(
+            repair_backoff_ms(1, 100, 1) >= 1,
+            "backoff never busy-loops"
+        );
+    }
+
+    fn marker_path(cache_path: &Path) -> PathBuf {
+        projection_repair_marker_path(cache_path)
+    }
+
+    fn read_pending_marker(cache_path: &Path) -> Vec<PendingDestinationProjection> {
+        let bytes = std::fs::read(marker_path(cache_path)).expect("read pending marker");
+        serde_json::from_slice(&bytes).expect("decode pending marker")
+    }
+
+    #[tokio::test]
+    async fn destination_projection_missing_durable_generation_repairs_fail_closed_then_refreshes()
+    {
+        let f = fixture();
+        let mut destination = definition("vm-mig-missing-gen");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.observed_power_state = ObservedPowerState::Unknown;
+        destination.storage = vec![observed_storage_attachment()];
+        let (_missing_dir, missing_authority, missing_join) =
+            running_authority_fixture("vm-mig-missing-gen", destination.clone(), None).await;
+        // Cache already converged at generation 9000 with placeholder telemetry.
+        let mut stale = definition("vm-mig-missing-gen");
+        stale.compute = ComputeSpec::new(1, 512).unwrap();
+        stale.requested_power_state = RequestedPowerState::Stopped;
+        stale.observed_power_state = ObservedPowerState::Unknown;
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &stale,
+                "9000".to_string(),
+                "converged".to_string(),
+                "cp".to_string(),
+            );
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .bind_migration_authority(missing_authority.clone())
+            .await;
+        let mut journal = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-missing-gen",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-missing-gen",
+            )),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = None;
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert!(outcome.is_none(), "Succeeded outcome is preserved");
+        assert!(
+            !f.cache_path.exists(),
+            "a missing durable generation must not save as refreshed"
+        );
+        {
+            let cache = f.cache.lock().await;
+            let fragment = cache
+                .get_fragment("vm", "vm-mig-missing-gen")
+                .expect("existing fragment remains");
+            assert_eq!(fragment.generation, "9000");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&fragment.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!(
+                (spec.cpus, spec.memory_bytes),
+                (1, 512),
+                "stale cache must not be rewritten without a durable generation"
+            );
+        }
+        assert!(marker_path(&f.cache_path).exists());
+        let pending = read_pending_marker(&f.cache_path);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].vm_id, "vm-mig-missing-gen");
+        assert_eq!(
+            pending[0].generation, None,
+            "lookup remains deferred until the durable generation exists"
+        );
+        assert!(pending[0].dead_letter_at.is_none());
+
+        // A later successful durable lookup at the same generation 9000
+        // refreshes the converged cache instead of treating it as a no-op.
+        let (_working_dir, working_authority, working_join) =
+            running_authority_fixture("vm-mig-missing-gen", destination.clone(), Some(9000)).await;
+        wrapper
+            .bind_migration_authority(working_authority.clone())
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cache = f.cache.lock().await;
+            if cache
+                .get_fragment("vm", "vm-mig-missing-gen")
+                .is_some_and(|fragment| {
+                    fragment.generation == "9000"
+                        && crate::spec::VmSpec::from_json(
+                            std::str::from_utf8(&fragment.spec_json).unwrap(),
+                        )
+                        .is_ok_and(|spec| spec.cpus == 4 && spec.memory_bytes == 4096)
+                })
+            {
+                break;
+            }
+            drop(cache);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pending destination repair did not refresh after durable lookup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !marker_path(&f.cache_path).exists(),
+            "marker clears only after the repaired projection persists"
+        );
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted.get_generation("vm", "vm-mig-missing-gen"),
+            Some(&"9000".to_string())
+        );
+        drop(f);
+        missing_authority.shutdown().await.unwrap();
+        missing_join.join().await.unwrap();
+        working_authority.shutdown().await.unwrap();
+        working_join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destination_projection_lower_generation_no_op_retains_obligation() {
+        let f = fixture();
+        let mut destination = definition("vm-mig-lower-noop");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.observed_power_state = ObservedPowerState::Unknown;
+        destination.storage = vec![observed_storage_attachment()];
+        // Production-like history: an earlier source/related operation at
+        // 8000, the destination migration at 9000, and a newer operation at
+        // 9001. Placement generation 7 is carried by the migration command.
+        let (_dir, authority, join) = running_authority_fixture_with_history(
+            "vm-mig-lower-noop",
+            destination,
+            Some(8000),
+            Some(9000),
+            Some(9001),
+        )
+        .await;
+        assert_eq!(
+            authority
+                .projection_generations()
+                .await
+                .unwrap()
+                .get("vm-mig-lower-noop"),
+            Some(&9001),
+            "newer operation 9001 is the durable high-water generation"
+        );
+        let mut newer = definition("vm-mig-lower-noop");
+        newer.compute = ComputeSpec::new(8, 8192).unwrap();
+        newer.requested_power_state = RequestedPowerState::Running;
+        newer.observed_power_state = ObservedPowerState::Running;
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &newer,
+                "9001".to_string(),
+                "newer".to_string(),
+                "cp".to_string(),
+            );
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let mut journal = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-lower-noop",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-lower-noop",
+            )),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = Some(9000);
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert!(outcome.is_none());
+        assert!(
+            !f.cache_path.exists(),
+            "a lower-generation no-op must not claim success by saving"
+        );
+        assert!(marker_path(&f.cache_path).exists());
+        let pending = read_pending_marker(&f.cache_path);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].vm_id, "vm-mig-lower-noop");
+        assert!(pending[0].dead_letter_at.is_none());
+        // Give the background worker a chance to run: the obligation is
+        // retained and the newer cache row is never regressed to 9000.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        {
+            let cache = f.cache.lock().await;
+            let fragment = cache
+                .get_fragment("vm", "vm-mig-lower-noop")
+                .expect("newer fragment remains");
+            assert_eq!(fragment.generation, "9001");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&fragment.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!((spec.cpus, spec.memory_bytes), (8, 8192));
+        }
+        assert!(
+            marker_path(&f.cache_path).exists(),
+            "lower-generation no-op retains the repair obligation"
+        );
+        assert!(!f.cache_path.exists());
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projection_repair_isolates_permanently_missing_vm_from_other_vms() {
+        let f = fixture();
+        let mut destination = definition("vm-repair-isolated");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.observed_power_state = ObservedPowerState::Unknown;
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join) =
+            running_authority_fixture("vm-repair-isolated", destination.clone(), Some(9000)).await;
+        persist_pending_repairs(
+            &f.cache_path,
+            &[
+                PendingDestinationProjection::new(
+                    "op-missing".to_string(),
+                    "vm-repair-missing".to_string(),
+                    None,
+                    "1".to_string(),
+                    "cp".to_string(),
+                ),
+                PendingDestinationProjection::new(
+                    "op-ok".to_string(),
+                    "vm-repair-isolated".to_string(),
+                    None,
+                    "1".to_string(),
+                    "cp".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+        let stub = Arc::new(StubRuntime::new(vec![]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cache = f.cache.lock().await;
+            if cache
+                .get_fragment("vm", "vm-repair-isolated")
+                .is_some_and(|fragment| fragment.generation == "9000")
+            {
+                break;
+            }
+            drop(cache);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "healthy VM repair was starved by a permanently missing marker"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pending = read_pending_marker(&f.cache_path);
+        assert_eq!(
+            pending.len(),
+            1,
+            "dead-lettered missing-VM obligation is retained, healthy item clears"
+        );
+        assert_eq!(pending[0].operation_id, "op-missing");
+        assert_eq!(pending[0].vm_id, "vm-repair-missing");
+        assert!(pending[0].dead_letter_at.is_some());
+        assert!(pending[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("not found")));
+        let dead_attempts = pending[0].attempts;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let pending = read_pending_marker(&f.cache_path);
+        assert_eq!(
+            pending[0].attempts, dead_attempts,
+            "dead-lettered marker must not busy-loop retries"
+        );
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projection_repair_save_failure_backs_off_and_dead_letters_at_bound() {
+        let f = fixture();
+        let mut destination = definition("vm-repair-save");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.observed_power_state = ObservedPowerState::Unknown;
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join) =
+            running_authority_fixture("vm-repair-save", destination.clone(), Some(9000)).await;
+        // A directory at the cache path makes NodeCache save persistently fail
+        // while the sibling marker remains writable.
+        std::fs::create_dir(&f.cache_path).unwrap();
+        let mut fresh = PendingDestinationProjection::new(
+            "op-save-retry".to_string(),
+            "vm-repair-save".to_string(),
+            Some("9000".to_string()),
+            "1".to_string(),
+            "cp".to_string(),
+        );
+        fresh.attempts = 0;
+        let mut bounded = PendingDestinationProjection::new(
+            "op-save-bound".to_string(),
+            "vm-repair-save".to_string(),
+            Some("9000".to_string()),
+            "1".to_string(),
+            "cp".to_string(),
+        );
+        bounded.attempts = REPAIR_MAX_ATTEMPTS - 1;
+        persist_pending_repairs(&f.cache_path, &[fresh, bounded]).unwrap();
+        let stub = Arc::new(StubRuntime::new(vec![]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let before_bind = now_unix_ms_u64();
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pending = read_pending_marker(&f.cache_path);
+            if pending
+                .iter()
+                .any(|item| item.operation_id == "op-save-retry" && item.attempts >= 1)
+                && pending.iter().any(|item| {
+                    item.operation_id == "op-save-bound" && item.dead_letter_at.is_some()
+                })
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "save-failure retry state was not persisted"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pending = read_pending_marker(&f.cache_path);
+        let retry = pending
+            .iter()
+            .find(|item| item.operation_id == "op-save-retry")
+            .unwrap();
+        assert_eq!(retry.attempts, 1);
+        assert!(retry.dead_letter_at.is_none());
+        assert!(retry
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("save")));
+        let next = retry
+            .next_attempt_at_ms
+            .expect("transient retry records a future backoff deadline");
+        assert!(
+            next > before_bind,
+            "retry must be scheduled in the future, not spun immediately"
+        );
+        let bounded = pending
+            .iter()
+            .find(|item| item.operation_id == "op-save-bound")
+            .unwrap();
+        assert_eq!(bounded.attempts, REPAIR_MAX_ATTEMPTS);
+        assert!(bounded.dead_letter_at.is_some());
+        assert!(bounded.next_attempt_at_ms.is_none());
+        assert!(
+            marker_path(&f.cache_path).exists(),
+            "dead-lettered save-failure obligation is retained in marker"
+        );
+        // No busy loop: within the 100ms initial backoff the fresh attempt
+        // count must not advance again.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let pending = read_pending_marker(&f.cache_path);
+        let retry = pending
+            .iter()
+            .find(|item| item.operation_id == "op-save-retry")
+            .unwrap();
+        assert_eq!(retry.attempts, 1);
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projection_repair_marker_write_and_remove_failures_retry_observably() {
+        let f = fixture();
+        let mut destination = definition("vm-repair-marker-io");
+        destination.compute = ComputeSpec::new(4, 4096).unwrap();
+        destination.requested_power_state = RequestedPowerState::Running;
+        destination.observed_power_state = ObservedPowerState::Unknown;
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join) =
+            running_authority_fixture("vm-repair-marker-io", destination.clone(), Some(9000)).await;
+        let marker = marker_path(&f.cache_path);
+        let stub = Arc::new(StubRuntime::new(vec![]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        // Create the obstruction after load so startup sees no pre-existing
+        // marker; a directory at the marker path forces both write (rename
+        // over dir) and remove (remove_file on dir) to fail.
+        std::fs::create_dir(&marker).unwrap();
+        wrapper.bind_migration_authority(authority.clone()).await;
+        wrapper
+            .enqueue_destination_projection_repair(
+                &OperationId::new("op-marker-io").unwrap(),
+                &destination.id,
+                Some("9000".to_string()),
+                "1".to_string(),
+                "cp".to_string(),
+            )
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cache = f.cache.lock().await;
+            let projected = cache
+                .get_fragment("vm", "vm-repair-marker-io")
+                .is_some_and(|fragment| fragment.generation == "9000");
+            drop(cache);
+            if projected
+                && wrapper.pending_repair_persistence_error().await.is_some()
+                && wrapper.pending_repair_persistence_dirty().await
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "marker persistence failure must surface and retain obligation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            marker.is_dir(),
+            "failed marker write must not discard the existing path"
+        );
+        let error = wrapper
+            .pending_repair_persistence_error()
+            .await
+            .expect("persistence error is observable");
+        assert!(error.contains("pending-repair marker"));
+
+        // Once the path becomes writable again, the background worker retries
+        // the removal of the stale marker and clears the persistence error.
+        std::fs::remove_dir(&marker).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !wrapper.pending_repair_persistence_dirty().await
+                && !wrapper.pending_repair_persistence_error().await.is_some()
+                && !marker.exists()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed marker removal was not retried to convergence"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_unreadable_projection_marker_is_quarantined_and_surfaced() {
+        let f = fixture();
+        let marker = marker_path(&f.cache_path);
+        std::fs::write(&marker, b"{not valid pending marker json").unwrap();
+        let stub = Arc::new(StubRuntime::new(vec![]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub,
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let error = wrapper
+            .pending_repair_load_error()
+            .expect("corrupt marker load error is surfaced");
+        assert!(error.contains("corrupt"));
+        assert!(
+            !marker.exists(),
+            "corrupt marker is renamed to quarantine, not silently discarded"
+        );
+        let quarantined: Vec<PathBuf> = std::fs::read_dir(f._dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".projection-pending.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read(&quarantined[0]).unwrap(),
+            b"{not valid pending marker json"
+        );
+
+        // Unreadable marker path (a directory) is quarantined/preserved and
+        // its error surfaced as well.
+        let f2 = fixture();
+        let marker2 = marker_path(&f2.cache_path);
+        std::fs::create_dir(&marker2).unwrap();
+        let wrapper2 = Arc::new(ProjectingCoreRuntime::new(
+            Arc::new(StubRuntime::new(vec![])),
+            f2.cache.clone(),
+            f2.cache_path.clone(),
+        ));
+        let error = wrapper2
+            .pending_repair_load_error()
+            .expect("unreadable marker load error is surfaced");
+        assert!(error.contains("could not read"));
+        assert!(!marker2.exists());
+        assert!(
+            std::fs::read_dir(f2._dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .any(|path| path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".projection-pending.json.corrupt-"))),
+            "unreadable marker is quarantined, never deleted"
+        );
+        drop(f);
+        drop(f2);
+    }
+
+    #[tokio::test]
+    async fn migrate_destination_succeeded_projection_uses_authoritative_running_definition() {
+        let f = fixture();
+        let mut destination = definition("vm-mig-destination");
+        destination.storage = vec![observed_storage_attachment()];
+        let (_dir, authority, join) =
+            running_authority_fixture("vm-mig-destination", destination, Some(9000)).await;
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper.bind_migration_authority(authority.clone()).await;
+        let mut journal = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-destination",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-destination",
+            )),
+        );
+        journal.request_metadata.as_mut().unwrap().legacy_generation = Some(9000);
+
+        let outcome = wrapper.execute(journal.clone()).await.unwrap();
+        assert!(outcome.is_none());
+        {
+            let cache = f.cache.lock().await;
+            let fragment = cache
+                .get_fragment("vm", "vm-mig-destination")
+                .expect("destination projection fragment");
+            assert_eq!(fragment.generation, "9000");
+            let spec =
+                crate::spec::VmSpec::from_json(std::str::from_utf8(&fragment.spec_json).unwrap())
+                    .unwrap();
+            assert_eq!(spec.desired_state, "Running");
+            let evidence = cache
+                .vm_power_state_evidence("vm-mig-destination")
+                .expect("destination power evidence");
+            assert_eq!(evidence.desired_power_state, "running");
+            assert_eq!(evidence.observed_power_state, "running");
+            let attachments = cache
+                .vm_attachment_state("vm-mig-destination")
+                .expect("destination attachment projection");
+            assert_eq!(attachments.volume_ids, vec!["vol-observed".to_string()]);
+            assert_eq!(
+                cache.get_generation("vm", "vm-mig-destination"),
+                Some(&"9000".to_string())
+            );
+            assert_eq!(
+                attachments.volume_generations.get("vol-observed"),
+                Some(&"9000".to_string()),
+                "destination attachment telemetry must use the migration global generation",
+            );
+            cache.validate_projection_invariants().unwrap();
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        let evidence = persisted
+            .vm_power_state_evidence("vm-mig-destination")
+            .expect("persisted destination power evidence");
+        assert_eq!(evidence.desired_power_state, "running");
+        assert_eq!(evidence.observed_power_state, "running");
+        assert_eq!(
+            persisted
+                .vm_attachment_state("vm-mig-destination")
+                .expect("persisted destination attachment")
+                .volume_ids,
+            vec!["vol-observed".to_string()]
+        );
+
+        // Forward-completion replay of the same Succeeded MigrateVm keeps the
+        // destination projection converged.
+        let outcome = wrapper.execute(journal).await.unwrap();
+        assert!(outcome.is_none());
+        {
+            let cache = f.cache.lock().await;
+            assert_eq!(
+                cache
+                    .vm_power_state_evidence("vm-mig-destination")
+                    .unwrap()
+                    .observed_power_state,
+                "running"
+            );
+            assert_eq!(
+                cache.get_generation("vm", "vm-mig-destination"),
+                Some(&"9000".to_string())
+            );
+        }
+
+        // Without CP request metadata, the destination projection generation
+        // is derived from the durable Core operation journal generation, never
+        // the small Core resource version (which is 2 here).
+        {
+            let mut cache = f.cache.lock().await;
+            cache.remove_vm_state("vm-mig-destination");
+        }
+        let mut fallback = entry(
+            OperationKind::MigrateVm,
+            "vm-mig-destination",
+            envelope(migrate_command(
+                MigrationRole::Destination,
+                "vm-mig-destination",
+            )),
+        );
+        fallback
+            .request_metadata
+            .as_mut()
+            .unwrap()
+            .legacy_generation = None;
+        let outcome = wrapper.execute(fallback).await.unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(stub.calls(), 3);
+        {
+            let cache = f.cache.lock().await;
+            assert_eq!(
+                cache.get_generation("vm", "vm-mig-destination"),
+                Some(&"9000".to_string()),
+                "durable journal generation wins over Core resource_version 2"
+            );
+            assert_eq!(
+                cache
+                    .vm_power_state_evidence("vm-mig-destination")
+                    .unwrap()
+                    .observed_power_state,
+                "running"
+            );
+        }
+        drop(f);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     #[tokio::test]

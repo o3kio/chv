@@ -290,9 +290,79 @@ where
     A: Fn(&str) -> Result<bool, ChvError>,
     L: Fn(&Path) -> VmRuntimeLiveness,
 {
+    rebuild_projection_from_core_at_startup_with_projection(
+        cache,
+        authority_vms,
+        authority_vms,
+        has_non_terminal_operation,
+        probe_liveness,
+        vms_root,
+        cache_path,
+        agent_started_unix_ms,
+    )
+    .await
+}
+
+/// Startup rebuild variant where the authority-known VM set and the
+/// compatibility projection set differ. `authority_vms` stays the full
+/// authority set used for unadopted-fragment retirement while
+/// `projection_vms` is the exact set projected into NodeCache (for example
+/// omitting VMs durably completed as migration sources at their current
+/// version).
+#[allow(clippy::too_many_arguments)]
+pub async fn rebuild_projection_from_core_at_startup_with_projection<A, L>(
+    cache: &mut NodeCache,
+    authority_vms: &[VmDefinition],
+    projection_vms: &[VmDefinition],
+    has_non_terminal_operation: A,
+    probe_liveness: L,
+    vms_root: &Path,
+    cache_path: &Path,
+    agent_started_unix_ms: i64,
+) -> StartupRebuildOutcome
+where
+    A: Fn(&str) -> Result<bool, ChvError>,
+    L: Fn(&Path) -> VmRuntimeLiveness,
+{
+    let empty = BTreeMap::new();
+    rebuild_projection_from_core_at_startup_with_projection_and_generations(
+        cache,
+        authority_vms,
+        projection_vms,
+        &empty,
+        has_non_terminal_operation,
+        probe_liveness,
+        vms_root,
+        cache_path,
+        agent_started_unix_ms,
+    )
+    .await
+}
+
+/// Startup rebuild with explicit durable per-VM lifecycle generations from the
+/// Core operation journal, so a restart never regresses a converged migration
+/// projection to the small Core `resource_version`.
+#[allow(clippy::too_many_arguments)]
+pub async fn rebuild_projection_from_core_at_startup_with_projection_and_generations<A, L>(
+    cache: &mut NodeCache,
+    authority_vms: &[VmDefinition],
+    projection_vms: &[VmDefinition],
+    projection_generations: &BTreeMap<String, u64>,
+    has_non_terminal_operation: A,
+    probe_liveness: L,
+    vms_root: &Path,
+    cache_path: &Path,
+    agent_started_unix_ms: i64,
+) -> StartupRebuildOutcome
+where
+    A: Fn(&str) -> Result<bool, ChvError>,
+    L: Fn(&Path) -> VmRuntimeLiveness,
+{
     rebuild_projection_from_core_at_startup_with(
         cache,
         authority_vms,
+        projection_vms,
+        projection_generations,
         has_non_terminal_operation,
         probe_liveness,
         quarantine_orphan_vm_dir,
@@ -314,9 +384,12 @@ struct StartupRebuildPlan<'a> {
 
 /// Implementation with an injectable quarantine step so the rename-failure and
 /// disappeared-directory paths are deterministic in tests.
+#[allow(clippy::too_many_arguments)]
 async fn rebuild_projection_from_core_at_startup_with<A, L, Q>(
     cache: &mut NodeCache,
     authority_vms: &[VmDefinition],
+    projection_vms: &[VmDefinition],
+    projection_generations: &BTreeMap<String, u64>,
     has_non_terminal_operation: A,
     probe_liveness: L,
     quarantine: Q,
@@ -334,7 +407,7 @@ where
     } = plan;
     let unadopted = cache.unadopted_cache_vm_ids(authority_vms);
     if unadopted.is_empty() {
-        cache.rebuild_from_core(authority_vms);
+        cache.rebuild_from_core_with_generations(projection_vms, projection_generations);
         persist(cache, cache_path).await;
         return StartupRebuildOutcome::Rebuilt;
     }
@@ -480,7 +553,7 @@ where
     // crash between the two leaves the retired ids removed and the known ids
     // rebuilt on the next start (retirement is idempotent).
     persist(cache, cache_path).await;
-    cache.rebuild_from_core(authority_vms);
+    cache.rebuild_from_core_with_generations(projection_vms, projection_generations);
     persist(cache, cache_path).await;
     StartupRebuildOutcome::RetiredAndRebuilt {
         retired,
@@ -1159,6 +1232,55 @@ mod tests {
         assert!(reloaded.retired_vm_fragments.contains_key("vm-stale"));
     }
 
+    #[tokio::test]
+    async fn startup_projection_omits_completed_source_while_authority_keeps_it_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        // An authority-known source VM's runtime directory is never treated as
+        // an unadopted orphan and must not be quarantined.
+        std::fs::create_dir_all(root.join("vm-source")).unwrap();
+        let cache_path = dir.path().join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        project(&mut cache, "vm-source", "5");
+        project(&mut cache, "vm-known", "3");
+        let authority = vec![vm("vm-source"), vm("vm-known")];
+        let projection = vec![vm("vm-known")];
+
+        let outcome = rebuild_projection_from_core_at_startup_with_projection(
+            &mut cache,
+            &authority,
+            &projection,
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+            &cache_path,
+            i64::MAX,
+        )
+        .await;
+
+        assert_eq!(outcome, StartupRebuildOutcome::Rebuilt);
+        assert!(
+            !cache.vm_fragments.contains_key("vm-source"),
+            "completed migration source must not be re-projected at startup"
+        );
+        assert!(!cache.vm_generations.contains_key("vm-source"));
+        assert!(cache.retired_vm_fragments.is_empty());
+        assert!(root.join("vm-source").is_dir());
+        assert!(!orphaned_root(&root).exists());
+        assert_eq!(
+            cache
+                .vm_fragments
+                .get("vm-known")
+                .map(|fragment| fragment.generation.as_str()),
+            Some("3")
+        );
+
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert!(!reloaded.vm_fragments.contains_key("vm-source"));
+        assert!(reloaded.vm_fragments.contains_key("vm-known"));
+    }
+
     /// End-to-end startup shape (#1070): a persisted pre-fix cache is loaded
     /// from disk, the stale id is retired, and the projection written back
     /// describes only authority state plus the bounded retirement record.
@@ -1611,6 +1733,8 @@ mod tests {
         let outcome = rebuild_projection_from_core_at_startup_with(
             &mut cache,
             &[],
+            &[],
+            &BTreeMap::new(),
             |_| Ok(false),
             |_| VmRuntimeLiveness::None,
             |vms_root: &Path, vm_id: &str, agent_started: i64, now: i64| {
@@ -1669,6 +1793,8 @@ mod tests {
         let outcome = rebuild_projection_from_core_at_startup_with(
             &mut cache,
             &[],
+            &[],
+            &BTreeMap::new(),
             |_| Ok(false),
             |_| VmRuntimeLiveness::None,
             |vms_root: &Path, vm_id: &str, _agent_started: i64, _now: i64| {

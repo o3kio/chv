@@ -2454,6 +2454,10 @@ async fn core_abort_pre_send(
         Ok(fresh) => fresh,
         Err(e) => return e,
     };
+    let migration_generation = match validated.require_migration_generation() {
+        Ok(generation) => generation,
+        Err(error) => return error,
+    };
     if matches!(
         fresh.phase.as_str(),
         "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
@@ -2501,6 +2505,7 @@ async fn core_abort_pre_send(
                     &fresh.vm_id,
                     role,
                     validated.placement_generation,
+                    migration_generation,
                     validated.handoff_epoch,
                     expected_version,
                 )
@@ -3155,7 +3160,8 @@ async fn core_dispatch_destination(
 ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.destination_node_id).await?;
-    let generation = validated.placement_generation.to_string();
+    let migration_generation = validated.require_migration_generation()?;
+    let generation = migration_generation.to_string();
     let config = core_dispatch_config(orchestrator, "", options)?;
     client
         .migrate_vm_core(
@@ -3201,7 +3207,8 @@ async fn core_dispatch_source(
 ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
     use control_plane_node_api::control_plane_node_api as proto;
     let mut client = core_connect_node(orchestrator, &row.source_node_id).await?;
-    let generation = validated.placement_generation.to_string();
+    let migration_generation = validated.require_migration_generation()?;
+    let generation = migration_generation.to_string();
     let config = core_dispatch_config(orchestrator, receiver_url, options)?;
     client
         .migrate_vm_core(
@@ -3412,7 +3419,8 @@ pub(crate) async fn execute_core_migration(
     config: &crate::migration::MigrationConfig,
 ) -> Result<(), ChvError> {
     let pool = orchestrator.store_pool();
-    let validated = match crate::migration_core::validate_persisted_core_migration_row(row) {
+    let validated = match crate::migration_core::load_validated_core_migration_row(pool, row).await
+    {
         Ok(validated) => validated,
         Err(error) => {
             let reason = format!(
@@ -3523,6 +3531,7 @@ pub(crate) async fn execute_core_migration(
         )
         .await);
     }
+    let migration_generation = validated.require_migration_generation()?;
     let plan = SharedPlan {
         volumes: validated
             .definition
@@ -3532,7 +3541,7 @@ pub(crate) async fn execute_core_migration(
             .map(|volume_id| PlannedVolume { volume_id })
             .collect(),
         dest_address,
-        generation: validated.placement_generation.to_string(),
+        generation: migration_generation.to_string(),
     };
     let receiver_ready_timeout = core_wait_timeout(config, CORE_RECEIVER_READY_TIMEOUT);
     let cutover_timeout = core_wait_timeout(config, CORE_CUTOVER_TIMEOUT);
@@ -8219,7 +8228,7 @@ mod tests {
                    (operation_id, idempotency_key, resource_kind, resource_id,
                     operation_type, status, desired_generation, correlation_id,
                     requested_at, updated_at)
-               VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 7,
+               VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Running', 9000,
                        'source=node-a:dest=node-b:mode=shared_storage_memory:timeout=2',
                        strftime('%Y-%m-%dT%H:%M:%SZ','now'),
                        strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
@@ -8599,7 +8608,8 @@ mod tests {
                 .meta
                 .as_ref()
                 .map(|meta| meta.desired_state_version.as_str()),
-            Some("7")
+            Some("9000"),
+            "Core dispatch carries the global migration generation, not placement generation"
         );
         assert_eq!(destination_request.migration_id, harness.migration_id);
         assert_eq!(destination_request.vm_id, harness.vm_id);
@@ -8650,7 +8660,8 @@ mod tests {
                 .meta
                 .as_ref()
                 .map(|meta| meta.desired_state_version.as_str()),
-            Some("7")
+            Some("9000"),
+            "Core source dispatch carries the same global migration generation"
         );
         assert_eq!(source_request.expected_vm_version, 11);
         assert_eq!(source_request.role, proto::MigrationRole::Source as i32);
@@ -8671,7 +8682,7 @@ mod tests {
         assert!(status_requests.iter().all(|req| {
             req.migration_id == harness.migration_id
                 && req.role == proto::MigrationRole::Source as i32
-                && req.generation == 7
+                && req.generation == 9000
                 && req.kind == proto::CoreOperationKind::MigrateVmSource as i32
         }));
     }
@@ -10814,6 +10825,14 @@ mod tests {
             assert_eq!(cancel.vm_id, harness.vm_id);
             assert_eq!(cancel.target_role, role as i32);
             assert_eq!(cancel.expected_placement_generation, 7);
+            assert_eq!(
+                cancel
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.desired_state_version.as_str()),
+                Some("9000"),
+                "Core cancel metadata carries the migration global generation, not placement generation"
+            );
             assert_eq!(cancel.handoff_epoch, 8);
             assert_eq!(cancel.expected_vm_version, expected_version);
             assert_eq!(state.observe_requests().len(), 1);
@@ -11154,6 +11173,17 @@ mod tests {
             Some(harness.operation_id.as_str())
         );
         assert_eq!(source_cancel.expected_vm_version, 11);
+        for cancel in [source_cancel, &harness.dest_state.cancel_requests()[0]] {
+            assert_eq!(cancel.expected_placement_generation, 7);
+            assert_eq!(
+                cancel
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.desired_state_version.as_str()),
+                Some("9000"),
+                "pre-send cleanup cancel metadata must carry migration generation 9000"
+            );
+        }
         let dest_cancel = &harness.dest_state.cancel_requests()[0];
         assert_eq!(dest_cancel.operation_id, harness.operation_id);
         assert_eq!(dest_cancel.expected_vm_version, 1);

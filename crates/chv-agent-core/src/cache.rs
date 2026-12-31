@@ -1867,13 +1867,16 @@ impl NodeCache {
         }
     }
 
-    /// Drop every cached record for a deleted VM.
+    /// Drop every cached record for a deleted VM, including node-local safety
+    /// markers.
     ///
-    /// The lease fence is removed here too: every delete path (the explicit
-    /// `DeleteVm` handler, legacy reconcile's delete pass, and the Core
-    /// projection) funnels through this method, and a deleted VM has nothing
-    /// left for a fence to protect. No automatic start/recovery path calls
-    /// this — only an actual delete does.
+    /// Only actual delete/retirement paths may call this: the explicit
+    /// `DeleteVm` handler, legacy reconcile's delete pass, and Core VM
+    /// deletion/retirement funnel here because a deleted VM has nothing left
+    /// for a lease fence, migration intent, or pre-existing-volume marker to
+    /// protect. A source migration success is *not* a delete — it must call
+    /// [`Self::forget_vm_projection`] instead so those safety markers survive
+    /// the guest handing off to the destination.
     pub fn remove_vm_state(&mut self, vm_id: &str) {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
@@ -1884,10 +1887,27 @@ impl NodeCache {
         self.migration_intents.remove(vm_id);
     }
 
+    /// Forget only the local compatibility projection of a VM that migrated
+    /// away successfully.
+    ///
+    /// Clears the fragment, observed generation, power evidence, and
+    /// attachment telemetry so a stale source node stops reporting the
+    /// handed-off guest, while preserving node-local safety state
+    /// (`lease_fenced_vms`, `migration_intents`, and
+    /// `pre_existing_volume_generations`). Those markers describe durable
+    /// fencing/ownership facts and must not be erased by a migration that
+    /// transfers the VM rather than deleting it.
+    pub fn forget_vm_projection(&mut self, vm_id: &str) {
+        self.vm_generations.remove(vm_id);
+        self.vm_fragments.remove(vm_id);
+        self.vm_attachments.remove(vm_id);
+        self.vm_power_states.remove(vm_id);
+    }
+
     /// #1070: retire the cached projection of an authority-unknown VM.
     ///
     /// Moves the observed generation into [`Self::retired_vm_fragments`] (the
-    /// bounded audit record), then clears exactly the six per-VM maps owned by
+    /// bounded audit record), then clears every per-VM map owned by
     /// [`Self::remove_vm_state`]. Tombstones, the pending control-plane queue,
     /// and previously retired records are deliberately untouched: they are
     /// node-local evidence, not projection state. Returns `None` when the id
@@ -2696,7 +2716,7 @@ impl NodeCache {
         generation: String,
         updated_at: String,
         updated_by: String,
-    ) {
+    ) -> bool {
         let vm_id = def.id.as_str();
         let current = self.vm_generations.get(vm_id).or_else(|| {
             self.vm_fragments
@@ -2707,7 +2727,7 @@ impl NodeCache {
             // A late CreateVm/rebuild completion must not regress the
             // converged fragment, paired generation, attachments, or power
             // evidence — mirror `project_vm_update_with_generation`.
-            return;
+            return false;
         }
         let preserved_capacities = self
             .vm_fragments
@@ -2721,6 +2741,7 @@ impl NodeCache {
             updated_by,
             &preserved_capacities,
         );
+        true
     }
 
     fn project_vm_with_generation_preserving(
@@ -2852,6 +2873,22 @@ impl NodeCache {
     /// entry is projected with `"core-rebuild"` attribution so a rebuilt entry
     /// is distinguishable from a live projection.
     pub fn rebuild_from_core(&mut self, vms: &[cellhv_core_types::VmDefinition]) {
+        self.rebuild_from_core_with_generations(vms, &std::collections::BTreeMap::new());
+    }
+
+    /// Rebuild the compatibility projection while honoring durable per-VM
+    /// lifecycle generations from the Core operation journal.
+    ///
+    /// `durable_generations` is required after cache loss or when the
+    /// persisted cache predates a converged migration: the Core
+    /// `resource_version` is a small VM CAS counter, not the CP lifecycle
+    /// generation, so falling back to it would make destination telemetry
+    /// regress below the CP-converged `vm_observed_state` generation.
+    pub fn rebuild_from_core_with_generations(
+        &mut self,
+        vms: &[cellhv_core_types::VmDefinition],
+        durable_generations: &std::collections::BTreeMap<String, u64>,
+    ) {
         // #860: the observed generation is a local fact (the last lifecycle
         // intent this node applied), not a Core field. Preserve it for VMs
         // that survive the rebuild; re-projecting `resource_version` here
@@ -2890,10 +2927,19 @@ impl NodeCache {
         self.vm_attachments.clear();
         self.vm_power_states.clear();
         for def in vms {
-            let generation = observed_generations
-                .get(def.id.as_str())
-                .cloned()
-                .unwrap_or_else(|| def.resource_version.get().to_string());
+            let durable_generation = durable_generations.get(def.id.as_str()).copied();
+            let mut generation = def.resource_version.get().to_string();
+            if let Some(durable) = durable_generation {
+                let durable = durable.to_string();
+                if is_lower_generation(&generation, &durable) {
+                    generation = durable;
+                }
+            }
+            if let Some(observed) = observed_generations.get(def.id.as_str()) {
+                if is_lower_generation(&generation, observed) {
+                    generation = observed.clone();
+                }
+            }
             let preserved_capacities = observed_disk_capacities
                 .get(def.id.as_str())
                 .cloned()
@@ -2907,25 +2953,28 @@ impl NodeCache {
             );
             if let Some(state) = self.vm_attachments.get_mut(def.id.as_str()) {
                 // #876 review: Core's `resource_version` is not the legacy
-                // attach generation, so a rebuild must not freeze the
+                // attach generation, so a rebuild must not freeze the raw
                 // projected value for a disk whose real attach generation is
-                // unknown. Start empty and restore only generations the
-                // persistent cache actually recorded; an unknown disk then
-                // reports no generation (visible drift) instead of a
-                // plausible-but-wrong one that the monotonic upsert would
-                // make permanent.
+                // unknown. Start empty, restore generations the persistent
+                // cache actually recorded, and—only when the operation journal
+                // has a durable lifecycle generation for this VM—carry that
+                // durable generation as the fallback for disks without a
+                // recorded attach generation. An unknown disk on a legacy
+                // VM with no journal generation still reports no generation
+                // (visible drift) instead of a plausible-but-wrong one that
+                // the monotonic upsert would make permanent.
                 state.volume_generations.clear();
-                if let Some(previous) = observed_attachment_generations.get(def.id.as_str()) {
-                    // Only carry generations for disks the rebuilt definition
-                    // still attaches; a disk removed from Core is no longer
-                    // reported and its entry would be dead weight.
-                    let volume_ids = state.volume_ids.clone();
-                    for volume_id in volume_ids {
-                        if let Some(generation) = previous.get(&volume_id) {
-                            state
-                                .volume_generations
-                                .insert(volume_id, generation.clone());
-                        }
+                let previous = observed_attachment_generations.get(def.id.as_str());
+                let volume_ids = state.volume_ids.clone();
+                for volume_id in volume_ids {
+                    if let Some(generation) = previous.and_then(|map| map.get(&volume_id)) {
+                        state
+                            .volume_generations
+                            .insert(volume_id, generation.clone());
+                    } else if let Some(durable) = durable_generation {
+                        state
+                            .volume_generations
+                            .insert(volume_id, durable.to_string());
                     }
                 }
             }
@@ -4075,6 +4124,126 @@ mod tests {
             Some(&"41".to_string()),
             "the real attach generation must survive a restart, not the VM's current one"
         );
+    }
+
+    #[test]
+    fn rebuild_from_core_uses_durable_generation_after_cache_loss() {
+        let mut cache = NodeCache::new("node-1");
+        let mut def = projected_definition("vm-migrated-cache-loss");
+        // Core's small per-VM CAS counter is far below the converged CP
+        // migration generation and must not regress destination telemetry.
+        def.resource_version = cellhv_core_types::ResourceVersion::new(2).unwrap();
+        let durable = BTreeMap::from([("vm-migrated-cache-loss".to_string(), 9000_u64)]);
+        cache.rebuild_from_core_with_generations(&[def], &durable);
+
+        assert_eq!(
+            cache.get_generation("vm", "vm-migrated-cache-loss"),
+            Some(&"9000".to_string())
+        );
+        let fragment = cache
+            .get_fragment("vm", "vm-migrated-cache-loss")
+            .expect("rebuilt fragment");
+        assert_eq!(fragment.generation, "9000");
+        let attachments = cache
+            .vm_attachment_state("vm-migrated-cache-loss")
+            .expect("rebuilt attachment");
+        assert_eq!(
+            attachments.volume_generations.get("vol-0"),
+            Some(&"9000".to_string()),
+            "cache-loss rebuild falls back to the durable journal generation, not resource_version 2"
+        );
+        let volume_telemetry = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+        assert_eq!(
+            volume_telemetry
+                .get("vol-0")
+                .map(|state| state.observed_generation.as_str()),
+            Some("9000")
+        );
+        cache.validate_projection_invariants().unwrap();
+    }
+
+    #[test]
+    fn rebuild_from_core_preserves_persisted_converged_migration_generation_and_attachments() {
+        let mut cache = NodeCache::new("node-1");
+        let mut def = projected_definition("vm-migrated-persisted");
+        def.resource_version = cellhv_core_types::ResourceVersion::new(2).unwrap();
+        cache.project_vm_with_generation(
+            &def,
+            "9000".to_string(),
+            "cp".to_string(),
+            "core".to_string(),
+        );
+        let durable = BTreeMap::from([("vm-migrated-persisted".to_string(), 9000_u64)]);
+        cache.rebuild_from_core_with_generations(&[def], &durable);
+
+        assert_eq!(
+            cache.get_generation("vm", "vm-migrated-persisted"),
+            Some(&"9000".to_string())
+        );
+        let fragment = cache
+            .get_fragment("vm", "vm-migrated-persisted")
+            .expect("rebuilt fragment");
+        assert_eq!(fragment.generation, "9000");
+        let attachments = cache
+            .vm_attachment_state("vm-migrated-persisted")
+            .expect("rebuilt attachment");
+        assert_eq!(
+            attachments.volume_generations.get("vol-0"),
+            Some(&"9000".to_string()),
+            "a persisted converged attachment generation must survive restart"
+        );
+        let volume_telemetry = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+        assert_eq!(
+            volume_telemetry
+                .get("vol-0")
+                .map(|state| state.observed_generation.as_str()),
+            Some("9000")
+        );
+        cache.validate_projection_invariants().unwrap();
+    }
+
+    #[test]
+    fn forget_vm_projection_clears_projection_but_preserves_safety_markers() {
+        let mut cache = NodeCache::new("node-1");
+        populate_vm_axis(&mut cache, "vm-migrated", "9000");
+        // Give the volume a handle so the telemetry change is observable.
+        cache.store_fragment(
+            "volume",
+            "vol-vm-migrated",
+            axis_fragment("volume", "vol-vm-migrated", "9000"),
+        );
+        cache
+            .volume_handles
+            .insert("vol-vm-migrated".to_string(), "handle".to_string());
+        cache.forget_vm_projection("vm-migrated");
+
+        assert!(!cache.vm_generations.contains_key("vm-migrated"));
+        assert!(!cache.vm_fragments.contains_key("vm-migrated"));
+        assert!(!cache.vm_attachments.contains_key("vm-migrated"));
+        assert!(!cache.vm_power_states.contains_key("vm-migrated"));
+        assert!(
+            cache.migration_intents.contains_key("vm-migrated"),
+            "migration intent must survive source forget"
+        );
+        assert!(
+            cache.lease_fenced_vms.contains_key("vm-migrated"),
+            "lease fence must survive source forget"
+        );
+        assert!(
+            cache
+                .pre_existing_volume_generations
+                .contains_key("vm-migrated"),
+            "pre-existing volume safety markers must survive source forget"
+        );
+        let reports = crate::telemetry::volume_states_for_tick_from_cache(&cache);
+        assert_eq!(
+            reports
+                .get("vol-vm-migrated")
+                .map(|state| (state.runtime_status, state.attached_vm_id.as_deref())),
+            Some(("Available", None)),
+            "source forget stops reporting the attachment while preserving the volume itself"
+        );
+        cache.validate_projection_invariants().unwrap();
     }
 
     #[test]
@@ -5990,11 +6159,14 @@ mod tests {
         let mut newer = projected_definition("vm-stale-create");
         newer.storage[0].attachment_id = "disk-new".to_string();
         newer.storage[0].storage_ref = "vol-new".to_string();
-        cache.project_vm_with_generation(
-            &newer,
-            "10".to_string(),
-            "t1".to_string(),
-            "cp".to_string(),
+        assert!(
+            cache.project_vm_with_generation(
+                &newer,
+                "10".to_string(),
+                "t1".to_string(),
+                "cp".to_string(),
+            ),
+            "newer projection applies"
         );
         let before_spec = cache
             .get_fragment("vm", "vm-stale-create")
@@ -6018,11 +6190,14 @@ mod tests {
         stale.storage[0].storage_ref = "vol-stale".to_string();
         stale.observed_power_state = cellhv_core_types::ObservedPowerState::Stopped;
         stale.requested_power_state = cellhv_core_types::RequestedPowerState::Stopped;
-        cache.project_vm_with_generation(
-            &stale,
-            "9".to_string(),
-            "t2".to_string(),
-            "cp".to_string(),
+        assert!(
+            !cache.project_vm_with_generation(
+                &stale,
+                "9".to_string(),
+                "t2".to_string(),
+                "cp".to_string(),
+            ),
+            "lower-generation projection must report no-op so callers do not save as refreshed"
         );
 
         assert_eq!(

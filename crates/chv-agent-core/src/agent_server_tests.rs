@@ -23513,7 +23513,7 @@ async fn core_managed_cancel_migration_journals_control_without_legacy_registry(
         legacy_token.clone(),
     );
 
-    let request = core_cancel_request(
+    let mut request = core_cancel_request(
         "op-cancel-control",
         "op-original-cancel",
         "mig-core-cancel",
@@ -23521,6 +23521,8 @@ async fn core_managed_cancel_migration_journals_control_without_legacy_registry(
         proto::MigrationRole::Source,
         vm_version,
     );
+    request.meta.as_mut().unwrap().desired_state_version = "9000".to_string();
+    request.expected_placement_generation = 7;
     let response =
         proto::migration_control_service_server::MigrationControlService::cancel_migration(
             &server,
@@ -23555,6 +23557,14 @@ async fn core_managed_cancel_migration_journals_control_without_legacy_registry(
     assert_eq!(
         entry.operation.kind,
         cellhv_core_types::OperationKind::CancelMigration
+    );
+    assert_eq!(
+        entry
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation),
+        Some(9000),
+        "agent cancel operation must journal the global migration generation"
     );
 
     // Exact replay is idempotent and still never touches the legacy task.
@@ -23664,6 +23674,180 @@ async fn core_destination_absent_cancel_reports_not_tracked_without_journaling()
         .expect_err("source-absent cancel must be refused");
     assert_eq!(source_err.code(), tonic::Code::NotFound);
 
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn core_managed_cancel_migration_accepts_generation_9000_with_placement_7() {
+    let (server, authority, _dir, join) = shim_server().await;
+    let vm_version = ensure_status_vm(&authority, "vm-cancel-global-gen", true)
+        .await
+        .get();
+    let mut migrate = core_migrate_request(
+        "op-orig-global-gen",
+        "mig-cancel-global-gen",
+        "vm-cancel-global-gen",
+        "node-1",
+        "node-2",
+        proto::MigrationRole::Source,
+        vm_version,
+    );
+    migrate.meta.as_mut().unwrap().desired_state_version = "9000".to_string();
+    migrate.expected_placement_generation = 7;
+    let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+        &server,
+        Request::new(migrate),
+    )
+    .await
+    .expect("source migration at global generation 9000 accepted")
+    .into_inner()
+    .result
+    .expect("ack result");
+    assert_eq!(ack.status, chv_common::ACK_STATUS_IN_PROGRESS);
+    let record = wait_for_core_migration_record(
+        &authority,
+        "mig-cancel-global-gen",
+        cellhv_core_types::MigrationRole::Source,
+    )
+    .await;
+    assert_eq!(record.placement_generation.get(), 7);
+    let migrate_entry = authority
+        .operation(record.operation_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        migrate_entry
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation),
+        Some(9000)
+    );
+
+    // Stamping placement generation 7 as cancel lifecycle metadata must be
+    // fenced as stale against the journaled migration generation 9000.
+    let mut stale_cancel = core_cancel_request(
+        "op-cancel-global-gen-stale",
+        "op-orig-global-gen",
+        "mig-cancel-global-gen",
+        "vm-cancel-global-gen",
+        proto::MigrationRole::Source,
+        vm_version,
+    );
+    stale_cancel.meta.as_mut().unwrap().desired_state_version = "7".to_string();
+    stale_cancel.expected_placement_generation = 7;
+    let err = proto::migration_control_service_server::MigrationControlService::cancel_migration(
+        &server,
+        Request::new(stale_cancel),
+    )
+    .await
+    .expect_err("placement generation must not be accepted as cancel lifecycle metadata");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        err.metadata()
+            .get(chv_errors::REFUSAL_REASON_METADATA_KEY)
+            .and_then(|value| value.to_str().ok()),
+        Some(chv_errors::STALE_GENERATION_REFUSAL)
+    );
+    // Changing the placement fence while using the valid lifecycle
+    // generation 9000 must still fail the identity/authority fence.
+    let mut placement_change = core_cancel_request(
+        "op-cancel-global-gen-placement",
+        "op-orig-global-gen",
+        "mig-cancel-global-gen",
+        "vm-cancel-global-gen",
+        proto::MigrationRole::Source,
+        vm_version,
+    );
+    placement_change
+        .meta
+        .as_mut()
+        .unwrap()
+        .desired_state_version = "9000".to_string();
+    placement_change.expected_placement_generation = 8;
+    let err = proto::migration_control_service_server::MigrationControlService::cancel_migration(
+        &server,
+        Request::new(placement_change),
+    )
+    .await
+    .expect_err("changed placement generation must still be refused");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        err.metadata()
+            .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+            .and_then(|value| value.to_str().ok()),
+        Some("MIGRATION_PRECONDITION_FAILED")
+    );
+    let cancel_op =
+        cellhv_core_types::OperationId::new("migration:mig-cancel-global-gen:cancel:source")
+            .unwrap();
+    assert!(authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .is_none());
+
+    // The production cancel request carries placement fence 7 and lifecycle
+    // generation 9000 and is journaled/accepted.
+    let target_op = record.operation_id.clone();
+    let token = claim_status_row(&authority, &target_op, "attempt-cancel-global-gen").await;
+    let server = Arc::new(server);
+    let mut cancel = core_cancel_request(
+        "op-cancel-global-gen",
+        "op-orig-global-gen",
+        "mig-cancel-global-gen",
+        "vm-cancel-global-gen",
+        proto::MigrationRole::Source,
+        vm_version,
+    );
+    cancel.meta.as_mut().unwrap().desired_state_version = "9000".to_string();
+    cancel.expected_placement_generation = 7;
+    let task = spawn_core_cancel_migration(&server, cancel);
+    let marker = wait_for_core_migration_cancellation(
+        &authority,
+        "migration:mig-cancel-global-gen:cancel:source",
+    )
+    .await;
+    assert!(marker.consumed_at.is_none());
+    let cancel_entry = authority
+        .operation(
+            cellhv_core_types::OperationId::new("migration:mig-cancel-global-gen:cancel:source")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_entry
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation),
+        Some(9000)
+    );
+    authority
+        .record_migration_rolled_back(
+            cellhv_core_types::MigrationId::new("mig-cancel-global-gen").unwrap(),
+            cellhv_core_types::MigrationRole::Source,
+            target_op.clone(),
+            "cancelled_pre_send".to_string(),
+        )
+        .await
+        .unwrap();
+    let response = task
+        .await
+        .unwrap()
+        .expect("tracked pre-send cancel at generation 9000 confirms after rollback")
+        .into_inner();
+    assert!(response.cancelled);
+    assert_eq!(response.outcome, "cancelled");
+    finish_status_row(
+        &authority,
+        &target_op,
+        token,
+        cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+            "code": "MIGRATION_PRECONDITION_FAILED",
+        })),
+    )
+    .await;
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();
 }

@@ -848,7 +848,7 @@ impl MigrationReaper {
             if record.migration_lane != MigrationLane::Core.as_str() {
                 continue;
             }
-            if let Err(error) = validate_core_reaper_fences(&record) {
+            if let Err(error) = load_core_reaper_fences(&self.pool, &record).await {
                 self.park_core_cancel_fence_failure(&record, &error.to_string())
                     .await?;
                 continue;
@@ -1080,7 +1080,7 @@ impl MigrationReaper {
                 // from the same fresh pre-send observation when proof lands.
                 continue;
             }
-            if let Err(error) = validate_core_reaper_fences(&record) {
+            if let Err(error) = load_core_reaper_fences(&self.pool, &record).await {
                 self.park_core_cancel_fence_failure(&record, &error.to_string())
                     .await?;
                 continue;
@@ -1251,9 +1251,11 @@ impl MigrationReaper {
                 fresh.phase
             ));
         }
-        let fences = validate_core_reaper_fences(&fresh).map_err(|error| {
-            format!("Core migration fences became invalid before cleanup: {error}")
-        })?;
+        let fences = load_core_reaper_fences(&self.pool, &fresh)
+            .await
+            .map_err(|error| {
+                format!("Core migration fences became invalid before cleanup: {error}")
+            })?;
         Ok((fresh, fences))
     }
 
@@ -2185,7 +2187,7 @@ impl MigrationReaper {
         row: &StuckMigrationRow,
         record: &MigrationRecord,
     ) -> Result<bool, ChvError> {
-        if let Err(error) = validate_core_reaper_fences(record) {
+        if let Err(error) = load_core_reaper_fences(&self.pool, record).await {
             return self
                 .park_core_fence_failure(row, record, &error.to_string())
                 .await;
@@ -2646,9 +2648,11 @@ impl MigrationReaper {
                 "Core migration received fresh progress during pre-send cleanup".to_string(),
             );
         }
-        let fences = validate_core_reaper_fences(&fresh).map_err(|error| {
-            format!("Core migration fences became invalid before cleanup: {error}")
-        })?;
+        let fences = load_core_reaper_fences(&self.pool, &fresh)
+            .await
+            .map_err(|error| {
+                format!("Core migration fences became invalid before cleanup: {error}")
+            })?;
         Ok((fresh, fences))
     }
 
@@ -2816,6 +2820,7 @@ impl MigrationReaper {
                 &record.vm_id,
                 role,
                 fences.placement_generation,
+                fences.migration_generation,
                 fences.handoff_epoch,
                 expected_vm_version,
             ),
@@ -3367,6 +3372,10 @@ struct CoreReaperFences {
     source_expected_vm_version: u64,
     destination_expected_vm_version: u64,
     placement_generation: u64,
+    /// Global lifecycle generation of the migration operation
+    /// (`operations.desired_generation`). Carried as cancel metadata
+    /// `desired_state_version`; never substituted with the placement fence.
+    migration_generation: u64,
     handoff_epoch: u64,
     destination_handoff_owner: String,
 }
@@ -3529,9 +3538,51 @@ fn validate_core_reaper_fences(record: &MigrationRecord) -> Result<CoreReaperFen
         source_expected_vm_version,
         destination_expected_vm_version,
         placement_generation,
+        migration_generation: 0,
         handoff_epoch,
         destination_handoff_owner: ids.destination,
     })
+}
+
+/// Validate the persisted Core fences and load the migration operation's
+/// positive global `desired_generation` from the control-plane journal.
+///
+/// Cancel requests must stamp this global generation as
+/// `meta.desired_state_version` so the agent's monotonic lifecycle fence
+/// accepts them after a migration dispatched at the same generation. The
+/// placement generation stays placement-only. Missing/non-positive journal
+/// state fails closed before any cancellation RPC.
+async fn load_core_reaper_fences(
+    pool: &StorePool,
+    record: &MigrationRecord,
+) -> Result<CoreReaperFences, ChvError> {
+    let mut fences = validate_core_reaper_fences(record)?;
+    let invalid = |reason: String| ChvError::Precondition {
+        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+        reason,
+    };
+    let raw: Option<i64> =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&record.operation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "failed to read desired_generation for Core migration operation {}: {error}",
+                    record.operation_id
+                ),
+            })?
+            .flatten();
+    fences.migration_generation = raw
+        .and_then(|generation| u64::try_from(generation).ok())
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Core migration {} operation {} has missing/non-positive global desired_generation",
+                record.migration_id, record.operation_id
+            ))
+        })?;
+    Ok(fences)
 }
 
 fn observed_ms_to_rfc3339(observed_at_ms: i64) -> Result<String, String> {
@@ -5992,8 +6043,8 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO operations
                    (operation_id, idempotency_key, resource_kind, resource_id,
-                    operation_type, status, requested_at)
-               VALUES (?, ?, 'vm', ?, 'Migrate', 'Running',
+                    operation_type, status, desired_generation, requested_at)
+               VALUES (?, ?, 'vm', ?, 'Migrate', 'Running', 9000,
                        strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"#,
         )
         .bind(&operation_id)
@@ -6244,6 +6295,14 @@ mod tests {
             proto::MigrationRole::Source as i32
         );
         assert_eq!(source_cancels[0].expected_placement_generation, 7);
+        assert_eq!(
+            source_cancels[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("9000"),
+            "reaper cancel metadata carries the migration global generation, not placement generation"
+        );
         assert_eq!(source_cancels[0].handoff_epoch, 8);
         assert_eq!(source_cancels[0].expected_vm_version, 11);
 
@@ -6258,6 +6317,14 @@ mod tests {
             proto::MigrationRole::Destination as i32
         );
         assert_eq!(dest_cancels[0].expected_placement_generation, 7);
+        assert_eq!(
+            dest_cancels[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.desired_state_version.as_str()),
+            Some("9000"),
+            "reaper cancel metadata carries the migration global generation, not placement generation"
+        );
         assert_eq!(dest_cancels[0].handoff_epoch, 8);
         assert_eq!(dest_cancels[0].expected_vm_version, 1);
 
@@ -7739,6 +7806,83 @@ mod tests {
         assert!(core_observe_requests(&dest_state).is_empty());
         source_server.abort();
         dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_cancel_missing_migration_generation_parks_without_cleanup() {
+        for (index, invalid_generation) in [None, Some(0i64), Some(-1i64)].into_iter().enumerate() {
+            let test_db = TestDb::new().await;
+            let pool = test_db.pool.clone();
+            let id = format!("core-missing-migration-generation-{index}");
+            seed_core_migration(&pool, &id, "Prepared", -10_800, -3_600).await;
+            let operation_id = format!("op-{id}");
+            sqlx::query("UPDATE operations SET desired_generation = ? WHERE operation_id = ?")
+                .bind(invalid_generation)
+                .bind(&operation_id)
+                .execute(&pool)
+                .await
+                .expect("set invalid desired_generation");
+            sqlx::query(
+                r#"UPDATE migrations
+                      SET core_cancel_state = 'requested',
+                          cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                    WHERE migration_id = ?"#,
+            )
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .expect("mark Core cancel requested");
+
+            let observed_ms = chv_common::now_unix_ms();
+            let source_state = FakeCoreNodeState::source(observed_ms);
+            let dest_state = FakeCoreNodeState::destination(observed_ms);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+            let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+            let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+            let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+                .with_timeout_secs(60)
+                .with_pending_cancel_timeout(Duration::from_secs(2));
+
+            reaper
+                .drain_pending_core_cancels()
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "invalid generation {invalid_generation:?} must park fail closed: {error}"
+                    )
+                });
+
+            let record = MigrationRepository::new(pool.clone())
+                .get(&id)
+                .await
+                .expect("read Core migration")
+                .expect("Core migration exists");
+            assert_eq!(
+                record.phase, "NeedsAttention",
+                "generation {invalid_generation:?}"
+            );
+            assert_eq!(record.core_cancel_state, "needs_attention");
+            assert_eq!(record.core_cleanup_pending, 0);
+            assert!(record
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("MIGRATION_PRECONDITION_FAILED")));
+            let (status, error_code): (String, Option<String>) =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read operation");
+            assert_eq!(status, "Failed");
+            assert_eq!(error_code.as_deref(), Some("MIGRATION_PRECONDITION_FAILED"));
+            assert!(core_cancel_requests(&source_state).is_empty());
+            assert!(core_cancel_requests(&dest_state).is_empty());
+            assert!(core_observe_requests(&source_state).is_empty());
+            assert!(core_observe_requests(&dest_state).is_empty());
+            source_server.abort();
+            dest_server.abort();
+        }
     }
 
     // ---------------------------------------------------------------------

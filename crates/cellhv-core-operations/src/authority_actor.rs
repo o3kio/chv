@@ -58,6 +58,7 @@ enum Request {
         Reply<cellhv_core_store::VmCoreStateObservation>,
     ),
     Vms(Reply<Vec<VmDefinition>>),
+    ProjectionGenerations(Reply<std::collections::BTreeMap<String, u64>>),
     Operations(Reply<Vec<OperationJournalEntry>>),
     EventsAfter(u64, u32, Reply<Vec<OperationEvent>>),
     AppendOperationEvent(
@@ -375,6 +376,11 @@ impl AuthorityHandle {
     pub async fn vms(&self) -> Result<Vec<VmDefinition>> {
         let (reply, receive) = oneshot::channel();
         Self::send(&self.sender, Request::Vms(reply), receive).await
+    }
+
+    pub async fn projection_generations(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(&self.sender, Request::ProjectionGenerations(reply), receive).await
     }
 
     pub async fn operations(&self) -> Result<Vec<OperationJournalEntry>> {
@@ -1295,6 +1301,9 @@ impl AuthorityActor {
                         }
                         Request::Vms(reply) => {
                             let _ = reply.send(service.vms());
+                        }
+                        Request::ProjectionGenerations(reply) => {
+                            let _ = reply.send(service.projection_generations());
                         }
                         Request::Operations(reply) => {
                             let _ = reply.send(service.operations());

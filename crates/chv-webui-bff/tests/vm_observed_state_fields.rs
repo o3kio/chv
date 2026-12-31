@@ -1072,3 +1072,130 @@ async fn network_attached_vms_use_fail_closed_power_fallback() {
         );
     }
 }
+
+/// #1246: after migration completion converges observed state onto the
+/// destination node at the bumped placement generation, the VM list renders
+/// the destination node / Running observation, and a delayed source report at
+/// the old generation cannot make the BFF project the source node again.
+#[tokio::test]
+async fn vm_list_converges_migrated_vm_to_destination_and_fences_stale_source() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-2', 'h-2', 'Node 2')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed destination node");
+    seed_vm(&state, "vm-migrated-bff", "Running").await;
+    sqlx::query("UPDATE vms SET placement_generation = 7 WHERE vm_id = 'vm-migrated-bff'")
+        .execute(&state.pool)
+        .await
+        .expect("seed placement generation");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, health_status, \
+          observed_power_state) \
+         VALUES ('vm-migrated-bff', 7, 'Running', 'n-1', 'Unknown', 'Running')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed source observation");
+
+    // Mirror migration completion: move placement and converge observed state
+    // onto the destination at the bumped generation.
+    sqlx::query(
+        "UPDATE vms SET node_id = 'n-2', placement_generation = 8 \
+         WHERE vm_id = 'vm-migrated-bff'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("move placement");
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'n-2' \
+         WHERE vm_id = 'vm-migrated-bff'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("move desired target");
+    let mut conn = state.pool.acquire().await.expect("acquire connection");
+    assert!(
+        ObservedStateRepository::converge_migrated_vm_observed_state_on(
+            &mut conn,
+            "vm-migrated-bff",
+            "n-2",
+            chv_controlplane_types::domain::Generation::new(8),
+            chv_controlplane_types::domain::Generation::new(7),
+        )
+        .await
+        .expect("converge observed state"),
+        "completion convergence must write the destination observation"
+    );
+    drop(conn);
+
+    state.cache.invalidate("vms:list:").await;
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms",
+        &token,
+        r#"{"page":1,"page_size":50}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm list body: {body}");
+    let vm = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|vm| vm["vm_id"] == "vm-migrated-bff")
+        .expect("migrated VM present");
+    assert_eq!(
+        vm["node_id"], "n-2",
+        "list must project the destination node"
+    );
+    assert_eq!(vm["power_state"], "Running");
+    assert_eq!(vm["observed_power_state"], "Running");
+    assert_eq!(vm["power_state_source"], "observed");
+
+    // A delayed source telemetry report at the old placement generation is
+    // fenced by the converged row and must not move the list back to n-1.
+    state
+        .observed_state_repo
+        .upsert_vm(&chv_controlplane_store::VmObservedStateInput {
+            vm_id: chv_controlplane_types::domain::ResourceId::new("vm-migrated-bff").unwrap(),
+            observed_generation: chv_controlplane_types::domain::Generation::new(7),
+            runtime_status: "Running".into(),
+            health_status: Some("healthy".into()),
+            observed_power_state: Some("Running".into()),
+            memory_actual_bytes: Some(1024),
+            node_id: Some(chv_controlplane_types::domain::NodeId::new("n-1").unwrap()),
+            cloud_hypervisor_pid: None,
+            api_socket_path: None,
+            last_error: Some("stale source error".into()),
+            last_transition_unix_ms: None,
+            observed_unix_ms: 1_000,
+        })
+        .await
+        .expect("stale source report is accepted as a no-op");
+
+    state.cache.invalidate("vms:list:").await;
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms",
+        &token,
+        r#"{"page":1,"page_size":50}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "vm list body: {body}");
+    let vm = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|vm| vm["vm_id"] == "vm-migrated-bff")
+        .expect("migrated VM present");
+    assert_eq!(
+        vm["node_id"], "n-2",
+        "stale source telemetry must not move the projected node back"
+    );
+    assert_eq!(vm["last_error"], "", "stale source error must not surface");
+}

@@ -420,6 +420,31 @@ fn sweep_orphaned_migration_tls_at_startup(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static INJECT_CORE_PROJECTION_QUERY_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Query the Core projection VM list for startup. Kept as a helper so the
+/// fail-closed startup contract for projection-query failures can be exercised
+/// deterministically in tests.
+fn core_vms_for_projection(
+    service: &cellhv_core_operations::OperationService,
+    context: &str,
+) -> Result<Vec<cellhv_core_types::VmDefinition>, Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    if INJECT_CORE_PROJECTION_QUERY_FAILURE.with(|flag| flag.replace(false)) {
+        return Err(format!(
+            "{context}: cannot list Core projection VMs: injected projection query failure"
+        )
+        .into());
+    }
+    service
+        .vms_for_projection()
+        .map_err(|error| format!("{context}: cannot list Core projection VMs: {error}").into())
+}
+
 // Startup wiring carries both the adoption snapshot and the guarded release
 // callback; keeping them explicit makes the ordering contract testable.
 #[allow(clippy::too_many_arguments)]
@@ -469,10 +494,11 @@ where
     // authoritative VM list BEFORE the executor poller starts, so a
     // crash-recovery operation can never race the rebuild (a projection that
     // landed after the snapshot would otherwise be wiped and never re-added
-    // while the Reconciler is observe-only). On any open/list/rebuild/save
-    // failure we warn and continue: the Reconciler and the legacy desired-state
-    // RPCs have no mutation surface in core-managed mode (M2.3), so a stale
-    // compatibility cache cannot silently launch a second authority.
+    // while the Reconciler is observe-only). A projection-query failure fails
+    // startup closed instead of continuing with the persisted cache: that
+    // cache may still contain a completed migration source (or other stale
+    // projection) and would be reported upstream as live. systemd then retries
+    // startup once the authority is readable.
     //
     // Divergence guard (#1070): when the live cache references VMs the
     // authority does not know (a stale projection or a restored legacy cache
@@ -483,103 +509,111 @@ where
     // directory. Any refusal changes nothing and skips the rebuild.
     // (The decision itself is `NodeCache::unadopted_cache_vm_ids`, unit
     // tested in chv-agent-core.)
-    let startup_vms = activated.service().vms();
-    match &startup_vms {
-        Ok(rebuild_vms) => {
-            // Snapshot the projection before the rebuild: ids in it are owned
-            // by fragment retirement, not by the projection-less pass below.
-            let mut cache_guard = cache.lock().await;
-            let projected_vm_ids: std::collections::BTreeSet<String> =
-                cache_guard.vm_generations.keys().cloned().collect();
-            let outcome =
-                chv_agent_core::startup_retirement::rebuild_projection_from_core_at_startup(
-                    &mut cache_guard,
-                    rebuild_vms.as_slice(),
-                    |vm_id| {
-                        activated
-                            .service()
-                            .has_non_terminal_vm_operation(vm_id)
-                            .map_err(|error| ChvError::Internal {
-                                reason: format!(
-                                    "cannot read non-terminal operations for vm {vm_id}: {error}"
-                                ),
-                            })
-                    },
-                    chv_agent_runtime_ch::probe_vm_runtime_liveness,
-                    &config.runtime_dir.join("vms"),
-                    &cache_path,
-                    agent_started_unix_ms,
-                )
-                .await;
-            drop(cache_guard);
-            if let chv_agent_core::startup_retirement::StartupRebuildOutcome::Refused { refusals } =
-                &outcome
-            {
-                warn!(
-                    ?refusals,
-                    "core startup rebuild: refusing to overwrite the NodeCache because \
-                     authority-unknown VMs could not be retired; Core remains authoritative \
-                     and the on-disk cache is unchanged"
-                );
-            }
+    let startup_vms = activated
+        .service()
+        .vms()
+        .map_err(|error| format!("core startup rebuild: cannot list Core VMs: {error}"))?;
+    let projection_vms = core_vms_for_projection(activated.service(), "core startup rebuild")?;
+    let projection_generations = activated
+        .service()
+        .projection_generations()
+        .map_err(|error| {
+            format!(
+                "core startup rebuild: cannot read durable Core projection generations: {error}"
+            )
+        })?;
+    {
+        // Snapshot the projection before the rebuild: ids in it are owned
+        // by fragment retirement, not by the projection-less pass below.
+        let mut cache_guard = cache.lock().await;
+        let projected_vm_ids: std::collections::BTreeSet<String> =
+            cache_guard.vm_generations.keys().cloned().collect();
+        let outcome = chv_agent_core::startup_retirement::rebuild_projection_from_core_at_startup_with_projection_and_generations(
+            &mut cache_guard,
+            startup_vms.as_slice(),
+            projection_vms.as_slice(),
+            &projection_generations,
+            |vm_id| {
+                activated
+                    .service()
+                    .has_non_terminal_vm_operation(vm_id)
+                    .map_err(|error| ChvError::Internal {
+                        reason: format!(
+                            "cannot read non-terminal operations for vm {vm_id}: {error}"
+                        ),
+                    })
+            },
+            chv_agent_runtime_ch::probe_vm_runtime_liveness,
+            &config.runtime_dir.join("vms"),
+            &cache_path,
+            agent_started_unix_ms,
+        )
+        .await;
+        if let chv_agent_core::startup_retirement::StartupRebuildOutcome::Refused { refusals } =
+            &outcome
+        {
+            warn!(
+                ?refusals,
+                "core startup rebuild: refusing to overwrite the NodeCache because \
+                 authority-unknown VMs could not be retired; Core remains authoritative \
+                 and the on-disk cache is unchanged"
+            );
+        }
+        drop(cache_guard);
 
-            // #1070 residual: a runtime directory that never reached the
-            // projection is invisible to fragment retirement. Reconcile it
-            // after adoption and before the journal poller/executor starts,
-            // under the authority, retention, non-terminal-operation,
-            // liveness, and quarantine guards. This runs even when the
-            // rebuild was Refused: the refused cache fragment stays protected
-            // by `projected_vm_ids`, while unrelated orphan directories must
-            // still be reclaimed.
-            //
-            // A failed tombstone read fails closed for the whole pass: a
-            // directory that might belong to a normally deleted VM must never
-            // be mistaken for an orphan.
-            match activated.service().retained_deleted_vm_ids() {
-                Ok(retained_deleted_vm_ids) => {
-                    let protection = chv_agent_core::startup_retirement::ProjectionlessProtection {
-                        projected_vm_ids,
-                        adopted_vm_ids: startup_adoption.protected_vm_ids.clone(),
-                        dead_adopted_vm_pids: startup_adoption.dead_adopted_vm_pids.clone(),
-                        retained_deleted_vm_ids: retained_deleted_vm_ids.into_iter().collect(),
-                    };
-                    let reconciled
-                        = chv_agent_core::startup_retirement::reconcile_projectionless_runtime_dirs_at_startup(
-                            rebuild_vms.as_slice(),
-                            &protection,
-                            |vm_id| {
-                                activated
-                                    .service()
-                                    .has_non_terminal_vm_operation(vm_id)
-                                    .map_err(|error| ChvError::Internal {
-                                        reason: format!(
-                                            "cannot read non-terminal operations for vm {vm_id}: {error}"
-                                        ),
-                                    })
-                            },
-                            chv_agent_runtime_ch::probe_vm_runtime_liveness,
-                            &release_stale_adopted,
-                            &config.runtime_dir.join("vms"),
-                            agent_started_unix_ms,
-                        );
-                    if !reconciled.quarantined.is_empty() {
-                        info!(
-                            quarantined = reconciled.quarantined.len(),
-                            skipped = reconciled.skipped.len(),
-                            "reconciled projection-less VM runtime directories at startup"
-                        );
-                    }
-                }
-                Err(error) => {
-                    warn!(
-                        %error,
-                        "skipping projection-less runtime reconciliation: cannot read retained VM delete tombstones"
+        // #1070 residual: a runtime directory that never reached the
+        // projection is invisible to fragment retirement. Reconcile it
+        // after adoption and before the journal poller/executor starts,
+        // under the authority, retention, non-terminal-operation,
+        // liveness, and quarantine guards. This runs even when the
+        // rebuild was Refused: the refused cache fragment stays protected
+        // by `projected_vm_ids`, while unrelated orphan directories must
+        // still be reclaimed.
+        //
+        // A failed tombstone read fails closed for the whole pass: a
+        // directory that might belong to a normally deleted VM must never
+        // be mistaken for an orphan.
+        match activated.service().retained_deleted_vm_ids() {
+            Ok(retained_deleted_vm_ids) => {
+                let protection = chv_agent_core::startup_retirement::ProjectionlessProtection {
+                    projected_vm_ids,
+                    adopted_vm_ids: startup_adoption.protected_vm_ids.clone(),
+                    dead_adopted_vm_pids: startup_adoption.dead_adopted_vm_pids.clone(),
+                    retained_deleted_vm_ids: retained_deleted_vm_ids.into_iter().collect(),
+                };
+                let reconciled
+                    = chv_agent_core::startup_retirement::reconcile_projectionless_runtime_dirs_at_startup(
+                        startup_vms.as_slice(),
+                        &protection,
+                        |vm_id| {
+                            activated
+                                .service()
+                                .has_non_terminal_vm_operation(vm_id)
+                                .map_err(|error| ChvError::Internal {
+                                    reason: format!(
+                                        "cannot read non-terminal operations for vm {vm_id}: {error}"
+                                    ),
+                                })
+                        },
+                        chv_agent_runtime_ch::probe_vm_runtime_liveness,
+                        &release_stale_adopted,
+                        &config.runtime_dir.join("vms"),
+                        agent_started_unix_ms,
+                    );
+                if !reconciled.quarantined.is_empty() {
+                    info!(
+                        quarantined = reconciled.quarantined.len(),
+                        skipped = reconciled.skipped.len(),
+                        "reconciled projection-less VM runtime directories at startup"
                     );
                 }
             }
-        }
-        Err(e) => {
-            warn!(error = %e, "core startup rebuild: skipping NodeCache rebuild from Core");
+            Err(error) => {
+                warn!(
+                    %error,
+                    "skipping projection-less runtime reconciliation: cannot read retained VM delete tombstones"
+                );
+            }
         }
     }
     let mut resources = chv_agent_core::resources::AgentResourceController::new(
@@ -600,22 +634,12 @@ where
     // uses. This seeds nwd's durable journal after a cold start/upgrade from
     // a pre-journal RC, while a later nwd-only restart recovers the journal
     // on its own. Best effort: a down nwd must not block agent startup.
-    match &startup_vms {
-        Ok(vms) => {
-            if let Err(e) = replay_network_topologies(resources.as_ref(), vms).await {
-                warn!(
-                    error = %e,
-                    "startup network topology replay did not complete; nwd will journal \
-                     each topology on its next ensure"
-                );
-            }
-        }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "startup network topology replay skipped: the Core VM list is unavailable"
-            );
-        }
+    if let Err(e) = replay_network_topologies(resources.as_ref(), &startup_vms).await {
+        warn!(
+            error = %e,
+            "startup network topology replay did not complete; nwd will journal \
+             each topology on its next ensure"
+        );
     }
     // ADR-056 §3: bounded startup orphan sweep before the runtime/executor can
     // materialize a new snapshot. Synchronous so no late sweep can race a
@@ -774,9 +798,20 @@ async fn start_core_native(
     // can find the VMs attached to a volume when it must self-pause. This is
     // in-memory only; core-native never persists `cache.json`.
     let startup_vms = activated.service().vms();
-    if let Ok(vms) = &startup_vms {
-        cache.lock().await.rebuild_from_core(vms);
-    }
+    let projection_vms =
+        core_vms_for_projection(activated.service(), "core-native startup projection")?;
+    let projection_generations = activated
+        .service()
+        .projection_generations()
+        .map_err(|error| {
+            format!(
+                "core-native startup projection: cannot read durable Core projection generations: {error}"
+            )
+        })?;
+    cache
+        .lock()
+        .await
+        .rebuild_from_core_with_generations(&projection_vms, &projection_generations);
     let volume_leases = core_native_volume_leases(config, &cache).await;
     // Adoption never re-opens volumes for VMs that survived the restart.
     // Rebuild live-open authority from the restored hints and the projection
@@ -5924,6 +5959,119 @@ mod tests {
         drop(activated);
     }
 
+    /// Seed a live VM that durably completed as a migration source at its
+    /// current Core version, so `vms_for_projection` omits it while the
+    /// authority-known `vms()` list still retains its no-resume fence.
+    fn seed_completed_migration_source(config: &AgentConfig, vm_id: &str) {
+        use cellhv_core_operations::MutationCommand;
+        use cellhv_core_store::{AcceptMigration, CoreStore, MigrationAccept};
+        use cellhv_core_types::{
+            canonical_request_fingerprint, HostId, IdempotencyKey, MigrationId, MigrationMode,
+            MigrationRole, Operation, OperationId, OperationKind, OperationRequestMetadata,
+            OperationStatus, OperationSubject, ResourceVersion, VmId,
+        };
+
+        let paths = cellhv_core_startup::StartupPaths {
+            node_cache: config.cache_path.clone(),
+            core_database: config.core_store_path.clone(),
+            node_cache_archive: config.core_archive_path.clone(),
+        };
+        let vm = VmId::new(vm_id).unwrap();
+        {
+            let mut activated = cellhv_core_startup::StartupTransaction::begin(&paths)
+                .unwrap()
+                .activate(Some(config.node_id.clone()), None)
+                .unwrap();
+            submit_startup_mutation(
+                activated.service_mut(),
+                MutationCommand::CreateVm {
+                    definition: startup_vm_definition(vm_id),
+                },
+                &format!("op-create-{vm_id}"),
+                1,
+            );
+            activated
+                .service_mut()
+                .persist_observed_vm_state(&vm, cellhv_core_types::ObservedPowerState::Running)
+                .unwrap();
+            submit_startup_mutation(
+                activated.service_mut(),
+                MutationCommand::StartVm { vm_id: vm.clone() },
+                &format!("op-start-{vm_id}"),
+                1,
+            );
+        }
+
+        let mut store = CoreStore::open_existing(&config.core_store_path).unwrap();
+        let expected_version = store.get_vm(&vm).unwrap().resource_version.get();
+        let migration_id_text = format!("m-completed-{vm_id}");
+        let operation_id_text = format!("migration:{migration_id_text}:source");
+        let request = serde_json::json!({
+            "command": "migrate_vm",
+            "migration_id": migration_id_text,
+            "vm_id": vm_id,
+            "role": "source",
+            "expected_vm_version": expected_version,
+        });
+        let operation_id = OperationId::new(operation_id_text).unwrap();
+        let migration_id = MigrationId::new(migration_id_text).unwrap();
+        let peer = HostId::new("peer-node-2").unwrap();
+        let key = IdempotencyKey::new(format!("key-m-completed-{vm_id}")).unwrap();
+        let metadata = OperationRequestMetadata {
+            requested_by: "startup-test".to_owned(),
+            external_operation_id: "startup-completed-source".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        };
+        let operation = Operation {
+            id: operation_id.clone(),
+            kind: OperationKind::MigrateVm,
+            subject: OperationSubject::Vm(vm.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        store
+            .accept_migration_operation(&AcceptMigration {
+                operation: &operation,
+                request: &request,
+                metadata: &metadata,
+                idempotency_scope: "startup-test",
+                idempotency_key: &key,
+                expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+                migration: MigrationAccept::Migrate {
+                    migration_id: &migration_id,
+                    vm_id: &vm,
+                    role: MigrationRole::Source,
+                    peer_node_id: &peer,
+                    mode: MigrationMode::SharedStorageMemory,
+                    placement_generation: ResourceVersion::new(7).unwrap(),
+                    handoff_epoch: ResourceVersion::new(8).unwrap(),
+                    receiver_url: "tcp://10.0.0.2:49152",
+                    destination_definition: None,
+                },
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation_id, "attempt-startup-completed-source")
+            .unwrap();
+        store
+            .record_migration_source_intent(&migration_id, &operation_id, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&migration_id, &operation_id, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&migration_id, &operation_id, None)
+            .unwrap();
+        let completed = store
+            .record_migration_source_completed(&migration_id, &operation_id, None)
+            .unwrap();
+        assert!(!completed.active);
+        assert!(completed.has_unresolved_source_intent());
+    }
+
     /// A shell stand-in whose exe name and argv satisfy production VMM
     /// identity checks. The shell blocks in the `read` builtin with its
     /// stdin pipe held open, so there is no child process to leak; Drop
@@ -6150,6 +6298,123 @@ mod tests {
         assert!(unknown_role.exists());
         assert!(root.join("vm-link").symlink_metadata().is_ok());
         assert!(root.join("unexpected-entry").is_file());
+    }
+
+    #[tokio::test]
+    async fn core_managed_startup_fails_closed_on_projection_query_failure_with_cached_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        seed_completed_migration_source(&config, "vm-cached-source");
+        {
+            let store =
+                cellhv_core_store::CoreStore::open_read_only(&config.core_store_path).unwrap();
+            let authority_ids: Vec<String> = store
+                .list_vms()
+                .unwrap()
+                .into_iter()
+                .map(|definition| definition.id.to_string())
+                .collect();
+            assert_eq!(authority_ids, vec!["vm-cached-source".to_string()]);
+            assert!(
+                store.list_vms_for_projection().unwrap().is_empty(),
+                "the completed-source row must be omitted from a healthy projection"
+            );
+        }
+
+        // A persisted compatibility cache still projects a VM that completed
+        // as a migration source before the restart. Startup must not silently
+        // continue with this un-rebuilt cache when the projection query fails.
+        let mut persisted = NodeCache::new(config.node_id.clone());
+        persisted.project_vm_with_generation(
+            &startup_vm_definition("vm-cached-source"),
+            "8000".to_string(),
+            "cp".to_string(),
+            "core".to_string(),
+        );
+        persisted.save(&config.cache_path).await.unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            NodeCache::load(&config.cache_path).await.unwrap(),
+        ));
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+
+        INJECT_CORE_PROJECTION_QUERY_FAILURE.with(|flag| flag.set(true));
+        let result = start_core_managed(
+            &config,
+            adapter,
+            &chv_agent_runtime_ch::StartupVmAdoption::default(),
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            |_, _| true,
+            |_| {},
+        )
+        .await;
+        INJECT_CORE_PROJECTION_QUERY_FAILURE.with(|flag| flag.set(false));
+
+        let error = result
+            .err()
+            .expect("projection-query failure must fail startup closed")
+            .to_string();
+        assert!(
+            error.contains("cannot list Core projection VMs"),
+            "unexpected startup error: {error}"
+        );
+        {
+            let cache = cache.lock().await;
+            assert!(
+                cache.get_fragment("vm", "vm-cached-source").is_some(),
+                "the un-rebuilt cached projection must remain untouched"
+            );
+            assert_eq!(
+                cache.get_generation("vm", "vm-cached-source"),
+                Some(&"8000".to_string())
+            );
+        }
+        let on_disk = NodeCache::load(&config.cache_path).await.unwrap();
+        assert!(
+            on_disk.get_fragment("vm", "vm-cached-source").is_some(),
+            "startup must not continue or rewrite the persisted cache on query failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_native_startup_fails_closed_on_projection_query_failure_with_cached_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_config(&directory);
+        let (owner, _process_adapter) = start_core_native(&config, &StordBackendInfo::default())
+            .await
+            .unwrap();
+        let body = serde_json::json!({"request_id":"create-cached-source","definition":{
+            "id":"vm-cached-source","name":"vm-cached-source","boot":{"kernel":"/kernel","firmware":null,"initial_disk":null},
+            "compute":{"vcpus":1,"memory_bytes":1048576},"storage":[],"networks":[],
+            "requested_power_state":"stopped","observed_power_state":"unknown","resource_version":1
+        }}).to_string();
+        let response = unix_http(
+            &config,
+            &format!("POST /v1/vms HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nIdempotency-Key: create-cached-source\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        owner.shutdown().await.unwrap();
+
+        INJECT_CORE_PROJECTION_QUERY_FAILURE.with(|flag| flag.set(true));
+        let result = start_core_native(&config, &StordBackendInfo::default()).await;
+        INJECT_CORE_PROJECTION_QUERY_FAILURE.with(|flag| flag.set(false));
+
+        let error = result
+            .err()
+            .expect("projection-query failure must fail core-native startup closed")
+            .to_string();
+        assert!(
+            error.contains("cannot list Core projection VMs"),
+            "unexpected core-native startup error: {error}"
+        );
+        assert!(
+            !config.cache_path.exists(),
+            "core-native must still never persist a compatibility cache"
+        );
     }
 
     #[tokio::test]

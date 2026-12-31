@@ -2157,6 +2157,578 @@ async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_absent_observ
 }
 
 #[tokio::test]
+async fn test_converge_migrated_vm_observed_state_moves_node_and_fences_stale_source() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-migrate-converge").unwrap();
+    let source_node = NodeId::new("node-a").unwrap();
+    let destination_node = NodeId::new("node-b").unwrap();
+
+    for node in [&source_node, &destination_node] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, 'host', 'host')",
+        )
+        .bind(node.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, placement_generation) \
+         VALUES ($1, 'node-a', 'vm', 7)",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id) \
+         VALUES ($1, 7, 'Active', 'Running', 'node-b')",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id, \
+          cloud_hypervisor_pid, api_socket_path, last_transition_at, last_error, \
+          observed_power_state, memory_actual_bytes) \
+         VALUES ($1, 7, 'Running', 'Unknown', 'node-a', 4242, '/run/source.sock', \
+                 '2026-01-01T00:00:00Z', 'stale source error', 'Running', 4096)",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        ObservedStateRepository::converge_migrated_vm_observed_state_on(
+            &mut conn,
+            vm_id.as_str(),
+            destination_node.as_str(),
+            Generation::new(8),
+            Generation::new(7),
+        )
+        .await
+        .unwrap(),
+        "completion convergence must write the destination observation"
+    );
+    drop(conn);
+
+    type ConvergedObservedRow = (
+        i64,
+        String,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
+    let converged: ConvergedObservedRow = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, health_status, node_id, \
+                cloud_hypervisor_pid, api_socket_path, last_transition_at, last_error, \
+                observed_power_state, memory_actual_bytes \
+         FROM vm_observed_state WHERE vm_id = $1",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        converged,
+        (
+            8,
+            "Running".into(),
+            None,
+            "node-b".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("Running".into()),
+            None,
+        ),
+        "the converged row must name the destination at the new placement generation \
+         and drop source-node runtime details"
+    );
+
+    // A stale source telemetry report at the old placement generation arriving
+    // after completion must be fenced by the monotonic observed-generation guard.
+    repo.upsert_vm(&VmObservedStateInput {
+        vm_id: vm_id.clone(),
+        observed_generation: Generation::new(7),
+        runtime_status: "Running".into(),
+        health_status: Some("healthy".into()),
+        observed_power_state: Some("Running".into()),
+        memory_actual_bytes: Some(2048),
+        node_id: Some(source_node),
+        cloud_hypervisor_pid: Some(9999),
+        api_socket_path: Some("/run/source.sock".into()),
+        last_error: Some("stale source error".into()),
+        last_transition_unix_ms: Some(1_000),
+        observed_unix_ms: 2_000,
+    })
+    .await
+    .unwrap();
+    let (generation, node_id): (i64, String) = sqlx::query_as(
+        "SELECT observed_generation, node_id FROM vm_observed_state WHERE vm_id = $1",
+    )
+    .bind(vm_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((generation, node_id), (8, "node-b".into()));
+
+    // A newer observation already present is never rewound by convergence.
+    sqlx::query("UPDATE vm_observed_state SET observed_generation = 9 WHERE vm_id = $1")
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !ObservedStateRepository::converge_migrated_vm_observed_state_on(
+            &mut conn,
+            vm_id.as_str(),
+            destination_node.as_str(),
+            Generation::new(8),
+            Generation::new(7),
+        )
+        .await
+        .unwrap(),
+        "a newer observed generation must not be rewound"
+    );
+    drop(conn);
+    let generation: i64 =
+        sqlx::query_scalar("SELECT observed_generation FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(generation, 9);
+}
+
+#[tokio::test]
+async fn test_converge_migrated_vm_observed_state_respects_desired_lifecycle_and_tombstone() {
+    for (case, desired_power, desired_status, newer_op) in [
+        ("desired-stopped", "Stopped", None, None),
+        ("desired-deleting", "Running", Some("Deleting"), None),
+        (
+            "newer-stop",
+            "Running",
+            None,
+            Some(("StopVm", "Accepted", 8_i64)),
+        ),
+    ] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let vm_id = ResourceId::new(format!("vm-mig-guard-{case}")).unwrap();
+        let destination_node = NodeId::new("node-b").unwrap();
+        for node in ["node-a", "node-b"] {
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, 'host', 'host')",
+            )
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name, placement_generation) \
+             VALUES ($1, 'node-a', 'vm', 7)",
+        )
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_status, desired_power_state, target_node_id) \
+             VALUES ($1, 7, ?, ?, 'node-b')",
+        )
+        .bind(vm_id.as_str())
+        .bind(desired_status)
+        .bind(desired_power)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, node_id) \
+             VALUES ($1, 7, 'Running', 'node-a')",
+        )
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some((operation_type, status, generation)) = newer_op {
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, \
+                  operation_type, status, desired_generation) \
+                 VALUES (?, ?, 'vm', ?, ?, ?, ?)",
+            )
+            .bind(format!("op-{case}"))
+            .bind(format!("idem-{case}"))
+            .bind(vm_id.as_str())
+            .bind(operation_type)
+            .bind(status)
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            !ObservedStateRepository::converge_migrated_vm_observed_state_on(
+                &mut conn,
+                vm_id.as_str(),
+                destination_node.as_str(),
+                Generation::new(8),
+                Generation::new(7),
+            )
+            .await
+            .unwrap(),
+            "{case}: convergence must be a guarded no-op"
+        );
+        drop(conn);
+        let (generation, node_id): (i64, String) = sqlx::query_as(
+            "SELECT observed_generation, node_id FROM vm_observed_state WHERE vm_id = $1",
+        )
+        .bind(vm_id.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((generation, node_id), (7, "node-a".into()), "{case}");
+    }
+
+    // A succeeded DeleteVm tombstone must never be overwritten.
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let vm_id = ResourceId::new("vm-migrate-tombstone").unwrap();
+    let destination_node = NodeId::new("node-b").unwrap();
+    for node in ["node-a", "node-b"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES ($1, 'node-a', 'vm')")
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id) \
+         VALUES ($1, 7, 'Active', 'Running', 'node-b')",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id) \
+         VALUES ($1, 7, 'Deleted', 'node-a')",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, \
+          operation_type, status, desired_generation) \
+         VALUES ('op-tombstone', 'idem-tombstone', 'vm', ?, 'DeleteVm', 'Succeeded', 1)",
+    )
+    .bind(vm_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !ObservedStateRepository::converge_migrated_vm_observed_state_on(
+            &mut conn,
+            vm_id.as_str(),
+            destination_node.as_str(),
+            Generation::new(8),
+            Generation::new(7),
+        )
+        .await
+        .unwrap(),
+        "a succeeded DeleteVm tombstone must stay Tombstoned"
+    );
+    drop(conn);
+    let runtime: String =
+        sqlx::query_scalar("SELECT runtime_status FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(runtime, "Deleted");
+}
+
+/// #1246: after migration places the VM on node-b, the stale node-a
+/// attachment row is non-authoritative and cannot override a fresh
+/// destination clear/attachment projection.
+#[tokio::test]
+async fn volume_attachment_projection_follows_migrated_vm_placement_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-mig-home", "node-mig-a", "node-mig-b"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-mig-volume", Some("node-mig-a")).await;
+    sqlx::query("UPDATE vms SET placement_generation = 7 WHERE vm_id = 'vm-mig-volume'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id) \
+         VALUES ('vm-mig-volume', 7, 'Active', 'Running', 'node-mig-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_volume_row(&pool, "vol-mig-attach", "node-mig-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-mig-attach",
+        7,
+        "Attached",
+        Some("vm-mig-volume"),
+        None,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-mig-attach",
+        "node-mig-a",
+        7,
+        "Attached",
+        Some("vm-mig-volume"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-attach").await,
+        (7, "Attached".into(), Some("vm-mig-volume".into()))
+    );
+
+    // Mirror migration completion moving placement and advancing generation.
+    sqlx::query(
+        "UPDATE vms SET node_id = 'node-mig-b', placement_generation = 8 \
+         WHERE vm_id = 'vm-mig-volume'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'node-mig-b' \
+         WHERE vm_id = 'vm-mig-volume'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The destination's authoritative Available report clears the scalar and
+    // supersedes the stale source row during projection.
+    review1081_report_volume(&pool, "vol-mig-attach", "node-mig-b", 7, "Available", None).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-attach").await,
+        (7, "Available".into(), None),
+        "the destination node must be authoritative after placement moves"
+    );
+
+    // A stale source Attached report at the same generation refreshes its
+    // source row but must stay non-authoritative in the scalar projection.
+    review1081_report_volume(
+        &pool,
+        "vol-mig-attach",
+        "node-mig-a",
+        7,
+        "Attached",
+        Some("vm-mig-volume"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-attach").await,
+        (7, "Available".into(), None),
+        "stale source attachment evidence must not resurrect the old node"
+    );
+
+    // A strictly newer destination Attached report is a genuine re-attach
+    // above the destination's authoritative clear and projects again.
+    review1081_report_volume(
+        &pool,
+        "vol-mig-attach",
+        "node-mig-b",
+        8,
+        "Attached",
+        Some("vm-mig-volume"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-attach").await,
+        (8, "Attached".into(), Some("vm-mig-volume".into())),
+        "destination attachment evidence must project after migration"
+    );
+}
+
+#[tokio::test]
+async fn volume_attachment_projection_uses_global_migration_generation_domain() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in [
+        "node-mig-global-home",
+        "node-mig-global-a",
+        "node-mig-global-b",
+    ] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-mig-global", Some("node-mig-global-a")).await;
+    // Placement stays in its own domain (7 -> 8) while the migration
+    // lifecycle generation is the global 9000.
+    sqlx::query("UPDATE vms SET placement_generation = 7 WHERE vm_id = 'vm-mig-global'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id) \
+         VALUES ('vm-mig-global', 9000, 'Active', 'Running', 'node-mig-global-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, observed_power_state) \
+         VALUES ('vm-mig-global', 8000, 'Running', 'node-mig-global-a', 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_volume_row(&pool, "vol-mig-global", "node-mig-global-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-mig-global",
+        9000,
+        "Attached",
+        Some("vm-mig-global"),
+        None,
+    )
+    .await;
+    // Pre-convergence source telemetry still reports the old source node at
+    // the prior global generation 8000.
+    review1081_report_volume(
+        &pool,
+        "vol-mig-global",
+        "node-mig-global-a",
+        8000,
+        "Attached",
+        Some("vm-mig-global"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-global").await,
+        (8000, "Attached".into(), Some("vm-mig-global".into()))
+    );
+
+    // Migration completion converges the VM observed row at 9000 and moves
+    // placement to node-b while the placement generation advances 7 -> 8.
+    sqlx::query(
+        "UPDATE vms SET node_id = 'node-mig-global-b', placement_generation = 8 \
+         WHERE vm_id = 'vm-mig-global'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'node-mig-global-b' \
+         WHERE vm_id = 'vm-mig-global'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        ObservedStateRepository::converge_migrated_vm_observed_state_on(
+            &mut conn,
+            "vm-mig-global",
+            "node-mig-global-b",
+            Generation::new(9000),
+            Generation::new(9000),
+        )
+        .await
+        .unwrap()
+    );
+    drop(conn);
+
+    // Destination telemetry reports the attachment at the same global
+    // generation 9000 and projects with matching generation domain.
+    review1081_report_volume(
+        &pool,
+        "vol-mig-global",
+        "node-mig-global-b",
+        9000,
+        "Attached",
+        Some("vm-mig-global"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-global").await,
+        (9000, "Attached".into(), Some("vm-mig-global".into())),
+        "destination attachment telemetry must project at the global migration generation"
+    );
+
+    // A delayed source report at the old global generation 8000 cannot
+    // override the converged destination attachment evidence.
+    review1081_report_volume(
+        &pool,
+        "vol-mig-global",
+        "node-mig-global-a",
+        8000,
+        "Available",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-global").await,
+        (9000, "Attached".into(), Some("vm-mig-global".into())),
+        "stale source volume telemetry below the global migration generation is fenced"
+    );
+
+    // Equal-generation destination telemetry refreshes the projected scalar
+    // (authoritative clear at 9000).
+    review1081_report_volume(
+        &pool,
+        "vol-mig-global",
+        "node-mig-global-b",
+        9000,
+        "Available",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-mig-global").await,
+        (9000, "Available".into(), None),
+        "destination clear at equal global generation refreshes the projection"
+    );
+}
+
+#[tokio::test]
 async fn test_upsert_network_generation_zero_preserves_acked_generation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

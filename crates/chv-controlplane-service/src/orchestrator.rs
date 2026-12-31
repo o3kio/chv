@@ -12409,6 +12409,7 @@ impl Orchestrator {
         };
         let node_repo = NodeRepository::new(self.pool.clone());
         let resolved = resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
+        let migration_generation = validated.require_migration_generation()?;
         let mut client = self
             .node_client_pool
             .get_or_connect(node_id, &resolved)
@@ -12419,7 +12420,7 @@ impl Orchestrator {
                 &row.operation_id,
                 kind,
                 &row.vm_id,
-                validated.placement_generation,
+                migration_generation,
                 &row.migration_id,
                 role,
                 Some("control-plane"),
@@ -12430,7 +12431,7 @@ impl Orchestrator {
             operation_id: &row.operation_id,
             kind,
             subject_id: &row.vm_id,
-            generation: validated.placement_generation,
+            generation: migration_generation,
             migration_id: &row.migration_id,
             role,
             peer_node_id,
