@@ -751,6 +751,7 @@ pub async fn get_vm(
                 SELECT
                     v.volume_id,
                     v.display_name AS name,
+                    COALESCE(v.node_id, '') AS node_id,
                     CASE WHEN v.capacity_bytes IS NULL THEN ''
                          WHEN v.capacity_bytes >= 1073741824 THEN printf('%.1f GiB', CAST(v.capacity_bytes AS REAL)/1073741824.0)
                          WHEN v.capacity_bytes >= 1048576 THEN printf('%.1f MiB', CAST(v.capacity_bytes AS REAL)/1048576.0)
@@ -766,6 +767,8 @@ pub async fn get_vm(
                     COALESCE(v.image_type, '') AS image_type,
                     COALESCE(v.owner_id, '') AS owner_id,
                     COALESCE(v.export_ref, '') AS export_ref,
+                    vds.resize_operation_id AS resize_operation_id,
+                    vds.resize_to_bytes AS resize_to_bytes,
                     v.max_bytes_per_sec,
                     v.max_iops,
                     v.max_bytes_burst,
@@ -784,43 +787,67 @@ pub async fn get_vm(
             .await
             .map_err(|e| BffError::Internal(format!("failed to get vm volumes: {}", e)))?;
 
-            let volumes_json: Vec<Value> = attached_volumes
-                .into_iter()
-                .map(|v| -> Result<Value, BffError> {
-                    // #1251: derive the virtio-blk serial server-side from the
-                    // authoritative durable volume id; never trust browser
-                    // input or use the ephemeral attachment/device name.
-                    let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(&v.volume_id)
-                        .map_err(|error| {
-                            BffError::Internal(format!(
-                                "failed to derive disk serial for volume {}: {error}",
-                                v.volume_id
-                            ))
-                        })?;
-                    Ok(json!({
-                        "volume_id": v.volume_id,
-                        "name": v.name,
-                        "size": v.size,
-                        "capacity_bytes": v.capacity_bytes,
-                        "device_name": v.device_name,
-                        "serial": serial,
-                        "read_only": v.read_only,
-                        "health": v.health,
-                        "desired_generation": v.desired_generation,
-                        "volume_kind": v.volume_kind,
-                        "storage_class": v.storage_class,
-                        "image_type": v.image_type,
-                        "owner_id": v.owner_id,
-                        "export_ref": v.export_ref,
-                        "qos": super::volumes::disk_qos_json(
-                            v.max_bytes_per_sec,
-                            v.max_iops,
-                            v.max_bytes_burst,
-                            v.max_iops_burst,
-                        ),
-                    }))
-                })
-                .collect::<Result<_, _>>()?;
+            let mut volumes_json = Vec::with_capacity(attached_volumes.len());
+            for v in attached_volumes {
+                // #1251: derive the virtio-blk serial server-side from the
+                // authoritative durable volume id; never trust browser
+                // input or use the ephemeral attachment/device name.
+                let serial = chv_hypervisor_api::virtio_blk_serial_for_volume_id(&v.volume_id)
+                    .map_err(|error| {
+                        BffError::Internal(format!(
+                            "failed to derive disk serial for volume {}: {error}",
+                            v.volume_id
+                        ))
+                    })?;
+                let online_resize = super::volumes::project_online_resize(
+                    &state,
+                    super::volumes::OnlineResizeProjectionInput {
+                        volume_id: &v.volume_id,
+                        node_id: Some(v.node_id.as_str()),
+                        owner_id: &v.owner_id,
+                        volume_kind: &v.volume_kind,
+                        storage_class: &v.storage_class,
+                        image_type: &v.image_type,
+                        export_ref: &v.export_ref,
+                        capacity_bytes: Some(v.capacity_bytes),
+                        desired_generation: v.desired_generation,
+                        attached_vm_id: vm_id,
+                        attached_vm_present: Some(r.vm_id.as_str()),
+                        attached_vm_node_id: r.owning_node_id.as_deref(),
+                        attached_desired_power_state: Some(r.desired_power_state.as_str()),
+                        attached_observed_power_state: r.explicit_observed_power_state.as_deref(),
+                        resize_operation_id: v.resize_operation_id.as_deref(),
+                        resize_to_bytes: v.resize_to_bytes,
+                    },
+                )
+                .await?;
+                volumes_json.push(json!({
+                    "volume_id": v.volume_id,
+                    "name": v.name,
+                    "size": v.size,
+                    "capacity_bytes": v.capacity_bytes,
+                    "device_name": v.device_name,
+                    "serial": serial,
+                    "read_only": v.read_only,
+                    "health": v.health,
+                    "desired_generation": v.desired_generation,
+                    "volume_kind": v.volume_kind,
+                    "storage_class": v.storage_class,
+                    "image_type": v.image_type,
+                    "owner_id": v.owner_id,
+                    "export_ref": v.export_ref,
+                    "attachment_id": online_resize.attachment_id,
+                    "resize_operation_id": online_resize.resize_operation_id,
+                    "resize_to_bytes": online_resize.resize_to_bytes,
+                    "online_resize_gate": online_resize.gate,
+                    "qos": super::volumes::disk_qos_json(
+                        v.max_bytes_per_sec,
+                        v.max_iops,
+                        v.max_bytes_burst,
+                        v.max_iops_burst,
+                    ),
+                }));
+            }
 
             let attached_nics = sqlx::query_as::<_, VmNicRow>(
                 r#"
@@ -5257,6 +5284,7 @@ struct RecentTaskRow {
 struct VmVolumeRow {
     volume_id: String,
     name: String,
+    node_id: String,
     size: String,
     capacity_bytes: i64,
     device_name: String,
@@ -5268,6 +5296,8 @@ struct VmVolumeRow {
     image_type: String,
     owner_id: String,
     export_ref: String,
+    resize_operation_id: Option<String>,
+    resize_to_bytes: Option<i64>,
     max_bytes_per_sec: Option<i64>,
     max_iops: Option<i64>,
     max_bytes_burst: Option<i64>,

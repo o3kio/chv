@@ -34,6 +34,9 @@ import { toast } from '#lib/stores/toast.svelte.ts';
 import {
 	DISK_SERIAL_GUEST_NOTE,
 	GUEST_FILESYSTEM_GROWTH_NOTE,
+	ONLINE_RESIZE_ACCEPTED_PENDING_NOTE,
+	ONLINE_RESIZE_DEVICE_GROWTH_NOTE,
+	ONLINE_RESIZE_PENDING_MARKER_REASON,
 	RESIZE_ACCEPTED_PENDING_NOTE
 } from '#lib/webui/vm-disks.ts';
 import VmDisksSection from './VmDisksSection.svelte';
@@ -192,7 +195,7 @@ describe('VmDisksSection', () => {
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 	});
 
-	it('keeps resize disabled for a running instance with a truthful reason', async () => {
+	it('keeps resize disabled for a running instance with a truthful reason and hides online resize without durable capability', async () => {
 		renderSection({
 			desiredPowerState: 'Running',
 			observedPowerState: 'Running',
@@ -221,6 +224,131 @@ describe('VmDisksSection', () => {
 		expect(resize.getAttribute('aria-disabled')).toBe('true');
 		expect(resize.getAttribute('aria-describedby')).toBe(reason.id);
 		await fireEvent.click(resize);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByTestId('disk-online-resize-vol-cap')).toBeNull();
+		expect(mutateVolume).not.toHaveBeenCalled();
+	});
+
+	it('offers capability-gated online resize for a running VM and submits explicit online intent', async () => {
+		vi.mocked(mutateVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-online-resize',
+			volume_id: 'vol-online',
+			summary: 'Resizing volume online'
+		});
+		renderSection({
+			desiredPowerState: 'Running',
+			observedPowerState: 'Running',
+			volumes: [
+				{
+					volume_id: 'vol-online',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: '',
+					attachment_id: 'disk-online-1',
+					online_resize_gate: {
+						capability: true,
+						capability_name: 'online-volume-resize',
+						authority_mode: 'core-managed',
+						core_managed_authority: true,
+						scope_eligible: true,
+						vm_running: true,
+						pending_resize: false,
+						supported: true,
+						refusal_reason: null
+					}
+				}
+			]
+		});
+
+		const online = screen.getByTestId('disk-online-resize-vol-online');
+		expect(online.getAttribute('aria-disabled')).toBeNull();
+		await fireEvent.click(online);
+		const dialog = await screen.findByRole('dialog', { name: 'Resize disk online' });
+		expect(within(dialog).getByTestId('disk-online-resize-note').textContent).toContain(
+			ONLINE_RESIZE_DEVICE_GROWTH_NOTE
+		);
+		expect(within(dialog).queryByTestId('disk-resize-guest-note')).toBeNull();
+		await fireEvent.input(within(dialog).getByLabelText(/New size \(GiB\)/), {
+			target: { value: '30' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Resize' }));
+
+		await waitFor(() =>
+			expect(mutateVolume).toHaveBeenCalledWith(
+				{
+					volume_id: 'vol-online',
+					action: 'resize',
+					force: false,
+					resize_bytes: 30 * 1024 ** 3,
+					expected_generation: 4,
+					online: true,
+					attachment_id: 'disk-online-1'
+				},
+				'test-token'
+			)
+		);
+		expect(operationOutcomes.byOperationId('task-online-resize')?.message).toContain(
+			ONLINE_RESIZE_ACCEPTED_PENDING_NOTE
+		);
+		expect(operationOutcomes.byOperationId('task-online-resize')?.message).not.toContain(
+			RESIZE_ACCEPTED_PENDING_NOTE
+		);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('shows online resize unavailable when the capability is advertised but pending or ineligible', async () => {
+		renderSection({
+			desiredPowerState: 'Running',
+			observedPowerState: 'Running',
+			volumes: [
+				{
+					volume_id: 'vol-pending',
+					name: 'data-disk',
+					size: '20.0 GiB',
+					capacity_bytes: 20 * 1024 ** 3,
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy',
+					desired_generation: 4,
+					volume_kind: 'data',
+					storage_class: 'local',
+					image_type: 'raw',
+					owner_id: 'u-operator',
+					export_ref: '',
+					attachment_id: 'disk-online-1',
+					resize_operation_id: 'op-online-resize',
+					resize_to_bytes: 30 * 1024 ** 3,
+					online_resize_gate: {
+						capability: true,
+						capability_name: 'online-volume-resize',
+						authority_mode: 'core-managed',
+						core_managed_authority: true,
+						scope_eligible: false,
+						vm_running: true,
+						pending_resize: true,
+						supported: false,
+						refusal_reason: 'volume vol-pending already has an in-flight resize operation'
+					}
+				}
+			]
+		});
+
+		const reason = screen.getByTestId('disk-online-resize-reason');
+		expect(reason.textContent).toContain(ONLINE_RESIZE_PENDING_MARKER_REASON);
+		const online = screen.getByTestId('disk-online-resize-vol-pending');
+		expect(online.getAttribute('aria-disabled')).toBe('true');
+		expect(online.getAttribute('aria-describedby')).toBe(reason.id);
+		await fireEvent.click(online);
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(mutateVolume).not.toHaveBeenCalled();
 	});

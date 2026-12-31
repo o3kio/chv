@@ -466,6 +466,53 @@ export function formatRejectedMessage(
 	return `Rejected: ${label} for ${target}.${detail}`;
 }
 
+export const ONLINE_RESIZE_PARTIAL_ERROR_CODE = 'RESIZE_STORAGE_GROWN_DEVICE_PENDING';
+export const ONLINE_RESIZE_PARTIAL_ERROR_MESSAGE =
+	'Online resize backing storage is grown and the device resize is pending.';
+export const ONLINE_RESIZE_PARTIAL_LABEL = 'Partial — device resize pending';
+
+/**
+ * Keep the journaled partial-resize cause truthful even when the generic
+ * diagnostic sanitizer collapses the server's semicolon-joined sentence.
+ */
+export function partialOnlineResizeErrorMessage(
+	errorCode?: string | null,
+	errorMessage?: string | null
+): string | null {
+	const message = (errorMessage ?? '').trim();
+	if ((errorCode ?? '').trim() !== ONLINE_RESIZE_PARTIAL_ERROR_CODE) {
+		return message || null;
+	}
+	if (!message || message === '[redacted environment dump]') {
+		return ONLINE_RESIZE_PARTIAL_ERROR_MESSAGE;
+	}
+	return message;
+}
+export const ONLINE_RESIZE_PARTIAL_GUIDANCE =
+	'Backing storage has grown, but the guest device resize is still pending; the guest does not yet see the new capacity. Do not treat this as success or start another resize: wait for this same task to reconcile, then verify the guest disk and filesystem before retrying.';
+export const RETRY_PENDING_LABEL = 'Retry pending';
+export const RETRY_PENDING_GUIDANCE =
+	'The operation is waiting to retry and is not complete. Wait for this same task to reconcile; do not start a duplicate operation.';
+
+export function isRetryPendingStatus(status?: string | null): boolean {
+	const normalized = (status ?? '').trim().toLowerCase().replace(/[-_]/g, '');
+	return normalized === 'retrypending';
+}
+
+/**
+ * Online volume resize can report a partial outcome where host storage grew
+ * but the guest device resize is still pending. Treat it as an explicit
+ * partial/not-success state, never as terminal success.
+ */
+export function isPartialOnlineResizeOutcome(
+	recordedStatus?: string | null,
+	errorCode?: string | null,
+	action?: string | null
+): boolean {
+	if ((errorCode ?? '').trim() === ONLINE_RESIZE_PARTIAL_ERROR_CODE) return true;
+	return isRetryPendingStatus(recordedStatus) && /resize/i.test(action ?? '');
+}
+
 /**
  * Safe next-step guidance for an operation outcome. Pending or ambiguous
  * operations must not be blindly retried; rejected requests created nothing.

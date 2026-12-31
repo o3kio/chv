@@ -201,6 +201,52 @@ describe('OperationOutcomeStore', () => {
 		expect((errorSpy.mock.calls[0]?.[1] as any)?.key).toBe('op:op-1:refresh');
 	});
 
+	it('preserves partial online resize RetryPending cause on reconcile without terminal success', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-resize',
+				status: 'RetryPending',
+				operation: 'ResizeVolume',
+				resource_kind: 'volume',
+				resource_id: 'vol-online',
+				error_code: 'RESIZE_STORAGE_GROWN_DEVICE_PENDING',
+				error_message:
+					'online resize storage is grown and the device resize is pending; retrying the same operation id',
+				actor: 'webui',
+				started_unix_ms: 1
+			}
+		});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'ResizeVolume',
+			actionLabel: 'Resize disk online',
+			targetKind: 'volume',
+			targetId: 'vol-online',
+			targetLabel: 'data-disk',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{ accepted: true, task_id: 'op-resize', volume_id: 'vol-online' },
+			context
+		);
+		store.recordAccepted(context, normalized, { volume_id: 'vol-online' });
+
+		const entry = await store.reconcile('op-resize', 'token');
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(entry).toMatchObject({
+			phase: 'accepted-running',
+			recordedStatus: 'RetryPending',
+			errorCode: 'RESIZE_STORAGE_GROWN_DEVICE_PENDING',
+			errorMessage:
+				'online resize storage is grown and the device resize is pending; retrying the same operation id'
+		});
+	});
+
 	it('reconciles via the task GET API and confirms terminal state after route changes', async () => {
 		vi.spyOn(toast, 'info').mockImplementation(() => {});
 		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});

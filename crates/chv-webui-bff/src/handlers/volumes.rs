@@ -260,6 +260,415 @@ pub async fn list_volumes(
     Ok(response)
 }
 
+/// #1203: additive read-side projection for the default-off, scoped online
+/// volume-resize capability. It never mutates or authorizes anything; it
+/// mirrors CP admission facts so UI/CLI surfaces can hide/disable online
+/// controls unless durable capability, authority, scope, strict Running VM
+/// state, pending-marker, and durable attachment identity evidence all agree.
+pub(crate) struct OnlineResizeProjectionInput<'a> {
+    pub(crate) volume_id: &'a str,
+    pub(crate) node_id: Option<&'a str>,
+    pub(crate) owner_id: &'a str,
+    pub(crate) volume_kind: &'a str,
+    pub(crate) storage_class: &'a str,
+    pub(crate) image_type: &'a str,
+    pub(crate) export_ref: &'a str,
+    pub(crate) capacity_bytes: Option<i64>,
+    pub(crate) desired_generation: i64,
+    pub(crate) attached_vm_id: &'a str,
+    pub(crate) attached_vm_present: Option<&'a str>,
+    pub(crate) attached_vm_node_id: Option<&'a str>,
+    pub(crate) attached_desired_power_state: Option<&'a str>,
+    pub(crate) attached_observed_power_state: Option<&'a str>,
+    pub(crate) resize_operation_id: Option<&'a str>,
+    pub(crate) resize_to_bytes: Option<i64>,
+}
+
+pub(crate) struct OnlineResizeProjection {
+    pub(crate) attachment_id: Option<String>,
+    pub(crate) resize_operation_id: Option<String>,
+    pub(crate) resize_to_bytes: Option<i64>,
+    pub(crate) gate: Value,
+}
+
+fn set_first_refusal(slot: &mut Option<String>, reason: impl Into<String>) {
+    if slot.is_none() {
+        *slot = Some(reason.into());
+    }
+}
+
+pub(crate) async fn project_online_resize(
+    state: &AppState,
+    input: OnlineResizeProjectionInput<'_>,
+) -> Result<OnlineResizeProjection, BffError> {
+    use chv_controlplane_store::{
+        AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, ONLINE_VOLUME_RESIZE_CAPABILITY,
+    };
+    use chv_controlplane_types::domain::NodeId;
+    use chv_hypervisor_api::resources::{
+        normalize_declared_image_type, normalize_storage_class, MAX_VOLUME_BYTES,
+    };
+
+    let volume_id = input.volume_id;
+    let attached_vm_id = input.attached_vm_id.trim();
+    let resize_operation_id = input.resize_operation_id.map(str::to_string);
+    let resize_to_bytes = input.resize_to_bytes;
+    let pending_resize = resize_operation_id.is_some() || resize_to_bytes.is_some();
+
+    // Node authority + durable capability evidence (fails closed when absent).
+    let node_trimmed = input.node_id.map(str::trim).filter(|node| !node.is_empty());
+    let (authority_mode, core_managed_authority, capability, authority_refusal) = match node_trimmed
+    {
+        None => (
+            None,
+            false,
+            false,
+            Some(
+                "online volume resize requires an owning node with explicit 'core-managed' \
+                     authority"
+                    .to_string(),
+            ),
+        ),
+        Some(node) => {
+            let node_id = NodeId::new(node.to_string()).map_err(|e| {
+                BffError::Internal(format!(
+                    "volume {volume_id} has invalid node id '{node}' for online resize \
+                         capability check: {e}"
+                ))
+            })?;
+            let mode = state
+                .node_repo
+                .get_authority_mode(&node_id)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to read authority mode for node {node}: {e}"
+                    ))
+                })?;
+            let advertised = state
+                .node_repo
+                .has_feature_capability(&node_id, ONLINE_VOLUME_RESIZE_CAPABILITY)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to read node feature capabilities: {e}"))
+                })?;
+            let core = mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED);
+            let refusal = if !core {
+                let found = mode.as_deref().unwrap_or(AUTHORITY_MODE_LEGACY);
+                Some(format!(
+                    "online volume resize on node {node} requires explicit 'core-managed' \
+                         authority with no legacy fallback; found '{found}'"
+                ))
+            } else if !advertised {
+                Some(format!(
+                    "online-volume-resize capability is not durably advertised by owning \
+                         node {node}; refusing online volume resize before journaling"
+                ))
+            } else {
+                None
+            };
+            (mode, core, advertised, refusal)
+        }
+    };
+
+    // Durable attachment identity (read-only resolution; malformed identity
+    // fails closed in the gate instead of turning the read route into a 500).
+    let mut attachment_id: Option<String> = None;
+    let mut identity_refusal: Option<String> = None;
+    if !attached_vm_id.is_empty() {
+        match chv_controlplane_store::resolve_attached_storage_attachment_id(
+            &state.pool,
+            attached_vm_id,
+            volume_id,
+        )
+        .await
+        {
+            Ok(resolved) => attachment_id = resolved,
+            Err(chv_controlplane_store::StoreError::InvalidConfiguration { reason }) => {
+                identity_refusal = Some(format!(
+                    "volume {volume_id} durable attachment identity for VM {attached_vm_id} is \
+                     invalid: {reason}"
+                ));
+            }
+            Err(error) => {
+                return Err(BffError::Internal(format!(
+                    "failed to resolve durable attachment identity for volume {volume_id}: {error}"
+                )));
+            }
+        }
+    }
+
+    let mut scope_refusal: Option<String> = None;
+    if !chv_common::is_safe_id(volume_id) {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("online volume resize requires a safe volume id, got '{volume_id}'"),
+        );
+    }
+    if input.volume_kind != "data" {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "online resize requires a standalone volume_kind 'data' (volume {volume_id} has \
+                 '{}')",
+                if input.volume_kind.is_empty() {
+                    "unknown"
+                } else {
+                    input.volume_kind
+                }
+            ),
+        );
+    }
+    let backend_class = normalize_storage_class(if input.storage_class.trim().is_empty() {
+        "local"
+    } else {
+        input.storage_class
+    });
+    if backend_class != "local" {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "online resize only qualifies backend class 'local', got '{backend_class}' for \
+                 volume {volume_id}"
+            ),
+        );
+    }
+    if !input.export_ref.trim().is_empty() {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "online local volume resize refuses volume {volume_id} because it carries \
+                 durable export provenance"
+            ),
+        );
+    }
+    let declared_image_type = input.image_type.trim();
+    if declared_image_type.is_empty() {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "online local volume resize only qualifies image_type 'raw', got empty for \
+                 volume {volume_id}"
+            ),
+        );
+    } else {
+        match normalize_declared_image_type(declared_image_type) {
+            Ok("raw") => {}
+            Ok(other) => set_first_refusal(
+                &mut scope_refusal,
+                format!(
+                    "online local volume resize only qualifies image_type 'raw', got '{other}' for \
+                     volume {volume_id}"
+                ),
+            ),
+            Err(reason) => set_first_refusal(
+                &mut scope_refusal,
+                format!("volume {volume_id} has invalid durable image_type: {reason}"),
+            ),
+        }
+    }
+    if !chv_common::is_safe_id(input.owner_id) {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("volume {volume_id} has no safe durable owner provenance"),
+        );
+    }
+    match input.capacity_bytes {
+        Some(bytes) if bytes > 0 && bytes <= MAX_VOLUME_BYTES => {}
+        _ => set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "volume {volume_id} requires an observed positive capacity within the 64 TiB \
+                 ceiling"
+            ),
+        ),
+    }
+    if input.desired_generation <= 0 {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("volume {volume_id} requires a positive desired_generation"),
+        );
+    }
+    if let Some(owner) = resize_operation_id.as_deref() {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("volume {volume_id} already has an in-flight resize operation {owner}"),
+        );
+    } else if resize_to_bytes.is_some() {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("volume {volume_id} already has a pending resize marker"),
+        );
+    }
+    if attached_vm_id.is_empty() {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!(
+                "online volume resize refuses detached volume {volume_id}; durable attachment \
+                 ownership is required"
+            ),
+        );
+    } else if let Some(reason) = identity_refusal {
+        set_first_refusal(&mut scope_refusal, reason);
+    } else if !chv_common::is_safe_id(attached_vm_id) {
+        set_first_refusal(
+            &mut scope_refusal,
+            format!("volume {volume_id} has unsafe attached VM id '{attached_vm_id}'"),
+        );
+    } else {
+        match attachment_id.as_deref() {
+            None => set_first_refusal(
+                &mut scope_refusal,
+                format!(
+                    "online resize could not resolve a durable attachment identity for volume \
+                     {volume_id} on VM {attached_vm_id}"
+                ),
+            ),
+            Some(resolved) if !chv_common::is_safe_id(resolved) => set_first_refusal(
+                &mut scope_refusal,
+                format!("volume {volume_id} durable attachment identity is not a safe identifier"),
+            ),
+            Some(resolved) if resolved == volume_id => set_first_refusal(
+                &mut scope_refusal,
+                format!(
+                    "online resize requires a durable attachment_id distinct from volume id \
+                     '{volume_id}' (legacy pointer-only attachment identity is not eligible)"
+                ),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    // Strict CP-mirroring Running check plus durable placement of the attached
+    // VM on the volume's owning node. The authoritative VM node is
+    // `COALESCE(vm_desired_state.target_node_id, vms.node_id)` from live_vms;
+    // missing/empty/mismatched placement fails closed (mirrors CP admission).
+    let mut vm_refusal: Option<String> = None;
+    let mut vm_running = false;
+    let mut vm_on_volume_node = false;
+    let normalize_state = |value: Option<&str>| {
+        value
+            .map(|state| state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+    };
+    if attached_vm_id.is_empty() {
+        set_first_refusal(
+            &mut vm_refusal,
+            format!(
+                "online volume resize refuses detached volume {volume_id}; durable attachment \
+                 ownership is required"
+            ),
+        );
+    } else if !chv_common::is_safe_id(attached_vm_id) {
+        set_first_refusal(
+            &mut vm_refusal,
+            format!("volume {volume_id} has unsafe attached VM id '{attached_vm_id}'"),
+        );
+    } else if input.attached_vm_present.map(str::trim) != Some(attached_vm_id) {
+        set_first_refusal(
+            &mut vm_refusal,
+            format!(
+                "attached VM {attached_vm_id} was not found or has been deleted; online resize \
+                 requires a live VM proven Running"
+            ),
+        );
+    } else {
+        let attached_vm_node = input
+            .attached_vm_node_id
+            .filter(|node| !node.trim().is_empty());
+        if attached_vm_node.is_none() {
+            set_first_refusal(
+                &mut vm_refusal,
+                format!(
+                    "attached VM {attached_vm_id} has no durable placement node; online resize \
+                     requires the VM durably placed on owning node {}",
+                    node_trimmed.unwrap_or("<unknown>")
+                ),
+            );
+        } else if attached_vm_node != node_trimmed {
+            set_first_refusal(
+                &mut vm_refusal,
+                format!(
+                    "attached VM {attached_vm_id} is durably placed on node {:?} but volume \
+                     {volume_id} is owned by node {}; online resize requires the VM on the \
+                     volume owning node",
+                    attached_vm_node.unwrap_or(""),
+                    node_trimmed.unwrap_or("<unknown>")
+                ),
+            );
+        } else {
+            vm_on_volume_node = true;
+        }
+        if normalize_state(input.attached_desired_power_state).is_none() {
+            set_first_refusal(
+                &mut vm_refusal,
+                format!(
+                    "attached VM {attached_vm_id} is unobserved; online resize requires explicit \
+                     desired and observed power state Running"
+                ),
+            );
+        } else if normalize_state(input.attached_desired_power_state).as_deref() != Some("running")
+        {
+            set_first_refusal(
+                &mut vm_refusal,
+                format!(
+                    "attached VM {attached_vm_id} must be Running in both desired and observed \
+                     state for online resize (desired_power_state={:?}, \
+                     observed_power_state={:?})",
+                    input.attached_desired_power_state, input.attached_observed_power_state
+                ),
+            );
+        } else {
+            match normalize_state(input.attached_observed_power_state).as_deref() {
+                None | Some("unknown") => set_first_refusal(
+                    &mut vm_refusal,
+                    format!(
+                        "attached VM {attached_vm_id} is unobserved; online resize requires \
+                         explicit desired and observed power state Running"
+                    ),
+                ),
+                Some("running") => vm_running = true,
+                Some(_) => set_first_refusal(
+                    &mut vm_refusal,
+                    format!(
+                        "attached VM {attached_vm_id} must be Running in both desired and observed \
+                         state for online resize (desired_power_state={:?}, \
+                         observed_power_state={:?})",
+                        input.attached_desired_power_state, input.attached_observed_power_state
+                    ),
+                ),
+            }
+        }
+    }
+
+    let scope_eligible = scope_refusal.is_none();
+    let supported =
+        core_managed_authority && capability && scope_eligible && vm_running && vm_on_volume_node;
+    let refusal_reason = if supported {
+        None
+    } else {
+        authority_refusal.or(scope_refusal).or(vm_refusal)
+    };
+    let gate = json!({
+        "capability": capability,
+        "capability_name": ONLINE_VOLUME_RESIZE_CAPABILITY,
+        "authority_mode": authority_mode,
+        "core_managed_authority": core_managed_authority,
+        "scope_eligible": scope_eligible,
+        "vm_running": vm_running,
+        "pending_resize": pending_resize,
+        "supported": supported,
+        "refusal_reason": refusal_reason,
+    });
+
+    Ok(OnlineResizeProjection {
+        attachment_id,
+        resize_operation_id,
+        resize_to_bytes,
+        gate,
+    })
+}
+
 pub async fn get_volume(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -293,6 +702,14 @@ pub async fn get_volume(
             COALESCE(v.storage_class, '') AS storage_class,
             v.image_type,
             v.migratable,
+            COALESCE(v.owner_id, '') AS owner_id,
+            COALESCE(v.export_ref, '') AS export_ref,
+            vds.resize_operation_id AS resize_operation_id,
+            vds.resize_to_bytes AS resize_to_bytes,
+            vms.vm_id AS attached_vm_present,
+            COALESCE(avds.target_node_id, vms.node_id) AS attached_vm_node_id,
+            avds.desired_power_state AS attached_desired_power_state,
+            avos.observed_power_state AS attached_observed_power_state,
             v.max_bytes_per_sec,
             v.max_iops,
             v.max_bytes_burst,
@@ -309,6 +726,8 @@ pub async fn get_volume(
         FROM live_volumes v
         LEFT JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
         LEFT JOIN live_vms vms ON vds.attached_vm_id = vms.vm_id
+        LEFT JOIN vm_desired_state avds ON avds.vm_id = vds.attached_vm_id
+        LEFT JOIN vm_observed_state avos ON avos.vm_id = vds.attached_vm_id
         LEFT JOIN volume_observed_state vos ON v.volume_id = vos.volume_id
         WHERE v.volume_id = $1
         "#,
@@ -320,6 +739,28 @@ pub async fn get_volume(
 
     match row {
         Some(r) => {
+            let online_resize = project_online_resize(
+                &state,
+                OnlineResizeProjectionInput {
+                    volume_id: &r.volume_id,
+                    node_id: r.node_id.as_deref(),
+                    owner_id: &r.owner_id,
+                    volume_kind: &r.volume_kind,
+                    storage_class: &r.storage_class,
+                    image_type: &r.image_type,
+                    export_ref: &r.export_ref,
+                    capacity_bytes: r.capacity_bytes,
+                    desired_generation: r.desired_generation,
+                    attached_vm_id: &r.attached_vm_id,
+                    attached_vm_present: r.attached_vm_present.as_deref(),
+                    attached_vm_node_id: r.attached_vm_node_id.as_deref(),
+                    attached_desired_power_state: r.attached_desired_power_state.as_deref(),
+                    attached_observed_power_state: r.attached_observed_power_state.as_deref(),
+                    resize_operation_id: r.resize_operation_id.as_deref(),
+                    resize_to_bytes: r.resize_to_bytes,
+                },
+            )
+            .await?;
             let recent_tasks = sqlx::query_as::<_, RecentTaskRow>(
                 r#"
                 SELECT
@@ -377,6 +818,11 @@ pub async fn get_volume(
                     "storage_class": r.storage_class,
                     "image_type": r.image_type,
                     "migratable": r.migratable,
+                    // #1203: additive default-off online-resize evidence.
+                    "attachment_id": online_resize.attachment_id,
+                    "resize_operation_id": online_resize.resize_operation_id,
+                    "resize_to_bytes": online_resize.resize_to_bytes,
+                    "online_resize_gate": online_resize.gate,
                     "last_task": r.last_task,
                     "qos": disk_qos_json(
                         r.max_bytes_per_sec,
@@ -2393,6 +2839,14 @@ struct VolumeSummaryRow {
     storage_class: String,
     image_type: String,
     migratable: bool,
+    owner_id: String,
+    export_ref: String,
+    resize_operation_id: Option<String>,
+    resize_to_bytes: Option<i64>,
+    attached_vm_present: Option<String>,
+    attached_vm_node_id: Option<String>,
+    attached_desired_power_state: Option<String>,
+    attached_observed_power_state: Option<String>,
     last_task: String,
     max_bytes_per_sec: Option<i64>,
     max_iops: Option<i64>,

@@ -47,6 +47,61 @@ describe('OperationOutcomeNotice', () => {
 		toast.clear();
 	});
 
+	it('presents a RetryPending partial online resize as not success with cause and guidance', async () => {
+		const resizeContext = {
+			action: 'ResizeVolume',
+			actionLabel: 'Resize disk online',
+			targetKind: 'volume',
+			targetId: 'vol-online',
+			targetLabel: 'data-disk',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{ accepted: true, task_id: 'op-resize', volume_id: 'vol-online' },
+			resizeContext
+		);
+		operationOutcomes.recordAccepted(resizeContext, normalized, { volume_id: 'vol-online' });
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-resize',
+				status: 'RetryPending',
+				operation: 'ResizeVolume',
+				resource_kind: 'volume',
+				resource_id: 'vol-online',
+				error_code: 'RESIZE_STORAGE_GROWN_DEVICE_PENDING',
+				error_message:
+					'online resize storage is grown and the device resize is pending; retrying the same operation id',
+				actor: 'webui',
+				started_unix_ms: 1
+			}
+		});
+		const { rerender } = render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-resize')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-reconcile'));
+		await waitFor(() =>
+			expect(operationOutcomes.byOperationId('op-resize')?.recordedStatus).toBe('RetryPending')
+		);
+		const updated = operationOutcomes.byOperationId('op-resize')!;
+		await rerender({ entry: updated });
+
+		const notice = screen.getByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('accepted-running');
+		expect(notice.textContent).toContain('Partial — device resize pending');
+		expect(notice.textContent).not.toContain('Completed');
+		expect(notice.textContent).not.toContain('completed successfully');
+		expect(screen.getByTestId('operation-error-code').textContent).toBe(
+			'RESIZE_STORAGE_GROWN_DEVICE_PENDING'
+		);
+		expect(screen.getByTestId('operation-error-message').textContent).toContain(
+			'device resize is pending'
+		);
+		expect(screen.getByTestId('operation-guidance').textContent).toContain(
+			'Do not treat this as success'
+		);
+	});
+
 	it('clears a failed reconcile error when SSE advances the entry to terminal success', async () => {
 		accept('op-sse');
 		operationOutcomes.recordRefreshUnknown(context, 'op-sse', 'inventory 503');

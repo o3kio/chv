@@ -260,8 +260,27 @@ export type AttachedVolume = {
 	image_type?: string;
 	owner_id?: string;
 	export_ref?: string;
+	/** #1203: durable attachment identity resolved server-side (never browser-derived). */
+	attachment_id?: string | null;
+	/** #1203: durable pending-resize markers (partial/retry state). */
+	resize_operation_id?: string | null;
+	resize_to_bytes?: number | null;
+	/** #1203: additive default-off online-resize capability/scope/VM-state gate. */
+	online_resize_gate?: OnlineResizeGate | null;
 	/** #1258: null/undefined means no disk QoS configured. */
 	qos?: DiskQos | null;
+};
+
+export type OnlineResizeGate = {
+	capability: boolean;
+	capability_name?: string;
+	authority_mode?: string | null;
+	core_managed_authority: boolean;
+	scope_eligible: boolean;
+	vm_running: boolean;
+	pending_resize: boolean;
+	supported: boolean;
+	refusal_reason?: string | null;
 };
 
 export type AttachedNic = {
@@ -490,6 +509,10 @@ export type MutateVolumeRequest = {
 	resize_bytes?: number;
 	expected_generation?: number;
 	vm_id?: string;
+	/** #1203: explicit online resize intent; only sent with a qualified gate. */
+	online?: boolean;
+	/** #1203: durable attachment_id required with online=true. */
+	attachment_id?: string;
 	qos?: DiskQos | null;
 };
 
@@ -587,6 +610,11 @@ export type VolumeSummary = {
 	read_only: boolean;
 	volume_kind: string;
 	storage_class: string;
+	image_type?: string;
+	attachment_id?: string | null;
+	resize_operation_id?: string | null;
+	resize_to_bytes?: number | null;
+	online_resize_gate?: OnlineResizeGate | null;
 	last_task: string;
 	recent_tasks: RelatedTask[];
 	/** #1258: null/undefined means no disk QoS configured. */

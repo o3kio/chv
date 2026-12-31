@@ -102,8 +102,12 @@ pub enum VolumeCommands {
     },
     /// Resize a standalone data volume (capacity in GiB)
     ///
-    /// Core-managed resize is qualified only for detached local raw data
-    /// volumes, growth-only, and requires a positive expected_generation.
+    /// Core-managed offline resize is qualified only for detached local raw
+    /// data volumes, growth-only, and requires a positive expected_generation.
+    /// `--online` is the capability-gated #1203 path for a local raw `data`
+    /// volume attached to a strictly Running VM and requires the durable
+    /// `--attachment-id` reported by `/v1/volumes/get`; it fails closed unless
+    /// the owning node durably advertises `online-volume-resize`.
     Resize {
         /// Volume identifier
         volume_id: String,
@@ -114,6 +118,14 @@ pub enum VolumeCommands {
         /// resize; omitted lets the legacy path proceed without fencing)
         #[arg(long, value_name = "GENERATION")]
         expected_generation: Option<u64>,
+        /// #1203: request online growth for an attached volume on a running VM.
+        /// Fails closed unless the durable online_resize_gate is supported.
+        #[arg(long)]
+        online: bool,
+        /// #1203: durable attachment identity (required with --online; never
+        /// derived from the volume id)
+        #[arg(long, value_name = "ID")]
+        attachment_id: Option<String>,
         /// Wait for the resize task to reach a terminal status
         #[arg(long)]
         wait: bool,
@@ -449,6 +461,8 @@ pub async fn execute_with_confirmation(
             volume_id,
             size,
             expected_generation,
+            online,
+            attachment_id,
             wait,
             timeout,
         } => {
@@ -461,8 +475,32 @@ pub async fn execute_with_confirmation(
                 }
                 other => other,
             };
+            let attachment_id =
+                super::validate_online_resize_flags(&volume_id, online, attachment_id.as_deref())?;
+            if online && expected_generation.is_none() {
+                return Err(CliError::Usage(
+                    "--online resize requires a positive --expected-generation (core-managed resize fences on the durable desired generation)"
+                        .into(),
+                ));
+            }
             let deadline = if wait {
                 Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let online_attachment_id = if let Some(attachment_id) = attachment_id.as_deref() {
+                // #1203: never send online intent based on a stale or absent
+                // read projection; the durable capability/authority/scope/VM
+                // gate is checked before the mutation, and the server remains
+                // authoritative for admission.
+                let volume_view = client
+                    .post("/v1/volumes/get", &json!({ "volume_id": volume_id }))
+                    .await?;
+                let summary = volume_view
+                    .get("summary")
+                    .ok_or_else(|| CliError::Parse("unexpected /v1/volumes/get shape".into()))?;
+                super::verify_online_resize_gate(summary, &volume_id, attachment_id)?;
+                Some(attachment_id)
             } else {
                 None
             };
@@ -475,11 +513,26 @@ pub async fn execute_with_confirmation(
             if let Some(generation) = expected_generation {
                 body["expected_generation"] = json!(generation);
             }
+            if let Some(attachment_id) = online_attachment_id {
+                body["online"] = json!(true);
+                body["attachment_id"] = json!(attachment_id);
+            }
             let resp = client.post("/v1/volumes/mutate", &body).await?;
-            output::print_status(
-                format,
-                format!("Volume {volume_id} resize accepted{}.", task_suffix(&resp)),
-            );
+            if online {
+                output::print_status(
+                    format,
+                    format!(
+                        "Volume {volume_id} online resize accepted{}; this is acceptance, not completion.",
+                        task_suffix(&resp)
+                    ),
+                );
+                output::print_status(format, super::ONLINE_RESIZE_ACCEPTED_NOTE);
+            } else {
+                output::print_status(
+                    format,
+                    format!("Volume {volume_id} resize accepted{}.", task_suffix(&resp)),
+                );
+            }
             super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
         VolumeCommands::Snapshot { volume_id, name } => {
