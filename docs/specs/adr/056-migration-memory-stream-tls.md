@@ -695,15 +695,24 @@ CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open without it):
   absent TLS (inside/decapsulated from the operator tunnel or on the exclusive
   migration segment before encapsulation) shows TLS records and **no plaintext
   guest memory**.
-- TCP `local_precopy` (pause-first disk+memory) migration succeeds with TLS on
-  both sides through the same CH v53 `tls_dir` path, with the same guest memory
-  canary and packet-capture proof showing TLS records and **no plaintext guest
-  memory**, plus preflight refusal, mismatched-CA handshake failure with the
-  source running/resumable, and attributable logs on that path. This leg is
-  recorded separately; shared-storage evidence does not substitute for it. If
-  the `local_precopy` case is not recorded, `local_precopy` `tcp:` TLS remains
-  explicitly unqualified/blocked and no encrypted-migration claim may cover that
-  path.
+- TCP `local_precopy` (pause-first disk+memory) migration. Per the approved
+  2026-12-31 issue #1399 limitation decision
+  ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
+  Core-managed pause-first `local_precopy` is out of current Core-managed
+  qualification scope, and the separate `local_precopy` `tcp:` leg is not a
+  prerequisite for Core-managed `shared_storage_memory` qualification, #1246
+  closure, or a conditional pin decision. `local_precopy` `tcp:` TLS remains
+  explicitly unqualified/blocked and no encrypted-migration claim covers that
+  path; shared-storage evidence does not substitute for it. If a future claim
+  or Core-managed `local_precopy` path is pursued, it requires its own
+  separately recorded nested-KVM qualification leg through the same CH v53
+  `tls_dir` path, with the same guest memory canary and packet-capture proof
+  showing TLS records and **no plaintext guest memory**, plus preflight
+  refusal, mismatched-CA handshake failure with the source running/resumable,
+  and attributable logs on that path. Any future Core-managed `local_precopy`
+  support or encrypted-migration claim for that path requires a separate
+  ADR/security decision and its own separately recorded nested-KVM qualification
+  evidence.
 - Missing/invalid/expired material refusal before journaling/intent with VM
   untouched; mismatched-CA runtime handshake failure with source running/
   resumable and attributable logs; rotation during in-flight transfer; `unix:`

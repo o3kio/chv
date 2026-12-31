@@ -307,10 +307,18 @@ does not qualify or authorize an encrypted-migration support claim.
   `local_precopy` `tcp:` paths separately (nested-KVM packet capture showing
   TLS records and no plaintext guest memory, plus the preflight/refusal,
   mismatched-CA handshake/source-running, rotation, and `unix:` checks).
-  Shared-storage evidence does not qualify the `local_precopy` path; until
-  separate evidence for `local_precopy` is recorded under `docs/evidence/`,
-  `local_precopy` `tcp:` TLS remains explicitly unqualified/blocked and no
-  encrypted-migration claim may cover it.
+  Shared-storage evidence does not qualify the `local_precopy` path; absence of
+  separate `local_precopy` evidence keeps `local_precopy` `tcp:` TLS explicitly
+  unqualified/blocked and no encrypted-migration claim may cover it. Per the
+  approved 2026-12-31 issue #1399 limitation decision
+  ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
+  Core-managed pause-first `local_precopy` is out of current Core-managed
+  qualification scope and the separate `local_precopy` `tcp:` leg is not a
+  prerequisite for Core-managed `shared_storage_memory` qualification, #1246
+  closure, or a conditional pin decision. Any future Core-managed
+  `local_precopy` support or encrypted-migration claim for that path requires a
+  separate ADR/security decision and its own separately recorded nested-KVM
+  qualification evidence.
 
 ## 4. Data model and invariants
 
@@ -658,5 +666,14 @@ Cutover:
    CH v53 runtime assumptions in ADR-056 §12 and nested-KVM packet-capture
    qualification have not been recorded; the implementation remains
    unqualified. Qualification evidence must cover `shared_storage_memory` and
-   `local_precopy` `tcp:` paths separately; absence of `local_precopy`
-   evidence keeps that path explicitly unqualified/blocked.
+   `local_precopy` `tcp:` paths separately; shared-storage evidence does not
+   qualify `local_precopy`, and absence of `local_precopy` evidence keeps that
+   path explicitly unqualified/blocked with no encrypted-migration claim
+   covering it. Per the approved 2026-12-31 issue #1399 limitation decision
+   ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
+   Core-managed pause-first `local_precopy` is out of current Core-managed
+   qualification scope and that separate `local_precopy` `tcp:` leg is not a
+   prerequisite for Core-managed shared-storage qualification, #1246 closure,
+   or a conditional pin decision; any future Core-managed `local_precopy`
+   support or encrypted-migration claim for that path requires a separate
+   ADR/security decision and its own separately recorded evidence.

@@ -281,16 +281,20 @@ Constraints verified during analysis:
 - Update or add a dated addendum/linked evidence file; preserve the Wave 6
   evidence document as historical record. Record exact commits, binary hashes,
   commands, logs, captures, canary checks, state transitions, and non-claims.
-  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
-    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
-    would track `local_precopy` `tcp:` separately as unqualified/blocked and
-    not a shared-storage prerequisite after maintainer approval and required
-    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
-    limitation disposition); `#1246` closure still requires the separate
-    evidence or accepted limitation disposition. The L1b requirement above is
-    historical/current-acceptance text as of its date and remains in force
-    until that approval/amendment is recorded; this note does not rewrite
-    historical evidence.
+  - **2026-12-31 scope note (approved and effective 2026-12-31):** the
+    [approved issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    (approved by maintainer `senolcolak`,
+    [decision comment](https://github.com/o3kio/chv/issues/1399#issuecomment-8266932078))
+    records Core-managed pause-first `local_precopy` as out of current
+    Core-managed qualification scope and tracks `local_precopy` `tcp:` separately
+    as unqualified/blocked with no encrypted-migration claim, not a shared-storage
+    prerequisite; the authoritative ADR-056 §11 / cluster spec §14 item 6 /
+    contract §3.5/§11 item 6 amendments are recorded in the 2026-12-31 docs PR.
+    `#1246` closure no longer requires the separate `local_precopy` evidence under
+    this accepted limitation but remains open/unqualified until its other gates
+    pass; open follow-up #1416 tracks the `receiver_url` CLI/BFF carrier. The
+    L1b requirement above is preserved as historical/current-acceptance text as
+    of its date; this note does not rewrite historical evidence.
 - Re-run the automated test set from Wave 6 L2 and record results separately
   from live evidence.
 
