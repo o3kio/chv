@@ -592,6 +592,22 @@ pub enum Promotion {
     StillPrepared,
 }
 
+/// Exact promoted destination write grant resolved for the witness-promotion
+/// confirmation open (#1395, `live-migration-cluster-spec` §5.6 item 6).
+///
+/// The destination presents this grant on a normal, lease-bearing `OpenVolume`
+/// after promotion so stord can idempotently rewrite the export witness from
+/// `held@E` (source) to `held@E+1` (destination) without closing or releasing
+/// the promoted standby handle first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedStandbyOpen {
+    pub volume_id: String,
+    pub backend_class: String,
+    pub locator: String,
+    pub options: HashMap<String, String>,
+    pub lease: stord_proto::VolumeLeaseGrant,
+}
+
 /// Local accounting for one committed epoch.
 ///
 /// `live_opens` and `release_pending` are deliberately separate. A failed
@@ -1470,6 +1486,142 @@ impl VolumeLeaseManager {
         drop(transition_lock);
         self.reclaim_volume_lock(volume_id).await;
         outcome
+    }
+
+    /// Resolve the exact promoted destination write grant for the
+    /// witness-promotion confirmation open (#1395).
+    ///
+    /// Called only after [`Self::promote_or_verify_prepared`] returned
+    /// [`Promotion::Promoted`]. Re-validates the cached ordinary write hint
+    /// and the CP row (active, this node, hint epoch, unexpired) and returns
+    /// the exact locator/options plus the persisted promoted operation id as
+    /// the stord lease grant. Any mismatch fails closed and clears the pending
+    /// promoted epoch; the cached hint is retained for renewal/enforcement.
+    pub async fn resolve_promoted_standby_open(
+        &self,
+        volume_id: &str,
+    ) -> Result<PromotedStandbyOpen, ChvError> {
+        let transition_lock = self.volume_lock(volume_id);
+        let outcome = {
+            let _transition = transition_lock.clone().lock_owned().await;
+            self.resolve_promoted_standby_open_under_lock(volume_id)
+                .await
+        };
+        drop(transition_lock);
+        self.reclaim_volume_lock(volume_id).await;
+        outcome
+    }
+
+    async fn resolve_promoted_standby_open_under_lock(
+        &self,
+        volume_id: &str,
+    ) -> Result<PromotedStandbyOpen, ChvError> {
+        let hint = {
+            let cache = self.cache.lock().await;
+            cache.volume_leases.get(volume_id).cloned()
+        };
+        let Some(hint) = hint else {
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                "no cached promoted write hint exists for witness confirmation".to_string(),
+            ));
+        };
+        if hint.node_id != self.node_id {
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                format!(
+                    "cached promoted hint is owned by another node ({})",
+                    hint.node_id
+                ),
+            ));
+        }
+        if hint.is_prepared() {
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                "cached hint is still a prepared handoff ticket, not a promoted write grant"
+                    .to_string(),
+            ));
+        }
+        if hint.handed_off {
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                "cached hint is a handed-off source ticket, not this destination's promoted grant"
+                    .to_string(),
+            ));
+        }
+        if hint.backend_class != "nfs" || hint.locator.trim().is_empty() {
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                format!(
+                    "cached promoted hint requires an nfs locator for witness confirmation (class {:?}, locator {:?})",
+                    hint.backend_class, hint.locator
+                ),
+            ));
+        }
+        if hint.operation_id.trim().is_empty() {
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                "cached promoted hint carries no operation id for the stord lease grant"
+                    .to_string(),
+            ));
+        }
+        let row = match self.authority.get(volume_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+                return Err(promoted_authority_refusal(
+                    volume_id,
+                    &self.node_id,
+                    "the control plane has no live lease row".to_string(),
+                ));
+            }
+            Err(error) => {
+                self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+                return Err(error);
+            }
+        };
+        let now_unix_ms = chv_common::now_unix_ms();
+        if let Err(reason) =
+            validate_active_promoted_row(&row, volume_id, &self.node_id, hint.epoch, now_unix_ms)
+        {
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return Err(promoted_authority_refusal(volume_id, &self.node_id, reason));
+        }
+        if row.operation_id != hint.operation_id {
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                format!(
+                    "the live lease operation id {:?} differs from the promoted hint operation id {:?}",
+                    row.operation_id, hint.operation_id
+                ),
+            ));
+        }
+        self.ensure_promoted_accounting(volume_id, &hint).await;
+        Ok(PromotedStandbyOpen {
+            volume_id: volume_id.to_string(),
+            backend_class: hint.backend_class,
+            locator: hint.locator,
+            options: hint.options,
+            lease: stord_proto::VolumeLeaseGrant {
+                lease_epoch: hint.epoch,
+                lease_holder_node_id: self.node_id.clone(),
+                lease_operation_id: hint.operation_id,
+                lease_expires_unix_ms: row.expires_unix_ms,
+            },
+        })
     }
 
     async fn promote_prepared_under_lock(
@@ -2434,14 +2586,22 @@ impl VolumeLeaseManager {
         hint: &LeaseRecordHint,
         reason: &str,
     ) -> Result<(), ChvError> {
+        let mut removed = false;
         {
             let mut cache = self.cache.lock().await;
-            let still_handed_off = cache
-                .volume_leases
-                .get(volume_id)
-                .is_some_and(|current| current.epoch == hint.epoch && current.handed_off);
+            let still_handed_off = cache.volume_leases.get(volume_id).is_some_and(|current| {
+                current.epoch == hint.epoch
+                    && current.node_id == self.node_id
+                    && current.operation_id == hint.operation_id
+                    && current.handed_off
+            });
             if still_handed_off {
                 cache.volume_leases.remove(volume_id);
+                // The source's local handle record is retired with the
+                // handed-off hint; no CP or witness authority is touched.
+                // Never remove a newer grant's handle.
+                cache.volume_handles.remove(volume_id);
+                removed = true;
                 if let Some(path) = &self.cache_path {
                     if let Err(error) = cache.save(path).await {
                         tracing::warn!(
@@ -2454,17 +2614,19 @@ impl VolumeLeaseManager {
                 }
             }
         }
-        lock_unpoisoned(&self.open_epochs).remove(volume_id);
-        lock_unpoisoned(&self.prepared_opens).remove(volume_id);
-        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
-        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
-        tracing::info!(
-            volume_id,
-            epoch = hint.epoch,
-            node = %self.node_id,
-            reason,
-            "removed a handed-off volume lease hint without a CP or witness release"
-        );
+        if removed {
+            lock_unpoisoned(&self.open_epochs).remove(volume_id);
+            lock_unpoisoned(&self.prepared_opens).remove(volume_id);
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
+            tracing::info!(
+                volume_id,
+                epoch = hint.epoch,
+                node = %self.node_id,
+                reason,
+                "removed a handed-off volume lease hint without a CP or witness release"
+            );
+        }
         Ok(())
     }
 
@@ -2751,6 +2913,16 @@ impl VolumeLeaseManager {
         }
     }
 
+    /// Volume ids the durable cache attachment projection currently associates
+    /// with `vm_id` (E09 source retirement discovery).
+    pub async fn attached_volume_ids(&self, vm_id: &str) -> Vec<String> {
+        let cache = self.cache.lock().await;
+        cache
+            .vm_attachment_state(vm_id)
+            .map(|state| state.volume_ids.clone())
+            .unwrap_or_default()
+    }
+
     /// Mark every write hint for the volumes attached to `vm_id` as handed
     /// off (E09).
     ///
@@ -2762,12 +2934,29 @@ impl VolumeLeaseManager {
     ///
     /// Returns the number of hints that were newly marked.
     pub async fn mark_handed_off(&self, vm_id: &str) -> usize {
+        self.mark_handed_off_with_volumes(vm_id, &[]).await
+    }
+
+    /// [`Self::mark_handed_off`] plus explicit volume ids discovered outside
+    /// the cache projection (for example from stord's session table after a
+    /// restart where the in-memory side-effect handles are gone).
+    pub async fn mark_handed_off_with_volumes(
+        &self,
+        vm_id: &str,
+        extra_volume_ids: &[String],
+    ) -> usize {
         let volume_ids = {
             let cache = self.cache.lock().await;
-            cache
+            let mut volume_ids = cache
                 .vm_attachment_state(vm_id)
                 .map(|state| state.volume_ids.clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            for volume_id in extra_volume_ids {
+                if !volume_ids.contains(volume_id) {
+                    volume_ids.push(volume_id.clone());
+                }
+            }
+            volume_ids
         };
         if volume_ids.is_empty() {
             tracing::debug!(vm_id, "no attached volumes to mark handed off");
@@ -2779,9 +2968,10 @@ impl VolumeLeaseManager {
             let Some(hint) = cache.volume_leases.get_mut(volume_id) else {
                 continue;
             };
-            // A prepared ticket is a destination concept; only a write hint
+            // A prepared ticket is a destination concept and a foreign hint
+            // belongs to another node; only this node's ordinary write hint
             // can be the source's authority at E.
-            if hint.is_prepared() || hint.handed_off {
+            if hint.node_id != self.node_id || hint.is_prepared() || hint.handed_off {
                 continue;
             }
             hint.handed_off = true;
@@ -2807,6 +2997,40 @@ impl VolumeLeaseManager {
             "marked attached volume lease hints as handed off after a successful send"
         );
         marked
+    }
+
+    /// Forget handed-off source hints and their local accounting without
+    /// contacting the control plane or releasing the stord export witness
+    /// (#1395, E09).
+    ///
+    /// Only hints already marked `handed_off` are forgotten; ordinary write
+    /// and prepared destination hints are never touched. Idempotent across
+    /// restarts and replay: absent/handed-off hints are skipped safely.
+    pub async fn forget_handed_off_hints(&self, volume_ids: &[String], reason: &str) -> usize {
+        let mut forgotten = 0usize;
+        for volume_id in volume_ids {
+            let transition_lock = self.volume_lock(volume_id);
+            let outcome = {
+                let _transition = transition_lock.clone().lock_owned().await;
+                let hint = {
+                    let cache = self.cache.lock().await;
+                    cache.volume_leases.get(volume_id).cloned()
+                };
+                match hint {
+                    Some(hint) if hint.handed_off && hint.node_id == self.node_id => self
+                        .forget_handed_off_hint(volume_id, &hint, reason)
+                        .await
+                        .map(|()| true),
+                    _ => Ok(false),
+                }
+            };
+            drop(transition_lock);
+            self.reclaim_volume_lock(volume_id).await;
+            if outcome.unwrap_or(false) {
+                forgotten += 1;
+            }
+        }
+        forgotten
     }
 
     /// Snapshot of the cached lease hints, used by the renewal loop so no
@@ -6802,5 +7026,490 @@ mod tests {
             !cache.lock().await.volume_leases.contains_key("vol-write"),
             "only the local hint is forgotten"
         );
+    }
+
+    /// #1395 destination witness confirmation: after promotion, resolving the
+    /// promoted open returns the exact cached locator/options and promoted
+    /// grant (destination holder, `E+1`, persisted promoted operation id,
+    /// CP row expiry) without releasing CP or witness authority.
+    #[tokio::test]
+    async fn resolve_promoted_standby_open_returns_exact_promoted_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let now = chv_common::now_unix_ms();
+        let acquire_expires = now + crate::volume_lease_renewal::LEASE_TTL_MS;
+        let row_expires = acquire_expires + 5_000;
+        let options = HashMap::from([
+            ("nfs_mount_path".to_string(), "/mnt/chv-shared".to_string()),
+            ("image_type".to_string(), "raw".to_string()),
+            ("migratable".to_string(), "true".to_string()),
+        ]);
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            prepared.operation_id = "op-prepare".to_string();
+            prepared.expires_unix_ms = acquire_expires;
+            prepared.options = options.clone();
+            cache.volume_leases.insert("vol-1".to_string(), prepared);
+        }
+        let authority = Arc::new(MockAuthority::default());
+        let mut promotion = current_lease("vol-1", "node-1", 8);
+        promotion.operation_id = "legacy-source-op".to_string();
+        promotion.expires_unix_ms = acquire_expires;
+        *authority.acquire_result.lock().unwrap() = Some(Ok(promotion));
+        let mut row = current_lease("vol-1", "node-1", 8);
+        row.operation_id = "legacy-source-op".to_string();
+        row.expires_unix_ms = row_expires;
+        *authority.get_row.lock().unwrap() = Some(row);
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        let promoted = manager
+            .resolve_promoted_standby_open("vol-1")
+            .await
+            .expect("promoted grant resolves for witness confirmation");
+        assert_eq!(promoted.volume_id, "vol-1");
+        assert_eq!(promoted.backend_class, "nfs");
+        assert_eq!(promoted.locator, nfs_locator());
+        assert_eq!(promoted.options, options);
+        assert_eq!(
+            promoted.lease,
+            grant_for("node-1", "legacy-source-op", 8, row_expires),
+            "the grant carries the CP expiry and the persisted promoted operation id"
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            1,
+            "resolving the promoted open must not acquire another lease"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "witness confirmation never releases CP authority"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "witness confirmation never releases the export witness"
+        );
+        let cached = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint is retained");
+        assert_eq!(cached.epoch, 8);
+        assert_eq!(cached.operation_id, "legacy-source-op");
+        assert!(!cached.is_prepared());
+        assert!(!cached.handed_off);
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert_eq!(reloaded.volume_leases.get("vol-1").unwrap().epoch, 8);
+    }
+
+    /// #1395 destination witness confirmation fails closed for every cached
+    /// hint shape that is not this node's ordinary promoted NFS write grant,
+    /// clears any pending promoted accounting epoch, and keeps the hint.
+    #[tokio::test]
+    async fn resolve_promoted_standby_open_refuses_non_promoted_hints_without_release() {
+        let base = hint("vol-1", 8, "nfs");
+        let mut prepared = base.clone();
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        let mut foreign = base.clone();
+        foreign.node_id = "node-2".to_string();
+        let mut handed_off = base.clone();
+        handed_off.handed_off = true;
+        let mut local = base.clone();
+        local.backend_class = "local".to_string();
+        let mut empty_locator = base.clone();
+        empty_locator.locator = "  ".to_string();
+        let mut empty_operation = base.clone();
+        empty_operation.operation_id = "  ".to_string();
+        let cases = [
+            ("prepared", prepared),
+            ("foreign", foreign),
+            ("handed_off", handed_off),
+            ("local", local),
+            ("empty_locator", empty_locator),
+            ("empty_operation", empty_operation),
+        ];
+        for (label, cached) in cases {
+            let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 8)));
+            let witness = Arc::new(MockWitness::default());
+            let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .insert("vol-1".to_string(), cached.clone());
+            let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+            manager
+                .pending_promoted_epochs
+                .lock()
+                .unwrap()
+                .insert("vol-1".to_string(), 8);
+            let error = manager
+                .resolve_promoted_standby_open("vol-1")
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(
+                    &error,
+                    ChvError::LeaseRefused { code, .. } if code == "NFS_LEASE_FENCED"
+                ),
+                "{label}: expected fail-closed NFS_LEASE_FENCED, got {error:?}"
+            );
+            assert!(
+                manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+                "{label}: failure must clear pending promoted accounting"
+            );
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1"),
+                Some(&cached),
+                "{label}: the cached hint is retained for renewal/enforcement"
+            );
+            assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+            assert!(authority.releases.lock().unwrap().is_empty());
+            assert!(witness.releases.lock().unwrap().is_empty());
+        }
+    }
+
+    /// #1395 destination witness confirmation also fails closed when the live
+    /// CP row is missing, unavailable, foreign, at another epoch, fenced,
+    /// or expired; pending promoted accounting is cleared and authority kept.
+    #[tokio::test]
+    async fn resolve_promoted_standby_open_refuses_mismatched_cp_rows_without_release() {
+        let base_hint = {
+            let mut h = hint("vol-1", 8, "nfs");
+            h.operation_id = "legacy-source-op".to_string();
+            h
+        };
+        let mut foreign_row = current_lease("vol-1", "node-2", 8);
+        foreign_row.operation_id = "legacy-source-op".to_string();
+        let mut wrong_epoch = current_lease("vol-1", "node-1", 9);
+        wrong_epoch.operation_id = "legacy-source-op".to_string();
+        let mut fenced = current_lease("vol-1", "node-1", 8);
+        fenced.operation_id = "legacy-source-op".to_string();
+        fenced.state = proto::VolumeLeaseState::Fenced as i32;
+        let mut expired = current_lease("vol-1", "node-1", 8);
+        expired.operation_id = "legacy-source-op".to_string();
+        expired.expires_unix_ms = chv_common::now_unix_ms() - 1;
+        let mut wrong_operation = current_lease("vol-1", "node-1", 8);
+        wrong_operation.operation_id = "different-op".to_string();
+
+        enum RowCase {
+            Row(proto::VolumeLease),
+            Missing,
+            Error,
+        }
+        let cases = [
+            ("foreign owner", RowCase::Row(foreign_row)),
+            ("wrong epoch", RowCase::Row(wrong_epoch)),
+            ("fenced", RowCase::Row(fenced)),
+            ("expired", RowCase::Row(expired)),
+            ("different operation", RowCase::Row(wrong_operation)),
+            ("missing", RowCase::Missing),
+            ("cp unavailable", RowCase::Error),
+        ];
+        for (label, case) in cases {
+            let authority = Arc::new(MockAuthority::default());
+            match case {
+                RowCase::Row(row) => *authority.get_row.lock().unwrap() = Some(row),
+                RowCase::Missing => {
+                    *authority.get_result.lock().unwrap() = Some(None);
+                }
+                RowCase::Error => {
+                    *authority.get_error.lock().unwrap() =
+                        Some(ChvError::ControlPlaneUnavailable {
+                            reason: "cp down".to_string(),
+                        });
+                }
+            }
+            let witness = Arc::new(MockWitness::default());
+            let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .insert("vol-1".to_string(), base_hint.clone());
+            let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+            manager
+                .pending_promoted_epochs
+                .lock()
+                .unwrap()
+                .insert("vol-1".to_string(), 8);
+            let error = manager
+                .resolve_promoted_standby_open("vol-1")
+                .await
+                .expect_err(label);
+            match (label, &error) {
+                ("cp unavailable", ChvError::ControlPlaneUnavailable { .. }) => {}
+                (_, ChvError::LeaseRefused { code, .. }) => {
+                    assert_eq!(code, "NFS_LEASE_FENCED", "{label}: {error}")
+                }
+                _ => panic!("{label}: unexpected error shape {error:?}"),
+            }
+            assert!(
+                manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+                "{label}: failure must clear pending promoted accounting"
+            );
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1"),
+                Some(&base_hint),
+                "{label}: promoted hint remains cached"
+            );
+            assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+            assert!(authority.releases.lock().unwrap().is_empty());
+            assert!(witness.releases.lock().unwrap().is_empty());
+        }
+    }
+
+    /// #1395 / E09 source retirement: forget handed-off source hints and
+    /// local handle/accounting state without contacting the CP or releasing
+    /// the export witness, leave ordinary/prepared/foreign hints alone, and
+    /// replay idempotently across a restart without removing a newer grant's
+    /// handle.
+    #[tokio::test]
+    async fn forget_handed_off_hints_retires_source_state_without_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let authority = Arc::new(MockAuthority::default());
+        let witness = Arc::new(MockWitness::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.observe_vm_attachment(
+                "vm-1",
+                &[
+                    "vol-write".to_string(),
+                    "vol-prepared".to_string(),
+                    "vol-only-projection".to_string(),
+                    "vol-foreign".to_string(),
+                ],
+                &[],
+            );
+            cache
+                .volume_leases
+                .insert("vol-write".to_string(), hint("vol-write", 7, "nfs"));
+            let mut prepared = hint("vol-prepared", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache
+                .volume_leases
+                .insert("vol-prepared".to_string(), prepared);
+            let mut foreign = hint("vol-foreign", 7, "nfs");
+            foreign.node_id = "node-2".to_string();
+            cache
+                .volume_leases
+                .insert("vol-foreign".to_string(), foreign);
+            cache
+                .volume_handles
+                .insert("vol-write".to_string(), "handle-source".to_string());
+            cache
+                .volume_handles
+                .insert("vol-prepared".to_string(), "handle-prepared".to_string());
+            cache
+                .volume_handles
+                .insert("vol-foreign".to_string(), "handle-foreign".to_string());
+        }
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        manager.open_epochs.lock().unwrap().insert(
+            "vol-write".to_string(),
+            OpenGrant {
+                epoch: 7,
+                live_opens: 1,
+                release_pending: false,
+                last_release_error: None,
+                attached_vms: HashSet::from(["vm-1".to_string()]),
+            },
+        );
+
+        let attached = manager.attached_volume_ids("vm-1").await;
+        assert!(attached.contains(&"vol-write".to_string()));
+        assert!(attached.contains(&"vol-only-projection".to_string()));
+        assert_eq!(manager.mark_handed_off("vm-1").await, 1);
+        assert!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-write")
+                .unwrap()
+                .handed_off
+        );
+        assert_eq!(manager.mark_handed_off("vm-1").await, 0);
+
+        let requests_for_volumes = [
+            "vol-write".to_string(),
+            "vol-prepared".to_string(),
+            "vol-foreign".to_string(),
+            "vol-missing".to_string(),
+        ];
+        assert_eq!(
+            manager
+                .forget_handed_off_hints(&requests_for_volumes, "migration_source_handoff")
+                .await,
+            1,
+            "only this node's handed-off write hint is forgotten"
+        );
+        {
+            let cache = cache.lock().await;
+            assert!(!cache.volume_leases.contains_key("vol-write"));
+            assert!(cache
+                .volume_leases
+                .get("vol-prepared")
+                .unwrap()
+                .is_prepared());
+            let foreign = cache.volume_leases.get("vol-foreign").unwrap();
+            assert_eq!(foreign.node_id, "node-2");
+            assert!(
+                !foreign.handed_off,
+                "another node's attached hint must not be marked handed off"
+            );
+            assert!(
+                !cache.volume_handles.contains_key("vol-write"),
+                "the source local handle record is removed with the hint"
+            );
+            assert_eq!(
+                cache.volume_handles.get("vol-prepared").map(String::as_str),
+                Some("handle-prepared"),
+                "non-handed-off handles are untouched"
+            );
+            assert_eq!(
+                cache.volume_handles.get("vol-foreign").map(String::as_str),
+                Some("handle-foreign"),
+                "foreign handles are untouched"
+            );
+        }
+        assert!(
+            !manager
+                .open_epochs
+                .lock()
+                .unwrap()
+                .contains_key("vol-write"),
+            "local open accounting is removed with the handed-off hint"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert!(!reloaded.volume_leases.contains_key("vol-write"));
+        assert!(!reloaded.volume_handles.contains_key("vol-write"));
+        assert!(reloaded.volume_leases.contains_key("vol-prepared"));
+
+        // A volume discovered only from stord's session table after a restart
+        // (outside the projection) is marked and retired via the explicit ids.
+        {
+            let mut cache = cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-session-only".to_string(),
+                hint("vol-session-only", 7, "nfs"),
+            );
+            cache
+                .volume_handles
+                .insert("vol-session-only".to_string(), "handle-session".to_string());
+        }
+        assert_eq!(
+            manager
+                .mark_handed_off_with_volumes("vm-1", &["vol-session-only".to_string()])
+                .await,
+            1
+        );
+        assert_eq!(
+            manager
+                .forget_handed_off_hints(&["vol-session-only".to_string()], "retire")
+                .await,
+            1
+        );
+        assert!(!cache
+            .lock()
+            .await
+            .volume_leases
+            .contains_key("vol-session-only"));
+        assert!(!cache
+            .lock()
+            .await
+            .volume_handles
+            .contains_key("vol-session-only"));
+
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "source retirement must never send a stale CP release"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "source retirement must never release the destination's export witness"
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            0,
+            "source retirement must not contact the CP at all"
+        );
+        assert!(authority.requests.lock().unwrap().is_empty());
+
+        // Restart with the persisted cache and replay: idempotent no-op with
+        // no CP/witness traffic.
+        drop(manager);
+        let restarted_cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let restarted = manager_with(
+            authority.clone(),
+            witness.clone(),
+            restarted_cache.clone(),
+            Some(cache_path.clone()),
+        );
+        assert_eq!(
+            restarted
+                .forget_handed_off_hints(&requests_for_volumes, "replay")
+                .await,
+            0
+        );
+        assert_eq!(
+            restarted
+                .forget_handed_off_hints(&["vol-session-only".to_string()], "replay")
+                .await,
+            0
+        );
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(witness.releases.lock().unwrap().is_empty());
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+
+        // A newer ordinary grant's handle at the same volume id must survive a
+        // stale replay of the old handed-off cleanup.
+        {
+            let mut cache = restarted_cache.lock().await;
+            cache
+                .volume_leases
+                .insert("vol-write".to_string(), hint("vol-write", 8, "nfs"));
+            cache
+                .volume_handles
+                .insert("vol-write".to_string(), "handle-new".to_string());
+        }
+        assert_eq!(
+            restarted
+                .forget_handed_off_hints(&["vol-write".to_string()], "stale replay")
+                .await,
+            0
+        );
+        {
+            let cache = restarted_cache.lock().await;
+            assert_eq!(cache.volume_leases.get("vol-write").unwrap().epoch, 8);
+            assert_eq!(
+                cache.volume_handles.get("vol-write").map(String::as_str),
+                Some("handle-new")
+            );
+        }
     }
 }

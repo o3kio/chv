@@ -11314,6 +11314,39 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Retire this source node's local epoch-`E` migration volume hints and
+    /// stord handles after a successful send (#1395, ADR-033 §5 step 7).
+    ///
+    /// Best-effort: retirement failure must never block or reverse a durable
+    /// handoff, and re-running on forward completion/completed replay retries
+    /// it idempotently. It never contacts the control plane or releases the
+    /// witness at stale `E`, and never touches `E+1`.
+    async fn retire_source_migration_volumes(&self, vm_id: &VmId, op_id: &str, context: &str) {
+        match self
+            .resources
+            .retire_migration_source_volumes(vm_id.as_str(), Some(op_id))
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    context,
+                    "retired source migration volume hints and local stord handles"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    context,
+                    error = %error,
+                    "source migration volume retirement failed; post-send replay will retry"
+                );
+            }
+        }
+    }
+
     async fn migrate_vm_source(
         &self,
         operation: &OperationJournalEntry,
@@ -11335,6 +11368,12 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
+                self.retire_source_migration_volumes(
+                    &vm_id,
+                    operation_id.as_str(),
+                    "completed source replay",
+                )
+                .await;
                 let result = self
                     .drain_completed_migration_cancellation(&authority, &operation_id)
                     .await;
@@ -11343,6 +11382,14 @@ impl CloudHypervisorCoreRuntime {
                         .await;
                 }
                 return result;
+            }
+            if record.send_invoked_at.is_some() {
+                self.retire_source_migration_volumes(
+                    &vm_id,
+                    operation_id.as_str(),
+                    "terminal post-send source replay",
+                )
+                .await;
             }
             self.drain_terminal_pre_send_migration_cancellation(&authority, &operation_id, &record)
                 .await?;
@@ -11357,6 +11404,12 @@ impl CloudHypervisorCoreRuntime {
         // are both durable, replay completes the source idempotently without
         // re-running live preflight or sending again.
         if record.send_invoked_at.is_some() && record.cutover_observed_at.is_some() {
+            self.retire_source_migration_volumes(
+                &vm_id,
+                operation_id.as_str(),
+                "source forward completion",
+            )
+            .await;
             let completion = if record.local_phase == MigrationPhase::NeedsAttention {
                 authority
                     .resolve_migration_needs_attention_forward_complete(
@@ -11433,6 +11486,14 @@ impl CloudHypervisorCoreRuntime {
         // withholds consumption so operator finalization and terminal replay
         // can drain it as PreSendRollback once the record is resolved.
         if record.local_phase == MigrationPhase::NeedsAttention {
+            if record.send_invoked_at.is_some() {
+                self.retire_source_migration_volumes(
+                    &vm_id,
+                    operation_id.as_str(),
+                    "source post-send NeedsAttention replay",
+                )
+                .await;
+            }
             let failure = Self::source_requested_failure(&record);
             if Self::migration_pre_send_boundary_reached(&record) {
                 if let Err(error) = self
@@ -11461,6 +11522,12 @@ impl CloudHypervisorCoreRuntime {
         // cutover). Without cutover proof, park in NeedsAttention/CutoverUnknown
         // for bounded inspection and never resume the source.
         if record.send_invoked_at.is_some() {
+            self.retire_source_migration_volumes(
+                &vm_id,
+                operation_id.as_str(),
+                "source send-invoked replay",
+            )
+            .await;
             let failure = RuntimeFailure::MigrationCutoverUnknown;
             warn!(
                 migration_id = migration_id.as_str(),
@@ -11900,6 +11967,17 @@ impl CloudHypervisorCoreRuntime {
 
         match send_result {
             Ok(()) => {
+                // #1395: the send succeeded, so the CP is handing the volume to
+                // the destination at E+1. Retire this source node's stale E
+                // hints/local handles BEFORE cutover-proof persistence so even
+                // a NeedsAttention persistence failure cannot leave renewal
+                // reacting to NFS_LEASE_STALE or a lingering source handle.
+                self.retire_source_migration_volumes(
+                    &vm_id,
+                    operation_id.as_str(),
+                    "source send success",
+                )
+                .await;
                 // Persist cutover proof before consuming any pending
                 // cancellation as a forward completion: if this write fails,
                 // the cancellation is burned as NeedsAttention below instead
@@ -12407,6 +12485,49 @@ impl CloudHypervisorCoreRuntime {
                     None => {
                         "CP activation was not re-observed before the bounded deadline".to_string()
                     }
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // #1395: only after every volume promotion returned Promoted, confirm
+        // the destination's promoted write grant rewrites the export witness
+        // held@E -> held@E+1 (idempotent lease-bearing open). Failure blocks
+        // forward completion and retries until the same bounded deadline.
+        let mut confirmed = vec![false; volume_ids.len()];
+        let mut last_confirmation_error: Option<String> = None;
+        loop {
+            let mut all_confirmed = true;
+            for (index, volume_id) in volume_ids.iter().enumerate() {
+                if confirmed[index] {
+                    continue;
+                }
+                match self
+                    .resources
+                    .confirm_promoted_standby_volume(volume_id, Some(op_id))
+                    .await
+                {
+                    Ok(()) => {
+                        confirmed[index] = true;
+                        last_confirmation_error = None;
+                    }
+                    Err(error) => {
+                        last_confirmation_error = Some(format!(
+                            "promoted standby witness confirmation for volume {volume_id} failed: {error}"
+                        ));
+                        all_confirmed = false;
+                    }
+                }
+            }
+            if all_confirmed {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(match last_confirmation_error {
+                    Some(error) => format!(
+                        "promoted standby witness was not confirmed before the bounded deadline: {error}"
+                    ),
+                    None => "promoted standby witness was not confirmed before the bounded deadline"
+                        .to_string(),
                 });
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -14091,8 +14212,8 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await);
         }
+        let activation_deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
         {
-            let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
             let mut promoted = vec![false; volume_ids.len()];
             let mut last_promotion_error: Option<String> = None;
             loop {
@@ -14143,7 +14264,7 @@ impl CloudHypervisorCoreRuntime {
                 if all_promoted {
                     break;
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if tokio::time::Instant::now() >= activation_deadline {
                     let reason = match last_promotion_error {
                         Some(error) => format!(
                             "CP activation was not observed before the bounded deadline: {error}"
@@ -14157,6 +14278,93 @@ impl CloudHypervisorCoreRuntime {
                         migration_id = migration_id.as_str(),
                         operation_id = op_id,
                         "destination activation observation timed out; parking in NeedsAttention"
+                    );
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            RuntimeFailure::MigrationActivationFailed.code(),
+                            reason,
+                            RuntimeFailure::MigrationActivationFailed,
+                            true,
+                        )
+                        .await);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        // #1395: witness-confirmation/idempotent-promoted-open step. Invoked
+        // only after every promote_standby_volume returned Promoted, before
+        // any activation success/completion. Confirmation failure must prevent
+        // reporting activation success and retry within the same deadline;
+        // post-send cancel/failure parks NeedsAttention and never rolls back.
+        {
+            let mut confirmed = vec![false; volume_ids.len()];
+            let mut last_confirmation_error: Option<String> = None;
+            loop {
+                if let Some(failure) = self
+                    .post_cutover_cancellation_failure(
+                        &authority,
+                        &migration_id,
+                        &operation_id,
+                        "cancelled while waiting for promoted standby witness confirmation; forward completion not proven",
+                        "destination cancellation poll while waiting for promoted standby witness confirmation",
+                    )
+                    .await
+                {
+                    return Err(failure);
+                }
+                let mut all_confirmed = true;
+                for (index, volume_id) in volume_ids.iter().enumerate() {
+                    if confirmed[index] {
+                        continue;
+                    }
+                    match self
+                        .resources
+                        .confirm_promoted_standby_volume(volume_id, Some(op_id))
+                        .await
+                    {
+                        Ok(()) => {
+                            confirmed[index] = true;
+                            last_confirmation_error = None;
+                        }
+                        Err(error) => {
+                            let reason = format!(
+                                "promoted standby witness confirmation for volume {volume_id} failed: {error}"
+                            );
+                            warn!(
+                                vm_id = vm_id.as_str(),
+                                migration_id = migration_id.as_str(),
+                                operation_id = op_id,
+                                volume_id = volume_id.as_str(),
+                                error = %error,
+                                "promoted standby witness confirmation attempt failed; retrying until the bounded deadline"
+                            );
+                            last_confirmation_error = Some(reason);
+                            all_confirmed = false;
+                        }
+                    }
+                }
+                if all_confirmed {
+                    break;
+                }
+                if tokio::time::Instant::now() >= activation_deadline {
+                    let reason = match last_confirmation_error {
+                        Some(error) => format!(
+                            "promoted standby witness was not confirmed before the bounded deadline: {error}"
+                        ),
+                        None => {
+                            "promoted standby witness was not confirmed before the bounded deadline"
+                                .to_string()
+                        }
+                    };
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        "promoted standby witness confirmation timed out; parking in NeedsAttention"
                     );
                     return Err(self
                         .park_migration_needs_attention(

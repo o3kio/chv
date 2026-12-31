@@ -922,6 +922,55 @@ pub trait HostResourceController: Send + Sync + 'static {
                 .to_string(),
         })
     }
+
+    /// Confirm a promoted destination standby volume's NFS export witness
+    /// reflects the new `held@E+1` destination grant (#1395, spec §5.6 item 6).
+    ///
+    /// Called only after [`Self::promote_standby_volume`] returned `Ok(true)`
+    /// (CP row already promoted to this destination at `E+1`). Implementations
+    /// MUST perform an idempotent, lease-bearing normal open presenting the
+    /// exact promoted write grant (this node, promoted epoch, exact promoted
+    /// operation id, same locator/options) WITHOUT closing or releasing the
+    /// promoted standby handle/grant first, so stord rewrites the export
+    /// witness `held@E -> held@E+1`. Replays with the same epoch/operation are
+    /// idempotent; the default fails closed so activation cannot claim success
+    /// without witness confirmation.
+    async fn confirm_promoted_standby_volume(
+        &self,
+        _volume_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason:
+                "host resource controller does not implement promoted standby witness confirmation"
+                    .to_string(),
+        })
+    }
+
+    /// Retire this source node's local epoch-`E` migration volume state after
+    /// a successful send (#1395, ADR-033 §5 step 7).
+    ///
+    /// Implementations MUST mark attached source write hints `handed_off`,
+    /// forget those handed-off hints/accounting WITHOUT contacting the control
+    /// plane or releasing the stord export witness at stale `E`, and detach
+    /// plus non-releasing-close locally tracked source stord session handles.
+    /// The operation MUST be idempotent across restarts/replay (durable cache
+    /// projection and/or stord session discovery may be the only witnesses)
+    /// and MUST never resume the source or touch `E+1`. The default fails
+    /// closed; callers treat failure as retryable on forward replay.
+    async fn retire_migration_source_volumes(
+        &self,
+        _vm_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Precondition {
+            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+            reason:
+                "host resource controller does not implement source migration volume retirement"
+                    .to_string(),
+        })
+    }
 }
 
 /// One VM NIC attachment observed by a durable [`ObservedAttachmentSource`]

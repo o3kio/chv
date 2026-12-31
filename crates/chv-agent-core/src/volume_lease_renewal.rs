@@ -3745,4 +3745,71 @@ mod tests {
             "the marker only suppresses the tick; cleanup removes the hint"
         );
     }
+
+    /// #1395 source retirement: after forgetting a handed-off hint the
+    /// renewal tick is completely silent (no CP renew/release, no stale
+    /// authority-loss log/enforcement) and replay after restart is a no-op.
+    #[tokio::test]
+    async fn retired_source_hint_stops_renewal_and_replays_without_authority_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let (authority, pauser, cache, mut renewer) = fixture(Some(cache_path.clone())).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        // A stale refusal queued for a renewal that must never happen.
+        authority.push("vol-1", RenewOutcome::Code("NFS_LEASE_STALE"));
+
+        assert_eq!(renewer.manager.mark_handed_off("vm-1").await, 1);
+        assert_eq!(
+            renewer
+                .manager
+                .forget_handed_off_hints(&["vol-1".to_string()], "migration_source_handoff")
+                .await,
+            1
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+
+        let report = renewer.tick(200_000).await;
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.enforcement_dispatched, Vec::<String>::new());
+        assert!(
+            authority.calls.lock().unwrap().is_empty(),
+            "a retired source hint must not trigger any CP renew call"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "source retirement must not release the stale E row"
+        );
+        assert!(pauser.calls().is_empty());
+        assert!(authority.reports().is_empty());
+
+        // Restart from the persisted cache: the volume stays gone and replay
+        // remains silent/idempotent.
+        let restarted_cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        assert!(restarted_cache.lock().await.volume_leases.is_empty());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            restarted_cache.clone(),
+            Some(cache_path),
+        );
+        let mut renewer = VolumeLeaseRenewer::new(manager, pauser.clone());
+        assert_eq!(
+            renewer
+                .manager
+                .forget_handed_off_hints(&["vol-1".to_string()], "replay")
+                .await,
+            0
+        );
+        let report = renewer.tick(400_000).await;
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.enforcement_dispatched, Vec::<String>::new());
+        assert!(authority.calls.lock().unwrap().is_empty());
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(pauser.calls().is_empty());
+        assert!(authority.reports().is_empty());
+    }
 }

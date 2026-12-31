@@ -410,6 +410,158 @@ impl HostResourceController for AgentResourceController {
         }
     }
 
+    async fn confirm_promoted_standby_volume(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "promoted standby witness confirmation for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        let manager = self.volume_leases.as_ref().ok_or_else(|| ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason: format!(
+                "promoted standby witness confirmation for volume {volume_id} requires a configured volume lease authority"
+            ),
+        })?;
+        let promoted = manager.resolve_promoted_standby_open(volume_id).await?;
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        // Normal lease-bearing open presenting the exact promoted grant. The
+        // standby session/grant is deliberately NOT closed or released first:
+        // stord rewrites the witness E -> E+1 and replays the existing session
+        // idempotently for the same epoch/operation. On failure the promoted
+        // authority is retained (never rolled back after activation).
+        client
+            .open_volume_with_options(
+                &promoted.volume_id,
+                &promoted.backend_class,
+                &promoted.locator,
+                promoted.options,
+                Some(promoted.lease),
+                false,
+                Some(operation_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn retire_migration_source_volumes(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        const REASON: &str = "migration_source_handoff";
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "source migration volume retirement for vm {vm_id} requires a non-empty operation id"
+                ),
+            })?;
+        let projection_volumes = match &self.volume_leases {
+            Some(manager) => manager.attached_volume_ids(vm_id).await,
+            None => Vec::new(),
+        };
+        // Mark durable projection hints first so any later failure cannot make
+        // renewal/enforcement act on the stale source epoch.
+        if let Some(manager) = &self.volume_leases {
+            if !projection_volumes.is_empty() {
+                manager
+                    .mark_handed_off_with_volumes(vm_id, &projection_volumes)
+                    .await;
+            }
+        }
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    manager
+                        .forget_handed_off_hints(&projection_volumes, REASON)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let sessions = match client.list_volume_sessions().await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                if let Some(manager) = &self.volume_leases {
+                    manager
+                        .forget_handed_off_hints(&projection_volumes, REASON)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let mut candidates = projection_volumes;
+        for session in &sessions {
+            if session.vm_id == vm_id
+                && !session.volume_id.is_empty()
+                && !candidates.contains(&session.volume_id)
+            {
+                candidates.push(session.volume_id.clone());
+            }
+        }
+        if let Some(manager) = &self.volume_leases {
+            manager
+                .mark_handed_off_with_volumes(vm_id, &candidates)
+                .await;
+            manager.forget_handed_off_hints(&candidates, REASON).await;
+        }
+        // Detach and non-releasing-close only this source VM's local stord
+        // handles (plus already-detached candidate rows from an interrupted
+        // prior attempt). The stord close path never releases CP/witness
+        // authority, and the manager is deliberately not called with release.
+        let mut first_error: Option<ChvError> = None;
+        for session in &sessions {
+            if session.attachment_handle.is_empty() {
+                continue;
+            }
+            let attached_to_source = session.vm_id == vm_id;
+            let detached_candidate = session.vm_id.is_empty()
+                && session.runtime_status.eq_ignore_ascii_case("detached")
+                && candidates.iter().any(|id| id == &session.volume_id);
+            if !attached_to_source && !detached_candidate {
+                continue;
+            }
+            if attached_to_source {
+                if let Err(error) = client
+                    .detach_volume_from_vm(&session.volume_id, vm_id, false, Some(operation_id))
+                    .await
+                {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
+            }
+            if let Err(error) = client
+                .close_volume(
+                    &session.volume_id,
+                    &session.attachment_handle,
+                    Some(operation_id),
+                )
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     async fn attach_volume_to_vm(
         &self,
         volume_id: &str,
@@ -2124,6 +2276,9 @@ mod tests {
         resize_response: Arc<StdMutex<Option<stord_proto::Result>>>,
         pending_online_resize_claims: Arc<StdMutex<Vec<String>>>,
         open_error: Arc<StdMutex<Option<String>>>,
+        open_calls: Arc<StdMutex<Vec<stord_proto::OpenVolumeRequest>>>,
+        detach_calls: Arc<StdMutex<Vec<stord_proto::DetachVolumeFromVmRequest>>>,
+        release_calls: Arc<StdMutex<Vec<stord_proto::ReleaseVolumeLeaseRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -2187,6 +2342,7 @@ mod tests {
             }
             let inner = req.into_inner();
             self.leases.lock().unwrap().push(inner.lease.clone());
+            self.open_calls.lock().unwrap().push(inner.clone());
             Ok(Response::new(stord_proto::OpenVolumeResponse {
                 result: Some(stord_proto::Result {
                     status: "ok".to_string(),
@@ -2256,7 +2412,7 @@ mod tests {
             &self,
             req: Request<stord_proto::ReleaseVolumeLeaseRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
-            let _ = req.into_inner();
+            self.release_calls.lock().unwrap().push(req.into_inner());
             Ok(Response::new(stord_proto::Result {
                 status: "ok".to_string(),
                 error_code: String::new(),
@@ -2302,9 +2458,25 @@ mod tests {
         }
         async fn detach_volume_from_vm(
             &self,
-            _req: Request<stord_proto::DetachVolumeFromVmRequest>,
+            req: Request<stord_proto::DetachVolumeFromVmRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("detach:{}:{}", inner.volume_id, inner.vm_id));
+            for session in self.sessions.lock().unwrap().iter_mut() {
+                if session.volume_id == inner.volume_id && session.vm_id == inner.vm_id {
+                    session.vm_id.clear();
+                    session.runtime_status = "detached".to_string();
+                }
+            }
+            self.detach_calls.lock().unwrap().push(inner);
+            Ok(Response::new(stord_proto::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
         async fn resize_volume(
             &self,
@@ -3505,6 +3677,539 @@ mod tests {
         assert!(
             create_calls.lock().unwrap().is_empty(),
             "validation refusals must never reach stord"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct ConfirmationAuthority {
+        rows: Arc<
+            StdMutex<HashMap<String, control_plane_node_api::control_plane_node_api::VolumeLease>>,
+        >,
+        calls: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for ConfirmationAuthority {
+        async fn acquire(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _operation_id: &str,
+            _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("acquire:{volume_id}"));
+            Err(ChvError::Internal {
+                reason: "witness confirmation must not acquire".to_string(),
+            })
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("renew:{volume_id}"));
+            Err(ChvError::Internal {
+                reason: "witness confirmation must not renew".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _epoch: u64,
+            reason: &str,
+        ) -> Result<(), ChvError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("release:{volume_id}:{reason}"));
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            self.calls.lock().unwrap().push(format!("get:{volume_id}"));
+            Ok(self.rows.lock().unwrap().get(volume_id).cloned())
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _epoch: u64,
+            kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("violation:{volume_id}:{kind}"));
+            Ok(true)
+        }
+    }
+
+    fn promoted_resource_hint(
+        volume_id: &str,
+        epoch: u64,
+        operation_id: &str,
+        options: HashMap<String, String>,
+    ) -> crate::cache::LeaseRecordHint {
+        crate::cache::LeaseRecordHint {
+            node_id: "node-1".to_string(),
+            epoch,
+            operation_id: operation_id.to_string(),
+            expires_unix_ms: chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+            backend_class: "nfs".to_string(),
+            locator: format!("/mnt/chv-shared/{volume_id}.img"),
+            options,
+            purpose: String::new(),
+            handed_off: false,
+        }
+    }
+
+    /// #1395 destination confirmation: after promotion the adapter performs a
+    /// normal lease-bearing stord open with the exact promoted write grant
+    /// (destination holder, E+1, persisted promoted operation id, CP expiry),
+    /// exact locator/options and operation id, WITHOUT closing or releasing
+    /// the standby handle/grant first.
+    #[tokio::test]
+    async fn confirm_promoted_standby_volume_opens_exact_grant_without_release() {
+        use control_plane_node_api::control_plane_node_api::VolumeLeaseState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let open_calls = sink.open_calls.clone();
+        let release_calls = sink.release_calls.clone();
+        let events = sink.events.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let options = HashMap::from([
+            ("image_type".to_string(), "raw".to_string()),
+            ("migratable".to_string(), "true".to_string()),
+        ]);
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        cache.lock().await.volume_leases.insert(
+            "vol-1".to_string(),
+            promoted_resource_hint("vol-1", 8, "legacy-source-op", options.clone()),
+        );
+        let authority = ConfirmationAuthority::default();
+        let mut row = resource_lease_row("vol-1", "node-1", 8, VolumeLeaseState::Held);
+        row.operation_id = "legacy-source-op".to_string();
+        let row_expiry = row.expires_unix_ms;
+        authority
+            .rows
+            .lock()
+            .unwrap()
+            .insert("vol-1".to_string(), row);
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        controller
+            .confirm_promoted_standby_volume("vol-1", Some("op-activate"))
+            .await
+            .expect("promoted confirmation open succeeds");
+
+        {
+            let calls = open_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let open = &calls[0];
+            assert_eq!(open.volume_id, "vol-1");
+            assert_eq!(
+                open.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+                Some("op-activate")
+            );
+            assert_eq!(open.backend.as_ref().unwrap().backend_class, "nfs");
+            assert_eq!(
+                open.backend.as_ref().unwrap().locator,
+                "/mnt/chv-shared/vol-1.img"
+            );
+            let mut expected_options = options.clone();
+            expected_options.insert("volume_id".to_string(), "vol-1".to_string());
+            assert_eq!(open.backend.as_ref().unwrap().options, expected_options);
+            assert!(!open.standby, "confirmation is a normal promoted open");
+            assert!(open.attachment_id.is_empty());
+            let lease = open.lease.as_ref().expect("exact promoted grant");
+            assert_eq!(lease.lease_epoch, 8);
+            assert_eq!(lease.lease_holder_node_id, "node-1");
+            assert_eq!(lease.lease_operation_id, "legacy-source-op");
+            assert_eq!(lease.lease_expires_unix_ms, row_expiry);
+        }
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "confirmation must not close/detach/release the standby handle first"
+        );
+        assert!(release_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            authority.calls.lock().unwrap().as_slice(),
+            ["get:vol-1"],
+            "confirmation only reads the CP row; it never acquires/releases"
+        );
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").unwrap().epoch,
+            8,
+            "promoted hint is retained for renewal"
+        );
+    }
+
+    /// #1395: a failed confirmation open fails closed, retains the promoted
+    /// hint/authority, and causes no close/detach/release; both stord refusal
+    /// and unreachable stord paths behave the same way.
+    #[tokio::test]
+    async fn confirm_promoted_standby_volume_failure_retains_authority_without_release() {
+        use control_plane_node_api::control_plane_node_api::VolumeLeaseState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = HashMap::from([("image_type".to_string(), "raw".to_string())]);
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let hint = promoted_resource_hint("vol-1", 8, "legacy-source-op", options);
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), hint.clone());
+        let authority = ConfirmationAuthority::default();
+        let mut row = resource_lease_row("vol-1", "node-1", 8, VolumeLeaseState::Held);
+        row.operation_id = "legacy-source-op".to_string();
+        authority
+            .rows
+            .lock()
+            .unwrap()
+            .insert("vol-1".to_string(), row);
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+
+        let sinking = RecordingStord::default();
+        *sinking.open_error.lock().unwrap() = Some("witness unavailable".to_string());
+        let release_calls = sinking.release_calls.clone();
+        let events = sinking.events.clone();
+        let socket = spawn_recording_stord(&dir, sinking).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        controller
+            .confirm_promoted_standby_volume("vol-1", Some("op-activate"))
+            .await
+            .expect_err("stord refusal must surface");
+        assert!(release_calls.lock().unwrap().is_empty());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "failed confirmation must not close/release the standby handle"
+        );
+
+        let missing = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager.clone());
+        missing
+            .confirm_promoted_standby_volume("vol-1", Some("op-activate"))
+            .await
+            .expect_err("unreachable stord must fail confirmation");
+
+        // Missing operation id / missing manager fail closed before any open.
+        controller
+            .confirm_promoted_standby_volume("vol-1", None)
+            .await
+            .expect_err("confirmation requires an operation id");
+        AgentResourceController::new(dir.path().join("missing.sock"), dir.path().join("nwd.sock"))
+            .confirm_promoted_standby_volume("vol-1", Some("op-activate"))
+            .await
+            .expect_err("confirmation requires a lease manager");
+
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1"),
+            Some(&hint),
+            "failed confirmation retains the promoted hint"
+        );
+        assert!(
+            authority
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.starts_with("get:")),
+            "confirmation failure never acquires or releases authority: {:?}",
+            authority.calls.lock().unwrap()
+        );
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    /// #1395 / E09 source retirement: remove source epoch-E hints/handles
+    /// (including a session discovered only through stord after a restart),
+    /// detach and non-releasing-close only this source VM's local sessions,
+    /// never contact the CP or release the witness, leave other VMs alone,
+    /// and replay idempotently across a restart.
+    #[tokio::test]
+    async fn retire_migration_source_volumes_cleans_local_state_without_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let sink = RecordingStord::default();
+        let events = sink.events.clone();
+        let release_calls = sink.release_calls.clone();
+        let detach_calls = sink.detach_calls.clone();
+        *sink.sessions.lock().unwrap() = vec![
+            stord_proto::VolumeSession {
+                volume_id: "vol-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                attachment_handle: "h1".to_string(),
+                export_kind: "nfs".to_string(),
+                export_path: String::new(),
+                runtime_status: "attached".to_string(),
+            },
+            stord_proto::VolumeSession {
+                volume_id: "vol-session-only".to_string(),
+                vm_id: "vm-1".to_string(),
+                attachment_handle: "hs".to_string(),
+                export_kind: "nfs".to_string(),
+                export_path: String::new(),
+                runtime_status: "attached".to_string(),
+            },
+            stord_proto::VolumeSession {
+                volume_id: "vol-unrelated".to_string(),
+                vm_id: "vm-other".to_string(),
+                attachment_handle: "ho".to_string(),
+                export_kind: "nfs".to_string(),
+                export_path: String::new(),
+                runtime_status: "attached".to_string(),
+            },
+        ];
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.observe_vm_attachment(
+                "vm-1",
+                &["vol-1".to_string(), "vol-prepared".to_string()],
+                &[],
+            );
+            cache.observe_vm_attachment("vm-other", &["vol-unrelated".to_string()], &[]);
+            cache.volume_leases.insert(
+                "vol-1".to_string(),
+                promoted_resource_hint("vol-1", 7, "op-open-1", HashMap::new()),
+            );
+            cache.volume_leases.insert(
+                "vol-session-only".to_string(),
+                promoted_resource_hint("vol-session-only", 7, "op-open-s", HashMap::new()),
+            );
+            cache.volume_leases.insert(
+                "vol-unrelated".to_string(),
+                promoted_resource_hint("vol-unrelated", 7, "op-open-o", HashMap::new()),
+            );
+            let mut prepared =
+                promoted_resource_hint("vol-prepared", 8, "op-prepare", HashMap::new());
+            prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache
+                .volume_leases
+                .insert("vol-prepared".to_string(), prepared);
+            cache
+                .volume_handles
+                .insert("vol-1".to_string(), "h1".to_string());
+            cache
+                .volume_handles
+                .insert("vol-session-only".to_string(), "hs".to_string());
+            cache
+                .volume_handles
+                .insert("vol-unrelated".to_string(), "ho".to_string());
+            cache.save(&cache_path).await.unwrap();
+        }
+        let authority = ConfirmationAuthority::default();
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let controller = AgentResourceController::new(socket.clone(), dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        controller
+            .retire_migration_source_volumes("vm-1", Some("op-send"))
+            .await
+            .expect("source retirement succeeds");
+
+        {
+            let cache = cache.lock().await;
+            assert!(!cache.volume_leases.contains_key("vol-1"));
+            assert!(
+                !cache.volume_leases.contains_key("vol-session-only"),
+                "a hint discovered through stord's session table is also retired"
+            );
+            assert!(!cache.volume_handles.contains_key("vol-1"));
+            assert!(!cache.volume_handles.contains_key("vol-session-only"));
+            assert_eq!(
+                cache
+                    .volume_leases
+                    .get("vol-unrelated")
+                    .map(|hint| hint.epoch),
+                Some(7),
+                "another VM attached to this node is not retired"
+            );
+            assert!(cache
+                .volume_leases
+                .get("vol-prepared")
+                .unwrap()
+                .is_prepared());
+            assert_eq!(
+                cache
+                    .volume_handles
+                    .get("vol-unrelated")
+                    .map(String::as_str),
+                Some("ho")
+            );
+        }
+        let log = events.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "detach:vol-1:vm-1".to_string(),
+                "close:vol-1:h1".to_string(),
+                "detach:vol-session-only:vm-1".to_string(),
+                "close:vol-session-only:hs".to_string(),
+            ],
+            "each source session is detached then non-releasing closed; unrelated session untouched"
+        );
+        {
+            let calls = detach_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|call| !call.force));
+            assert!(calls.iter().all(|call| call
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.operation_id == "op-send")));
+        }
+        assert!(release_calls.lock().unwrap().is_empty());
+        assert!(authority.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Replay on a fresh runtime after restart (no in-memory side effects)
+        // is idempotent and makes no CP/witness/release calls.
+        let restarted_cache = Arc::new(tokio::sync::Mutex::new(
+            NodeCache::load(&cache_path).await.unwrap(),
+        ));
+        let restarted_manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            restarted_cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let restarted = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(restarted_manager);
+        restarted
+            .retire_migration_source_volumes("vm-1", Some("op-send"))
+            .await
+            .expect("replayed retirement is idempotent");
+        assert_eq!(
+            events.lock().unwrap().len(),
+            4,
+            "no live source session remains to detach/close"
+        );
+        assert!(detach_calls.lock().unwrap().len() == 2);
+        assert!(release_calls.lock().unwrap().is_empty());
+        assert!(authority.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(!restarted_cache
+            .lock()
+            .await
+            .volume_leases
+            .contains_key("vol-1"));
+    }
+
+    /// #1395: even when stord cannot be reached to list/clean sessions, the
+    /// source still marks and forgets its handed-off projection hints (so
+    /// renewal cannot act on stale E) and never touches CP/witness authority.
+    #[tokio::test]
+    async fn retire_migration_source_volumes_forgets_handed_off_hints_when_stord_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            cache.volume_leases.insert(
+                "vol-1".to_string(),
+                promoted_resource_hint("vol-1", 7, "op-open", HashMap::new()),
+            );
+            cache
+                .volume_handles
+                .insert("vol-1".to_string(), "h1".to_string());
+            cache.save(&cache_path).await.unwrap();
+        }
+        let authority = ConfirmationAuthority::default();
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("nwd.sock"),
+        )
+        .with_volume_leases(manager);
+        controller
+            .retire_migration_source_volumes("vm-1", Some("op-send"))
+            .await
+            .expect_err("unreachable stord surfaces a retirement error");
+        assert!(cache.lock().await.volume_leases.is_empty());
+        assert!(!cache.lock().await.volume_handles.contains_key("vol-1"));
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert!(reloaded.volume_leases.is_empty());
+        assert!(authority.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 

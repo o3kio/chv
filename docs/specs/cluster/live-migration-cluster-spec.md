@@ -256,7 +256,16 @@ lease RPC are introduced: activation stays control-plane internal (D-CL1).
    fences. The rewrite is forensic ordering, not exclusion: the CP row already
    refuses every other grant, and the source is paused. The guest may already
    be running (the CH receiver resumes at transfer completion); the only
-   writer is still this node.
+   writer is still this node. Before the destination reports activation
+   complete (and on forward-completion re-verification), it performs that
+   lease-confirmed open with the exact promoted write grant — destination
+   holder, epoch `E+1`, promoted operation id, same locator/options — against
+   its existing standby session without closing or releasing the standby
+   handle/grant first. stord rewrites the witness idempotently: `held@E` ->
+   `held@E+1`; replaying the same epoch/holder/operation is stable, while the
+   same epoch with a different operation/holder fails `NFS_LEASE_STALE`.
+   Confirmation failure blocks activation success and retries or parks
+   `NeedsAttention`; it never rolls back after `send_migration`.
 4. **Prepared hints are inert.** A prepared hint never renews and never counts
    as a renewal failure episode, so it can never trigger the pause → stop →
    `write_unfenced` ladder over a non-writable ticket. Enforcement applies only
@@ -272,9 +281,16 @@ lease RPC are introduced: activation stays control-plane internal (D-CL1).
    releases the tickets (`ReleaseVolumeLease` for the prepared row); the source
    keeps writing `E`. A failure after `send_migration` never rewrites the
    witness unless activation succeeded, and never resumes the source (§9.2).
+   After a successful send (including a replay with durable send/cutover
+   proof) the source marks its epoch-`E` write hints `handed_off`, forgets
+   those local hints/accounting, and detaches/closes its local stord handles
+   without contacting the CP or releasing the export witness at stale `E`.
+   Retirement is idempotent across restarts and leaves renewal silent; a
+   pre-send failure leaves the source hints/handles intact.
 6. **Steady state.** After a completed migration the witness is `held@E+1` by
-   the destination and the source holds no handle. The next epoch comparison is
-   therefore correct without any cleanup step.
+   the destination, confirmed by the promoted open before activation success,
+   and the source holds no handle or epoch-`E` hint. The next epoch comparison
+   is therefore correct without any cleanup step.
 
 ### 5.7 Migration network proof (D-CL7)
 

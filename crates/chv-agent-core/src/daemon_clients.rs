@@ -1180,6 +1180,29 @@ impl StordClient {
         check_stord_coded(Some(&resp), "destroy_volume_copy")
     }
 
+    /// List stord's live volume-session table.
+    ///
+    /// Used by source migration retirement (#1395) to discover the source
+    /// VM's local handles after a restart when in-memory side-effect state is
+    /// gone; stord remains the authority for session existence.
+    pub async fn list_volume_sessions(
+        &mut self,
+    ) -> Result<Vec<chv_stord_api::chv_stord_api::VolumeSession>, ChvError> {
+        let span = tracing::info_span!("list_volume_sessions");
+        let sessions = self
+            .client_for(StordMethod::ListVolumeSessions)
+            .list_volume_sessions(tonic::Request::new(ListVolumeSessionsRequest {}))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!("list_volume_sessions: {e}"),
+            })?
+            .into_inner()
+            .sessions;
+        Ok(sessions)
+    }
+
     /// E08: close the copy session after the control plane has switched the
     /// locator (D-E08-6). The session is the fence that keeps a racing attach
     /// out between the rename and the switch, so this is the last step. The

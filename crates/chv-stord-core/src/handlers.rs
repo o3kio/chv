@@ -8616,6 +8616,18 @@ mod tests {
         }
     }
 
+    fn lease_grant_with_expiry(
+        epoch: u64,
+        holder: &str,
+        operation: &str,
+        expires_unix_ms: i64,
+    ) -> proto::VolumeLeaseGrant {
+        proto::VolumeLeaseGrant {
+            lease_expires_unix_ms: expires_unix_ms,
+            ..lease_grant(epoch, holder, operation)
+        }
+    }
+
     fn nfs_open_request(
         mount: &std::path::Path,
         lease: Option<proto::VolumeLeaseGrant>,
@@ -9163,6 +9175,431 @@ mod tests {
         assert_eq!(record.owner_node, "node-b");
         assert_eq!(record.epoch, 2);
     }
+    /// Simulate the cross-host migration witness setup: the source node's
+    /// stord wrote `held@E` into the shared export, while this destination
+    /// stord has an empty session table.
+    fn write_held_source_witness(mount: &std::path::Path, epoch: u64) {
+        let mut record = held_witness(WITNESS_FSID);
+        record.owner_node = "node-source".to_string();
+        record.epoch = epoch;
+        record.operation_id = "legacy-source-op".to_string();
+        record.state = crate::lease_witness::WitnessState::Held;
+        write_raw_witness(mount, &record);
+    }
+
+    async fn attach_session_to_vm(
+        svc: &StorageServiceImpl<WitnessMockBackend>,
+        volume_id: &str,
+        vm_id: &str,
+        attachment_handle: &str,
+    ) -> proto::Result {
+        proto::storage_service_server::StorageService::attach_volume_to_vm(
+            svc,
+            Request::new(proto::AttachVolumeToVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-attach".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: volume_id.to_string(),
+                vm_id: vm_id.to_string(),
+                attachment_handle: attachment_handle.to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .expect("attach result")
+    }
+
+    /// #1395 (§5.6 items 3 and 6): a destination standby open leaves the
+    /// source's `held@E` witness untouched and reuses its own standby session.
+    /// Only the promoted normal lease-bearing open at `E+1` rewrites the
+    /// witness to the destination and reuses the attached standby session.
+    #[tokio::test]
+    async fn promoted_open_rewrites_source_witness_and_reuses_attached_standby_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+        write_held_source_witness(dir.path(), 1);
+        let before = std::fs::read(witness_path(dir.path())).unwrap();
+
+        let standby_request = proto::OpenVolumeRequest {
+            standby: true,
+            attachment_id: String::new(),
+            ..nfs_open_request(dir.path(), None)
+        };
+        let standby = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(standby_request.clone()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let (status, _, summary) = result_fields(standby.result.as_ref().unwrap());
+        assert_eq!(status, "OK", "standby open should succeed: {summary}");
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            before,
+            "a standby open must leave the source held@E witness byte-for-byte untouched"
+        );
+        let standby_handle = standby.attachment_handle.clone();
+        assert!(!standby_handle.is_empty());
+        // Replaying the standby open reuses the same session without writing.
+        let standby_replay = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(standby_request),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(standby_replay.result.as_ref().unwrap().status, "OK");
+        assert_eq!(
+            standby_replay.attachment_handle, standby_handle,
+            "standby replay must return the existing session handle"
+        );
+        assert_eq!(
+            backend.opens(),
+            1,
+            "standby replay must not reopen the backend"
+        );
+        assert_eq!(svc.sessions().list().len(), 1);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            before,
+            "standby replay must not write the witness"
+        );
+
+        let attached = attach_session_to_vm(&svc, "vol-1", "vm-dst", &standby_handle).await;
+        assert_eq!(attached.status, "OK", "{}", attached.human_summary);
+
+        // The promoted grant uses the destination holder at E+1. In the real
+        // migration the promoted operation id is the cached legacy source id.
+        let promoted = nfs_open_request(
+            dir.path(),
+            Some(lease_grant_with_expiry(
+                2,
+                "node-dst",
+                "legacy-source-op",
+                1_700_000_060_000,
+            )),
+        );
+        let promoted_handle = {
+            let response = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(promoted),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let (status, _, summary) = result_fields(response.result.as_ref().unwrap());
+            assert_eq!(status, "OK", "promoted open should succeed: {summary}");
+            assert_eq!(
+                response.attachment_handle, standby_handle,
+                "promoted open must reuse the attached standby session handle"
+            );
+            response.attachment_handle
+        };
+        let sessions = svc.sessions().list();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "no duplicate session for the promoted open"
+        );
+        assert_eq!(sessions[0].attachment_handle, promoted_handle);
+        assert_eq!(sessions[0].runtime_status, "attached");
+        assert_eq!(sessions[0].vm_id.as_deref(), Some("vm-dst"));
+
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node-dst");
+        assert_eq!(record.epoch, 2);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+        assert_eq!(record.operation_id, "legacy-source-op");
+        assert_eq!(record.expires_unix_ms, 1_700_000_060_000);
+    }
+
+    #[tokio::test]
+    async fn promoted_open_same_epoch_same_operation_replay_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+        write_held_source_witness(dir.path(), 1);
+
+        let standby = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                standby: true,
+                attachment_id: String::new(),
+                ..nfs_open_request(dir.path(), None)
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(standby.result.as_ref().unwrap().status, "OK");
+        let handle = standby.attachment_handle;
+
+        let first = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant_with_expiry(
+                    2,
+                    "node-dst",
+                    "legacy-source-op",
+                    1_700_000_060_000,
+                )),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(first.result.as_ref().unwrap().status, "OK");
+        assert_eq!(first.attachment_handle, handle);
+        let first_witness = read_witness(dir.path());
+        assert_eq!(first_witness.expires_unix_ms, 1_700_000_060_000);
+
+        // Identical replay: stable witness identity/expiry and same session.
+        let replay = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant_with_expiry(
+                    2,
+                    "node-dst",
+                    "legacy-source-op",
+                    1_700_000_060_000,
+                )),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(replay.result.as_ref().unwrap().status, "OK");
+        assert_eq!(replay.attachment_handle, handle);
+        let replay_witness = read_witness(dir.path());
+        assert_eq!(replay_witness.owner_node, "node-dst");
+        assert_eq!(replay_witness.epoch, 2);
+        assert_eq!(replay_witness.operation_id, "legacy-source-op");
+        assert_eq!(replay_witness.expires_unix_ms, 1_700_000_060_000);
+        assert_eq!(
+            replay_witness.acquired_unix_ms, first_witness.acquired_unix_ms,
+            "same-epoch replay must not rewrite the acquisition timestamp"
+        );
+
+        // Same epoch/owner/operation with a refreshed expiry refreshes the
+        // forensic expiry only; the session remains single.
+        let refreshed = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant_with_expiry(
+                    2,
+                    "node-dst",
+                    "legacy-source-op",
+                    1_700_000_090_000,
+                )),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(refreshed.result.as_ref().unwrap().status, "OK");
+        assert_eq!(refreshed.attachment_handle, handle);
+        assert_eq!(read_witness(dir.path()).expires_unix_ms, 1_700_000_090_000);
+        assert_eq!(svc.sessions().list().len(), 1);
+        assert_eq!(
+            backend.opens(),
+            4,
+            "one standby open plus each lease-bearing open reaches backend.open"
+        );
+    }
+
+    #[tokio::test]
+    async fn promoted_open_same_epoch_different_operation_fails_stale_without_rewriting_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, backend) = make_witness_service(dir.path());
+        write_held_source_witness(dir.path(), 1);
+
+        let standby = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                standby: true,
+                attachment_id: String::new(),
+                ..nfs_open_request(dir.path(), None)
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(standby.result.as_ref().unwrap().status, "OK");
+        let promoted_handle = standby.attachment_handle;
+
+        let promoted = proto::storage_service_server::StorageService::open_volume(
+            &svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node-dst", "legacy-source-op")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(promoted.result.as_ref().unwrap().status, "OK");
+        let witness_before = std::fs::read(witness_path(dir.path())).unwrap();
+        let opens_before = backend.opens();
+
+        for (holder, operation) in [
+            ("node-dst", "different-op"),
+            ("node-other", "legacy-source-op"),
+        ] {
+            let refused = proto::storage_service_server::StorageService::open_volume(
+                &svc,
+                Request::new(nfs_open_request(
+                    dir.path(),
+                    Some(lease_grant(2, holder, operation)),
+                )),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let (status, _, summary) = result_fields(refused.result.as_ref().unwrap());
+            assert_ne!(status, "OK", "same-epoch mismatch must fail: {summary}");
+            assert!(
+                summary.contains("NFS_LEASE_STALE:"),
+                "same epoch with a different operation/holder must be stale: {summary}"
+            );
+            assert_eq!(
+                std::fs::read(witness_path(dir.path())).unwrap(),
+                witness_before,
+                "a stale refusal must not rewrite the witness"
+            );
+            assert_eq!(
+                backend.opens(),
+                opens_before,
+                "the witness refusal must happen before backend.open"
+            );
+            let sessions = svc.sessions().list();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].attachment_handle, promoted_handle);
+        }
+    }
+
+    /// #1395 source retirement semantics at the stord boundary: detach plus
+    /// non-releasing close removes the source session handle but leaves the
+    /// witness `held@E` untouched (no release), so the destination's promoted
+    /// open at `E+1` then rewrites it without any cleanup step.
+    #[tokio::test]
+    async fn source_detach_and_close_leave_witness_for_destination_promoted_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source_svc, _source_backend) = make_witness_service(dir.path());
+        let source = proto::storage_service_server::StorageService::open_volume(
+            &source_svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(1, "node-source", "legacy-source-op")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(source.result.as_ref().unwrap().status, "OK");
+        let source_handle = source.attachment_handle;
+        let attached =
+            attach_session_to_vm(&source_svc, "vol-1", "vm-source", &source_handle).await;
+        assert_eq!(attached.status, "OK");
+
+        // A non-releasing close before detach is refused while attached.
+        let early_close = proto::storage_service_server::StorageService::close_volume(
+            &source_svc,
+            Request::new(proto::CloseVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-close".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-1".to_string(),
+                attachment_handle: source_handle.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_ne!(early_close.status, "OK");
+        assert_eq!(source_svc.sessions().list().len(), 1);
+
+        let detached = proto::storage_service_server::StorageService::detach_volume_from_vm(
+            &source_svc,
+            Request::new(proto::DetachVolumeFromVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-detach".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-1".to_string(),
+                vm_id: "vm-source".to_string(),
+                force: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(detached.status, "OK");
+        let closed = proto::storage_service_server::StorageService::close_volume(
+            &source_svc,
+            Request::new(proto::CloseVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-close".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-1".to_string(),
+                attachment_handle: source_handle,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(closed.status, "OK");
+        assert!(source_svc.sessions().list().is_empty());
+        let witness = read_witness(dir.path());
+        assert_eq!(witness.owner_node, "node-source");
+        assert_eq!(witness.epoch, 1);
+        assert_eq!(witness.state, crate::lease_witness::WitnessState::Held);
+        assert_eq!(witness.operation_id, "legacy-source-op");
+
+        // Destination has its own stord session table and the same export.
+        let (dest_svc, _dest_backend) = make_witness_service(dir.path());
+        let standby = proto::storage_service_server::StorageService::open_volume(
+            &dest_svc,
+            Request::new(proto::OpenVolumeRequest {
+                standby: true,
+                attachment_id: String::new(),
+                ..nfs_open_request(dir.path(), None)
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(standby.result.as_ref().unwrap().status, "OK");
+        let standby_handle = standby.attachment_handle;
+        let attached = attach_session_to_vm(&dest_svc, "vol-1", "vm-dest", &standby_handle).await;
+        assert_eq!(attached.status, "OK");
+        let promoted = proto::storage_service_server::StorageService::open_volume(
+            &dest_svc,
+            Request::new(nfs_open_request(
+                dir.path(),
+                Some(lease_grant(2, "node-dst", "legacy-source-op")),
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(promoted.result.as_ref().unwrap().status, "OK");
+        assert_eq!(promoted.attachment_handle, standby_handle);
+        let witness = read_witness(dir.path());
+        assert_eq!(witness.owner_node, "node-dst");
+        assert_eq!(witness.epoch, 2);
+        assert_eq!(witness.state, crate::lease_witness::WitnessState::Held);
+        assert_eq!(dest_svc.sessions().list().len(), 1);
+        assert!(source_svc.sessions().list().is_empty());
+    }
+
     fn core_online_resize_request(
         operation_id: &str,
         volume_id: &str,

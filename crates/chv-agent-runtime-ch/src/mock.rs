@@ -78,6 +78,12 @@ pub struct MockVolumeSession {
 pub type StandbyOpenCall = (String, String, String, Option<String>);
 /// Recorded destination standby promotion call: `(volume_id, operation_id)`.
 pub type StandbyPromoteCall = (String, Option<String>);
+/// Recorded promoted-standby witness-confirmation call:
+/// `(volume_id, operation_id)`.
+pub type StandbyConfirmCall = (String, Option<String>);
+/// Recorded source migration volume-retirement call:
+/// `(vm_id, operation_id)`.
+pub type SourceRetireCall = (String, Option<String>);
 
 /// Cached standby lease-hint state modeled by the mock controller.
 ///
@@ -192,6 +198,18 @@ pub struct MockHostResourceController {
     /// `(volume_id, operation_id)` passed to `promote_standby_volume`, in
     /// call order.
     pub standby_promote_calls: Arc<Mutex<Vec<StandbyPromoteCall>>>,
+    /// `(volume_id, operation_id)` successfully passed to
+    /// `confirm_promoted_standby_volume`, in call order.
+    pub standby_confirm_calls: Arc<Mutex<Vec<StandbyConfirmCall>>>,
+    /// Number of witness-confirmation attempts, including injected failures.
+    pub standby_confirm_attempts: Arc<Mutex<usize>>,
+    /// One-shot raw error for `confirm_promoted_standby_volume`.
+    pub next_standby_confirm_error: Arc<Mutex<Option<ChvError>>>,
+    /// `(vm_id, operation_id)` passed to `retire_migration_source_volumes`, in
+    /// call order (including replays and injected failures).
+    pub source_retire_calls: Arc<Mutex<Vec<SourceRetireCall>>>,
+    /// One-shot raw error for `retire_migration_source_volumes`.
+    pub next_source_retire_error: Arc<Mutex<Option<ChvError>>>,
     /// Whether the CP has "activated" the destination; `promote_standby_volume`
     /// returns `Ok(true)` only once this is set. Defaults false so activation
     /// is never observable before a test models the CP commit.
@@ -272,6 +290,11 @@ impl Default for MockHostResourceController {
             next_resize_error: Arc::new(Mutex::new(None)),
             standby_open_calls: Arc::new(Mutex::new(Vec::new())),
             standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_confirm_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_confirm_attempts: Arc::new(Mutex::new(0)),
+            next_standby_confirm_error: Arc::new(Mutex::new(None)),
+            source_retire_calls: Arc::new(Mutex::new(Vec::new())),
+            next_source_retire_error: Arc::new(Mutex::new(None)),
             migration_activation: Arc::new(Mutex::new(false)),
             next_standby_open_error: Arc::new(Mutex::new(None)),
             volume_lease_authority_configured: Arc::new(Mutex::new(true)),
@@ -388,6 +411,16 @@ impl MockHostResourceController {
     /// the mock, matching production's unprefixed authority-error path.
     pub fn fail_next_standby_promote_with(&self, error: ChvError) {
         *self.next_standby_promote_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot promoted-standby witness-confirmation failure.
+    pub fn fail_next_standby_confirm_with(&self, error: ChvError) {
+        *self.next_standby_confirm_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot source migration volume-retirement failure.
+    pub fn fail_next_source_retire_with(&self, error: ChvError) {
+        *self.next_source_retire_error.lock().unwrap() = Some(error);
     }
 
     /// Register a live stord session for `(volume_id, vm_id)`, so a
@@ -849,6 +882,113 @@ impl HostResourceController for MockHostResourceController {
                     | MockStandbyHintState::ForeignActive => unreachable!(),
                 }
             }
+        }
+    }
+
+    async fn confirm_promoted_standby_volume(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "promoted standby witness confirmation for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        if !*self.volume_lease_authority_configured.lock().unwrap() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "promoted standby witness confirmation for volume {volume_id} requires a configured volume lease authority"
+                ),
+            });
+        }
+        *self.standby_confirm_attempts.lock().unwrap() += 1;
+        self.begin_step("confirm_standby")?;
+        let pause_key = self.next_step_key("confirm_standby");
+        self.record("confirm_standby", volume_id);
+        self.standby_confirm_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), Some(operation_id.to_string())));
+        self.pause_if_step(&pause_key).await;
+        if let Some(error) = self.next_standby_confirm_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let hint = self
+            .standby_hints
+            .lock()
+            .unwrap()
+            .get(volume_id)
+            .copied()
+            .unwrap_or(MockStandbyHintState::Missing);
+        if hint != MockStandbyHintState::Active {
+            return Err(Self::standby_lease_refused(
+                volume_id,
+                "cached standby hint is not this node's active promoted write grant",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn retire_migration_source_volumes(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "source migration volume retirement for vm {vm_id} requires a non-empty operation id"
+                ),
+            })?;
+        self.source_retire_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), Some(operation_id.to_string())));
+        if let Some(error) = self.next_source_retire_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        // Only this source VM's local sessions are retired. A destination VM's
+        // session, and any other volume handle, is never touched.
+        let attached: Vec<(String, String)> = self
+            .volume_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|session| session.vm_id == vm_id && !session.attachment_handle.is_empty())
+            .map(|session| (session.volume_id.clone(), session.attachment_handle.clone()))
+            .collect();
+        let mut first_error: Option<ChvError> = None;
+        for (volume_id, handle) in attached {
+            if let Err(error) = self
+                .detach_volume_from_vm(&volume_id, vm_id, false, Some(operation_id))
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+            if let Err(error) = self
+                .close_volume(&volume_id, &handle, Some(operation_id))
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
