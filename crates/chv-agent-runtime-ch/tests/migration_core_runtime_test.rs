@@ -7971,9 +7971,17 @@ async fn staged_destination_modified_live_definition_parks_without_fallback_clea
 
 #[tokio::test]
 async fn staged_destination_pre_send_conflict_cleans_only_staging_and_finalizes_refusal() {
-    let h = MigrationHarness::new().await;
+    let mut h = MigrationHarness::new().await;
     let vm_id = VmId::new("vm-staged-clean").unwrap();
-    let definition = migration_definition("vm-staged-clean");
+    let mut definition = migration_definition("vm-staged-clean");
+    definition.networks.push(NetworkAttachmentRef {
+        attachment_id: "nic-0".to_owned(),
+        network_ref: "net-0".to_owned(),
+        mac_address: None,
+        addressing: None,
+        firewall_policy_json: None,
+        l2: Some(valid_l2()),
+    });
     let destination_entry = h
         .submit_and_claim(migrate_submission_with_definition(
             "m-staged-clean",
@@ -8005,13 +8013,64 @@ async fn staged_destination_pre_send_conflict_cleans_only_staging_and_finalizes_
 
     let staging = h
         .authority
-        .migration_destination_staging(migration_id, vm_id.clone())
+        .migration_destination_staging(migration_id.clone(), vm_id.clone())
         .await
         .unwrap()
         .expect("cleaned staging provenance");
     assert_eq!(staging.state, "cleaned");
+    assert_eq!(staging.staged_vm_version, version(1));
     assert_eq!(staging.cleaned_vm_version, Some(version(2)));
     assert!(staging.activated_vm_version.is_none());
+    let observed = h
+        .authority
+        .observe_vm_core_state(vm_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.status,
+        cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone
+    );
+    assert_eq!(observed.resource_version, Some(version(2)));
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-staged-clean"));
+    assert_eq!(h.adapter.vms.lock().unwrap().len(), 1);
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // Stop the authority and prove an offline read sees the same clean
+    // tombstone, then reopen through the production store validation. The
+    // preserved storage + network projection rows must not fail startup.
+    h.stop_authority().await;
+    {
+        let offline = h.offline_service();
+        let staging = offline
+            .migration_destination_staging(&migration_id, &vm_id)
+            .unwrap()
+            .expect("cleaned staging provenance survives restart");
+        assert_eq!(staging.state, "cleaned");
+        assert_eq!(staging.staged_vm_version, version(1));
+        assert_eq!(staging.cleaned_vm_version, Some(version(2)));
+        let observed = offline.observe_vm_core_state(&vm_id).unwrap();
+        assert_eq!(
+            observed.status,
+            cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone
+        );
+        assert_eq!(observed.resource_version, Some(version(2)));
+    }
+    h.restart_authority().await;
+    let staging = h
+        .authority
+        .migration_destination_staging(migration_id, vm_id.clone())
+        .await
+        .unwrap()
+        .expect("cleaned staging provenance after restart");
+    assert_eq!(staging.state, "cleaned");
+    assert_eq!(staging.staged_vm_version, version(1));
+    assert_eq!(staging.cleaned_vm_version, Some(version(2)));
     let observed = h.authority.observe_vm_core_state(vm_id).await.unwrap();
     assert_eq!(
         observed.status,
@@ -8024,8 +8083,7 @@ async fn staged_destination_pre_send_conflict_cleans_only_staging_and_finalizes_
         .lock()
         .unwrap()
         .contains_key("vm-staged-clean"));
-    assert!(h.migration_calls().is_empty());
-    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert_eq!(h.adapter.vms.lock().unwrap().len(), 1);
     h.finish().await;
 }
 

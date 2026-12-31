@@ -85,6 +85,10 @@ const INJECT_NMI_OPERATION_MIGRATION_SQL: &str =
 // stopped-VM ISO media (read-only raw disk) and firmware boot-order edits.
 const ISO_MEDIA_BOOT_ORDER_OPERATIONS_MIGRATION_SQL: &str =
     include_str!("../migrations/0020_iso_media_boot_order_operations.sql");
+// Additive repair for missing attachment projection rows on exact cleaned
+// destination staging tombstones (#1397).
+const REPAIR_CLEANED_STAGING_ATTACHMENTS_MIGRATION_SQL: &str =
+    include_str!("../migrations/0021_repair_cleaned_staging_attachments.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -694,6 +698,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 20,
         name: "iso_media_boot_order_operations",
         sql: ISO_MEDIA_BOOT_ORDER_OPERATIONS_MIGRATION_SQL,
+    },
+    Migration {
+        version: 21,
+        name: "repair_cleaned_staging_attachments",
+        sql: REPAIR_CLEANED_STAGING_ATTACHMENTS_MIGRATION_SQL,
     },
 ];
 
@@ -2366,10 +2375,9 @@ impl CoreStore {
                 id: format!("{migration_id} (staging cleanup tombstone raced)"),
             });
         }
-        tx.execute(
-            "DELETE FROM attachments WHERE vm_id=?1",
-            [record.vm_id.as_str()],
-        )?;
+        // Keep the attachment projection rows intact: the staging definition
+        // still references them, validation requires exact agreement with
+        // `definition_json`, and revival replaces this projection atomically.
         let changed = tx.execute(
             "UPDATE migration_destination_staging SET state='cleaned',cleaned_vm_version=?1,cleaned_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?2 AND operation_id=?3 AND vm_id=?4 AND state='staged' AND cleaned_vm_version IS NULL",
             params![
@@ -7165,35 +7173,7 @@ fn validate_vm_rows(conn: &Connection) -> Result<()> {
                 "VM {id} indexed columns disagree with definition_json"
             )));
         }
-        let mut expected = definition
-            .storage
-            .iter()
-            .map(|item| {
-                (
-                    item.attachment_id.clone(),
-                    "storage".to_owned(),
-                    item.storage_ref.clone(),
-                )
-            })
-            .chain(definition.networks.iter().map(|item| {
-                (
-                    item.attachment_id.clone(),
-                    "network".to_owned(),
-                    item.network_ref.clone(),
-                )
-            }))
-            .collect::<Vec<_>>();
-        expected.sort();
-        let mut attachment_statement = conn.prepare(
-            "SELECT attachment_id,kind,provider_ref FROM attachments WHERE vm_id=?1 ORDER BY attachment_id",
-        )?;
-        let mut actual = attachment_statement
-            .query_map([id.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<std::result::Result<Vec<(String, String, String)>, _>>()?;
-        actual.sort();
-        if actual != expected {
+        if !attachments_match_definition(conn, &definition)? {
             return Err(StoreError::Integrity(format!(
                 "VM {id} attachment rows disagree with definition_json"
             )));
@@ -9315,7 +9295,9 @@ fn insert_attachments(conn: &Connection, definition: &VmDefinition) -> Result<()
     Ok(())
 }
 
-fn require_same_attachments(conn: &Connection, definition: &VmDefinition) -> Result<()> {
+type AttachmentProjectionRow = (String, String, String);
+
+fn expected_attachment_projection(definition: &VmDefinition) -> Vec<AttachmentProjectionRow> {
     let mut expected = definition
         .storage
         .iter()
@@ -9342,14 +9324,32 @@ fn require_same_attachments(conn: &Connection, definition: &VmDefinition) -> Res
         }))
         .collect::<Vec<_>>();
     expected.sort();
-    let mut statement = conn.prepare("SELECT attachment_id,kind,provider_ref FROM attachments WHERE vm_id=?1 ORDER BY attachment_id")?;
+    expected
+}
+
+fn load_attachment_projection(
+    conn: &Connection,
+    vm_id: &VmId,
+) -> Result<Vec<AttachmentProjectionRow>> {
+    let mut statement = conn.prepare(
+        "SELECT attachment_id,kind,provider_ref FROM attachments WHERE vm_id=?1 ORDER BY attachment_id",
+    )?;
     let mut actual = statement
-        .query_map([definition.id.as_str()], |row| {
+        .query_map([vm_id.as_str()], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
-        .collect::<std::result::Result<Vec<(String, String, String)>, _>>()?;
+        .collect::<std::result::Result<Vec<AttachmentProjectionRow>, _>>()?;
     actual.sort();
-    if actual != expected {
+    Ok(actual)
+}
+
+fn attachments_match_definition(conn: &Connection, definition: &VmDefinition) -> Result<bool> {
+    Ok(load_attachment_projection(conn, &definition.id)?
+        == expected_attachment_projection(definition))
+}
+
+fn require_same_attachments(conn: &Connection, definition: &VmDefinition) -> Result<()> {
+    if !attachments_match_definition(conn, definition)? {
         return Err(StoreError::InvalidDomain(
             "VM attachment changes require the dedicated attachment operation".to_owned(),
         ));
@@ -9647,57 +9647,19 @@ fn verify_destination_staging_definition(
             "destination staging definition differs from the accepted migration request",
         ));
     }
-    if staging.state == "cleaned" {
-        let attachment_count: i64 = conn.query_row(
-            "SELECT count(*) FROM attachments WHERE vm_id=?1",
-            [staging.vm_id.as_str()],
-            |row| row.get(0),
-        )?;
-        if attachment_count != 0 {
-            return Err(staging_conflict(
-                migration_id,
-                "cleaned destination staging tombstone retains attachment rows",
-            ));
-        }
-    } else if !staging_attachments_match(conn, &staged)? {
-        return Err(staging_conflict(
-            migration_id,
-            "destination staging attachments disagree with the staged definition",
-        ));
+    if !staging_attachments_match(conn, &staged)? {
+        let detail = if staging.state == "cleaned" {
+            "cleaned destination staging tombstone attachments disagree with the staged definition"
+        } else {
+            "destination staging attachments disagree with the staged definition"
+        };
+        return Err(staging_conflict(migration_id, detail));
     }
     Ok(staged)
 }
 
 fn staging_attachments_match(conn: &Connection, definition: &VmDefinition) -> Result<bool> {
-    let mut expected = definition
-        .storage
-        .iter()
-        .map(|item| {
-            (
-                item.attachment_id.clone(),
-                "storage".to_owned(),
-                item.storage_ref.clone(),
-            )
-        })
-        .chain(definition.networks.iter().map(|item| {
-            (
-                item.attachment_id.clone(),
-                "network".to_owned(),
-                item.network_ref.clone(),
-            )
-        }))
-        .collect::<Vec<_>>();
-    expected.sort();
-    let mut statement = conn.prepare(
-        "SELECT attachment_id,kind,provider_ref FROM attachments WHERE vm_id=?1 ORDER BY attachment_id",
-    )?;
-    let mut actual = statement
-        .query_map([definition.id.as_str()], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<std::result::Result<Vec<(String, String, String)>, _>>()?;
-    actual.sort();
-    Ok(actual == expected)
+    attachments_match_definition(conn, definition)
 }
 
 fn verify_live_vm_matches_staged_definition(
@@ -9831,15 +9793,10 @@ fn verify_cleaned_destination_staging_tombstone(
             "staging-owned destination tombstone differs from its staged definition",
         ));
     }
-    let attachment_count: i64 = conn.query_row(
-        "SELECT count(*) FROM attachments WHERE vm_id=?1",
-        [staging.vm_id.as_str()],
-        |row| row.get(0),
-    )?;
-    if attachment_count != 0 {
+    if !staging_attachments_match(conn, staged)? {
         return Err(staging_conflict(
             migration_id,
-            "staging-owned destination tombstone retains attachment rows",
+            "staging-owned destination tombstone attachments disagree with the staged definition",
         ));
     }
     Ok(())
@@ -10857,7 +10814,10 @@ fn parse_operation_status(value: &str) -> Result<OperationStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cellhv_core_types::{BootSpec, ComputeSpec, NetworkAttachmentRef, StorageAttachmentRef};
+    use cellhv_core_types::{
+        BootSpec, ComputeSpec, IsoMediaAttachmentRef, NetworkAttachmentL2, NetworkAttachmentRef,
+        StorageAttachmentRef,
+    };
 
     fn version(value: u64) -> ResourceVersion {
         ResourceVersion::new(value).unwrap()
@@ -27776,6 +27736,70 @@ mod tests {
         }
     }
 
+    fn migration_vm_with_attachments(vm_id: &str, with_media: bool) -> VmDefinition {
+        let mut definition = migration_vm(vm_id);
+        definition.networks = vec![NetworkAttachmentRef {
+            attachment_id: "nic-0".to_owned(),
+            network_ref: "net-0".to_owned(),
+            mac_address: None,
+            addressing: None,
+            firewall_policy_json: None,
+            l2: Some(NetworkAttachmentL2 {
+                vlan_id: None,
+                uplink_iface: Some("eth1".to_owned()),
+                l2_segment_id: Some("seg-a".to_owned()),
+                mtu: None,
+                dhcp_mode: Some("external".to_owned()),
+                migratable: true,
+                role: Some("tenant".to_owned()),
+            }),
+        }];
+        if with_media {
+            definition.media = vec![IsoMediaAttachmentRef {
+                attachment_id: "iso-0".to_owned(),
+                source_path: "/var/lib/chv/media/install.iso".to_owned(),
+            }];
+        }
+        definition
+    }
+
+    fn attachment_projection_rows(
+        store: &CoreStore,
+        vm_id: &str,
+    ) -> Vec<(String, String, String, String, String, i64)> {
+        let mut statement = store
+            .conn
+            .prepare(
+                "SELECT attachment_id,kind,provider_ref,requested_state,observed_state,resource_version FROM attachments WHERE vm_id=?1 ORDER BY attachment_id",
+            )
+            .unwrap();
+        statement
+            .query_map([vm_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn attachment_projection_row_count(store: &CoreStore, vm_id: &str, kind: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM attachments WHERE vm_id=?1 AND kind=?2",
+                params![vm_id, kind],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn staged_destination_request(
         migration_id: &str,
         vm_id: &str,
@@ -27959,10 +27983,10 @@ mod tests {
 
     #[test]
     fn migration_destination_staging_cleanup_tombstone_and_exact_revival() {
-        let (_directory, _path, mut store) = new_store();
+        let (_directory, path, mut store) = new_store();
         let metadata = migration_metadata(None);
         let vm_id = VmId::new("vm-staged-cleanup").unwrap();
-        let definition = migration_vm("vm-staged-cleanup");
+        let definition = migration_vm_with_attachments("vm-staged-cleanup", false);
         accept_staged_destination_migration(
             &mut store,
             "m-staged-cleanup",
@@ -27974,6 +27998,14 @@ mod tests {
         .unwrap();
         let migration_id = MigrationId::new("m-staged-cleanup").unwrap();
         let op_id = OperationId::new("migration:m-staged-cleanup:destination").unwrap();
+
+        // An unrelated live VM and its full attachment projection must remain
+        // completely untouched by staging cleanup.
+        let unrelated_definition = migration_vm_with_attachments("vm-unrelated-live", true);
+        store.create_vm(&unrelated_definition).unwrap();
+        let unrelated_rows_before =
+            attachment_projection_rows(&store, unrelated_definition.id.as_str());
+        assert_eq!(unrelated_rows_before.len(), 3);
 
         // Cleanup requires a running bound operation.
         let unclaimed = store
@@ -27994,6 +28026,9 @@ mod tests {
                 .resource_version,
             Some(version(1))
         );
+        let staged_rows_before = attachment_projection_rows(&store, vm_id.as_str());
+        assert_eq!(staged_rows_before.len(), 2, "storage + network rows");
+        assert!(staged_rows_before.iter().all(|row| row.5 == 1));
 
         let record = store
             .cleanup_migration_destination_staging(&migration_id, &op_id)
@@ -28007,6 +28042,7 @@ mod tests {
             .unwrap()
             .expect("cleaned staging provenance");
         assert_eq!(staging.state, "cleaned");
+        assert_eq!(staging.staged_vm_version, version(1));
         assert_eq!(staging.cleaned_vm_version, Some(version(2)));
         assert!(staging.cleaned_at.is_some());
         assert!(staging.activated_vm_version.is_none());
@@ -28025,15 +28061,20 @@ mod tests {
         let tombstone: VmDefinition = serde_json::from_str(&tombstone_json).unwrap();
         assert_eq!(tombstone.resource_version, version(2));
         assert_eq!(tombstone.id, vm_id);
-        let attachments: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM attachments WHERE vm_id=?1",
-                [vm_id.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(attachments, 0);
+        assert_eq!(
+            attachment_projection_rows(&store, vm_id.as_str()),
+            staged_rows_before,
+            "cleanup must preserve the exact staged attachment projection rows"
+        );
+        assert_eq!(
+            attachment_projection_rows(&store, unrelated_definition.id.as_str()),
+            unrelated_rows_before,
+            "cleanup must not touch unrelated attachment rows"
+        );
+        assert_eq!(
+            store.get_vm(&unrelated_definition.id).unwrap(),
+            unrelated_definition
+        );
         assert!(matches!(
             store.get_vm(&vm_id),
             Err(StoreError::NotFound { kind: "vm", .. })
@@ -28050,6 +28091,26 @@ mod tests {
             observed.observed_power_state,
             Some(cellhv_core_types::ObservedPowerState::Running)
         );
+
+        // Reopening the authority after cleanup must pass strict global
+        // validation (including the preserved attachment rows).
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .migration_destination_staging(&migration_id, &vm_id)
+                .unwrap()
+                .unwrap(),
+            staging
+        );
+        assert_eq!(
+            attachment_projection_rows(&reopened, vm_id.as_str()),
+            staged_rows_before
+        );
+        assert_eq!(
+            attachment_projection_rows(&reopened, unrelated_definition.id.as_str()),
+            unrelated_rows_before
+        );
+        drop(reopened);
 
         // Cleanup is idempotent and never creates a second version bump.
         let again = store
@@ -28068,6 +28129,10 @@ mod tests {
                 .unwrap()
                 .resource_version,
             Some(version(2))
+        );
+        assert_eq!(
+            attachment_projection_rows(&store, vm_id.as_str()),
+            staged_rows_before
         );
 
         // While the old record is active, a new destination acceptance for the
@@ -28106,7 +28171,8 @@ mod tests {
         assert!(!refused.active);
         assert!(refused.terminal_at.is_some());
 
-        // Exact staging-owned revival advances the tombstoned version.
+        // Exact staging-owned revival advances the tombstoned version and
+        // replaces the preserved projection with the revived version.
         accept_staged_destination_migration(
             &mut store,
             "m-staged-revival",
@@ -28136,22 +28202,205 @@ mod tests {
                 .resource_version,
             Some(version(3))
         );
-        let attachments: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM attachments WHERE vm_id=?1",
-                [vm_id.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(attachments, 1);
+        let revived_rows = attachment_projection_rows(&store, vm_id.as_str());
+        assert_eq!(revived_rows.len(), 2);
+        assert!(revived_rows.iter().all(|row| row.5 == 3));
+        let revived_projection = revived_rows
+            .iter()
+            .map(|(attachment_id, kind, provider_ref, _, _, _)| {
+                (attachment_id.clone(), kind.clone(), provider_ref.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(revived_projection, expected_attachment_projection(&revived));
+        assert_eq!(
+            attachment_projection_rows(&store, unrelated_definition.id.as_str()),
+            unrelated_rows_before
+        );
         // The historical cleaned provenance remains unchanged.
         let old_staging = store
             .migration_destination_staging(&migration_id, &vm_id)
             .unwrap()
             .unwrap();
         assert_eq!(old_staging.state, "cleaned");
+        assert_eq!(old_staging.staged_vm_version, version(1));
         assert_eq!(old_staging.cleaned_vm_version, Some(version(2)));
+        assert_eq!(old_staging.cleaned_at, cleaned_at);
+        drop(store);
+        CoreStore::open_existing(&path).expect("revived authority must validate and reopen");
+    }
+
+    #[test]
+    fn migration_destination_staging_cleanup_preserves_media_attachment_projection() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let vm_id = VmId::new("vm-staged-media").unwrap();
+        let definition = migration_vm_with_attachments("vm-staged-media", true);
+        accept_staged_destination_migration(
+            &mut store,
+            "m-staged-media",
+            "vm-staged-media",
+            &definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-staged-media").unwrap();
+        let op_id = OperationId::new("migration:m-staged-media:destination").unwrap();
+        store
+            .claim_operation(&op_id, "attempt-media-cleanup")
+            .unwrap();
+        let rows_before = attachment_projection_rows(&store, vm_id.as_str());
+        assert_eq!(rows_before.len(), 3);
+        assert_eq!(
+            attachment_projection_row_count(&store, vm_id.as_str(), "storage"),
+            1
+        );
+        assert_eq!(
+            attachment_projection_row_count(&store, vm_id.as_str(), "network"),
+            1
+        );
+        assert_eq!(
+            attachment_projection_row_count(&store, vm_id.as_str(), "media"),
+            1
+        );
+
+        store
+            .cleanup_migration_destination_staging(&migration_id, &op_id)
+            .unwrap();
+        assert_eq!(
+            attachment_projection_rows(&store, vm_id.as_str()),
+            rows_before
+        );
+        assert_eq!(
+            store.observe_vm_core_state(&vm_id).unwrap().status,
+            VmCoreStateStatus::CleanStagingTombstone
+        );
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            attachment_projection_rows(&reopened, vm_id.as_str()),
+            rows_before
+        );
+        drop(reopened);
+
+        let refused = store
+            .record_migration_refused(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "MIGRATION_DEST_CONFLICT",
+                "pre-send cleanup completed",
+            )
+            .unwrap();
+        assert_eq!(refused.local_phase, MigrationPhase::Refused);
+        accept_staged_destination_migration(
+            &mut store,
+            "m-staged-media-revival",
+            "vm-staged-media",
+            &definition,
+            2,
+            &metadata,
+        )
+        .unwrap();
+        let revived = store.get_vm(&vm_id).unwrap();
+        assert_eq!(revived.resource_version, version(3));
+        let revived_rows = attachment_projection_rows(&store, vm_id.as_str());
+        let revived_projection = revived_rows
+            .iter()
+            .map(|(attachment_id, kind, provider_ref, _, _, _)| {
+                (attachment_id.clone(), kind.clone(), provider_ref.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(revived_projection, expected_attachment_projection(&revived));
+        assert!(revived_rows.iter().all(|row| row.5 == 3));
+        drop(store);
+        CoreStore::open_existing(&path).expect("media authority must validate and reopen");
+    }
+
+    #[test]
+    fn migration_destination_staging_cleanup_attachment_integrity_fails_closed() {
+        for (label, tamper) in [
+            ("delete", "DELETE FROM attachments WHERE vm_id=?1 AND kind='network'"),
+            (
+                "tamper",
+                "UPDATE attachments SET provider_ref='stolen-net' WHERE vm_id=?1 AND kind='network'",
+            ),
+        ] {
+            let (_directory, path, mut store) = new_store();
+            let metadata = migration_metadata(None);
+            let vm_id_text = format!("vm-staged-integrity-{label}");
+            let vm_id = VmId::new(vm_id_text.clone()).unwrap();
+            let definition = migration_vm_with_attachments(&vm_id_text, false);
+            let migration_id_text = format!("m-staged-integrity-{label}");
+            accept_staged_destination_migration(
+                &mut store,
+                &migration_id_text,
+                &vm_id_text,
+                &definition,
+                1,
+                &metadata,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(migration_id_text.clone()).unwrap();
+            let op_id =
+                OperationId::new(format!("migration:{migration_id_text}:destination")).unwrap();
+            store.claim_operation(&op_id, "attempt-integrity").unwrap();
+            store
+                .cleanup_migration_destination_staging(&migration_id, &op_id)
+                .unwrap();
+            assert_eq!(
+                store.observe_vm_core_state(&vm_id).unwrap().status,
+                VmCoreStateStatus::CleanStagingTombstone
+            );
+
+            // Corrupt exactly one projected attachment after cleanup.
+            store
+                .conn
+                .execute(tamper, [vm_id_text.as_str()])
+                .unwrap();
+
+            let reopen = match CoreStore::open_existing(&path) {
+                Ok(_) => panic!("{label}: corrupted attachment projection must fail reopen"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(reopen, StoreError::Integrity(ref message) if message.contains("attachment rows disagree with definition_json")),
+                "{label}: {reopen:?}"
+            );
+            assert_eq!(
+                store.observe_vm_core_state(&vm_id).unwrap().status,
+                VmCoreStateStatus::Found,
+                "{label}: tampered tombstone must degrade to Found"
+            );
+            let cleanup = store
+                .cleanup_migration_destination_staging(&migration_id, &op_id)
+                .unwrap_err();
+            assert!(
+                matches!(cleanup, StoreError::Conflict { .. }),
+                "{label}: {cleanup:?}"
+            );
+            store
+                .record_migration_refused(
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &op_id,
+                    "MIGRATION_DEST_CONFLICT",
+                    "corrupt cleaned staging attachment projection",
+                )
+                .unwrap();
+            let revival = accept_staged_destination_migration(
+                &mut store,
+                &format!("{migration_id_text}-revival"),
+                &vm_id_text,
+                &definition,
+                2,
+                &metadata,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(revival, StoreError::InvalidDomain(ref message) if message.contains("MIGRATION_DEST_CONFLICT")),
+                "{label}: {revival:?}"
+            );
+        }
     }
 
     #[test]
@@ -28424,15 +28673,17 @@ mod tests {
         let observed = store.observe_vm_core_state(&vm_id).unwrap();
         assert_eq!(observed.status, VmCoreStateStatus::CleanStagingTombstone);
         assert_eq!(observed.resource_version, Some(version(2)));
-        let attachments: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM attachments WHERE vm_id=?1",
-                [vm_id.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(attachments, 0);
+        let attachments = attachment_projection_rows(&store, vm_id.as_str());
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            (
+                attachments[0].0.as_str(),
+                attachments[0].1.as_str(),
+                attachments[0].2.as_str(),
+                attachments[0].5,
+            ),
+            ("vol-0", "storage", "vol-0", 1)
+        );
 
         let replay = accept_cancel_migration_outcome(
             &mut store,
@@ -31293,5 +31544,391 @@ mod tests {
         assert_eq!(fk_violations, 0, "0020 upgrade must preserve foreign keys");
         drop(upgraded);
         CoreStore::open_existing(&path).expect("upgraded authority must validate and reopen");
+    }
+
+    #[test]
+    fn migration_0021_repairs_missing_attachments_on_exact_cleaned_staging_tombstones() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let cleanup_and_mimic_legacy_loss =
+            |store: &mut CoreStore, migration_id: &str, vm_id: &str, with_media: bool| {
+                let definition = migration_vm_with_attachments(vm_id, with_media);
+                accept_staged_destination_migration(
+                    store,
+                    migration_id,
+                    vm_id,
+                    &definition,
+                    1,
+                    &metadata,
+                )
+                .unwrap();
+                let migration_id = MigrationId::new(migration_id).unwrap();
+                let op_id =
+                    OperationId::new(format!("migration:{migration_id}:destination")).unwrap();
+                store
+                    .claim_operation(&op_id, &format!("attempt-{vm_id}"))
+                    .unwrap();
+                store
+                    .cleanup_migration_destination_staging(&migration_id, &op_id)
+                    .unwrap();
+                let rows_before = attachment_projection_rows(store, vm_id);
+                assert_eq!(rows_before.len(), if with_media { 3 } else { 2 });
+                // Mimic the pre-#1397 cleanup bug: tombstone is marked cleaned
+                // while its attachment projection rows are missing.
+                store
+                    .conn
+                    .execute("DELETE FROM attachments WHERE vm_id=?1", [vm_id])
+                    .unwrap();
+                assert!(attachment_projection_rows(store, vm_id).is_empty());
+            };
+
+        cleanup_and_mimic_legacy_loss(
+            &mut store,
+            "m-0021-repair-media",
+            "vm-0021-repair-media",
+            true,
+        );
+        cleanup_and_mimic_legacy_loss(
+            &mut store,
+            "m-0021-repair-legacy",
+            "vm-0021-repair-legacy",
+            false,
+        );
+
+        // A cleaned staging tombstone whose projection was already preserved
+        // must not gain duplicates or altered rows.
+        let healthy_definition = migration_vm_with_attachments("vm-0021-clean-healthy", true);
+        accept_staged_destination_migration(
+            &mut store,
+            "m-0021-clean-healthy",
+            "vm-0021-clean-healthy",
+            &healthy_definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let healthy_migration = MigrationId::new("m-0021-clean-healthy").unwrap();
+        let healthy_op = OperationId::new("migration:m-0021-clean-healthy:destination").unwrap();
+        store
+            .claim_operation(&healthy_op, "attempt-healthy-clean")
+            .unwrap();
+        store
+            .cleanup_migration_destination_staging(&healthy_migration, &healthy_op)
+            .unwrap();
+        let healthy_cleaned_rows = attachment_projection_rows(&store, "vm-0021-clean-healthy");
+
+        // Live staged, ordinary live, and ordinary tombstoned VMs are not
+        // repaired because they are not cleaned staging tombstones.
+        let staged_definition = migration_vm_with_attachments("vm-0021-staged-live", true);
+        accept_staged_destination_migration(
+            &mut store,
+            "m-0021-staged-live",
+            "vm-0021-staged-live",
+            &staged_definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        let staged_rows = attachment_projection_rows(&store, "vm-0021-staged-live");
+        let unrelated_definition = migration_vm_with_attachments("vm-0021-unrelated-live", true);
+        store.create_vm(&unrelated_definition).unwrap();
+        let unrelated_rows = attachment_projection_rows(&store, "vm-0021-unrelated-live");
+        let ordinary_tombstone_definition =
+            migration_vm_with_attachments("vm-0021-ordinary-tombstone", false);
+        store.create_vm(&ordinary_tombstone_definition).unwrap();
+        let ordinary_tombstone_id = VmId::new("vm-0021-ordinary-tombstone").unwrap();
+        store.delete_vm(&ordinary_tombstone_id, version(1)).unwrap();
+        let ordinary_tombstone_rows =
+            attachment_projection_rows(&store, "vm-0021-ordinary-tombstone");
+
+        drop(store);
+        // Rewind the durable ledger to the exact version-20 predecessor so
+        // migration 0021 runs through the production upgrade transaction.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version=21; PRAGMA user_version=20;",
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        let upgraded = CoreStore::open_existing(&path)
+            .expect("migration 0021 must repair the legacy cleaned staging authority");
+        let user_version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        let ledger_21: i64 = upgraded
+            .conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=21",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger_21, 1);
+
+        let expected_rows = |with_media: bool| {
+            let mut rows = vec![(
+                "nic-0".to_owned(),
+                "network".to_owned(),
+                "net-0".to_owned(),
+                "attached".to_owned(),
+                "unknown".to_owned(),
+                2,
+            )];
+            rows.push((
+                "vol-0".to_owned(),
+                "storage".to_owned(),
+                "vol-0".to_owned(),
+                "attached".to_owned(),
+                "unknown".to_owned(),
+                2,
+            ));
+            if with_media {
+                rows.push((
+                    "iso-0".to_owned(),
+                    "media".to_owned(),
+                    "/var/lib/chv/media/install.iso".to_owned(),
+                    "attached".to_owned(),
+                    "unknown".to_owned(),
+                    2,
+                ));
+            }
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            attachment_projection_rows(&upgraded, "vm-0021-repair-media"),
+            expected_rows(true)
+        );
+        assert_eq!(
+            attachment_projection_rows(&upgraded, "vm-0021-repair-legacy"),
+            expected_rows(false)
+        );
+        for (vm_id, expected) in [
+            ("vm-0021-clean-healthy", &healthy_cleaned_rows),
+            ("vm-0021-staged-live", &staged_rows),
+            ("vm-0021-unrelated-live", &unrelated_rows),
+            ("vm-0021-ordinary-tombstone", &ordinary_tombstone_rows),
+        ] {
+            assert_eq!(
+                attachment_projection_rows(&upgraded, vm_id),
+                *expected,
+                "{vm_id} must not be modified by migration 0021"
+            );
+        }
+
+        for (migration_id, vm_id) in [
+            ("m-0021-repair-media", "vm-0021-repair-media"),
+            ("m-0021-repair-legacy", "vm-0021-repair-legacy"),
+        ] {
+            let migration_id = MigrationId::new(migration_id).unwrap();
+            let vm_id = VmId::new(vm_id).unwrap();
+            let staging = upgraded
+                .migration_destination_staging(&migration_id, &vm_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(staging.state, "cleaned");
+            assert_eq!(staging.staged_vm_version, version(1));
+            assert_eq!(staging.cleaned_vm_version, Some(version(2)));
+            assert_eq!(
+                upgraded.observe_vm_core_state(&vm_id).unwrap().status,
+                VmCoreStateStatus::CleanStagingTombstone
+            );
+        }
+        drop(upgraded);
+        CoreStore::open_existing(&path).expect("repaired authority must validate and reopen");
+    }
+
+    #[test]
+    fn migration_0021_repair_scope_is_exact_cleaned_tombstones_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE vms (
+                vm_id TEXT PRIMARY KEY,
+                definition_json TEXT NOT NULL,
+                deleted_at TEXT,
+                resource_version INTEGER NOT NULL
+            );
+            CREATE TABLE migration_destination_staging (
+                migration_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                cleaned_vm_version INTEGER,
+                definition_json TEXT NOT NULL,
+                PRIMARY KEY (migration_id, vm_id)
+            );
+            CREATE TABLE attachments (
+                attachment_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                provider_ref TEXT NOT NULL,
+                requested_state TEXT NOT NULL,
+                observed_state TEXT NOT NULL,
+                resource_version INTEGER NOT NULL,
+                PRIMARY KEY (vm_id, attachment_id)
+            );
+            "#,
+        )
+        .unwrap();
+        let definition = |id: &str, resource_version: u64, media: &str| {
+            format!(
+                r#"{{"id":"{id}","resource_version":{resource_version},"storage":[{{"attachment_id":"vol-0","storage_ref":"vol-0"}}],"networks":[{{"attachment_id":"nic-0","network_ref":"net-0"}}],"media":{media}}}"#
+            )
+        };
+        let media_array = r#"[{"attachment_id":"iso-0","source_path":"/var/lib/chv/media/a.iso"}]"#;
+        let rows = [
+            // Exact cleaned tombstone, missing all rows: repaired.
+            (
+                "vm-exact",
+                "m-exact",
+                "cleaned",
+                Some(2),
+                2,
+                "2026-01-01",
+                definition("vm-exact", 2, media_array),
+            ),
+            // Not in cleaned state.
+            (
+                "vm-staged",
+                "m-staged",
+                "staged",
+                None,
+                2,
+                "2026-01-01",
+                definition("vm-staged", 2, media_array),
+            ),
+            // Cleaned state but the VM is still live.
+            (
+                "vm-live",
+                "m-live",
+                "cleaned",
+                Some(2),
+                2,
+                "2026-01-01",
+                definition("vm-live", 2, media_array),
+            ),
+            // Cleaned version does not match the VM row/definition.
+            (
+                "vm-version",
+                "m-version",
+                "cleaned",
+                Some(2),
+                2,
+                "2026-01-01",
+                definition("vm-version", 1, media_array),
+            ),
+            // Present non-array media fails closed and is not repaired.
+            (
+                "vm-bad-media",
+                "m-bad-media",
+                "cleaned",
+                Some(2),
+                2,
+                "2026-01-01",
+                definition("vm-bad-media", 2, r#""not-array""#),
+            ),
+            // Existing rows remain untouched; only missing rows are inserted.
+            (
+                "vm-partial",
+                "m-partial",
+                "cleaned",
+                Some(2),
+                2,
+                "2026-01-01",
+                definition("vm-partial", 2, media_array),
+            ),
+        ];
+        for (vm_id, migration_id, state, cleaned, resource_version, deleted_at, definition_json) in
+            rows
+        {
+            conn.execute(
+                "INSERT INTO vms (vm_id,definition_json,deleted_at,resource_version) VALUES (?1,?2,?3,?4)",
+                params![vm_id, definition_json, deleted_at, resource_version],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO migration_destination_staging (migration_id,vm_id,state,cleaned_vm_version,definition_json) VALUES (?1,?2,?3,?4,?5)",
+                params![migration_id, vm_id, state, cleaned, definition_json],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE vms SET deleted_at=NULL WHERE vm_id='vm-live'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO attachments (attachment_id,vm_id,kind,provider_ref,requested_state,observed_state,resource_version) VALUES ('vol-0','vm-partial','storage','vol-0','attached','unknown',2)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute_batch(REPAIR_CLEANED_STAGING_ATTACHMENTS_MIGRATION_SQL)
+            .unwrap();
+
+        let count = |vm_id: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM attachments WHERE vm_id=?1",
+                [vm_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("vm-exact"), 3);
+        assert_eq!(count("vm-staged"), 0);
+        assert_eq!(count("vm-live"), 0);
+        assert_eq!(count("vm-version"), 0);
+        assert_eq!(count("vm-bad-media"), 0);
+        assert_eq!(count("vm-partial"), 3);
+        let partial_kinds: Vec<(String, String, String, String, String, i64)> = conn
+            .prepare(
+                "SELECT attachment_id,kind,provider_ref,requested_state,observed_state,resource_version FROM attachments WHERE vm_id='vm-partial' ORDER BY attachment_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            partial_kinds,
+            vec![
+                (
+                    "iso-0".to_owned(),
+                    "media".to_owned(),
+                    "/var/lib/chv/media/a.iso".to_owned(),
+                    "attached".to_owned(),
+                    "unknown".to_owned(),
+                    2,
+                ),
+                (
+                    "nic-0".to_owned(),
+                    "network".to_owned(),
+                    "net-0".to_owned(),
+                    "attached".to_owned(),
+                    "unknown".to_owned(),
+                    2,
+                ),
+                (
+                    "vol-0".to_owned(),
+                    "storage".to_owned(),
+                    "vol-0".to_owned(),
+                    "attached".to_owned(),
+                    "unknown".to_owned(),
+                    2,
+                ),
+            ]
+        );
     }
 }

@@ -5886,6 +5886,148 @@ mod tests {
         }
     }
 
+    fn startup_migration_vm_definition(id: &str) -> cellhv_core_types::VmDefinition {
+        use cellhv_core_types::{
+            HypervisorTuning, NetworkAttachmentL2, NetworkAttachmentRef, StorageAttachmentRef,
+        };
+        let mut definition = startup_vm_definition(id);
+        definition.storage = vec![StorageAttachmentRef {
+            attachment_id: "vol-0".to_owned(),
+            storage_ref: "vol-0".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: Some("nfs".to_owned()),
+            nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+            nfs_fsid: Some("0x5f3a1c2b0000000a".to_owned()),
+            image_type: Some("raw".to_owned()),
+            migratable: Some(true),
+            direct: Some(true),
+            locator: None,
+            qos: None,
+        }];
+        definition.networks = vec![NetworkAttachmentRef {
+            attachment_id: "nic-0".to_owned(),
+            network_ref: "net-0".to_owned(),
+            mac_address: None,
+            addressing: None,
+            firewall_policy_json: None,
+            l2: Some(NetworkAttachmentL2 {
+                vlan_id: None,
+                uplink_iface: Some("eth1".to_owned()),
+                l2_segment_id: Some("seg-a".to_owned()),
+                mtu: None,
+                dhcp_mode: Some("external".to_owned()),
+                migratable: true,
+                role: Some("tenant".to_owned()),
+            }),
+        }];
+        definition.hypervisor_tuning = Some(HypervisorTuning {
+            memory_shared: Some(true),
+            ..HypervisorTuning::default()
+        });
+        definition
+    }
+
+    /// Seed a cleaned destination staging tombstone (with its preserved
+    /// storage/network attachment projection) through the production staging
+    /// acceptance and cleanup path, then release the startup runtime lease
+    /// before the test invokes `start_core_managed`.
+    fn seed_cleaned_staging_tombstone(config: &AgentConfig, vm_id: &str, migration_id: &str) {
+        use cellhv_core_store::{AcceptMigration, CoreStore, MigrationAccept};
+        use cellhv_core_types::{
+            canonical_request_fingerprint, HostId, IdempotencyKey, MigrationId, MigrationMode,
+            MigrationRole, Operation, OperationId, OperationKind, OperationRequestMetadata,
+            OperationStatus, OperationSubject, ResourceVersion, VmId,
+        };
+
+        let paths = cellhv_core_startup::StartupPaths {
+            node_cache: config.cache_path.clone(),
+            core_database: config.core_store_path.clone(),
+            node_cache_archive: config.core_archive_path.clone(),
+        };
+        drop(
+            cellhv_core_startup::StartupTransaction::begin(&paths)
+                .unwrap()
+                .activate(Some(config.node_id.clone()), None)
+                .unwrap(),
+        );
+
+        let vm = VmId::new(vm_id).unwrap();
+        let definition = startup_migration_vm_definition(vm_id);
+        let request = serde_json::json!({
+            "command": {
+                "command": "migrate_vm",
+                "migration_id": migration_id,
+                "vm_id": vm_id,
+                "role": "destination",
+                "peer_node_id": "peer-node-1",
+                "mode": "shared_storage_memory",
+                "expected_placement_generation": 3,
+                "handoff_epoch": 4,
+                "receiver_url": "tcp://10.0.0.1:49200",
+                "destination_vm_definition": serde_json::to_value(&definition).unwrap(),
+            },
+            "expected_vm_version": 1,
+        });
+        let operation_id =
+            OperationId::new(format!("migration:{migration_id}:destination")).unwrap();
+        let operation = Operation {
+            id: operation_id.clone(),
+            kind: OperationKind::MigrateVm,
+            subject: OperationSubject::Vm(vm.clone()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let migration = MigrationId::new(migration_id).unwrap();
+        let peer = HostId::new("peer-node-1").unwrap();
+        let key = IdempotencyKey::new(format!("key-{migration_id}")).unwrap();
+        let metadata = OperationRequestMetadata {
+            requested_by: "startup-test".to_owned(),
+            external_operation_id: format!("startup-{migration_id}"),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        };
+        let mut store = CoreStore::open_existing(&config.core_store_path).unwrap();
+        store
+            .accept_migration_operation(&AcceptMigration {
+                operation: &operation,
+                request: &request,
+                metadata: &metadata,
+                idempotency_scope: "startup-test",
+                idempotency_key: &key,
+                expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+                migration: MigrationAccept::Migrate {
+                    migration_id: &migration,
+                    vm_id: &vm,
+                    role: MigrationRole::Destination,
+                    peer_node_id: &peer,
+                    mode: MigrationMode::SharedStorageMemory,
+                    placement_generation: ResourceVersion::new(3).unwrap(),
+                    handoff_epoch: ResourceVersion::new(4).unwrap(),
+                    receiver_url: "tcp://10.0.0.1:49200",
+                    destination_definition: Some(&definition),
+                },
+            })
+            .unwrap();
+        store
+            .claim_operation(&operation_id, "attempt-startup-staging-cleanup")
+            .unwrap();
+        store
+            .cleanup_migration_destination_staging(&migration, &operation_id)
+            .unwrap();
+        let staging = store
+            .migration_destination_staging(&migration, &vm)
+            .unwrap()
+            .expect("cleaned staging provenance");
+        assert_eq!(staging.state, "cleaned");
+        assert_eq!(staging.staged_vm_version.get(), 1);
+        assert_eq!(staging.cleaned_vm_version.unwrap().get(), 2);
+        drop(store);
+    }
+
     fn submit_startup_mutation(
         service: &mut cellhv_core_operations::OperationService,
         command: cellhv_core_operations::MutationCommand,
@@ -6627,6 +6769,82 @@ mod tests {
         assert!(
             after.protected_vm_ids.contains("vm-live-control"),
             "the live control must remain tracked and protected: {after:?}"
+        );
+
+        drop(live);
+        owner.shutdown().await.unwrap();
+    }
+
+    /// #1397: a cleaned destination staging tombstone with preserved
+    /// storage/network attachment rows must not fail Core validation at
+    /// startup, and a still-running smoke VMM for that tombstoned VM must be
+    /// adopted and remain in the live namespace rather than quarantined.
+    #[tokio::test]
+    async fn core_managed_startup_adopts_running_vmm_after_cleaned_staging_tombstone() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        let vm_id = "vm-cleaned-staging";
+        seed_cleaned_staging_tombstone(&config, vm_id, "m-cleaned-staging");
+
+        let vms_root = config.runtime_dir.join("vms");
+        let live_dir = vms_root.join(vm_id);
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let standin_binary = write_standin_binary(directory.path());
+        let mut live = StandinVmm::spawn(&standin_binary, &live_dir.join("vm.sock"));
+        std::fs::write(live_dir.join("ch.pid"), live.pid().to_string()).unwrap();
+        std::fs::write(live_dir.join("vm-config.json"), "{}").unwrap();
+
+        let process_adapter = Arc::new(ProcessCloudHypervisorAdapter::new(&standin_binary));
+        process_adapter
+            .adopt_running_vms(&config.runtime_dir)
+            .await
+            .unwrap();
+        let startup_adoption = process_adapter.startup_adoption_state().await;
+        assert!(
+            startup_adoption.protected_vm_ids.contains(vm_id),
+            "running smoke VMM must be adopted before startup: {startup_adoption:?}"
+        );
+        assert!(
+            !startup_adoption.dead_adopted_vm_pids.contains_key(vm_id),
+            "running smoke VMM must not be classified dead: {startup_adoption:?}"
+        );
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            load_or_initialize_cache(&config).await.unwrap(),
+        ));
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+        let release_adapter = process_adapter.clone();
+        let owner = start_core_managed(
+            &config,
+            adapter,
+            &startup_adoption,
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+            |_| {},
+        )
+        .await
+        .expect("cleaned staging tombstone authority must start and adopt the running VMM");
+
+        assert!(
+            live_dir.is_dir(),
+            "adopted VMM runtime directory must remain in the live namespace"
+        );
+        assert!(
+            quarantine_entries(&config.runtime_dir).is_empty(),
+            "adopted running VMM must not be quarantined"
+        );
+        assert!(
+            live.child.try_wait().unwrap().is_none(),
+            "adopted smoke VMM must remain running across startup"
+        );
+        let after = process_adapter.startup_adoption_state().await;
+        assert!(
+            after.protected_vm_ids.contains(vm_id),
+            "adopted smoke VMM must remain protected after startup: {after:?}"
         );
 
         drop(live);
