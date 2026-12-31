@@ -3122,6 +3122,14 @@ pub struct ProcessCloudHypervisorAdapter {
     /// `LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN` without inventing or
     /// rounding an alignment. Tests may opt in explicitly.
     live_compute_granularity_proven: AtomicBool,
+    /// #1204 B4.3 QP-2 internal measured guest memory block size in bytes
+    /// (from the guest's `/sys/devices/system/memory/block_size_bytes`).
+    /// Production wiring never supplies this seam; `0` fails closed with
+    /// `LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN`. When supplied, unaligned
+    /// live memory targets are rejected before progress/VMM side effects and
+    /// are never rounded. This validates alignment only; it does not prove
+    /// guest online behavior or advertise any capability.
+    live_compute_measured_memory_block_size_bytes: AtomicU64,
     /// #1204 B4.2 test seam: deterministically refuse the memory dimension
     /// before its durable `send` progress (after a confirmed CPU dimension)
     /// to exercise truthful partial outcomes without inventing a host limit.
@@ -3397,6 +3405,7 @@ impl ProcessCloudHypervisorAdapter {
             #[cfg(test)]
             observation_scan_override: None,
             live_compute_granularity_proven: AtomicBool::new(false),
+            live_compute_measured_memory_block_size_bytes: AtomicU64::new(0),
             #[cfg(test)]
             live_compute_refuse_memory_before_send: AtomicBool::new(false),
         }
@@ -3419,12 +3428,35 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     /// #1204 B4.2 internal default-false live-compute granularity proof.
-    /// Production wiring must leave this false until B4.3 pins the qualified
-    /// block granularity; tests opt in through this explicit internal seam.
-    /// No public capability token or advertisement is implied.
+    /// Production wiring must leave this false; QP-2 additionally requires an
+    /// explicitly measured memory block size through
+    /// [`Self::with_live_compute_measured_memory_block_size_bytes`] so a bare
+    /// boolean proof still fails closed with
+    /// `LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN`. No public capability token
+    /// or advertisement is implied.
     pub fn with_live_compute_granularity_proof(self, proven: bool) -> Self {
         self.live_compute_granularity_proven
             .store(proven, Ordering::SeqCst);
+        self
+    }
+
+    /// #1204 B4.3 QP-2 internal measured guest memory block-size seam.
+    ///
+    /// Supplies an explicitly measured `/sys/devices/system/memory/block_size_bytes`
+    /// value (bytes) captured by the qualification harness/operator and opts
+    /// this internal seam into granularity validation. Missing/zero/invalid
+    /// measurements still fail closed with the existing
+    /// `LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN` refusal; unaligned live
+    /// memory targets are rejected with a typed precondition before progress
+    /// or VMM side effects and are never rounded. Production wiring never
+    /// calls this method, and no public token/UI/CLI/CP route/capability
+    /// advertisement is added. Validating alignment does not prove guest
+    /// online behavior.
+    pub fn with_live_compute_measured_memory_block_size_bytes(self, block_size_bytes: u64) -> Self {
+        self.live_compute_measured_memory_block_size_bytes
+            .store(block_size_bytes, Ordering::SeqCst);
+        self.live_compute_granularity_proven
+            .store(true, Ordering::SeqCst);
         self
     }
 
@@ -23365,6 +23397,11 @@ impl ProcessCloudHypervisorAdapter {
                     .to_string(),
             });
         }
+        let measured_memory_block_size =
+            crate::live_compute_granularity::MeasuredMemoryBlockSize::new(
+                self.live_compute_measured_memory_block_size_bytes
+                    .load(Ordering::SeqCst),
+            )?;
         let api_socket = self.get_vm_socket(vm_id).await?;
         let vm_dir = api_socket.parent().ok_or_else(|| ChvError::Internal {
             reason: format!("api socket path has no parent directory for vm {vm_id}"),
@@ -23410,6 +23447,12 @@ impl ProcessCloudHypervisorAdapter {
             memory_hotplug_method: compute.memory_hotplug_method,
         };
         cellhv_core_types::validate_live_compute_transition(&current_spec, compute)?;
+        if compute.memory_bytes != live.memory_bytes {
+            crate::live_compute_granularity::validate_live_memory_alignment(
+                compute.memory_bytes,
+                measured_memory_block_size,
+            )?;
+        }
 
         let target_cpu = compute.vcpus;
         let target_memory = compute.memory_bytes;
@@ -61524,7 +61567,7 @@ while True:
         assert!(sink.snapshot().is_empty());
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
 
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
 
         // Non-running live state refuses before progress or resize.
         mock.set_vm_info_state("Paused");
@@ -61676,7 +61719,7 @@ while True:
         let vm_id = "vm-live-process-order";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 2, 1024);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
@@ -61773,7 +61816,7 @@ while True:
         let vm_id = "vm-live-process-skip";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 3, 1024);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(3, 4, 1024, Some("Acpi"), 3072);
@@ -61824,7 +61867,7 @@ while True:
         let vm_id = "vm-live-process-partial";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 2, 1024);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
@@ -61879,7 +61922,7 @@ while True:
         let vm_id = "vm-live-process-ambiguous";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 16).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 2, 1024);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
@@ -61985,7 +62028,7 @@ while True:
         let vm_id = "vm-live-process-config-ambiguous";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 2, 1024);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
@@ -62045,7 +62088,7 @@ while True:
         let vm_id = "vm-live-process-at-target";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
-        let adapter = adapter.with_live_compute_granularity_proof(true);
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
         write_live_compute_reserved_config(&vm_dir, 3, 2048);
         mock.set_vm_info_state("Running");
         mock.set_vm_info_compute(3, 4, 2048, Some("Acpi"), 2048);
@@ -62088,6 +62131,179 @@ while True:
         );
         assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(2048));
         assert!(adapter.vms.read().await.contains_key(vm_id));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_3_qp2_default_false_production_gate_refuses_before_socket() {
+        let target = live_compute_reserved_spec(3, 2048);
+        let sink = RecordingLiveProgressSink::new();
+        let adapter = ProcessCloudHypervisorAdapter::new("/bin/true");
+        let error = adapter
+            .live_update_vm_compute_spec(
+                "vm-live-qp2-default-gate",
+                &target,
+                None,
+                Some("op-live-qp2-default-gate"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("default-off production gate must fail closed");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, .. }
+                    if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN
+            ),
+            "expected default-false granularity refusal, got {error:?}"
+        );
+        assert!(sink.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn b4_3_qp2_missing_zero_and_invalid_measurements_fail_closed() {
+        let target = live_compute_reserved_spec(3, 2048);
+        let sink = RecordingLiveProgressSink::new();
+        let cases = [
+            (
+                "proof without measured block size",
+                ProcessCloudHypervisorAdapter::new("/bin/true")
+                    .with_live_compute_granularity_proof(true),
+            ),
+            (
+                "zero measured block size",
+                ProcessCloudHypervisorAdapter::new("/bin/true")
+                    .with_live_compute_measured_memory_block_size_bytes(0),
+            ),
+            (
+                "non-power-of-two measured block size",
+                ProcessCloudHypervisorAdapter::new("/bin/true")
+                    .with_live_compute_measured_memory_block_size_bytes(3),
+            ),
+        ];
+        for (label, adapter) in cases {
+            let error = adapter
+                .live_update_vm_compute_spec(
+                    "vm-live-qp2-missing",
+                    &target,
+                    None,
+                    Some("op-live-qp2-missing"),
+                    1,
+                    &sink,
+                )
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(
+                    &error,
+                    ChvError::Precondition { code, .. }
+                        if code == cellhv_core_types::LIVE_COMPUTE_UPDATE_GRANULARITY_UNPROVEN
+                ),
+                "{label}: expected existing granularity-unproven refusal, got {error:?}"
+            );
+        }
+        assert!(sink.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn b4_3_qp2_measured_memory_block_size_accepts_aligned_target_without_rounding() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-qp2-aligned";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2048);
+
+        let outcome = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-qp2-aligned"),
+                1,
+                &sink,
+            )
+            .await
+            .expect("aligned measured target converges");
+        assert_eq!(
+            outcome,
+            LiveComputeUpdateOutcome::Converged {
+                observed_cpus: 3,
+                observed_memory_bytes: 2048,
+            }
+        );
+        assert_eq!(
+            live_compute_resize_put_bodies(&mock),
+            vec![
+                serde_json::json!({"desired_vcpus": 3}),
+                serde_json::json!({"desired_ram": 2048}),
+            ],
+            "aligned target must be sent exactly, not rounded"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
+                .unwrap();
+        assert_eq!(persisted["memory"]["size"], serde_json::json!(2048));
+        assert_eq!(persisted["memory"]["hotplug_size"], serde_json::json!(2048));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn b4_3_qp2_unaligned_memory_target_refuses_without_rounding_or_side_effects() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-qp2-unaligned";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = adapter.with_live_compute_measured_memory_block_size_bytes(1024);
+        write_live_compute_reserved_config(&vm_dir, 2, 1024);
+        let config_path = vm_config_file(&vm_dir);
+        let original = std::fs::read_to_string(&config_path).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 4, 1024, Some("Acpi"), 3072);
+        mock.set_vm_resize_applies(true);
+        let sink = RecordingLiveProgressSink::new();
+        let target = live_compute_reserved_spec(3, 2500);
+
+        let error = adapter
+            .live_update_vm_compute_spec(
+                vm_id,
+                &target,
+                None,
+                Some("op-live-qp2-unaligned"),
+                1,
+                &sink,
+            )
+            .await
+            .expect_err("unaligned measured target must fail closed");
+        assert!(
+            matches!(
+                &error,
+                ChvError::Precondition { code, reason }
+                    if code
+                        == crate::live_compute_granularity::LIVE_COMPUTE_UPDATE_MEMORY_GRANULARITY_UNALIGNED
+                        && reason.contains("2500")
+                        && reason.contains("refusing to round")
+            ),
+            "expected typed unaligned refusal, got {error:?}"
+        );
+        assert!(
+            live_compute_resize_put_bodies(&mock).is_empty(),
+            "unaligned target must never reach /vm.resize"
+        );
+        assert!(sink.snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert!(
+            !std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("\"size\":2500"),
+            "unaligned target must never be rounded/persisted"
+        );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 }
