@@ -30281,6 +30281,216 @@ async fn online_resize_gate_enabled_accepts_running_attached_and_binds_online_re
 }
 
 #[tokio::test]
+async fn online_resize_same_node_placement_is_admitted() {
+    let (service, pool) = online_resize_test_service().await;
+    seed_core_online_resize_fixture(
+        &pool,
+        "node-online-place-ok",
+        Some("core-managed"),
+        "vol-online-place-ok",
+        "vm-online-place-ok",
+    )
+    .await;
+    let request = online_core_resize_request(
+        "node-online-place-ok",
+        "vol-online-place-ok",
+        "vm-online-place-ok",
+        "disk-online-place-ok",
+        "req-online-place-ok",
+        2048,
+        1,
+    );
+    let operation_id = service
+        .resize_volume(request, None)
+        .await
+        .expect("same-node online resize must accept")
+        .result
+        .expect("resize ack result")
+        .operation_id;
+    let (operation_type, expected_generation, correlation): (String, Option<i64>, Option<String>) =
+        sqlx::query_as(
+            "SELECT operation_type, expected_generation, correlation_id \
+         FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(operation_type, "ResizeVolume");
+    assert_eq!(expected_generation, Some(1));
+    assert_eq!(
+        correlation.as_deref(),
+        Some("size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-online-place-ok;online=true;attachment_id=disk-online-place-ok")
+    );
+    let (marker, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-place-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, Some(2048));
+    assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+}
+
+#[tokio::test]
+async fn online_resize_refuses_cross_node_and_missing_vm_placement_without_side_effects() {
+    let cases: [(&str, &[&str], &str); 3] = [
+        (
+            "desired target node differs from volume node",
+            &[
+                "UPDATE vm_desired_state SET target_node_id = 'node-online-place-other' \
+               WHERE vm_id = 'vm-online-place'",
+            ],
+            "found Some(\"node-online-place-other\")",
+        ),
+        (
+            "vms recorded node differs from volume node",
+            &[
+                "UPDATE vm_desired_state SET target_node_id = NULL \
+                 WHERE vm_id = 'vm-online-place'",
+                "UPDATE vms SET node_id = 'node-online-place-other' \
+                 WHERE vm_id = 'vm-online-place'",
+            ],
+            "found Some(\"node-online-place-other\")",
+        ),
+        (
+            "vm has no authoritative node",
+            &[
+                "UPDATE vm_desired_state SET target_node_id = NULL \
+                 WHERE vm_id = 'vm-online-place'",
+                "UPDATE vms SET node_id = NULL WHERE vm_id = 'vm-online-place'",
+            ],
+            "found None",
+        ),
+    ];
+    for (label, setup, expected_found) in cases {
+        let (service, pool) = online_resize_test_service().await;
+        seed_core_online_resize_fixture(
+            &pool,
+            "node-online-place",
+            Some("core-managed"),
+            "vol-online-place",
+            "vm-online-place",
+        )
+        .await;
+        seed_node_with_authority_mode(&pool, "node-online-place-other", Some("core-managed")).await;
+        for statement in setup {
+            sqlx::query(*statement).execute(&pool).await.unwrap();
+        }
+        let request = online_core_resize_request(
+            "node-online-place",
+            "vol-online-place",
+            "vm-online-place",
+            "disk-online-place",
+            "req-online-place",
+            2048,
+            1,
+        );
+        let needle = format!(
+            "online volume resize requires attached VM vm-online-place to be durably placed \
+             on volume owning node node-online-place, {expected_found}"
+        );
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-online-place",
+            label,
+            "FailedPrecondition",
+            &needle,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn bff_mutation_online_resize_cross_node_refused_by_direct_cp_admission() {
+    use chv_webui_bff::mutations::MutationService as _;
+
+    let pool = chv_controlplane_store::test_util::create_test_pool().await;
+    seed_core_online_resize_fixture(
+        &pool,
+        "node-online-bff-place",
+        Some("core-managed"),
+        "vol-online-bff-place",
+        "vm-online-bff-place",
+    )
+    .await;
+    seed_node_with_authority_mode(&pool, "node-online-bff-place-other", Some("core-managed")).await;
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'node-online-bff-place-other' \
+         WHERE vm_id = 'vm-online-bff-place'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_online_volume_resize_enabled(true);
+    let service = crate::ControlPlaneMutationService::new(pool.clone(), Arc::new(lifecycle))
+        .with_online_volume_resize_enabled(true);
+    let error = service
+        .mutate_volume_with_online_and_audit(
+            "vol-online-bff-place".into(),
+            "resize".into(),
+            false,
+            Some(2048),
+            Some(1),
+            None,
+            true,
+            Some("disk-online-bff-place".into()),
+            "test-user".into(),
+            None,
+        )
+        .await
+        .expect_err("BFF online resize must defer cross-node refusal to direct CP admission");
+    assert!(
+        matches!(
+            &error,
+            chv_webui_bff::BffError::Conflict(message)
+                if message.contains(
+                    "online volume resize requires attached VM vm-online-bff-place to be \
+                     durably placed on volume owning node node-online-bff-place, \
+                     found Some(\"node-online-bff-place-other\")"
+                )
+        ),
+        "expected FailedPrecondition->Conflict placement refusal, got {error:?}"
+    );
+    let operations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        operations, 0,
+        "refusal must journal no ResizeVolume operation"
+    );
+    let (marker, owner, generation): (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-bff-place'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, None, "refusal must not write a resize marker");
+    assert_eq!(owner, None, "refusal must not write a resize owner marker");
+    assert_eq!(generation, 1, "refusal must not advance desired_generation");
+    let capacity: i64 = sqlx::query_scalar(
+        "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-online-bff-place'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(capacity, 1024, "refusal must not change capacity");
+}
+
+#[tokio::test]
 async fn online_resize_gate_enabled_accepts_durable_identity_and_refuses_mismatch_or_dangling_identity(
 ) {
     let (service, pool) = online_resize_test_service().await;
