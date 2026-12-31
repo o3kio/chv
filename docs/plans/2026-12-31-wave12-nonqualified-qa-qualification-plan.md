@@ -273,18 +273,22 @@ guards, archive/checksums, independent review, and G0–G3 records. Item-specifi
   full slice-2/3/4 qualification; no NUMA/virtio-mem/overcommit/enablement/cross-node claim.
 
 - **#1204 (Q6) — Prerequisites:** baseline with B4.1 #1364, default-off B4.2 #1382 (`NodeInventory.live_compute_update_support = 24`), and B4.3
-  non-lab prerequisites #1390; [B4.3 qualification prep](2026-12-30-1204-b4-3-qualification-prep.md) and
-  [non-lab prerequisites](2026-12-30-1204-b4-3-nonlab-prerequisites.md); maintainer decisions for QP-3 (reservation-bearing CP/BFF carrier/route
-  scope) and QP-6 (second-node/CP full-stack snapshot/migration boundary); separately reviewed QP-1 lab-only default-off enablement
-  implementation and offline-built QP-4 guest image with recorded digest; exclusive nested-KVM lab. **Procedure/Evidence:** §4 fields plus run
-  the B4.3 nested-KVM matrix from the prep plan (guest CPU/memory online, growth/ceiling/alignment, no-op/retry idempotence,
-  lost-reply/ambiguous/host pressure, stop/start/snapshot/restore/migration fail-closed), verifying production-default refusals on a default
-  build and using only a separately hashed reviewed lab-enabled candidate; B4.4 enablement only after reviewed B4.3 evidence, QP-3/QP-6
-  decisions, and a separate decision. **Stop:** enabling default-off live compute; alternate env/hidden-flag enablement; weakening stopped-only/
-  paused refusals; unresolved QP-3/QP-6 or G0–G4; treating B4.2/#1390 non-lab tests or QP-2/QP-4 prep as qualification;
-  overcommit/shrink/virtio-mem/migration claims. **Non-claims:** B4.1/B4.2/#1390 code, tests, QP-1 design, QP-2 alignment validator, and QP-4
-  image recipe are not B4.3 qualification; no live-compute token/UI/CLI/CP flow or B4.4 enablement; no overcommit/shrink/virtio-mem/migration
-  support claim.
+  non-lab prerequisites #1390; [B4.3 qualification prep](2026-12-30-1204-b4-3-qualification-prep.md),
+  [non-lab prerequisites](2026-12-30-1204-b4-3-nonlab-prerequisites.md), and
+  [QP-5 lab fault-injection harness design](2026-12-30-1204-b4-3-lab-fault-injection-harness-design.md); maintainer decisions for QP-3
+  (reservation-bearing CP/BFF carrier/route scope) and QP-6 (second-node/CP full-stack snapshot/migration boundary); separately reviewed QP-1
+  lab-only default-off enablement implementation and offline-built QP-4 guest image with recorded digest; **blocking QP-5:** the design doc is
+  design-only and requires a separately reviewed, approved, and hashed lab-only harness implementation before any S7/S8 positive rows—if
+  unavailable, mark S7/S8, lost-reply, ambiguous-outcome, and host-pressure rows `BLOCKER`, not `PASS`; exclusive nested-KVM lab.
+  **Procedure/Evidence:** §4 fields plus run the B4.3 nested-KVM matrix from the prep plan (guest CPU/memory online, growth/ceiling/alignment,
+  no-op/retry idempotence, lost-reply/ambiguous/host pressure, stop/start/snapshot/restore/migration fail-closed), verifying production-default
+  refusals on a default build and using only a separately hashed reviewed lab-enabled candidate; B4.4 enablement only after reviewed B4.3
+  evidence, QP-3/QP-6 decisions, and a separate decision. **Stop:** enabling default-off live compute; alternate env/hidden-flag enablement;
+  weakening stopped-only/paused refusals; unresolved QP-3/QP-6, QP-5 harness, or G0–G4; treating QP-5 design/prep, B4.2/#1390 non-lab tests,
+  or QP-2/QP-4 prep as qualification; recording S7/S8/lost-reply/ambiguous/host-pressure rows `PASS` without the approved hashed QP-5 harness;
+  overcommit/shrink/virtio-mem/migration claims. **Non-claims:** B4.1/B4.2/#1390 code, tests, QP-1 design, QP-2 alignment validator, QP-4
+  image recipe, and QP-5 design/prep are not B4.3 qualification; no live-compute token/UI/CLI/CP flow or B4.4 enablement; no
+  overcommit/shrink/virtio-mem/migration support claim.
 
 - **#1203 (Q7) — Prerequisites:** clean pinned v53.0 candidate containing #1226/#1231/#1381/#1386/#1392/#1393; immutable CP migration `0120` pin;
   `online-volume-resize` scoped candidate policy; all three gates default-off/unadvertised; exclusive `/dev/kvm`; attach/NIC treated as separate
