@@ -208,6 +208,29 @@ pub trait LeaseWitnessReleaser: Send + Sync {
         epoch: u64,
         reason: &str,
     ) -> Result<(), ChvError>;
+
+    /// Reconcile the export-side witness with a control-plane committed write
+    /// grant (`live-migration-cluster-spec` §5.6 items 3 and 6).
+    ///
+    /// Called only after the CP has already granted `(holder, epoch, operation)`
+    /// as the active write authority. For class `nfs` this drives stord's
+    /// lease-confirmed `OpenVolume` replay with that exact grant, which
+    /// idempotently advances a behind witness to the committed epoch without
+    /// ever inventing authority. Implementations must preserve stord's typed
+    /// witness refusals (`NFS_LEASE_FENCED` / `NFS_LEASE_STALE` / ...) rather
+    /// than flattening them into a retryable transport error.
+    #[allow(clippy::too_many_arguments)]
+    async fn promote(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        holder_node_id: &str,
+        operation_id: &str,
+        epoch: u64,
+        expires_unix_ms: i64,
+    ) -> Result<(), ChvError>;
 }
 
 /// Real CP authority built on the agent's existing mTLS `ControlPlaneClient`.
@@ -522,6 +545,39 @@ impl LeaseWitnessReleaser for StordLeaseWitness {
                 epoch,
                 reason,
                 None,
+            )
+            .await
+    }
+
+    async fn promote(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        holder_node_id: &str,
+        operation_id: &str,
+        epoch: u64,
+        expires_unix_ms: i64,
+    ) -> Result<(), ChvError> {
+        if backend_class != "nfs" {
+            return Ok(());
+        }
+        let grant = stord_proto::VolumeLeaseGrant {
+            lease_epoch: epoch,
+            lease_holder_node_id: holder_node_id.to_string(),
+            lease_operation_id: operation_id.to_string(),
+            lease_expires_unix_ms: expires_unix_ms,
+        };
+        let mut client = StordClient::connect(&self.socket).await?;
+        client
+            .promote_volume_lease_witness(
+                volume_id,
+                backend_class,
+                locator,
+                options.clone(),
+                grant,
+                Some(operation_id),
             )
             .await
     }
@@ -1546,7 +1602,33 @@ impl VolumeLeaseManager {
                         ),
                     ));
                 }
-                self.finish_promotion(volume_id, &hint, &lease).await;
+                let witness_operation_id = if lease.operation_id.trim().is_empty() {
+                    cp_operation_id
+                } else {
+                    lease.operation_id.as_str()
+                };
+                if let Err(error) = self
+                    .promote_export_witness(
+                        volume_id,
+                        &hint,
+                        witness_operation_id,
+                        lease.epoch,
+                        lease.expires_unix_ms,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        volume_id,
+                        epoch = lease.epoch,
+                        node = %self.node_id,
+                        operation_id = %witness_operation_id,
+                        error = %error,
+                        "control plane activated the destination but the export witness promotion failed; keeping the prepared hint for an idempotent retry"
+                    );
+                    return Err(error);
+                }
+                self.finish_promotion(volume_id, &hint, &lease, witness_operation_id)
+                    .await;
                 Ok(Promotion::Promoted)
             }
             Err(error) if is_lease_held(&error) => {
@@ -1713,8 +1795,69 @@ impl VolumeLeaseManager {
             self.clear_pending_promoted_epoch(volume_id, hint.epoch);
             return Err(promoted_authority_refusal(volume_id, &self.node_id, reason));
         }
+        // Re-confirm the export witness against the verified committed grant
+        // on every verification pass. This is an idempotent same-epoch replay
+        // when the witness already agrees, and self-heals a witness left
+        // behind the CP (for example a promotion crash window or a pre-fix
+        // cache) without ever acquiring new authority.
+        let witness_operation_id = if !row.operation_id.trim().is_empty() {
+            row.operation_id.as_str()
+        } else if !hint.operation_id.trim().is_empty() {
+            hint.operation_id.as_str()
+        } else {
+            "migration-promote"
+        };
+        if let Err(error) = self
+            .promote_export_witness(
+                volume_id,
+                hint,
+                witness_operation_id,
+                hint.epoch,
+                row.expires_unix_ms,
+            )
+            .await
+        {
+            tracing::warn!(
+                volume_id,
+                epoch = hint.epoch,
+                node = %self.node_id,
+                operation_id = %witness_operation_id,
+                error = %error,
+                "control plane row is promoted but the export witness could not be confirmed; refusing to report the promotion until it heals"
+            );
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return Err(error);
+        }
         self.ensure_promoted_accounting(volume_id, hint).await;
         Ok(Promotion::Promoted)
+    }
+
+    /// Reconcile the stord export witness to a control-plane committed write
+    /// grant. Only class `nfs` hints with a locator have an export witness;
+    /// all other classes are a no-op.
+    async fn promote_export_witness(
+        &self,
+        volume_id: &str,
+        hint: &LeaseRecordHint,
+        operation_id: &str,
+        epoch: u64,
+        expires_unix_ms: i64,
+    ) -> Result<(), ChvError> {
+        if hint.backend_class != "nfs" || hint.locator.is_empty() {
+            return Ok(());
+        }
+        self.witness
+            .promote(
+                volume_id,
+                &hint.backend_class,
+                &hint.locator,
+                &hint.options,
+                &self.node_id,
+                operation_id,
+                epoch,
+                expires_unix_ms,
+            )
+            .await
     }
 
     fn clear_pending_promoted_epoch(&self, volume_id: &str, epoch: u64) {
@@ -1844,6 +1987,7 @@ impl VolumeLeaseManager {
         volume_id: &str,
         hint: &LeaseRecordHint,
         lease: &proto::VolumeLease,
+        fallback_operation_id: &str,
     ) {
         let mut promoted = hint.clone();
         promoted.epoch = hint.epoch;
@@ -1852,6 +1996,8 @@ impl VolumeLeaseManager {
         promoted.expires_unix_ms = lease.expires_unix_ms;
         if !lease.operation_id.trim().is_empty() {
             promoted.operation_id = lease.operation_id.clone();
+        } else if !fallback_operation_id.trim().is_empty() {
+            promoted.operation_id = fallback_operation_id.to_string();
         }
         let attached_projection_count = {
             let mut cache = self.cache.lock().await;
@@ -2754,11 +2900,13 @@ impl VolumeLeaseManager {
     /// Mark every write hint for the volumes attached to `vm_id` as handed
     /// off (E09).
     ///
-    /// Called exactly once by the source after `send_migration` succeeds: the
-    /// CP is now activating the destination at `E+1`, so this node's `E` row
-    /// is about to become stale by design. The marker grants nothing; it only
-    /// tells the renewal tick not to treat the expected `NFS_LEASE_STALE` as
-    /// an authority loss and run the pause → stop → `write_unfenced` ladder.
+    /// Called by the source after `send_migration` succeeds or durable source
+    /// completion is recorded: the CP has handed the destination `E+1` (or is
+    /// activating it), so this node's `E` row is stale by design. The marker
+    /// grants nothing; it only tells the renewal tick not to treat the
+    /// expected `NFS_LEASE_STALE` as an authority loss, prevents boot/cleanup
+    /// from reusing or releasing stale `E` authority, and is not reconstructed
+    /// as a live open after restart.
     ///
     /// Returns the number of hints that were newly marked.
     pub async fn mark_handed_off(&self, vm_id: &str) -> usize {
@@ -2804,7 +2952,7 @@ impl VolumeLeaseManager {
             vm_id,
             volumes = marked,
             attached = volume_ids.len(),
-            "marked attached volume lease hints as handed off after a successful send"
+            "marked attached volume lease hints as handed off after migration handoff"
         );
         marked
     }
@@ -2912,6 +3060,12 @@ impl VolumeLeaseManager {
                         .to_string(),
                 ));
             };
+            if hint.handed_off {
+                return Err(refuse(
+                    "cached lease hint was handed off to another node after migration completion"
+                        .to_string(),
+                ));
+            }
             if hint.node_id != self.node_id {
                 return Err(refuse(format!(
                     "cached lease hint is owned by another node ({})",
@@ -3708,12 +3862,16 @@ mod tests {
 
     /// `(volume_id, holder_node, locator, epoch, reason)`.
     type WitnessRelease = (String, String, String, u64, String);
+    /// `(volume_id, holder_node, operation_id, epoch, expires_unix_ms, locator)`.
+    type WitnessPromote = (String, String, String, u64, i64, String);
 
     #[derive(Default)]
     struct MockWitness {
         releases: StdMutex<Vec<WitnessRelease>>,
+        promotes: StdMutex<Vec<WitnessPromote>>,
         options: StdMutex<Vec<HashMap<String, String>>>,
         fail: StdMutex<Option<ChvError>>,
+        promote_fail: StdMutex<Option<ChvError>>,
         trace: Arc<StdMutex<Vec<&'static str>>>,
     }
 
@@ -3740,6 +3898,33 @@ mod tests {
             self.trace.lock().unwrap().push("witness");
             let _ = backend_class;
             match self.fail.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        async fn promote(
+            &self,
+            volume_id: &str,
+            backend_class: &str,
+            locator: &str,
+            options: &HashMap<String, String>,
+            holder_node_id: &str,
+            operation_id: &str,
+            epoch: u64,
+            expires_unix_ms: i64,
+        ) -> Result<(), ChvError> {
+            self.promotes.lock().unwrap().push((
+                volume_id.to_string(),
+                holder_node_id.to_string(),
+                operation_id.to_string(),
+                epoch,
+                expires_unix_ms,
+                locator.to_string(),
+            ));
+            self.options.lock().unwrap().push(options.clone());
+            let _ = backend_class;
+            match self.promote_fail.lock().unwrap().take() {
                 Some(error) => Err(error),
                 None => Ok(()),
             }
@@ -5472,6 +5657,37 @@ mod tests {
         }
     }
 
+    /// Issue #1395: source hints marked handed off after migration completion
+    /// must never regain start authority, even if a stale CP view still names
+    /// this node at the old epoch.
+    #[tokio::test]
+    async fn handed_off_source_hint_cannot_regain_start_authority() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-1");
+            let mut handed_off = hint("vol-1", 7, "nfs");
+            handed_off.handed_off = true;
+            cache.volume_leases.insert("vol-1".to_string(), handed_off);
+        }
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache,
+            None,
+        );
+        let error = manager
+            .verify_start_authority("vm-1")
+            .await
+            .expect_err("a handed-off source hint must be refused");
+        assert_fenced(error, "handed off");
+        assert!(
+            authority.get_result.lock().unwrap().is_some(),
+            "the handed-off marker must fail closed before consulting the CP"
+        );
+    }
+
     #[tokio::test]
     async fn verify_start_authority_accepts_the_current_held_epoch() {
         let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
@@ -5790,6 +6006,10 @@ mod tests {
             "a deferred promotion is never an authority violation"
         );
         assert!(witness.releases.lock().unwrap().is_empty());
+        assert!(
+            witness.promotes.lock().unwrap().is_empty(),
+            "a deferred promotion must not rewrite the export witness"
+        );
 
         // Post-activation: the default mock grants this node at epoch 8.
         assert_eq!(
@@ -5827,6 +6047,278 @@ mod tests {
 
     fn promoted_hint(volume_id: &str, epoch: u64) -> LeaseRecordHint {
         hint(volume_id, epoch, "nfs")
+    }
+
+    /// Issue #1395 (§5.6 item 6): successful promotion must bring all three
+    /// authorities onto the same committed destination grant — the CP row,
+    /// the destination cache hint, and the stord export witness — and repeated
+    /// verification must reconfirm the witness idempotently at that epoch.
+    #[tokio::test]
+    async fn promotion_reconciles_export_witness_with_committed_grant_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        let mut options = HashMap::new();
+        options.insert("image_type".to_string(), "raw".to_string());
+        let prepared = manager
+            .acquire_handoff_prepare_with_options(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &options,
+                "op-prepare",
+            )
+            .await
+            .expect("prepared ticket");
+        assert_eq!(prepared.epoch, 8);
+        assert!(prepared.is_prepared());
+        manager.note_prepared_open("vol-1");
+        assert!(
+            witness.promotes.lock().unwrap().is_empty(),
+            "a standby ticket must not touch the export witness"
+        );
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promotes.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                "node-1".to_string(),
+                "op-grant".to_string(),
+                8,
+                1_700_000_030_000,
+                nfs_locator().to_string(),
+            )],
+            "promotion must present the exact committed CP grant (holder, operation, epoch, expiry)"
+        );
+        assert_eq!(
+            witness.options.lock().unwrap().as_slice(),
+            [options.clone()],
+            "witness promotion must carry the export identity options"
+        );
+        assert!(witness.releases.lock().unwrap().is_empty());
+
+        let promoted = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint");
+        assert_eq!(promoted.node_id, "node-1");
+        assert_eq!(promoted.epoch, 8);
+        assert_eq!(promoted.operation_id, "op-grant");
+        assert_eq!(promoted.expires_unix_ms, 1_700_000_030_000);
+        assert_eq!(promoted.locator, nfs_locator());
+        assert_eq!(promoted.options, options);
+        assert!(!promoted.is_prepared());
+        assert!(!promoted.handed_off);
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+
+        // A later verification pass re-confirms the witness using the CP row's
+        // committed grant and expiry without acquiring another lease.
+        let row = current_lease("vol-1", "node-1", 8);
+        let row_expires = row.expires_unix_ms;
+        *authority.get_row.lock().unwrap() = Some(row);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            2,
+            "prepare plus promotion only; verification must not acquire"
+        );
+        let promotes = witness.promotes.lock().unwrap();
+        assert_eq!(promotes.len(), 2);
+        assert_eq!(
+            promotes[1],
+            (
+                "vol-1".to_string(),
+                "node-1".to_string(),
+                "op-grant".to_string(),
+                8,
+                row_expires,
+                nfs_locator().to_string(),
+            ),
+            "verification must reconfirm the same committed operation and epoch"
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+    }
+
+    /// Issue #1395: a witness refusal after the CP has activated the
+    /// destination fails closed. The prepared hint and standby accounting stay
+    /// untouched (ready for an idempotent retry) and nothing releases the
+    /// destination's committed authority.
+    #[tokio::test]
+    async fn witness_promotion_failure_keeps_prepared_ticket_and_retries_idempotently() {
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        let prepared = manager
+            .acquire_handoff_prepare_with_options(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+            )
+            .await
+            .expect("prepared ticket");
+        manager.note_prepared_open("vol-1");
+
+        *witness.promote_fail.lock().unwrap() = Some(ChvError::LeaseRefused {
+            code: "NFS_LEASE_FENCED".to_string(),
+            volume_id: "vol-1".to_string(),
+            message: "witness is ahead of the committed grant".to_string(),
+        });
+        let error = manager
+            .promote_or_verify_prepared("vol-1", "op-activate")
+            .await
+            .expect_err("a witness refusal must fail closed");
+        match error {
+            ChvError::LeaseRefused { code, .. } => assert_eq!(code, "NFS_LEASE_FENCED"),
+            other => panic!("expected LeaseRefused, got {other:?}"),
+        }
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(prepared.clone()),
+            "the prepared hint must stay untouched so activation can retry"
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "a failed witness promotion must not release the committed CP grant"
+        );
+        assert!(
+            witness.releases.lock().unwrap().is_empty(),
+            "a failed witness promotion must not attempt a witness release"
+        );
+
+        // Retrying the same activation now promotes the witness and completes
+        // the handoff at the same committed grant.
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        {
+            let promotes = witness.promotes.lock().unwrap();
+            assert_eq!(promotes.len(), 2);
+            assert_eq!(promotes[0], promotes[1]);
+            assert_eq!(promotes[1].2, "op-grant");
+            assert_eq!(promotes[1].3, 8);
+        }
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        let promoted = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint");
+        assert!(!promoted.is_prepared());
+        assert_eq!(promoted.epoch, 8);
+        assert_eq!(promoted.operation_id, "op-grant");
+    }
+
+    /// Issue #1395: verification of an already-promoted CP row must re-confirm
+    /// the export witness. A witness refusal clears pending promoted
+    /// accounting and refuses to report `Promoted`; a later retry self-heals
+    /// and installs accounting from durable attachment evidence.
+    #[tokio::test]
+    async fn witness_verification_failure_clears_pending_epoch_and_self_heals_on_retry() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), promoted_hint("vol-1", 8));
+        let authority = Arc::new(MockAuthority::default());
+        let row = current_lease("vol-1", "node-1", 8);
+        let row_expires = row.expires_unix_ms;
+        *authority.get_row.lock().unwrap() = Some(row);
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority, witness.clone(), cache.clone(), None);
+
+        *witness.promote_fail.lock().unwrap() = Some(ChvError::LeaseRefused {
+            code: "NFS_LEASE_STALE".to_string(),
+            volume_id: "vol-1".to_string(),
+            message: "witness still names the source".to_string(),
+        });
+        let error = manager
+            .promote_or_verify_prepared("vol-1", "op-activate")
+            .await
+            .expect_err("witness disagreement must fail verification");
+        match error {
+            ChvError::LeaseRefused { code, .. } => assert_eq!(code, "NFS_LEASE_STALE"),
+            other => panic!("expected LeaseRefused, got {other:?}"),
+        }
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "witness failure during verification must clear pending promoted accounting"
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert!(!manager.has_live_open("vol-1"));
+        assert!(
+            cache.lock().await.volume_leases.contains_key("vol-1"),
+            "verification failure keeps the cached hint for retry"
+        );
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        let promotes = witness.promotes.lock().unwrap();
+        assert_eq!(promotes.len(), 2);
+        assert_eq!(promotes[0], promotes[1]);
+        assert_eq!(
+            promotes[1],
+            (
+                "vol-1".to_string(),
+                "node-1".to_string(),
+                "op-grant".to_string(),
+                8,
+                row_expires,
+                nfs_locator().to_string(),
+            )
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(manager.has_live_open("vol-1"));
     }
 
     /// E09 repeated activation observation: the second call after the first

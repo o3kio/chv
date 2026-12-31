@@ -1653,6 +1653,20 @@ mod tests {
                 .push((volume_id.to_string(), epoch, reason.to_string()));
             Ok(())
         }
+
+        async fn promote(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: &HashMap<String, String>,
+            _holder_node_id: &str,
+            _operation_id: &str,
+            _epoch: u64,
+            _expires_unix_ms: i64,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
     }
 
     struct MockPauser {

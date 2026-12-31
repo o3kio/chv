@@ -922,6 +922,24 @@ pub trait HostResourceController: Send + Sync + 'static {
                 .to_string(),
         })
     }
+
+    /// Retire the source node's cached volume lease hints for `vm_id` after a
+    /// completed shared-storage migration has durably handed the VM to the
+    /// destination (E09, `live-migration-cluster-spec` §5.6).
+    ///
+    /// The marker grants nothing and must not contact the control plane or
+    /// rewrite the export witness: it only tells the source renewal tick to
+    /// skip its now-stale epoch and prevents cleanup from issuing a stale
+    /// release over the destination's newer authority. Called only after
+    /// source completion is durably recorded, never on pre-send, rollback,
+    /// failure, timeout, resumed, or unknown paths. Controllers without a
+    /// lease cache keep the safe no-op default.
+    async fn mark_migration_source_volume_leases_handed_off(
+        &self,
+        _vm_id: &str,
+    ) -> Result<usize, ChvError> {
+        Ok(0)
+    }
 }
 
 /// One VM NIC attachment observed by a durable [`ObservedAttachmentSource`]

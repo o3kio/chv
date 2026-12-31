@@ -903,6 +903,89 @@ async fn source_persists_intent_before_send_and_blocks_start_family() {
     h.finish().await;
 }
 
+/// Issue #1395: durable source completion must retire the source's cached
+/// lease hints only after the migration is terminal, and completed replay
+/// repeats that idempotent retirement.
+#[tokio::test]
+async fn source_completion_retires_cached_volume_leases_and_replay_is_idempotent() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-retire").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-retire",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(source_entry.clone()).await.unwrap(), None);
+    let record = h.record("m-src-retire", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().clone(),
+        vec![vm_id.as_str().to_string()],
+        "successful source completion must retire the source's lease hints once"
+    );
+    assert!(
+        h.controller_calls()
+            .iter()
+            .any(|call| call == &format!("source_handoff:{}", vm_id.as_str())),
+        "the Core runtime must call the host resource retirement seam"
+    );
+
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(replayed.execute(source_entry).await.unwrap(), None);
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().clone(),
+        vec![vm_id.as_str().to_string(), vm_id.as_str().to_string()],
+        "completed replay must repeat the idempotent source hint retirement"
+    );
+    h.finish().await;
+}
+
+/// Issue #1395: a retirement seam failure is logged and never undoes an
+/// already-durable source completion; replay retries the retirement.
+#[tokio::test]
+async fn source_handoff_retirement_failure_does_not_undo_completed_migration() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-retire-fail").await;
+    h.controller
+        .fail_next_source_handoff_with(ChvError::ControlPlaneUnavailable {
+            reason: "lease hint retirement store unavailable".to_string(),
+        });
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-retire-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(source_entry.clone()).await.unwrap(), None);
+    let record = h.record("m-src-retire-fail", MigrationRole::Source).await;
+    assert_eq!(
+        record.local_phase,
+        MigrationPhase::Completed,
+        "retirement failure must not undo the durable completion"
+    );
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert_eq!(h.controller.source_handoff_calls.lock().unwrap().len(), 1);
+
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(replayed.execute(source_entry).await.unwrap(), None);
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().len(),
+        2,
+        "replay must retry the source hint retirement after the failure"
+    );
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn source_pre_send_cancel_and_refusal_roll_back_without_send() {
     let h = MigrationHarness::new().await;
@@ -1027,6 +1110,10 @@ async fn source_pre_send_cancel_and_refusal_roll_back_without_send() {
         .await
         .unwrap()
         .is_none());
+    assert!(
+        h.controller.source_handoff_calls.lock().unwrap().is_empty(),
+        "pre-send rollback/refusal must never retire the source lease hints"
+    );
     h.finish().await;
 }
 
@@ -1134,6 +1221,10 @@ async fn source_post_send_unknown_is_needs_attention_and_never_resumes() {
         RuntimeFailure::MigrationPreconditionFailed
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.controller.source_handoff_calls.lock().unwrap().is_empty(),
+        "post-send unknown/NeedsAttention must never mark source lease hints handed off"
+    );
     h.finish().await;
 }
 
@@ -5230,6 +5321,11 @@ async fn source_forward_completion_replay_from_durable_cutover_proof_is_idempote
 
     let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
     assert_eq!(restarted.execute(source_entry.clone()).await.unwrap(), None);
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().clone(),
+        vec![vm_id.as_str().to_string()],
+        "durable forward completion must retire the source's lease hints"
+    );
     let record = h.record("m-src-forward", MigrationRole::Source).await;
     assert_eq!(record.local_phase, MigrationPhase::Completed);
     assert!(record.cutover_observed_at.is_some());
@@ -5263,6 +5359,11 @@ async fn source_forward_completion_replay_from_durable_cutover_proof_is_idempote
     let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
     assert_eq!(replayed.execute(source_entry).await.unwrap(), None);
     assert!(h.migration_calls().is_empty());
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().len(),
+        2,
+        "completed replay must repeat the idempotent retirement"
+    );
     h.finish().await;
 }
 
@@ -7343,6 +7444,7 @@ async fn early_record_read_authority_failure_keeps_active_records_replay_safe_an
 async fn source_needs_attention_forward_completion_replay_resolves_and_retains_source_intent() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_running_source("vm-src-needs-forward").await;
+    let expected_handoff_vm = vm_id.as_str().to_string();
     let source_entry = h
         .submit_and_claim(migrate_submission(
             "m-src-needs-forward",
@@ -7390,6 +7492,11 @@ async fn source_needs_attention_forward_completion_replay_resolves_and_retains_s
 
     let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
     assert_eq!(replayed.execute(source_entry.clone()).await.unwrap(), None);
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().clone(),
+        vec![expected_handoff_vm.clone()],
+        "NeedsAttention forward completion must retire the source's lease hints"
+    );
     let record = h.record("m-src-needs-forward", MigrationRole::Source).await;
     assert_eq!(record.local_phase, MigrationPhase::Completed);
     assert!(!record.active);
@@ -7432,6 +7539,11 @@ async fn source_needs_attention_forward_completion_replay_resolves_and_retains_s
     let completed_replay = fresh_bound_runtime(&h, Duration::ZERO).await;
     assert_eq!(completed_replay.execute(source_entry).await.unwrap(), None);
     assert!(h.migration_calls().is_empty());
+    assert_eq!(
+        h.controller.source_handoff_calls.lock().unwrap().len(),
+        2,
+        "completed replay after NeedsAttention forward completion must be idempotent"
+    );
     h.finish().await;
 }
 

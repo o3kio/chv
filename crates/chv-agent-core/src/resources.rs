@@ -410,6 +410,16 @@ impl HostResourceController for AgentResourceController {
         }
     }
 
+    async fn mark_migration_source_volume_leases_handed_off(
+        &self,
+        vm_id: &str,
+    ) -> Result<usize, ChvError> {
+        let Some(manager) = &self.volume_leases else {
+            return Ok(0);
+        };
+        Ok(manager.mark_handed_off(vm_id).await)
+    }
+
     async fn attach_volume_to_vm(
         &self,
         volume_id: &str,
@@ -2561,6 +2571,20 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+
+        async fn promote(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: &HashMap<String, String>,
+            _holder_node_id: &str,
+            _operation_id: &str,
+            _epoch: u64,
+            _expires_unix_ms: i64,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
     }
 
     #[tonic::async_trait]
@@ -2574,6 +2598,20 @@ mod tests {
             _holder_node_id: &str,
             _epoch: u64,
             _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn promote(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: &HashMap<String, String>,
+            _holder_node_id: &str,
+            _operation_id: &str,
+            _epoch: u64,
+            _expires_unix_ms: i64,
         ) -> Result<(), ChvError> {
             Ok(())
         }

@@ -215,6 +215,14 @@ pub struct MockHostResourceController {
     /// authority acquire. Re-verifying an already-active grant never increments
     /// this counter.
     pub standby_promote_acquires: Arc<Mutex<usize>>,
+    /// VM ids passed to `mark_migration_source_volume_leases_handed_off`,
+    /// in call order, so tests can pin that only durable source completion
+    /// retires the source's cached lease hints.
+    pub source_handoff_calls: Arc<Mutex<Vec<String>>>,
+    /// One-shot typed failure for
+    /// `mark_migration_source_volume_leases_handed_off`; the runtime must log
+    /// and keep the already-committed source completion.
+    pub next_source_handoff_error: Arc<Mutex<Option<ChvError>>>,
     /// Full address arguments passed to each NIC attach/replace call:
     /// `(nic_id, vm_id, network_id, mac, ip, replace_mac)`. Lets tests prove
     /// rollback/replace never forwards empty addressing.
@@ -279,6 +287,8 @@ impl Default for MockHostResourceController {
             next_standby_open_authority_error: Arc::new(Mutex::new(None)),
             next_standby_promote_error: Arc::new(Mutex::new(None)),
             standby_promote_acquires: Arc::new(Mutex::new(0)),
+            source_handoff_calls: Arc::new(Mutex::new(Vec::new())),
+            next_source_handoff_error: Arc::new(Mutex::new(None)),
             nic_attach_requests: Arc::new(Mutex::new(Vec::new())),
             nic_detach_requests: Arc::new(Mutex::new(Vec::new())),
             nic_attach_multi_queue: Arc::new(Mutex::new(Vec::new())),
@@ -388,6 +398,11 @@ impl MockHostResourceController {
     /// the mock, matching production's unprefixed authority-error path.
     pub fn fail_next_standby_promote_with(&self, error: ChvError) {
         *self.next_standby_promote_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot source-handoff retirement failure.
+    pub fn fail_next_source_handoff_with(&self, error: ChvError) {
+        *self.next_source_handoff_error.lock().unwrap() = Some(error);
     }
 
     /// Register a live stord session for `(volume_id, vm_id)`, so a
@@ -850,6 +865,22 @@ impl HostResourceController for MockHostResourceController {
                 }
             }
         }
+    }
+
+    async fn mark_migration_source_volume_leases_handed_off(
+        &self,
+        vm_id: &str,
+    ) -> Result<usize, ChvError> {
+        self.begin_step("source_handoff")?;
+        self.record("source_handoff", vm_id);
+        self.source_handoff_calls
+            .lock()
+            .unwrap()
+            .push(vm_id.to_string());
+        if let Some(error) = self.next_source_handoff_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(1)
     }
 
     async fn attach_volume_to_vm(
