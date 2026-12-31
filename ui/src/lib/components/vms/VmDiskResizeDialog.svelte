@@ -9,6 +9,9 @@
 	import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import {
+		ONLINE_RESIZE_ACCEPTED_PENDING_NOTE,
+		ONLINE_RESIZE_DEVICE_GROWTH_NOTE,
+		buildOnlineResizeVolumePayload,
 		buildResizeVolumePayload,
 		GUEST_FILESYSTEM_GROWTH_NOTE,
 		RESIZE_ACCEPTED_PENDING_NOTE
@@ -24,6 +27,9 @@
 		currentBytes: number;
 		currentSizeLabel: string;
 		expectedGeneration: number;
+		/** #1203: online mode requires capability-gated durable attachment identity. */
+		online?: boolean;
+		attachmentId?: string;
 	}
 
 	let {
@@ -34,7 +40,9 @@
 		volumeName,
 		currentBytes,
 		currentSizeLabel,
-		expectedGeneration
+		expectedGeneration,
+		online = false,
+		attachmentId = ''
 	}: Props = $props();
 
 	const GIB = 1024 ** 3;
@@ -97,6 +105,11 @@
 		if (submitting || outcomeLocked) return;
 		const newBytes = validate();
 		if (newBytes === null) return;
+		if (online && !attachmentId.trim()) {
+			formError =
+				'Online resize requires a resolved durable attachment_id from the server gate.';
+			return;
+		}
 		submitting = true;
 		formError = '';
 		clearOutcome();
@@ -105,22 +118,33 @@
 			await mutateWithRefresh(
 				() =>
 					mutateVolume(
-						buildResizeVolumePayload(volumeId, newBytes, expectedGeneration),
+						online
+							? buildOnlineResizeVolumePayload(
+									volumeId,
+									newBytes,
+									expectedGeneration,
+									attachmentId
+								)
+							: buildResizeVolumePayload(volumeId, newBytes, expectedGeneration),
 						token
 					),
 				{
 					patterns: ['volumes:', 'vms:'],
 					detailId: vmId,
-					successMessage: `Resize volume ${label} accepted`,
+					successMessage: online
+						? `Online resize for volume ${label} accepted`
+						: `Resize volume ${label} accepted`,
 					throwOnRefreshFailure: true,
 					// No fixed errorMessage: retain the backend refusal verbatim.
 					operation: {
 						action: 'ResizeVolume',
-						actionLabel: 'Resize disk',
+						actionLabel: online ? 'Resize disk online' : 'Resize disk',
 						targetKind: 'volume',
 						targetId: volumeId,
 						targetLabel: label,
-						pendingNote: RESIZE_ACCEPTED_PENDING_NOTE,
+						pendingNote: online
+							? ONLINE_RESIZE_ACCEPTED_PENDING_NOTE
+							: RESIZE_ACCEPTED_PENDING_NOTE,
 						expectOperationReference: true
 					}
 				}
@@ -143,8 +167,10 @@
 
 <Modal
 	bind:open
-	title="Resize disk"
-	description={`Grow "${label}" attached to ${vmLabel}.`}
+	title={online ? 'Resize disk online' : 'Resize disk'}
+	description={online
+		? `Grow "${label}" while attached to running instance ${vmLabel}.`
+		: `Grow "${label}" attached to ${vmLabel}.`}
 	closeDisabled={submitting}
 >
 	{#if outcome}
@@ -169,9 +195,15 @@
 					disabled={submitting}
 				/>
 			</FormField>
-			<p class="note" role="note" data-testid="disk-resize-guest-note">
-				{GUEST_FILESYSTEM_GROWTH_NOTE}
-			</p>
+			{#if online}
+				<p class="note" role="note" data-testid="disk-online-resize-note">
+					{ONLINE_RESIZE_DEVICE_GROWTH_NOTE}
+				</p>
+			{:else}
+				<p class="note" role="note" data-testid="disk-resize-guest-note">
+					{GUEST_FILESYSTEM_GROWTH_NOTE}
+				</p>
+			{/if}
 			{#if formError}
 				<div class="form-error" role="alert" data-testid="disk-resize-error">{formError}</div>
 			{/if}

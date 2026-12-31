@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ListVolumesResponse, VolumeListItem } from '#lib/bff/types.ts';
 import {
+	buildOnlineResizeVolumePayload,
 	buildResizeVolumePayload,
 	collectAllVolumePages,
 	formatAttachedDiskQos,
@@ -8,7 +9,9 @@ import {
 	DISK_SERIAL_BY_ID_PREFIX,
 	DISK_SERIAL_GUEST_NOTE,
 	diskSerialPresentation,
+	evaluateAttachedDiskOnlineResize,
 	evaluateAttachedDiskResize,
+	onlineResizeAffordanceVisible,
 	VOLUME_LIST_TRUNCATED_ERROR
 } from './vm-disks.ts';
 
@@ -137,6 +140,123 @@ describe('evaluateAttachedDiskResize', () => {
 			force: false,
 			resize_bytes: 30 * 1024 ** 3,
 			expected_generation: 3
+		});
+	});
+});
+
+describe('online attached disk resize (#1203)', () => {
+	const onlineReady = {
+		volume_id: 'vol-online',
+		capacity_bytes: 20 * 1024 ** 3,
+		desired_generation: 7,
+		volume_kind: 'data',
+		storage_class: 'local',
+		image_type: 'raw',
+		owner_id: 'u-operator',
+		export_ref: '',
+		attachment_id: 'disk-online-1',
+		resize_operation_id: null,
+		resize_to_bytes: null,
+		online_resize_gate: {
+			capability: true,
+			capability_name: 'online-volume-resize',
+			authority_mode: 'core-managed',
+			core_managed_authority: true,
+			scope_eligible: true,
+			vm_running: true,
+			pending_resize: false,
+			supported: true,
+			refusal_reason: null
+		}
+	};
+
+	it('hides the affordance when durable capability is absent', () => {
+		expect(onlineResizeAffordanceVisible({ ...onlineReady, online_resize_gate: null })).toBe(false);
+		expect(
+			onlineResizeAffordanceVisible({
+				...onlineReady,
+				online_resize_gate: { ...onlineReady.online_resize_gate, capability: false }
+			})
+		).toBe(false);
+	});
+
+	it('enables only a fully qualified running-VM disk and returns durable attachment identity', () => {
+		expect(onlineResizeAffordanceVisible(onlineReady)).toBe(true);
+		expect(evaluateAttachedDiskOnlineResize(onlineReady)).toEqual({
+			enabled: true,
+			reason: '',
+			currentBytes: 20 * 1024 ** 3,
+			expectedGeneration: 7,
+			attachmentId: 'disk-online-1'
+		});
+		expect(
+			evaluateAttachedDiskOnlineResize({ ...onlineReady, image_type: ' raw ' }).enabled
+		).toBe(true);
+	});
+
+	it.each([
+		['missing capability', { ...onlineReady, online_resize_gate: null }, 'online-volume-resize'],
+		[
+			'pending marker',
+			{ ...onlineReady, resize_operation_id: 'op-resize-1' },
+			'already pending'
+		],
+		[
+			'pending gate flag',
+			{
+				...onlineReady,
+				online_resize_gate: { ...onlineReady.online_resize_gate, pending_resize: true, supported: false }
+			},
+			'already pending'
+		],
+		[
+			'unsupported gate',
+			{
+				...onlineReady,
+				online_resize_gate: {
+					...onlineReady.online_resize_gate,
+					supported: false,
+					refusal_reason: 'refused by server gate'
+				}
+			},
+			'refused by server gate'
+		],
+		[
+			'legacy pointer-only attachment',
+			{ ...onlineReady, attachment_id: 'vol-online' },
+			'distinct from the volume ID'
+		],
+		[
+			'missing durable attachment',
+			{ ...onlineReady, attachment_id: null },
+			'durable attachment_id'
+		],
+		['non-local class', { ...onlineReady, storage_class: 'ceph' }, "storage class is 'ceph'"],
+		['non-raw image', { ...onlineReady, image_type: 'qcow2' }, "image type is 'qcow2'"],
+		['empty image', { ...onlineReady, image_type: '' }, "image type is 'unknown'"],
+		['whitespace image', { ...onlineReady, image_type: '   ' }, "image type is 'unknown'"],
+		['non-data kind', { ...onlineReady, volume_kind: 'root' }, "volume kind is 'root'"],
+		['export provenance', { ...onlineReady, export_ref: 'export-1' }, 'export provenance'],
+		['missing owner', { ...onlineReady, owner_id: '' }, 'owner provenance'],
+		['whitespace-padded owner', { ...onlineReady, owner_id: ' u-operator ' }, 'owner provenance'],
+		['missing capacity', { ...onlineReady, capacity_bytes: undefined }, 'capacity'],
+		['missing generation', { ...onlineReady, desired_generation: undefined }, 'generation']
+	] as const)('fails closed for %s', (_label, volume, expected) => {
+		const result = evaluateAttachedDiskOnlineResize(volume);
+		expect(result.enabled).toBe(false);
+		expect(result.reason).toContain(expected);
+		expect(result.attachmentId).toBeNull();
+	});
+
+	it('builds explicit online payload with durable attachment_id', () => {
+		expect(buildOnlineResizeVolumePayload(' vol-online ', 30 * 1024 ** 3, 7, ' disk-online-1 ')).toEqual({
+			volume_id: 'vol-online',
+			action: 'resize',
+			force: false,
+			resize_bytes: 30 * 1024 ** 3,
+			expected_generation: 7,
+			online: true,
+			attachment_id: 'disk-online-1'
 		});
 	});
 });

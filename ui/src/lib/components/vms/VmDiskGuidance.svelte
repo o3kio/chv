@@ -7,14 +7,28 @@
 	interface Props {
 		resizeReasonId: string;
 		disabledResizeReasons: Array<{ id: string; reason: string }>;
+		onlineResizeReasonId?: string;
+		disabledOnlineResizeReasons?: Array<{ id: string; reason: string }>;
 	}
 
-	let { resizeReasonId, disabledResizeReasons }: Props = $props();
+	let {
+		resizeReasonId,
+		disabledResizeReasons,
+		onlineResizeReasonId = '',
+		disabledOnlineResizeReasons = []
+	}: Props = $props();
 </script>
 
 {#if disabledResizeReasons.length > 0}
 	<div id={resizeReasonId} class="resize-note" data-testid="disk-resize-reason">
 		{#each disabledResizeReasons as item (item.id)}
+			<p>{item.reason}</p>
+		{/each}
+	</div>
+{/if}
+{#if disabledOnlineResizeReasons.length > 0}
+	<div id={onlineResizeReasonId} class="resize-note" data-testid="disk-online-resize-reason">
+		{#each disabledOnlineResizeReasons as item (item.id)}
 			<p>{item.reason}</p>
 		{/each}
 	</div>

@@ -598,6 +598,34 @@ impl MutationService for RecordingMutations {
         Ok(volume_response(&volume_id))
     }
 
+    async fn mutate_volume_with_online_and_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
+        vm_id: Option<String>,
+        online: bool,
+        attachment_id: Option<String>,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.record(format!("mutate_volume:{volume_id}:{action}:{force}"));
+        self.record(format!(
+            "mutate_volume_options:resize_bytes={resize_bytes:?}:expected_generation={expected_generation:?}:vm_id={vm_id:?}"
+        ));
+        if online || attachment_id.is_some() {
+            self.record(format!(
+                "mutate_volume_online:online={online}:attachment_id={attachment_id:?}"
+            ));
+        }
+        if let Some(message) = self.mutate_volume_error.lock().unwrap().clone() {
+            return Err(BffError::BadRequest(message));
+        }
+        Ok(volume_response(&volume_id))
+    }
+
     async fn attach_vm_nic(
         &self,
         request: VmNicAttachmentRequest,
@@ -1480,6 +1508,71 @@ impl Harness {
         .execute(&self.pool)
         .await
         .expect("seed data volume desired state");
+    }
+
+    /// #1203: advertise the default-off online-volume-resize compatibility
+    /// capability directly in the durable node report for contract rows.
+    async fn advertise_online_resize_capability(&self, node_id: &str) {
+        sqlx::query(
+            "INSERT OR REPLACE INTO node_feature_capabilities (node_id, capabilities_json) \
+             VALUES (?, ?)",
+        )
+        .bind(node_id)
+        .bind(format!(
+            "[\"{}\"]",
+            chv_controlplane_store::ONLINE_VOLUME_RESIZE_CAPABILITY
+        ))
+        .execute(&self.pool)
+        .await
+        .expect("advertise online-volume-resize capability");
+    }
+
+    /// #1203: a local raw `data` volume attached to a VM with durable
+    /// online attachment identity (operation-scoped correlation + attachment_id)
+    /// and positive desired generation, matching the BFF/CP admission shape.
+    async fn seed_online_resize_volume(&self, volume_id: &str, vm_id: &str, attachment_id: &str) {
+        let operation_id = format!("op-attach-{volume_id}");
+        let correlation = format!(
+            "vm={vm_id}:attach-online=true;attachment_id={attachment_id};attach-authority=core-managed:prev="
+        );
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              correlation_id) \
+             VALUES (?, ?, 'volume', ?, 'AttachVolume', 'Accepted', ?)",
+        )
+        .bind(&operation_id)
+        .bind(format!("seed-{operation_id}"))
+        .bind(volume_id)
+        .bind(correlation)
+        .execute(&self.pool)
+        .await
+        .expect("seed online attach operation");
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, \
+              storage_class, image_type, export_ref, updated_at) \
+             VALUES (?, 'n-1', ?, 'u-operator', 1073741824, 'data', 'local', 'raw', NULL, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(volume_id)
+        .bind(volume_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed online resize volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, \
+              attachment_id, attachment_operation_id, device_name) \
+             VALUES (?, 3, 'Active', 'u-operator', ?, ?, ?, 'vdb')",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .bind(attachment_id)
+        .bind(operation_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed online resize volume desired state");
     }
 
     /// An operation row for a volume with an explicit status (the #522
@@ -7542,6 +7635,8 @@ fn vm_nic_and_disk_resize_help_and_parse_row() {
                             volume_id,
                             size,
                             expected_generation,
+                            online,
+                            attachment_id,
                             wait,
                             timeout,
                         },
@@ -7551,10 +7646,46 @@ fn vm_nic_and_disk_resize_help_and_parse_row() {
             assert_eq!(volume_id, "vol-1");
             assert_eq!(size, 10);
             assert_eq!(expected_generation, 4);
+            assert!(!online);
+            assert!(attachment_id.is_none());
             assert!(wait);
             assert_eq!(timeout, 60);
         }
         _ => panic!("vm disk resize must map to VmDiskCommands::Resize"),
+    }
+
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "disk",
+        "resize",
+        "vm-1",
+        "vol-1",
+        "--size",
+        "10",
+        "--expected-generation",
+        "4",
+        "--online",
+        "--attachment-id",
+        "disk-online-1",
+    ])
+    .expect("vm disk resize --online parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Disk {
+                    command:
+                        vm::VmDiskCommands::Resize {
+                            online,
+                            attachment_id,
+                            ..
+                        },
+                },
+        } => {
+            assert!(online);
+            assert_eq!(attachment_id.as_deref(), Some("disk-online-1"));
+        }
+        _ => panic!("vm disk resize --online must map to VmDiskCommands::Resize"),
     }
 
     let missing_generation = match chvctl::cli::Cli::try_parse_from([
@@ -7952,6 +8083,8 @@ async fn vm_disk_resize_preflight_and_route_row() {
                 volume_id: "vol-1".to_string(),
                 size: 10,
                 expected_generation: 4,
+                online: false,
+                attachment_id: None,
                 wait: false,
                 timeout: 900,
             },
@@ -8016,6 +8149,8 @@ async fn vm_disk_resize_vm_relation_refusals_row() {
                     volume_id: volume_id.to_string(),
                     size: 2,
                     expected_generation: 1,
+                    online: false,
+                    attachment_id: None,
                     wait: false,
                     timeout: 900,
                 },
@@ -8037,6 +8172,8 @@ async fn vm_disk_resize_vm_relation_refusals_row() {
                 volume_id: "vol-missing".to_string(),
                 size: 2,
                 expected_generation: 1,
+                online: false,
+                attachment_id: None,
                 wait: false,
                 timeout: 900,
             },
@@ -8083,6 +8220,8 @@ async fn vm_disk_resize_preserves_server_stopped_refusal_row() {
                 volume_id: "vol-1".to_string(),
                 size: 2,
                 expected_generation: 1,
+                online: false,
+                attachment_id: None,
                 wait: false,
                 timeout: 900,
             },
@@ -8374,6 +8513,8 @@ async fn vm_nic_and_disk_resize_wait_rows() {
                             volume_id: "vol-1".to_string(),
                             size: 2,
                             expected_generation: 1,
+                            online: false,
+                            attachment_id: None,
                             wait: true,
                             timeout: 30,
                         },
@@ -8574,6 +8715,8 @@ async fn volume_resize_row() {
             volume_id: "vol-1".to_string(),
             size: 10,
             expected_generation: Some(4),
+            online: false,
+            attachment_id: None,
             wait: false,
             timeout: 900,
         },
@@ -8601,6 +8744,8 @@ async fn volume_resize_row() {
             volume_id: "vol-1".to_string(),
             size: 20,
             expected_generation: None,
+            online: false,
+            attachment_id: None,
             wait: false,
             timeout: 900,
         },
@@ -8623,6 +8768,333 @@ async fn volume_resize_row() {
     h.mutations.assert_recorded(
         "mutate_volume_options:resize_bytes=Some(21474836480):expected_generation=None:vm_id=None",
     );
+}
+
+/// #1203: explicit online resize flags fail closed locally before any request;
+/// absent/withheld capability evidence is refused by the durable read gate
+/// without sending online intent or a mutation.
+#[tokio::test]
+async fn online_resize_flags_and_default_off_gate_fail_closed_row() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let yes = Confirmation::assume_yes();
+
+    for (online, attachment_id, needle) in [
+        (
+            false,
+            Some("disk-online-1"),
+            "--attachment-id requires --online",
+        ),
+        (true, None, "--online requires --attachment-id"),
+        (true, Some("vol-1"), "distinct from the volume id"),
+        (true, Some("bad/id"), "invalid --attachment-id"),
+    ] {
+        let err = volume::execute_with_confirmation(
+            &client,
+            volume::VolumeCommands::Resize {
+                volume_id: "vol-1".to_string(),
+                size: 2,
+                expected_generation: Some(1),
+                online,
+                attachment_id: attachment_id.map(str::to_string),
+                wait: false,
+                timeout: 900,
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("invalid online carrier flags must fail locally");
+        assert!(
+            matches!(err, CliError::Parse(_) | CliError::Usage(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+    for expected_generation in [None, Some(0)] {
+        let err = volume::execute_with_confirmation(
+            &client,
+            volume::VolumeCommands::Resize {
+                volume_id: "vol-1".to_string(),
+                size: 2,
+                expected_generation,
+                online: true,
+                attachment_id: Some("disk-online-1".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("online volume resize requires positive --expected-generation locally");
+        assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+        assert!(err.to_string().contains("--expected-generation"), "{err}");
+    }
+    assert_eq!(
+        h.request_count(),
+        0,
+        "invalid online flags or missing online generation must fail before any request"
+    );
+
+    // Explicit core-managed authority WITHOUT the durable capability report:
+    // the default-off gate fails closed before any mutation.
+    h.seed_node_with_storage_classes_authority("n-1", &["local"], "core-managed")
+        .await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Running", Some("Healthy"), Some("Running"))
+        .await;
+    h.seed_online_resize_volume("vol-online", "vm-1", "disk-online-1")
+        .await;
+
+    let err = volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-online".to_string(),
+            size: 2,
+            expected_generation: Some(3),
+            online: true,
+            attachment_id: Some("disk-online-1".to_string()),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("default-off capability must refuse online resize");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert!(err.to_string().contains("not durably advertised"), "{err}");
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-online".to_string(),
+                size: 2,
+                expected_generation: 3,
+                online: true,
+                attachment_id: Some("disk-online-1".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("vm disk online resize must also fail closed on default-off capability");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert!(err.to_string().contains("not durably advertised"), "{err}");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate").len(),
+        0,
+        "default-off gate refusal must never dispatch a resize mutation"
+    );
+    assert!(
+        h.mutations.calls().is_empty(),
+        "mutation service must not be called: {:?}",
+        h.mutations.calls()
+    );
+}
+
+/// #1203: with durable capability, core-managed authority, strict Running VM,
+/// local raw data scope, and matching durable attachment identity, both CLI
+/// resize surfaces send explicit online intent and attachment binding; a
+/// mismatched --attachment-id refuses before mutation.
+#[tokio::test]
+async fn online_resize_capability_gated_route_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes_authority("n-1", &["local"], "core-managed")
+        .await;
+    h.advertise_online_resize_capability("n-1").await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Running", Some("Healthy"), Some("Running"))
+        .await;
+    h.seed_online_resize_volume("vol-online", "vm-1", "disk-online-1")
+        .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let yes = Confirmation::assume_yes();
+
+    volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-online".to_string(),
+            size: 2,
+            expected_generation: Some(3),
+            online: true,
+            attachment_id: Some("disk-online-1".to_string()),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect("online volume resize preflight and route");
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-online".to_string(),
+                size: 3,
+                expected_generation: 3,
+                online: true,
+                attachment_id: Some("disk-online-1".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect("online vm disk resize preflight and route");
+
+    let bodies = h.request_bodies("POST", "/v1/volumes/mutate");
+    assert_eq!(
+        bodies,
+        vec![
+            serde_json::json!({
+                "volume_id": "vol-online",
+                "action": "resize",
+                "force": false,
+                "resize_bytes": 2i64 * 1024 * 1024 * 1024,
+                "expected_generation": 3,
+                "online": true,
+                "attachment_id": "disk-online-1",
+            }),
+            serde_json::json!({
+                "volume_id": "vol-online",
+                "action": "resize",
+                "force": false,
+                "resize_bytes": 3i64 * 1024 * 1024 * 1024,
+                "expected_generation": 3,
+                "online": true,
+                "attachment_id": "disk-online-1",
+            }),
+        ]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume_online:online=true:attachment_id=Some(\"disk-online-1\")");
+    assert_eq!(h.request_bodies("POST", "/v1/volumes/get").len(), 2);
+
+    let err = volume::execute_with_confirmation(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-online".to_string(),
+            size: 2,
+            expected_generation: Some(3),
+            online: true,
+            attachment_id: Some("disk-wrong".to_string()),
+            wait: false,
+            timeout: 900,
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("mismatched durable attachment id must refuse before mutation");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert!(err.to_string().contains("does not match"), "{err}");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate").len(),
+        2,
+        "mismatched attachment refusal must not dispatch"
+    );
+}
+
+/// #1203: non-terminal partial online resize (`RetryPending` with
+/// `RESIZE_STORAGE_GROWN_DEVICE_PENDING`) is never reported as success: wait
+/// timeout surfaces the partial state and journaled cause explicitly.
+#[tokio::test]
+async fn partial_online_resize_retry_pending_wait_is_not_success_row() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes_authority("n-1", &["local"], "core-managed")
+        .await;
+    h.advertise_online_resize_capability("n-1").await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_observed_state("vm-1", "Running", Some("Healthy"), Some("Running"))
+        .await;
+    h.seed_online_resize_volume("vol-online", "vm-1", "disk-online-1")
+        .await;
+    h.seed_operation_ext(
+        "op-vol-online",
+        "RetryPending",
+        Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING"),
+        Some(
+            "online resize storage is grown and the device resize is pending; retrying the same operation id",
+        ),
+    )
+    .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = volume::execute(
+        &client,
+        volume::VolumeCommands::Resize {
+            volume_id: "vol-online".to_string(),
+            size: 2,
+            expected_generation: Some(3),
+            online: true,
+            attachment_id: Some("disk-online-1".to_string()),
+            wait: true,
+            timeout: 0,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("RetryPending partial online resize must not exit successfully");
+    match &err {
+        CliError::Task(message) => {
+            assert!(message.contains("RetryPending"), "{message}");
+            assert!(
+                message.contains("RESIZE_STORAGE_GROWN_DEVICE_PENDING"),
+                "{message}"
+            );
+            assert!(message.contains("partially applied"), "{message}");
+            assert!(message.contains("not success"), "{message}");
+            assert!(message.contains("timed out after 0s"), "{message}");
+        }
+        other => panic!("expected Task error for partial pending wait, got {other:?}"),
+    }
+    assert_eq!(
+        h.request_bodies("POST", "/v1/tasks/get"),
+        vec![serde_json::json!({ "task_id": "op-vol-online" })]
+    );
+
+    // `task watch` on the same non-terminal partial row is also non-success
+    // and surfaces the journaled cause with the pending status.
+    let watch_err = task::execute(
+        &client,
+        task::TaskCommands::Watch {
+            task_id: "op-vol-online".to_string(),
+            timeout: 0,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("task watch on RetryPending partial row must not succeed");
+    match &watch_err {
+        CliError::Task(message) => {
+            assert!(message.contains("RetryPending"), "{message}");
+            assert!(
+                message.contains("RESIZE_STORAGE_GROWN_DEVICE_PENDING"),
+                "{message}"
+            );
+            assert!(message.contains("partially applied"), "{message}");
+            assert!(message.contains("not success"), "{message}");
+        }
+        other => panic!("expected Task error for task watch, got {other:?}"),
+    }
 }
 
 /// `chvctl vm snapshot list <vm_id>` — POST /v1/vms/snapshots with the
@@ -9862,6 +10334,8 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                         volume_id: "vol-1".to_string(),
                         size: 2,
                         expected_generation: 1,
+                        online: false,
+                        attachment_id: None,
                         wait: true,
                         timeout: u64::MAX,
                     },
@@ -10015,6 +10489,8 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                     volume_id: "vol-1".to_string(),
                     size: 2,
                     expected_generation: None,
+                    online: false,
+                    attachment_id: None,
                     wait: true,
                     timeout: u64::MAX,
                 },
@@ -10139,6 +10615,8 @@ async fn new_commands_local_validation_sends_no_request() {
                 volume_id: "vol-1".to_string(),
                 size,
                 expected_generation: None,
+                online: false,
+                attachment_id: None,
                 wait: false,
                 timeout: 900,
             },
@@ -10155,6 +10633,8 @@ async fn new_commands_local_validation_sends_no_request() {
             volume_id: "vol-1".to_string(),
             size: 2,
             expected_generation: Some(0),
+            online: false,
+            attachment_id: None,
             wait: false,
             timeout: 900,
         },
@@ -10174,6 +10654,8 @@ async fn new_commands_local_validation_sends_no_request() {
                     volume_id: "vol-1".to_string(),
                     size,
                     expected_generation: 1,
+                    online: false,
+                    attachment_id: None,
                     wait: false,
                     timeout: 900,
                 },
@@ -10193,6 +10675,8 @@ async fn new_commands_local_validation_sends_no_request() {
                 volume_id: "vol-1".to_string(),
                 size: 2,
                 expected_generation: 0,
+                online: false,
+                attachment_id: None,
                 wait: false,
                 timeout: 900,
             },

@@ -889,12 +889,22 @@ export class OperationOutcomeStore {
 		if (!existing) return null;
 		if (isTerminalPhase(existing.phase)) return this.clearRefreshError(existing.key) ?? existing;
 		const state = normalizeRecordedStatus(detail.status);
+		const errorCode = detail.error_code ?? null;
+		const errorMessage = detail.error_message ?? null;
 		if (!isTerminalOutcomeState(state) && state !== 'accepted-running') {
-			return this.update(existing.key, { recordedStatus: detail.status }) ?? existing;
+			return (
+				this.update(existing.key, {
+					recordedStatus: detail.status,
+					errorCode,
+					errorMessage
+				}) ?? existing
+			);
 		}
 		const updated = this.update(existing.key, {
 			phase: 'accepted-running',
 			recordedStatus: detail.status,
+			errorCode,
+			errorMessage,
 			previousPhase: null,
 			previousMessage: null,
 			message: formatAcceptedMessage(

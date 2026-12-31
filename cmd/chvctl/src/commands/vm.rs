@@ -342,13 +342,15 @@ pub enum VmDiskCommands {
         #[arg(long, default_value_t = 900)]
         timeout: u64,
     },
-    /// Resize a volume attached to a stopped VM (offline growth only)
+    /// Resize a volume attached to a stopped VM (offline growth) or, with
+    /// explicit capability-gated online intent, to a strictly Running VM
     ///
     /// Routes to the existing volume resize mutation (`POST /v1/volumes/mutate`,
-    /// action `resize`). Core-managed resize is qualified only for local raw
-    /// data volumes, growth-only, and requires a positive expected generation.
-    /// Resizing grows the virtual disk only; expanding the guest filesystem is
-    /// the operator's job, and the attached VM must be proven Stopped.
+    /// action `resize`). Core-managed offline resize is qualified only for local
+    /// raw data volumes, growth-only, and requires a positive expected
+    /// generation; the attached VM must be proven Stopped. `--online` requires
+    /// the durable `--attachment-id` and fails closed unless the owning node
+    /// durably advertises `online-volume-resize` for that Running VM.
     Resize {
         /// VM identifier the volume is attached to
         vm_id: String,
@@ -360,6 +362,14 @@ pub enum VmDiskCommands {
         /// Caller-observed volume desired generation (must be positive)
         #[arg(long, value_name = "GENERATION")]
         expected_generation: u64,
+        /// #1203: request online growth for the attached running VM. Fails
+        /// closed unless the durable online_resize_gate is supported.
+        #[arg(long)]
+        online: bool,
+        /// #1203: durable attachment identity (required with --online; never
+        /// derived from the volume id)
+        #[arg(long, value_name = "ID")]
+        attachment_id: Option<String>,
         /// Wait for the resize task to reach a terminal status
         #[arg(long)]
         wait: bool,
@@ -1446,6 +1456,8 @@ async fn execute_disk(
             volume_id,
             size,
             expected_generation,
+            online,
+            attachment_id,
             wait,
             timeout,
         } => {
@@ -1458,6 +1470,8 @@ async fn execute_disk(
                     "--expected-generation must be greater than zero".into(),
                 ));
             }
+            let attachment_id =
+                super::validate_online_resize_flags(&volume_id, online, attachment_id.as_deref())?;
             let deadline = if wait {
                 Some(super::timeout_deadline(timeout)?)
             } else {
@@ -1487,29 +1501,55 @@ async fn execute_disk(
                     "volume {volume_id} is attached to VM {attached_vm_id}, not VM {vm_id}; refusing mismatched VM/volume resize"
                 )));
             }
-            // Same B3 volume resize wire contract as `volume resize` and the
-            // WebUI: attached/offline growth and stopped-VM admission are
-            // checked by the server from durable attachment and power-state
-            // evidence; the preflight above pins the operator-facing VM.
-            let body = json!({
+            if let Some(attachment_id) = attachment_id.as_deref() {
+                // #1203: explicit online intent is sent only when the durable
+                // read projection proves the capability, authority, scope,
+                // strict Running VM, absent pending marker, and matching
+                // durable attachment identity. The server still admits/refuses
+                // authoritatively.
+                let summary = volume_view
+                    .get("summary")
+                    .ok_or_else(|| CliError::Parse("unexpected /v1/volumes/get shape".into()))?;
+                super::verify_online_resize_gate(summary, &volume_id, attachment_id)?;
+            }
+            let mut body = json!({
                 "volume_id": volume_id,
                 "action": "resize",
                 "force": false,
                 "resize_bytes": resize_bytes,
                 "expected_generation": expected_generation,
             });
+            if let Some(attachment_id) = attachment_id {
+                body["online"] = json!(true);
+                body["attachment_id"] = json!(attachment_id);
+            }
+            // Same B3 volume resize wire contract as `volume resize` and the
+            // WebUI: attached/offline growth and stopped-VM admission are
+            // checked by the server from durable attachment and power-state
+            // evidence; the preflight above pins the operator-facing VM.
             let resp = client.post("/v1/volumes/mutate", &body).await?;
-            output::print_status(
-                format,
-                format!(
-                    "Volume {volume_id} resize accepted for VM {vm_id}{}.",
-                    task_suffix(&resp)
-                ),
-            );
-            output::print_status(
-                format,
-                "Note: resizing grows the virtual disk only; expanding the guest filesystem is the operator's job.",
-            );
+            if online {
+                output::print_status(
+                    format,
+                    format!(
+                        "Volume {volume_id} online resize accepted for VM {vm_id}{}; this is acceptance, not completion.",
+                        task_suffix(&resp)
+                    ),
+                );
+                output::print_status(format, super::ONLINE_RESIZE_ACCEPTED_NOTE);
+            } else {
+                output::print_status(
+                    format,
+                    format!(
+                        "Volume {volume_id} resize accepted for VM {vm_id}{}.",
+                        task_suffix(&resp)
+                    ),
+                );
+                output::print_status(
+                    format,
+                    "Note: resizing grows the virtual disk only; expanding the guest filesystem is the operator's job.",
+                );
+            }
             super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
         }
     }

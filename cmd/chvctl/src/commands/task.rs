@@ -42,6 +42,56 @@ pub fn failure_cause(detail: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// The control-plane's typed partial outcome for an online volume resize:
+/// backing storage is durably grown but the live device resize has not yet
+/// succeeded. It is never terminal success; the operation stays non-terminal
+/// (`RetryPending`) for idempotent same-operation retry, so `--wait` must not
+/// present a timeout or terminal failure as plain success or plain no-effect.
+pub(crate) const PARTIAL_ONLINE_RESIZE_ERROR_CODE: &str = "RESIZE_STORAGE_GROWN_DEVICE_PENDING";
+
+pub(crate) fn is_partial_online_resize(detail: &Value) -> bool {
+    detail
+        .get("error_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(PARTIAL_ONLINE_RESIZE_ERROR_CODE)
+}
+
+/// Truthful operator notice for a partial online-resize outcome, including
+/// the journaled cause when present. Distinct from both success and a
+/// no-effect failure: storage is grown, the guest device resize is pending.
+pub(crate) fn partial_online_resize_notice(detail: &Value) -> Option<String> {
+    if !is_partial_online_resize(detail) {
+        return None;
+    }
+    let cause =
+        failure_cause(detail).unwrap_or_else(|| PARTIAL_ONLINE_RESIZE_ERROR_CODE.to_string());
+    Some(format!(
+        "online resize is partially applied ({cause}): backing storage is grown but the guest \
+         device resize is pending; this is not success. Inspect the volume/task and retry the \
+         same operation only after confirming the pending state"
+    ))
+}
+
+fn timed_out_error(task_id: &str, timeout: u64, status: &str, detail: &Value) -> CliError {
+    if let Some(notice) = partial_online_resize_notice(detail) {
+        return CliError::Task(format!(
+            "watch timed out after {timeout}s (task {task_id} still {status}): {notice}"
+        ));
+    }
+    if status == "RetryPending" {
+        let cause = failure_cause(detail)
+            .map(|cause| format!("; cause: {cause}"))
+            .unwrap_or_default();
+        return CliError::Task(format!(
+            "watch timed out after {timeout}s (task {task_id} still RetryPending; not success{cause})"
+        ));
+    }
+    CliError::Task(format!(
+        "watch timed out after {timeout}s (task {task_id} still {status})"
+    ))
+}
+
 /// Terminal outcome of a watched task. The caller decides how to render the
 /// full detail (a plain `task watch` prints it verbatim; a mutating command
 /// with `--wait` prints a combined `{accepted, status}` document).
@@ -80,9 +130,7 @@ pub(crate) async fn wait_for_task(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             return Ok(TaskWait::TimedOut {
-                error: CliError::Task(format!(
-                    "watch timed out after {timeout}s (task {task_id} still {status})"
-                )),
+                error: timed_out_error(task_id, timeout, status, &last_detail),
                 detail: last_detail,
             });
         }
@@ -108,17 +156,21 @@ pub(crate) async fn wait_for_task(
             if let Some(cause) = failure_cause(&detail) {
                 output::print_status(format, format!("  Cause: {cause}"));
             }
-            return Ok(TaskWait::Failed {
-                error: CliError::Task(format!("task {task_id} reached terminal status {status}")),
-                detail,
-            });
+            let error = match partial_online_resize_notice(&detail) {
+                Some(notice) => CliError::Task(format!(
+                    "task {task_id} reached terminal status {status}: {notice}"
+                )),
+                None => CliError::Task(format!("task {task_id} reached terminal status {status}")),
+            };
+            return Ok(TaskWait::Failed { error, detail });
+        }
+        if let Some(notice) = partial_online_resize_notice(&detail) {
+            output::print_status(format, format!("  Partial outcome: {notice}"));
         }
         let now = Instant::now();
         if now >= deadline {
             return Ok(TaskWait::TimedOut {
-                error: CliError::Task(format!(
-                    "watch timed out after {timeout}s (task {task_id} still {status})"
-                )),
+                error: timed_out_error(task_id, timeout, &status, &detail),
                 detail,
             });
         }

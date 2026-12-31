@@ -10,6 +10,7 @@ import type {
 	DiskQos,
 	ListVolumesResponse,
 	MutateVolumeRequest,
+	OnlineResizeGate,
 	PageMeta,
 	VolumeListItem
 } from '#lib/bff/types.ts';
@@ -48,6 +49,33 @@ export const GUEST_FILESYSTEM_GROWTH_NOTE =
 
 export const RESIZE_ACCEPTED_PENDING_NOTE =
 	'Resize is accepted; the guest sees the new disk capacity at its next boot. Expanding the guest filesystem remains the operator\'s job.';
+
+// #1203: online resize copy never claims guest-visible capacity from host-side
+// growth alone. The device resize must complete before the guest sees it.
+export const ONLINE_RESIZE_DEVICE_GROWTH_NOTE =
+	'Online resizing grows the virtual disk while the instance is running. The guest does not see the new capacity until the device resize succeeds; the guest may need to rescan the disk, and expanding the guest filesystem remains the operator\'s job.';
+
+export const ONLINE_RESIZE_ACCEPTED_PENDING_NOTE =
+	'Online resize is accepted; backing storage may grow before the guest device resize completes. The guest does not see the new capacity until the device resize succeeds, and expanding the guest filesystem remains the operator\'s job.';
+
+export const ONLINE_RESIZE_PARTIAL_NOTE =
+	'Online resize is partially complete: backing storage has grown, but the guest device resize is still pending. This is not success; wait for the same task to finish and verify the guest disk before retrying.';
+
+export const ONLINE_RESIZE_PENDING_MARKER_REASON =
+	'An online resize is already pending for this disk; wait for that task to finish and inspect partial/device-pending state before retrying.';
+
+const ONLINE_SAFE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const ONLINE_SAFE_ID_MAX_LENGTH = 128;
+
+function isSafeOnlineResizeId(value: string): boolean {
+	return (
+		value.length > 0 &&
+		value.length <= ONLINE_SAFE_ID_MAX_LENGTH &&
+		ONLINE_SAFE_ID_PATTERN.test(value) &&
+		value !== '.' &&
+		!value.includes('..')
+	);
+}
 
 export type AttachedDiskResizeVmState = {
 	desiredPowerState?: string | null;
@@ -148,6 +176,150 @@ export function buildResizeVolumePayload(
 		force: false,
 		resize_bytes: newBytes,
 		expected_generation: expectedGeneration
+	};
+}
+
+export type AttachedDiskOnlineResizeEvaluation = {
+	enabled: boolean;
+	reason: string;
+	currentBytes: number | null;
+	expectedGeneration: number | null;
+	attachmentId: string | null;
+};
+
+export type OnlineResizeVolumeInput = {
+	volume_id: string;
+	capacity_bytes?: number;
+	desired_generation?: number;
+	volume_kind?: string;
+	storage_class?: string;
+	image_type?: string;
+	owner_id?: string;
+	export_ref?: string;
+	attachment_id?: string | null;
+	resize_operation_id?: string | null;
+	resize_to_bytes?: number | null;
+	online_resize_gate?: OnlineResizeGate | null;
+};
+
+/** Whether the server's durable capability evidence allows showing any online control. */
+export function onlineResizeAffordanceVisible(volume: OnlineResizeVolumeInput): boolean {
+	return volume.online_resize_gate?.capability === true;
+}
+
+/**
+ * #1203: capability-gated online resize evaluation. It only enables when the
+ * BFF gate carries durable advertised capability, explicit core-managed
+ * authority, scoped eligibility, strict Running VM state, no pending resize
+ * marker, and a resolved durable attachment_id distinct from the volume id.
+ * Missing/partial evidence fails closed.
+ */
+export function evaluateAttachedDiskOnlineResize(
+	volume: OnlineResizeVolumeInput
+): AttachedDiskOnlineResizeEvaluation {
+	const disabled = (reason: string): AttachedDiskOnlineResizeEvaluation => ({
+		enabled: false,
+		reason,
+		currentBytes: null,
+		expectedGeneration: null,
+		attachmentId: null
+	});
+	const gate = volume.online_resize_gate;
+	if (!gate || gate.capability !== true) {
+		return disabled(
+			'Online resize is unavailable: the owning node does not durably advertise the online-volume-resize capability.'
+		);
+	}
+	const resizeOperationId = (volume.resize_operation_id ?? '').trim();
+	const resizeToBytes = volume.resize_to_bytes;
+	if (
+		gate.pending_resize === true ||
+		resizeOperationId !== '' ||
+		(resizeToBytes !== null && resizeToBytes !== undefined)
+	) {
+		return disabled(ONLINE_RESIZE_PENDING_MARKER_REASON);
+	}
+	if (
+		gate.core_managed_authority !== true ||
+		gate.scope_eligible !== true ||
+		gate.vm_running !== true ||
+		gate.supported !== true
+	) {
+		return disabled(
+			(gate.refusal_reason ?? '').trim() ||
+				'Online resize is not eligible for this disk (node authority, capability, VM state, or volume scope is not qualified).'
+		);
+	}
+	const attachmentId = (volume.attachment_id ?? '').trim();
+	if (
+		!isSafeOnlineResizeId(attachmentId) ||
+		attachmentId === volume.volume_id.trim()
+	) {
+		return disabled(
+			'Online resize requires a resolved durable attachment_id distinct from the volume ID.'
+		);
+	}
+	const rawClass = (volume.storage_class ?? '').trim().toLowerCase();
+	if (!['', 'local', 'local-file', 'localdisk'].includes(rawClass)) {
+		return disabled(
+			`Online resize supports only local volumes (storage class is '${volume.storage_class?.trim() || 'unknown'}').`
+		);
+	}
+	const rawImage = (volume.image_type ?? '').trim();
+	if (rawImage !== 'raw') {
+		return disabled(
+			`Online resize supports only raw volumes (image type is '${rawImage || 'unknown'}').`
+		);
+	}
+	const kind = (volume.volume_kind ?? '').trim();
+	if (kind !== 'data') {
+		return disabled(
+			`Online resize supports only standalone data volumes (volume kind is '${kind || 'unknown'}').`
+		);
+	}
+	if ((volume.export_ref ?? '').trim() !== '') {
+		return disabled('Online resize refuses volumes with durable export provenance.');
+	}
+	if (!isSafeOnlineResizeId(volume.owner_id ?? '')) {
+		return disabled('Online resize requires durable volume owner provenance.');
+	}
+	const currentBytes = volume.capacity_bytes;
+	const expectedGeneration = volume.desired_generation;
+	if (
+		typeof currentBytes !== 'number' ||
+		!Number.isSafeInteger(currentBytes) ||
+		currentBytes <= 0 ||
+		typeof expectedGeneration !== 'number' ||
+		!Number.isSafeInteger(expectedGeneration) ||
+		expectedGeneration <= 0
+	) {
+		return disabled(
+			'Online resize requires an observed positive volume capacity and desired generation.'
+		);
+	}
+	return {
+		enabled: true,
+		reason: '',
+		currentBytes,
+		expectedGeneration,
+		attachmentId
+	};
+}
+
+export function buildOnlineResizeVolumePayload(
+	volumeId: string,
+	newBytes: number,
+	expectedGeneration: number,
+	attachmentId: string
+): MutateVolumeRequest {
+	return {
+		volume_id: volumeId.trim(),
+		action: 'resize',
+		force: false,
+		resize_bytes: newBytes,
+		expected_generation: expectedGeneration,
+		online: true,
+		attachment_id: attachmentId.trim()
 	};
 }
 
