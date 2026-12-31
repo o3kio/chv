@@ -277,7 +277,10 @@ The constraint is recorded in the authoritative design/spec/code as follows:
    unsatisfiable qualification prerequisite.
 5. Keep `local_precopy` `tcp:` TLS tracked separately as unqualified/blocked
    per ADR-056 §11 and cluster spec §14 item 6 until its own evidence and
-   claim decision exist; do not treat it as a shared-storage blocker.
+   claim decision exist; once maintainer limitation approval and the required
+   spec/contract amendment are recorded, do not treat it as a shared-storage
+   blocker (until then ADR-056/spec/contract wording blocks shared-storage-only
+   qualification, pin move, and `#1246` closure).
 6. Keep v53.0 and the advisory-discharge plan in force if any W1.3/Q1 gate
    fails; revisit `#1262` only at the qualified re-pin decision; keep all
    default-off gates off and `#1050` OPEN/NO-GO.
