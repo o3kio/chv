@@ -1106,6 +1106,7 @@ pub(crate) async fn preflight_local_precopy_request(
             ),
         ));
     }
+    preflight_migration_networks(pool, vm_id, source_node_id, dest_node_id).await?;
     crate::migration_tls::preflight_migration_tls(
         pool,
         policy,
@@ -1517,6 +1518,70 @@ pub(crate) async fn shared_preflight_for(
         }
     }
 
+    preflight_migration_networks(
+        pool,
+        &target.vm_id,
+        &target.source_node_id,
+        &target.dest_node_id,
+    )
+    .await?;
+
+    // Migration network proof (D-CL7): both nodes must advertise a fresh
+    // address inside the operator-declared exclusive segment. No toggle.
+    let Some(cidr) = cidr else {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            "control plane has no [migration] network_cidr; shared-storage migration is refused",
+        ));
+    };
+    let now = now_ms();
+    let source_address = migration_address(pool, &target.source_node_id, cidr, now).await?;
+    let dest_address = migration_address(pool, &target.dest_node_id, cidr, now).await?;
+    if source_address == dest_address {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "source and destination both advertise {source_address}; each node needs its \
+                 own migration address"
+            ),
+        ));
+    }
+
+    // ADR-056 §5: every TCP memory-stream migration requires both nodes to
+    // advertise native TLS support and fresh, trustworthy, unexpired migration
+    // identity material bound to their migration addresses. Read-only, before
+    // journaling or any side effect.
+    crate::migration_tls::preflight_migration_tls(
+        pool,
+        policy,
+        &target.source_node_id,
+        &target.dest_node_id,
+        source_address,
+        dest_address,
+        deadline_unix_ms,
+    )
+    .await?;
+
+    let generation = get_vm_generation(pool, &target.vm_id).await?;
+    Ok(SharedPlan {
+        volumes,
+        dest_address,
+        generation,
+    })
+}
+
+/// Read-only migration-network preflight shared by shared-storage and legacy
+/// `local_precopy` admission/dispatch. Refuses overlay/NAT/CHV-DHCP and
+/// non-migratable networks, requires complete access-mode L2 identity, and
+/// requires both hosts to advertise `vlan-access` plus matching, sufficient
+/// declared uplink MTUs before any operation, migration, or staging side
+/// effect.
+async fn preflight_migration_networks(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+    source_node_id: &str,
+    dest_node_id: &str,
+) -> Result<(), ChvError> {
     // Networks: access-mode/bridged only. Overlay, NAT, CHV DHCP and
     // non-migratable networks are refused, and a tagged network's L2 identity
     // must be complete (ADR-032 §3-§7).
@@ -1533,7 +1598,7 @@ pub(crate) async fn shared_preflight_for(
            LEFT JOIN network_desired_state nds ON nds.network_id = vn.network_id
            WHERE vn.vm_id = ?"#,
     )
-    .bind(&target.vm_id)
+    .bind(vm_id)
     .fetch_all(pool)
     .await
     .map_err(|e| ChvError::Internal {
@@ -1619,11 +1684,11 @@ pub(crate) async fn shared_preflight_for(
     // withholds that token (#1398); refuse before any destination dispatch or
     // staging instead of letting nwd fail `ip link add ... type vlan`.
     if !nic_rows.is_empty() {
-        let source_caps = advertised_network_capabilities(pool, &target.source_node_id).await?;
-        let dest_caps = advertised_network_capabilities(pool, &target.dest_node_id).await?;
+        let source_caps = advertised_network_capabilities(pool, source_node_id).await?;
+        let dest_caps = advertised_network_capabilities(pool, dest_node_id).await?;
         for (role, node_id, capabilities) in [
-            ("source", target.source_node_id.as_str(), &source_caps),
-            ("destination", target.dest_node_id.as_str(), &dest_caps),
+            ("source", source_node_id, &source_caps),
+            ("destination", dest_node_id, &dest_caps),
         ] {
             let offers_vlan_access = capabilities
                 .iter()
@@ -1635,7 +1700,7 @@ pub(crate) async fn shared_preflight_for(
                         "{role} node {node_id} does not advertise vlan-access; its host \
                          cannot realize the access-mode VLAN/uplinked networks required by \
                          vm {}",
-                        target.vm_id
+                        vm_id
                     ),
                 ));
             }
@@ -1686,49 +1751,7 @@ pub(crate) async fn shared_preflight_for(
             }
         }
     }
-
-    // Migration network proof (D-CL7): both nodes must advertise a fresh
-    // address inside the operator-declared exclusive segment. No toggle.
-    let Some(cidr) = cidr else {
-        return Err(refusal(
-            "MIGRATION_NETWORK_UNISOLATED",
-            "control plane has no [migration] network_cidr; shared-storage migration is refused",
-        ));
-    };
-    let now = now_ms();
-    let source_address = migration_address(pool, &target.source_node_id, cidr, now).await?;
-    let dest_address = migration_address(pool, &target.dest_node_id, cidr, now).await?;
-    if source_address == dest_address {
-        return Err(refusal(
-            "MIGRATION_NETWORK_UNISOLATED",
-            format!(
-                "source and destination both advertise {source_address}; each node needs its \
-                 own migration address"
-            ),
-        ));
-    }
-
-    // ADR-056 §5: every TCP memory-stream migration requires both nodes to
-    // advertise native TLS support and fresh, trustworthy, unexpired migration
-    // identity material bound to their migration addresses. Read-only, before
-    // journaling or any side effect.
-    crate::migration_tls::preflight_migration_tls(
-        pool,
-        policy,
-        &target.source_node_id,
-        &target.dest_node_id,
-        source_address,
-        dest_address,
-        deadline_unix_ms,
-    )
-    .await?;
-
-    let generation = get_vm_generation(pool, &target.vm_id).await?;
-    Ok(SharedPlan {
-        volumes,
-        dest_address,
-        generation,
-    })
+    Ok(())
 }
 
 /// Read one node's advertised inventory `network_capabilities`. A missing row
@@ -5610,6 +5633,92 @@ mod tests {
             }
             other => panic!("expected MIGRATION_TLS_MATERIAL_MISSING, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_precopy_preflight_requires_vlan_access_on_source_and_destination() {
+        let pool = create_test_pool().await;
+        let _state = seed_valid_migration(&pool).await;
+        seed_access_mode_network(&pool, true).await;
+        let policy = crate::migration_tls::test_support::test_policy();
+        let deadline = chv_common::now_unix_ms() + 60_000;
+
+        // Source lacks vlan-access.
+        set_uplink_capabilities(&pool, "node-a", &["bridge"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        let err = preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect_err("local_precopy must refuse a source without vlan-access");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("source node node-a does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // Destination lacks vlan-access.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge"]).await;
+        let err = preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect_err("local_precopy must refuse a destination without vlan-access");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("destination node node-b does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // Both advertise it with matching, sufficient uplink MTU: admissible.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("both hosts with vlan-access and matching MTU pass local_precopy preflight");
     }
 
     #[tokio::test]

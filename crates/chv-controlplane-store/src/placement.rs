@@ -1422,6 +1422,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_unproven_bridge_only_node_places_legacy_bridge_and_refuses_vlan() {
+        // #1398: a host whose 8021q probe fails advertises only `bridge` (the
+        // inventory withholds `vlan-access` and uplink facts). That shape must
+        // still place legacy bridge networks while refusing access-mode VLAN.
+        let pool = test_pool().await;
+        seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;
+        set_network_capabilities(&pool, "n-a", &["bridge"]).await;
+        let repo = PlacementRepository::new(pool);
+        let mut placement = request(PlacementPolicy::Explicit);
+        placement.node_id = Some("n-a".into());
+
+        placement.network_class = Some("bridge".into());
+        repo.decide(&placement)
+            .await
+            .expect("legacy bridge placement must not depend on 8021q VLAN support");
+
+        placement.network_class = Some("vlan-access".into());
+        placement.network_uplink = Some("eno1".into());
+        let error = repo.decide(&placement).await.unwrap_err();
+        assert!(error.to_string().contains("network class"), "{error}");
+    }
+
+    #[tokio::test]
     async fn post_e03_node_accepts_a_bridge_with_non_default_intent() {
         let pool = test_pool().await;
         seed_node(&pool, "n-a", "TenantReady", "healthy", 1, 8, 8192, None).await;

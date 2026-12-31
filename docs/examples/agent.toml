@@ -141,12 +141,25 @@ production = true
 # The control plane ignores this key.
 # agent_auth_allowed_peer_uids = []
 
-# E03 access-mode VLANs (ADR-032). The agent advertises `vlan-access` in its
-# inventory (so placement only schedules VLAN networks onto capable nodes)
-# when `network.vlan.enabled` is true. Keep this block in sync with nwd.toml:
-# the gate here is advertisement, while nwd performs the actual realization
-# and refuses the same topology when its own gate is off. Declared uplink
-# MTUs are advertised as migration facts (`vlan-uplink:<name>:mtu=<n>`).
+# E03 access-mode VLANs (ADR-032) and #1398 host capability probe. The agent
+# advertises `vlan-access` (so placement only schedules VLAN networks onto
+# capable nodes) only when `network.vlan.enabled` is true, at least one uplink
+# is declared, AND a read-only probe proves the running host kernel can create
+# 8021q VLAN links (sysfs/proc, built-in CONFIG_VLAN_8021Q=y including gzip
+# /proc/config.gz, or modules.builtin / confined loadable modules.dep closure
+# with modules.alias `rtnl-link-vlan -> 8021q` and no modprobe blacklist/no-op
+# install). `CONFIG_VLAN_8021Q=m` alone, `.ko.sign`, path escapes, missing
+# dependencies, and metadata-absent directory scans fail closed and withhold
+# `vlan-access`/`vlan-uplink:*`; placement then refuses those VLAN requests,
+# while legacy bridge networks remain placeable. Container/minimal-host
+# deployments must expose the matching host /lib/modules and config (or
+# /proc/config.gz) in the agent/nwd mount namespace or modular 8021q fails
+# closed. Keep this block in sync with nwd.toml: the gate here is
+# advertisement, while nwd performs the actual realization, refuses new tagged
+# topologies pre-staging with `VLAN_UNSUPPORTED` when the probe fails (and
+# active tagged recovery before host mutation), and refuses the same topology
+# when its own gate is off. Declared uplink MTUs are advertised as migration
+# facts (`vlan-uplink:<name>:mtu=<n>`).
 [network]
 # default_uplink = "bond0"
 

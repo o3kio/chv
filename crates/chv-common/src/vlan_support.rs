@@ -4,7 +4,27 @@
 //! host whose kernel cannot create `ip link add ... type vlan` links never
 //! advertises `vlan-access` and never partially realizes a tagged topology.
 
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+/// Exact module filenames accepted for `8021q`. `.ko.sign` and other
+/// non-loadable sidecar files are deliberately rejected.
+const VLAN_MODULE_FILENAMES: &[&str] = &[
+    "8021q.ko",
+    "8021q.ko.gz",
+    "8021q.ko.xz",
+    "8021q.ko.zst",
+    "8021q.ko.bz2",
+    "8021q.ko.lz4",
+];
+
+/// Loadable kernel-module filename suffixes (uncompressed and the compressed
+/// forms depmod installs). Used for `modules.dep` dependency entries.
+const MODULE_FILENAME_SUFFIXES: &[&str] =
+    &[".ko", ".ko.gz", ".ko.xz", ".ko.zst", ".ko.bz2", ".ko.lz4"];
+
+const VLAN_MODULE_NAME: &str = "8021q";
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Read-only, fail-closed probe of Linux kernel 8021q VLAN link support.
 ///
@@ -13,22 +33,36 @@ use std::path::{Path, PathBuf};
 /// - `/sys/module/8021q` exists (loaded module or built-in module registered in
 ///   sysfs) or `/proc/net/vlan` exists (8021q initialized its per-net proc
 ///   entry, which is also true for built-in support);
-/// - the running kernel's config proves `CONFIG_VLAN_8021Q=y` (built-in);
+/// - the running kernel's config proves `CONFIG_VLAN_8021Q=y` (built-in),
+///   including gzip-compressed `/proc/config.gz`;
 /// - the running kernel's module metadata proves `8021q` is built in
-///   (`modules.builtin`) or installed and loadable (`modules.dep` entry whose
-///   module file is present on disk, or the standard module directory).
+///   (`modules.builtin`), or installed and actually loadable via module
+///   autoload:
+///   - `modules.alias` maps `rtnl-link-vlan` to `8021q`;
+///   - `modules.dep` has an `8021q.ko*` entry whose module file and complete
+///     dependency closure exist, are confined under the module root (no
+///     absolute paths, traversal, or symlink escape), and use loadable module
+///     filenames (never `.sign`);
+///   - no modprobe config blacklists `8021q` or overrides its install to a
+///     no-op.
 ///
 /// `CONFIG_VLAN_8021Q=m` alone is deliberately not proof: a host whose module
 /// files were removed (the #1398 node3 failure) still carries that config line
-/// while `ip link add ... type vlan` fails with "Unknown device type". If none
-/// of the facts above can be read, the probe fails closed and reports no
-/// support.
+/// while `ip link add ... type vlan` fails with "Unknown device type". The
+/// probe never guesses from a directory scan when module metadata is absent or
+/// stale; if none of the facts above can be read, it fails closed and reports
+/// no support.
+///
+/// Container note: this probes the paths visible in the caller's mount
+/// namespace. A containerized agent/nwd must expose the host's matching
+/// `/lib/modules` (or `/boot` config) to prove modular support; otherwise a
+/// modular 8021q host fails closed and withholds VLAN capabilities.
 pub fn probe_vlan_8021q_support() -> bool {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
         .map(|release| release.trim().to_string())
         .filter(|release| !release.is_empty() && !release.contains('/') && !release.contains(".."));
-    let mut config_paths = Vec::new();
+    let mut config_paths = vec![PathBuf::from("/proc/config.gz")];
     if let Some(release) = release.as_deref() {
         config_paths.push(PathBuf::from(format!("/boot/config-{release}")));
         for root in ["/lib/modules", "/usr/lib/modules"] {
@@ -45,17 +79,45 @@ pub fn probe_vlan_8021q_support() -> bool {
             PathBuf::from("/lib/modules"),
             PathBuf::from("/usr/lib/modules"),
         ],
+        &[
+            PathBuf::from("/etc/modprobe.d"),
+            PathBuf::from("/run/modprobe.d"),
+            PathBuf::from("/usr/lib/modprobe.d"),
+            PathBuf::from("/lib/modprobe.d"),
+        ],
         release.as_deref(),
     )
 }
 
 fn vlan_module_filename_matches(name: &str) -> bool {
-    name == "8021q.ko" || name.starts_with("8021q.ko.")
+    VLAN_MODULE_FILENAMES.contains(&name)
+}
+
+fn kernel_module_filename_matches(name: &str) -> bool {
+    MODULE_FILENAME_SUFFIXES
+        .iter()
+        .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
 }
 
 fn kernel_config_proves_builtin_vlan(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return false;
+    };
+    let content = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut text = String::new();
+        if decoder
+            .take(MAX_CONFIG_BYTES)
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            return false;
+        }
+        text
+    } else if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return false;
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
     };
     content
         .lines()
@@ -66,37 +128,163 @@ fn modules_builtin_lists_vlan(path: &Path) -> bool {
     let Ok(content) = std::fs::read_to_string(path) else {
         return false;
     };
-    content.lines().any(|line| {
-        line.trim()
-            .rsplit('/')
-            .next()
+    content.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            return false;
+        }
+        let path = Path::new(line);
+        if path.is_absolute()
+            || !path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        {
+            return false;
+        }
+        path.file_name()
+            .and_then(|name| name.to_str())
             .is_some_and(vlan_module_filename_matches)
     })
 }
 
-fn modules_dep_has_existing_vlan_module(modules_root: &Path) -> bool {
-    if let Ok(content) = std::fs::read_to_string(modules_root.join("modules.dep")) {
-        for line in content.lines() {
-            let Some((module_path, _dependencies)) = line.split_once(':') else {
+fn modules_alias_proves_vlan_autoload(modules_root: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(modules_root.join("modules.alias")) else {
+        return false;
+    };
+    content.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let mut tokens = line.split_whitespace();
+        matches!(
+            (tokens.next(), tokens.next(), tokens.next()),
+            (
+                Some("alias"),
+                Some("rtnl-link-vlan"),
+                Some(module)
+            ) if module == VLAN_MODULE_NAME
+        )
+    })
+}
+
+fn module_is_blacklisted(modprobe_dirs: &[PathBuf], module: &str) -> bool {
+    for dir in modprobe_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("conf"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let module_path = module_path.trim();
-            let filename = module_path.rsplit('/').next().unwrap_or(module_path);
-            if vlan_module_filename_matches(filename) && modules_root.join(module_path).is_file() {
-                return true;
+            for raw in content.lines() {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                let mut tokens = line.split_whitespace();
+                match (tokens.next(), tokens.next(), tokens.next()) {
+                    (Some("blacklist"), Some(name), _) if name == module => return true,
+                    (Some("install"), Some(name), Some(command)) if name == module => {
+                        let base = Path::new(command)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(command);
+                        if matches!(base, "false" | "true") {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    // Fallback for hosts whose modules.dep is absent/stale: check the standard
-    // 8021q module location directly. The file must exist, so a kernel config
-    // or stale metadata that references a removed module cannot false-pass.
-    if let Ok(entries) = std::fs::read_dir(modules_root.join("kernel/net/8021q")) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if vlan_module_filename_matches(name) && entry.path().is_file() {
-                    return true;
-                }
-            }
+    false
+}
+
+/// Resolve a `modules.dep` path strictly under `modules_root`: reject
+/// absolute paths and any non-`Normal` component (`..`, `.`, root), then
+/// canonicalize both sides so a symlink cannot escape the module tree.
+fn confined_module_path(modules_root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute()
+        || !relative_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(modules_root).ok()?;
+    let canonical = std::fs::canonicalize(modules_root.join(relative_path)).ok()?;
+    if !canonical.starts_with(&canonical_root) || !canonical.is_file() {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn modules_dep_has_loadable_vlan_module(modules_root: &Path, modprobe_dirs: &[PathBuf]) -> bool {
+    if module_is_blacklisted(modprobe_dirs, VLAN_MODULE_NAME)
+        || !modules_alias_proves_vlan_autoload(modules_root)
+    {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(modules_root.join("modules.dep")) else {
+        return false;
+    };
+    let mut dependency_map: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for line in content.lines() {
+        if let Some((module_path, dependencies)) = line.split_once(':') {
+            dependency_map.insert(
+                module_path.trim(),
+                dependencies.split_whitespace().collect(),
+            );
+        }
+    }
+    fn closure_is_loadable(
+        modules_root: &Path,
+        dependency_map: &std::collections::HashMap<&str, Vec<&str>>,
+        path: &str,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        let Some(filename) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if !kernel_module_filename_matches(filename)
+            || confined_module_path(modules_root, path).is_none()
+        {
+            return false;
+        }
+        if !visited.insert(path.to_string()) {
+            // A dependency cycle cannot make a missing file loadable; treat a
+            // repeated node as already verified for this traversal.
+            return true;
+        }
+        dependency_map.get(path).is_none_or(|dependencies| {
+            dependencies.iter().all(|dependency| {
+                closure_is_loadable(modules_root, dependency_map, dependency, visited)
+            })
+        })
+    }
+    for module_path in dependency_map.keys() {
+        let Some(filename) = Path::new(*module_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        if !vlan_module_filename_matches(filename)
+            || confined_module_path(modules_root, module_path).is_none()
+        {
+            continue;
+        }
+        let mut visited = std::collections::HashSet::new();
+        if closure_is_loadable(modules_root, &dependency_map, module_path, &mut visited) {
+            return true;
         }
     }
     false
@@ -107,6 +295,7 @@ fn probe_vlan_8021q_support_from_paths(
     proc_vlan_path: &Path,
     config_paths: &[PathBuf],
     module_roots: &[PathBuf],
+    modprobe_dirs: &[PathBuf],
     kernel_release: Option<&str>,
 ) -> bool {
     if sys_module_path.exists() || proc_vlan_path.exists() {
@@ -127,13 +316,39 @@ fn probe_vlan_8021q_support_from_paths(
     module_roots.iter().any(|root| {
         let base = root.join(release);
         modules_builtin_lists_vlan(&base.join("modules.builtin"))
-            || modules_dep_has_existing_vlan_module(&base)
+            || modules_dep_has_loadable_vlan_module(&base, modprobe_dirs)
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Create a loadable module tree + alias + dependency closure for `8021q`.
+    fn installable_tree(base: &Path, release: &str) -> (PathBuf, PathBuf) {
+        let release_dir = base.join(release);
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias rtnl-link-vlan 8021q\n",
+        );
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst kernel/net/llc/llc.ko.zst\n",
+        );
+        write_file(&release_dir.join("kernel/net/8021q/8021q.ko.zst"), b"vlan");
+        write_file(&release_dir.join("kernel/net/802/garp.ko.zst"), b"garp");
+        write_file(&release_dir.join("kernel/net/llc/llc.ko.zst"), b"llc");
+        (base.to_path_buf(), release_dir)
+    }
 
     #[test]
     fn probe_detects_loaded_builtin_and_installable_8021q() {
@@ -142,6 +357,7 @@ mod tests {
         let proc_vlan = base.path().join("proc-net-vlan");
         let no_configs: Vec<PathBuf> = Vec::new();
         let no_roots: Vec<PathBuf> = Vec::new();
+        let no_modprobe: Vec<PathBuf> = Vec::new();
 
         // Nothing provable: fail closed.
         assert!(!probe_vlan_8021q_support_from_paths(
@@ -149,6 +365,7 @@ mod tests {
             &proc_vlan,
             &no_configs,
             &no_roots,
+            &no_modprobe,
             Some("6.8.0-test"),
         ));
 
@@ -159,6 +376,7 @@ mod tests {
             &proc_vlan,
             &no_configs,
             &no_roots,
+            &no_modprobe,
             Some("6.8.0-test"),
         ));
         std::fs::remove_dir(&sys_module).unwrap();
@@ -168,6 +386,7 @@ mod tests {
             &proc_vlan,
             &no_configs,
             &no_roots,
+            &no_modprobe,
             Some("6.8.0-test"),
         ));
         std::fs::remove_dir(&proc_vlan).unwrap();
@@ -181,6 +400,7 @@ mod tests {
             &proc_vlan,
             std::slice::from_ref(&builtin_config),
             &no_roots,
+            &no_modprobe,
             Some("6.8.0-test"),
         ));
         let module_config = base.path().join("config-m");
@@ -190,59 +410,55 @@ mod tests {
             &proc_vlan,
             std::slice::from_ref(&module_config),
             &no_roots,
+            &no_modprobe,
             Some("6.8.0-test"),
         ));
 
-        // modules.builtin proves built-in support.
+        // modules.builtin proves built-in support; only a real 8021q.ko*
+        // filename counts (a .sign sidecar is not loadable support).
         let release = "6.8.0-test";
         let module_root = base.path().join("lib-modules");
         let release_dir = module_root.join(release);
         std::fs::create_dir_all(&release_dir).unwrap();
         std::fs::write(
             release_dir.join("modules.builtin"),
-            "kernel/net/8021q/8021q.ko\n",
+            "kernel/net/8021q/8021q.ko.sign\n",
         )
         .unwrap();
         let roots = vec![module_root.clone()];
+        assert!(!probe_vlan_8021q_support_from_paths(
+            &sys_module,
+            &proc_vlan,
+            &no_configs,
+            &roots,
+            &no_modprobe,
+            Some(release),
+        ));
+        std::fs::write(
+            release_dir.join("modules.builtin"),
+            "kernel/net/8021q/8021q.ko\n",
+        )
+        .unwrap();
         assert!(probe_vlan_8021q_support_from_paths(
             &sys_module,
             &proc_vlan,
             &no_configs,
             &roots,
+            &no_modprobe,
             Some(release),
         ));
         std::fs::remove_file(release_dir.join("modules.builtin")).unwrap();
-        assert!(!probe_vlan_8021q_support_from_paths(
-            &sys_module,
-            &proc_vlan,
-            &no_configs,
-            &roots,
-            Some(release),
-        ));
 
-        // A modular kernel is supported only when the module file is really
-        // present for autoloading, even if modules.dep mentions it.
-        let module_path = "kernel/net/8021q/8021q.ko.zst";
-        std::fs::write(
-            release_dir.join("modules.dep"),
-            format!("{module_path}: kernel/net/8021q/8021q.ko.zst\n"),
-        )
-        .unwrap();
-        assert!(!probe_vlan_8021q_support_from_paths(
-            &sys_module,
-            &proc_vlan,
-            &no_configs,
-            &roots,
-            Some(release),
-        ));
-        let module_file = release_dir.join(module_path);
-        std::fs::create_dir_all(module_file.parent().unwrap()).unwrap();
-        std::fs::write(&module_file, b"module").unwrap();
+        // A modular kernel is supported only when modules.alias maps the
+        // rtnl-link-vlan kind to 8021q and every module/dependency file is
+        // really present for autoloading.
+        let (install_root, _) = installable_tree(&base.path().join("installable"), release);
         assert!(probe_vlan_8021q_support_from_paths(
             &sys_module,
             &proc_vlan,
             &no_configs,
-            &roots,
+            std::slice::from_ref(&install_root),
+            &no_modprobe,
             Some(release),
         ));
 
@@ -253,6 +469,7 @@ mod tests {
             &proc_vlan,
             &no_configs,
             &roots,
+            &no_modprobe,
             Some("../escape"),
         ));
         assert!(!probe_vlan_8021q_support_from_paths(
@@ -260,7 +477,272 @@ mod tests {
             &proc_vlan,
             &no_configs,
             &roots,
+            &no_modprobe,
             None,
         ));
+    }
+
+    #[test]
+    fn probe_supports_gzip_proc_config_builtin_vlan() {
+        let base = tempfile::tempdir().unwrap();
+        let sys_module = base.path().join("sys-module-8021q");
+        let proc_vlan = base.path().join("proc-net-vlan");
+        let no_roots: Vec<PathBuf> = Vec::new();
+        let no_modprobe: Vec<PathBuf> = Vec::new();
+
+        let config_gz = base.path().join("config.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"CONFIG_VLAN_8021Q=y\n").unwrap();
+        write_file(&config_gz, &encoder.finish().unwrap());
+        assert!(probe_vlan_8021q_support_from_paths(
+            &sys_module,
+            &proc_vlan,
+            std::slice::from_ref(&config_gz),
+            &no_roots,
+            &no_modprobe,
+            Some("6.8.0-test"),
+        ));
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"CONFIG_VLAN_8021Q=m\n").unwrap();
+        write_file(&config_gz, &encoder.finish().unwrap());
+        assert!(!probe_vlan_8021q_support_from_paths(
+            &sys_module,
+            &proc_vlan,
+            std::slice::from_ref(&config_gz),
+            &no_roots,
+            &no_modprobe,
+            Some("6.8.0-test"),
+        ));
+    }
+
+    #[test]
+    fn probe_requires_alias_and_complete_dependency_closure_and_rejects_non_modules() {
+        let base = tempfile::tempdir().unwrap();
+        let sys_module = base.path().join("sys-module-8021q");
+        let proc_vlan = base.path().join("proc-net-vlan");
+        let no_configs: Vec<PathBuf> = Vec::new();
+        let no_modprobe: Vec<PathBuf> = Vec::new();
+        let release = "6.8.0-test";
+        let module_root = base.path().join("lib-modules");
+        let release_dir = module_root.join(release);
+        let roots = vec![module_root.clone()];
+        let probe = |roots: &[PathBuf]| {
+            probe_vlan_8021q_support_from_paths(
+                &sys_module,
+                &proc_vlan,
+                &no_configs,
+                roots,
+                &no_modprobe,
+                Some(release),
+            )
+        };
+
+        // Module and alias present but a dependency (garp) missing: not
+        // autoloadable, so fail closed.
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias rtnl-link-vlan 8021q\n",
+        );
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n",
+        );
+        write_file(&release_dir.join("kernel/net/8021q/8021q.ko.zst"), b"vlan");
+        assert!(!probe(&roots));
+        write_file(&release_dir.join("kernel/net/802/garp.ko.zst"), b"garp");
+        assert!(probe(&roots));
+
+        // Full closure: a transitive dependency listed for garp must also be
+        // present, not just the direct dependency named on the 8021q line.
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n\
+              kernel/net/802/garp.ko.zst: kernel/net/802/mrp.ko.zst\n",
+        );
+        assert!(!probe(&roots));
+        write_file(&release_dir.join("kernel/net/802/mrp.ko.zst"), b"mrp");
+        assert!(probe(&roots));
+
+        // A dependency sidecar named `.ko.sign` is not a loadable module.
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.sign\n",
+        );
+        write_file(
+            &release_dir.join("kernel/net/802/garp.ko.sign"),
+            b"signature",
+        );
+        assert!(!probe(&roots));
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n",
+        );
+
+        // modules.alias must explicitly map the rtnl-link-vlan kind.
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias other-link 8021q\n",
+        );
+        assert!(!probe(&roots));
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias rtnl-link-vlan 8021q\n",
+        );
+
+        // `.sign` and unknown suffixes are not loadable modules even when
+        // the files exist.
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.sign:\n",
+        );
+        write_file(&release_dir.join("kernel/net/8021q/8021q.ko.sign"), b"sig");
+        assert!(!probe(&roots));
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.disabled:\n",
+        );
+        write_file(
+            &release_dir.join("kernel/net/8021q/8021q.ko.disabled"),
+            b"disabled",
+        );
+        assert!(!probe(&roots));
+
+        // Metadata absent/stale is not rescued by a directory scan: the file
+        // in the standard location alone does not prove support.
+        std::fs::remove_file(release_dir.join("modules.dep")).unwrap();
+        std::fs::remove_file(release_dir.join("modules.alias")).unwrap();
+        write_file(&release_dir.join("kernel/net/8021q/8021q.ko.zst"), b"vlan");
+        assert!(!probe(&roots));
+
+        // Stale modules.dep naming a missing module is not rescued by a file
+        // sitting in the standard directory.
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias rtnl-link-vlan 8021q\n",
+        );
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst:\n",
+        );
+        std::fs::remove_file(release_dir.join("kernel/net/8021q/8021q.ko.zst")).unwrap();
+        write_file(
+            &release_dir.join("kernel/net/8021q/8021q.ko"),
+            b"standard-location",
+        );
+        assert!(!probe(&roots));
+    }
+
+    #[test]
+    fn probe_rejects_unconfined_module_paths_and_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let sys_module = base.path().join("sys-module-8021q");
+        let proc_vlan = base.path().join("proc-net-vlan");
+        let no_configs: Vec<PathBuf> = Vec::new();
+        let no_modprobe: Vec<PathBuf> = Vec::new();
+        let release = "6.8.0-test";
+        let module_root = base.path().join("lib-modules");
+        let release_dir = module_root.join(release);
+        let outside = base.path().join("outside");
+        let roots = vec![module_root.clone()];
+        let probe = || {
+            probe_vlan_8021q_support_from_paths(
+                &sys_module,
+                &proc_vlan,
+                &no_configs,
+                &roots,
+                &no_modprobe,
+                Some(release),
+            )
+        };
+        write_file(
+            &release_dir.join("modules.alias"),
+            b"alias rtnl-link-vlan 8021q\n",
+        );
+        write_file(&outside.join("8021q.ko.zst"), b"outside");
+        write_file(&outside.join("garp.ko.zst"), b"outside-dep");
+
+        // Relative traversal out of the module root.
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"../../outside/8021q.ko.zst:\n",
+        );
+        assert!(!probe());
+
+        // Absolute path outside the module root.
+        write_file(
+            &release_dir.join("modules.dep"),
+            format!("{}:\n", outside.join("8021q.ko.zst").display()).as_bytes(),
+        );
+        assert!(!probe());
+
+        // Symlinked module file escaping the module root.
+        let module_link = release_dir.join("kernel/net/8021q/8021q.ko.zst");
+        std::fs::create_dir_all(module_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.join("8021q.ko.zst"), &module_link).unwrap();
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst:\n",
+        );
+        assert!(!probe());
+
+        // Real module plus a dependency symlink escaping the root.
+        std::fs::remove_file(&module_link).unwrap();
+        write_file(&module_link, b"module");
+        let dep_link = release_dir.join("kernel/net/802/garp.ko.zst");
+        std::fs::create_dir_all(dep_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.join("garp.ko.zst"), &dep_link).unwrap();
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n",
+        );
+        assert!(!probe());
+
+        // Confined module and dependency: proven.
+        std::fs::remove_file(&dep_link).unwrap();
+        write_file(&dep_link, b"dependency");
+        assert!(probe());
+    }
+
+    #[test]
+    fn probe_rejects_blacklisted_or_install_disabled_module() {
+        let base = tempfile::tempdir().unwrap();
+        let sys_module = base.path().join("sys-module-8021q");
+        let proc_vlan = base.path().join("proc-net-vlan");
+        let no_configs: Vec<PathBuf> = Vec::new();
+        let release = "6.8.0-test";
+        let (module_root, _) = installable_tree(&base.path().join("lib-modules"), release);
+        let modprobe_dir = base.path().join("modprobe.d");
+        let roots = vec![module_root];
+        let modprobe_dirs = vec![modprobe_dir.clone()];
+        let probe = || {
+            probe_vlan_8021q_support_from_paths(
+                &sys_module,
+                &proc_vlan,
+                &no_configs,
+                &roots,
+                &modprobe_dirs,
+                Some(release),
+            )
+        };
+        assert!(probe());
+
+        write_file(&modprobe_dir.join("blacklist.conf"), b"blacklist 8021q\n");
+        assert!(!probe());
+        write_file(
+            &modprobe_dir.join("blacklist.conf"),
+            b"# blacklist 8021q is only a comment\n",
+        );
+        assert!(probe());
+        write_file(
+            &modprobe_dir.join("blacklist.conf"),
+            b"install 8021q /bin/false\n",
+        );
+        assert!(!probe());
+        write_file(
+            &modprobe_dir.join("blacklist.conf"),
+            b"install 8021q /bin/true\n",
+        );
+        assert!(!probe());
     }
 }
