@@ -172,10 +172,14 @@ recorded findings disposition):
 1. Build with `cargo build --release --workspace --locked`; preserve failed
    attempts and do not use temporary lockfile normalization.
 2. Run full `chvctl → BFF → CP → agent → stord/nwd` production-default TLS
-   migration on the fixed baseline for:
-   - shared-storage memory migration with actual stord/CP lease handling and
-     successful cutover, cancellation, and failure/cleanup paths;
-   - pause-first `local_precopy` over `tcp:` with actual stord disk transfer.
+   migration on the fixed baseline for Core-managed shared-storage memory
+   migration with actual stord/CP lease handling and successful cutover,
+   cancellation, and failure/cleanup paths. Core-managed pause-first
+   `local_precopy` is out of current Core-managed qualification scope and is
+   not a required W1.3 target; `local_precopy` `tcp:` TLS remains separately
+   unqualified/blocked per ADR-056 §11 and is not a prerequisite for
+   shared-storage qualification (see the
+   [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)).
 3. Prove CP preflight before journaling/`migration_intent`, mismatched-CA
    refusal with source `Running`/resumable, CP-orchestrated rotation/CSR/
    advertise ordering, cleanup/orphan sweep, `unix:` unchanged, default
@@ -516,7 +520,7 @@ pin move, or closure is claimed.
 
 | Issue | Scope | Implementation estimate | Basis and remaining gaps | Qualification / approval / enablement / closure |
 |---|---|---:|---|---|
-| `#1246` | CH migration mTLS, pin, advisories | 65% | TLS/seccomp/pin fixes and r4 evidence merged; D-CL7 partial PASS. Remaining: W1.1/W1.2 baseline defect fixes, full-stack shared-storage and `local_precopy` TLS with stord transfer, CP rotation/CSR ordering, archive/host-guard provenance, fresh advisory/CVE check, independent review. | Unqualified/unapproved; pinned v53.0 with advisory exposure; no pin move or closure. |
+| `#1246` | CH migration mTLS, pin, advisories | 65% | TLS/seccomp/pin fixes and r4 evidence merged; D-CL7 partial PASS. Remaining: W1.1/W1.2 baseline defect fixes, full-stack Core-managed shared-storage memory TLS with stord/CP lease handling, CP rotation/CSR ordering, archive/host-guard provenance, fresh advisory/CVE check, independent review. `local_precopy` `tcp:` TLS remains separately unqualified/blocked per ADR-056 §11 / issue #1399 disposition (out of current Core-managed scope, not a shared-storage prerequisite). | Unqualified/unapproved; pinned v53.0 with advisory exposure; no pin move or closure. |
 | `#1262` | Post-v53 CH feature tracking | 50% (tracking/disposition only) | Per-row dispositions recorded (no adopt; 11 defer; `cpus.kvm_hint_realtime` won't-do); re-pin decision and any adopted child updates pending. | No code lane, no row adopted; stays open for tracking role. |
 | `#1350` | WebUI/CLI node enrollment | 85% | WebUI/CLI/helper/installer/CSR/audit/cert-class/CP `0117` merged with tests/review. Remaining: two-node live qualification/refusal/zero-interruption/packaging evidence; Phase 4 console trust, WebUI CSR migration, legacy retirement. | Unqualified; multi-host still unqualified; no closure. |
 | `#1348` | Managed console/boot-log relay | 90% | Controller relay, node-bound tickets, agent RPCs, BFF bridge, default-off gate, audit/metrics merged. Remaining: live single/multi-host transport, ticket/key rotation/revocation, drain/backpressure/bounds, exposure proof, issue AC reconciliation with no-new-port invariant. | Code-supported/unqualified; default-off; no closure. |
@@ -559,7 +563,11 @@ pin move, or closure is claimed.
    expected. Keep all default-off capabilities off.
 2. **P0 lab rerun:** after both defect fixes pass targeted and workspace gates,
    reserve an exclusive `/dev/kvm`/deployment-root slot and run W1.3
-   full-stack shared-storage + `local_precopy` TLS, then complete archive/
+   full-stack Core-managed shared-storage memory TLS; Core-managed
+   `local_precopy` is out of scope and `local_precopy` `tcp:` TLS remains
+   separately unqualified/blocked per ADR-056 §11 and the
+   [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md),
+   not a prerequisite for shared-storage qualification. Then complete archive/
    advisory/review gates. This is D1; do not move the pin or adopt `#1262`
    rows before D1.
 3. **Parallel non-lab work while W1 runs:** prepare W2, W3, W4, W5, W6, W7,
