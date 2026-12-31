@@ -1824,6 +1824,88 @@ async fn gate_off_replay_preserves_an_access_topology_without_reapplying() {
     );
 }
 
+/// #1398: a host whose kernel cannot realize 8021q VLAN links must refuse a
+/// tagged topology pre-staging with a typed precondition and leave no
+/// topology/journal residue. Once support is proven, the same ensure applies.
+#[tokio::test]
+async fn tagged_topology_refuses_unsupported_8021q_before_staging() {
+    use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let table = Arc::new(TopologyTable::new());
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(MockExecutor),
+        table.clone(),
+        Arc::new(Metrics::new()),
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+    service.set_network_features(NetworkFeatures {
+        vlan: FeatureGate { enabled: true },
+        uplinks: vec![NetworkUplinkConfig {
+            name: "eno1".to_string(),
+            roles: vec!["tenant".to_string()],
+            mtu: Some(9000),
+        }],
+        default_uplink: None,
+        reserved_interfaces: Vec::new(),
+    });
+    service.set_vlan_support_probe(|| false);
+
+    let network_id = "net-vlan-unsupported";
+    let request = || {
+        TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(TopologySpec {
+                network_id: network_id.to_string(),
+                tenant_id: "t1".to_string(),
+                bridge_name: chv_common::bridge_name_for_network(network_id),
+                namespace_name: format!("ns-{network_id}"),
+                subnet_cidr: "10.30.0.0/24".to_string(),
+                gateway_ip: "10.30.0.1".to_string(),
+                vlan_id: Some(120),
+                uplink_iface: "eno1".to_string(),
+                l2_segment_id: "rack-a/leaf1".to_string(),
+                mtu: 9000,
+                dhcp_mode: "external".to_string(),
+                ..Default::default()
+            }),
+        })
+    };
+
+    let refusal = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refusal.status, "OK");
+    assert_eq!(refusal.error_code, "FAILED_PRECONDITION");
+    assert!(
+        refusal.human_summary.contains("VLAN_UNSUPPORTED"),
+        "{refusal:?}"
+    );
+    assert!(refusal.human_summary.contains("8021q"), "{refusal:?}");
+    assert!(
+        table.get(network_id).is_none(),
+        "refusal must not leave a staged topology state"
+    );
+    assert!(
+        store.load(network_id).await.unwrap().is_none(),
+        "refusal must not journal a staged topology"
+    );
+
+    service.set_vlan_support_probe(|| true);
+    let accepted = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(accepted.status, "OK", "{accepted:?}");
+    assert!(table.get(network_id).is_some());
+    assert!(store.load(network_id).await.unwrap().is_some());
+}
+
 fn bridge_only_spec(network_id: &str) -> TopologySpec {
     TopologySpec {
         network_id: network_id.to_string(),

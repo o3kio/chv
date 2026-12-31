@@ -133,6 +133,11 @@ pub struct NetworkServiceImpl<E: NetworkExecutor> {
     /// the fail-closed empty configuration, so a composition that does not
     /// opt in refuses every access-mode VLAN request.
     network_features: chv_config::NetworkFeatures,
+    /// Read-only proof that this host kernel can realize 8021q VLAN links
+    /// (#1398). Production uses [`chv_common::vlan_support::probe_vlan_8021q_support`];
+    /// tests inject a deterministic answer so refusal behavior is independent
+    /// of the CI host's kernel modules.
+    vlan_support_probe: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Serialized per-network DHCP hosts-file persistence. Production uses the
     /// default state dir; tests can inject a tempdir store shared with the
     /// executor.
@@ -166,6 +171,7 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             policy_persist: AsyncMutex::new(()),
             fabric_ops: AsyncMutex::new(()),
             network_features: chv_config::NetworkFeatures::default(),
+            vlan_support_probe: Arc::new(chv_common::vlan_support::probe_vlan_8021q_support),
             dhcp: DhcpStore::default(),
             nic_ops: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             attachment_metadata: Arc::new(DashMap::new()),
@@ -206,6 +212,12 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
     /// declared uplinks, so every tagged/cluster request fails closed.
     pub fn set_network_features(&mut self, features: chv_config::NetworkFeatures) {
         self.network_features = features;
+    }
+
+    /// Override the host 8021q VLAN support probe (#1398). Production uses the
+    /// read-only host probe; tests inject a deterministic result.
+    pub fn set_vlan_support_probe(&mut self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        self.vlan_support_probe = Arc::new(probe);
     }
 
     /// Opt into the durable bridge-only topology journal. Production wiring
@@ -1309,6 +1321,31 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         // against the snapshot taken before the other operation landed.
         if _fabric_guard.is_some() {
             existing = self.topologies.get(&spec.network_id);
+        }
+        // #1398: a tagged access-mode topology needs the kernel 8021q link
+        // type. Refuse a new tagged ensure before any host command or journal
+        // write when support cannot be proven, so migration destination
+        // preparation fails with a typed refusal instead of a half-staged
+        // bridge/namespace after `ip link add ... type vlan` fails.
+        if let Some(vlan_id) = spec.vlan_id {
+            if existing.is_none() && !(self.vlan_support_probe)() {
+                warn!(
+                    network_id = %spec.network_id,
+                    vlan_id,
+                    uplink = %spec.uplink_iface,
+                    "refusing tagged topology: host kernel cannot prove 8021q VLAN support"
+                );
+                let e = ChvError::Precondition {
+                    code: "VLAN_UNSUPPORTED".to_string(),
+                    reason: format!(
+                        "network {} requests VLAN {vlan_id} on uplink {:?} but this host \
+                         kernel cannot realize 8021q VLAN links; install/enable the 8021q \
+                         module and restart nwd, or disable network.vlan on this node",
+                        spec.network_id, spec.uplink_iface
+                    ),
+                };
+                return Ok(Response::new(Self::err_result(&e)));
+            }
         }
         // Ownership is nwd's local fact, not control-plane intent: the CP
         // never sends `vlan_device_owned`. Carry the stored bit forward on a

@@ -351,6 +351,9 @@ Mapped to the program waves (brief §6).
   sub-interface with the wrong VLAN is a hard error, never silently adopted.
 - GARP helper on the destination tap (cutover path), used by ADR-033.
 - Inventory facts: bridges, VLANs, uplinks, MTUs, per-network realization.
+  `vlan-access` is advertised only when the gate is enabled, an uplink is
+  declared, and a read-only host probe proves 8021q VLAN support; nwd refuses
+  tagged topology staging pre-flight when that support is unproven (#1398).
 
 **Wave 5 — Migration integration**
 

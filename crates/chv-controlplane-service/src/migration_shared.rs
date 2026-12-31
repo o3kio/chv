@@ -1614,16 +1614,41 @@ pub(crate) async fn shared_preflight_for(
         }
     }
 
-    // ADR-032 §7: every migratable NIC network must fit the uplink MTU on
-    // both hosts, and the two hosts must agree on that MTU. The facts come
-    // from each node's `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`).
-    // Those values are DECLARED operator intent (`[network.uplinks].mtu`),
-    // not a live measurement: nwd checks the measured link MTU against the
-    // network MTU at realize time and refuses a too-small uplink. An
-    // undeclared MTU is never guessed; the migration fails closed.
+    // Access-mode VLAN/uplinked networks can be realized only when both hosts
+    // affirmatively advertise `vlan-access`. A host whose kernel lacks 8021q
+    // withholds that token (#1398); refuse before any destination dispatch or
+    // staging instead of letting nwd fail `ip link add ... type vlan`.
     if !nic_rows.is_empty() {
-        let source_uplinks = advertised_uplink_mtus(pool, &target.source_node_id).await?;
-        let dest_uplinks = advertised_uplink_mtus(pool, &target.dest_node_id).await?;
+        let source_caps = advertised_network_capabilities(pool, &target.source_node_id).await?;
+        let dest_caps = advertised_network_capabilities(pool, &target.dest_node_id).await?;
+        for (role, node_id, capabilities) in [
+            ("source", target.source_node_id.as_str(), &source_caps),
+            ("destination", target.dest_node_id.as_str(), &dest_caps),
+        ] {
+            let offers_vlan_access = capabilities
+                .iter()
+                .any(|cap| cap.trim().eq_ignore_ascii_case("vlan-access"));
+            if !offers_vlan_access {
+                return Err(refusal(
+                    "MIGRATION_UNSUPPORTED_NETWORK",
+                    format!(
+                        "{role} node {node_id} does not advertise vlan-access; its host \
+                         cannot realize the access-mode VLAN/uplinked networks required by \
+                         vm {}",
+                        target.vm_id
+                    ),
+                ));
+            }
+        }
+        // ADR-032 §7: every migratable NIC network must fit the uplink MTU on
+        // both hosts, and the two hosts must agree on that MTU. The facts come
+        // from each node's `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`).
+        // Those values are DECLARED operator intent (`[network.uplinks].mtu`),
+        // not a live measurement: nwd checks the measured link MTU against the
+        // network MTU at realize time and refuses a too-small uplink. An
+        // undeclared MTU is never guessed; the migration fails closed.
+        let source_uplinks = uplink_mtus_from_capabilities(&source_caps);
+        let dest_uplinks = uplink_mtus_from_capabilities(&dest_caps);
         for (network_id, _class, _nat, _vni, _migratable, _dhcp, mtu, _segment, _vlan, uplink) in
             &nic_rows
         {
@@ -1706,14 +1731,13 @@ pub(crate) async fn shared_preflight_for(
     })
 }
 
-/// Resolve one node's advertised per-uplink MTUs from its inventory
-/// `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`, E03/ADR-032 §7).
-/// An absent row or an unrecognized entry is simply not a fact; callers fail
-/// closed when a required uplink is missing.
-async fn advertised_uplink_mtus(
+/// Read one node's advertised inventory `network_capabilities`. A missing row
+/// or malformed JSON is an empty list; callers fail closed when a required
+/// capability is missing.
+async fn advertised_network_capabilities(
     pool: &chv_controlplane_store::StorePool,
     node_id: &str,
-) -> Result<std::collections::HashMap<String, u32>, ChvError> {
+) -> Result<Vec<String>, ChvError> {
     let raw: Option<String> =
         sqlx::query_scalar("SELECT network_capabilities FROM node_inventory WHERE node_id = ?")
             .bind(node_id)
@@ -1722,12 +1746,21 @@ async fn advertised_uplink_mtus(
             .map_err(|e| ChvError::Internal {
                 reason: format!("failed to read network capabilities for {node_id}: {e}"),
             })?;
-    let mut result = std::collections::HashMap::new();
     let Some(raw) = raw else {
-        return Ok(result);
+        return Ok(Vec::new());
     };
-    let caps: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    for cap in caps {
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+/// Resolve a node's advertised per-uplink MTUs from its inventory
+/// `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`, E03/ADR-032 §7).
+/// An unrecognized entry is simply not a fact; callers fail closed when a
+/// required uplink is missing.
+fn uplink_mtus_from_capabilities(
+    capabilities: &[String],
+) -> std::collections::HashMap<String, u32> {
+    let mut result = std::collections::HashMap::new();
+    for cap in capabilities {
         if let Some(rest) = cap.strip_prefix("vlan-uplink:") {
             if let Some((name, mtu)) = rest.rsplit_once(":mtu=") {
                 if let Ok(mtu) = mtu.parse::<u32>() {
@@ -1736,7 +1769,7 @@ async fn advertised_uplink_mtus(
             }
         }
     }
-    Ok(result)
+    result
 }
 
 /// Resolve and validate one node's advertised migration address.
@@ -6120,7 +6153,46 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, Some(cidr()));
         seed_access_mode_network(&pool, true).await;
 
-        // No advertised MTU on either host: never guessed.
+        // #1398: a destination whose kernel lacks 8021q stops advertising
+        // vlan-access (and its uplink caps). Preflight must refuse with the
+        // typed network refusal before any destination dispatch/staging.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge"]).await;
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a destination without vlan-access must refuse");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("destination node node-b does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // The source must advertise it too.
+        set_uplink_capabilities(&pool, "node-a", &["bridge"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a source without vlan-access must refuse");
+        assert!(
+            err.to_string()
+                .contains("source node node-a does not advertise vlan-access"),
+            "{err}"
+        );
+
+        // Both advertise vlan-access but no uplink MTU: never guessed.
+        set_uplink_capabilities(&pool, "node-a", &["bridge", "vlan-access"]).await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge", "vlan-access"]).await;
         let err = shared_preflight(&orchestrator, &state)
             .await
             .expect_err("an undeclared uplink MTU must refuse");
@@ -6145,15 +6217,30 @@ mod tests {
         assert!(err.to_string().contains("MTU differs"), "{err}");
 
         // Both 1500 but the network needs 9000.
-        set_uplink_capabilities(&pool, "node-a", &["vlan-uplink:eno1:mtu=1500"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["vlan-access", "vlan-uplink:eno1:mtu=1500"],
+        )
+        .await;
         let err = shared_preflight(&orchestrator, &state)
             .await
             .expect_err("a network MTU larger than the uplink must refuse");
         assert!(err.to_string().contains("exceeds uplink"), "{err}");
 
         // Both 9000: the migration is admissible.
-        set_uplink_capabilities(&pool, "node-a", &["vlan-uplink:eno1:mtu=9000"]).await;
-        set_uplink_capabilities(&pool, "node-b", &["vlan-uplink:eno1:mtu=9000"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
         shared_preflight(&orchestrator, &state)
             .await
             .expect("matching, sufficient uplink MTUs pass preflight");
