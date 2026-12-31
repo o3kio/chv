@@ -2102,12 +2102,23 @@ impl NodeCache {
     /// `pre_existing_volume_generations`) that a migration transfer must not
     /// erase.
     pub fn forget_vm_projection(&mut self, vm_id: &str) {
+        let (had_projection, volumes) = self.snapshot_vm_source_volumes(vm_id);
+        self.store_source_migration_reminder(vm_id, had_projection, volumes);
+        self.vm_generations.remove(vm_id);
+        self.vm_fragments.remove(vm_id);
+        self.vm_attachments.remove(vm_id);
+        self.vm_volume_associations.remove(vm_id);
+        self.vm_power_states.remove(vm_id);
+    }
+
+    /// Snapshot the exact current source volume set for `vm_id` before any
+    /// local projection is cleared. Prefer the live attachment projection,
+    /// then the fragment, then the legacy association fallback, and always
+    /// exclude volumes live-owned by another VM.
+    fn snapshot_vm_source_volumes(&self, vm_id: &str) -> (bool, BTreeSet<String>) {
         let had_projection = self.vm_generations.contains_key(vm_id)
             || self.vm_fragments.contains_key(vm_id)
             || self.vm_attachments.contains_key(vm_id);
-        // Prefer the live attachment projection as the exact current source
-        // disk set. Only fall back to the fragment / durable association map
-        // for legacy caches that predate or lack the attachment row.
         let mut volumes: BTreeSet<String> = if let Some(state) = self.vm_attachments.get(vm_id) {
             state.volume_ids.iter().cloned().collect()
         } else if let Some(fragment) = self.vm_fragments.get(vm_id) {
@@ -2119,6 +2130,19 @@ impl NodeCache {
                 .unwrap_or_default()
         };
         volumes.retain(|volume_id| !self.volume_live_owner_other_than(volume_id, vm_id));
+        (had_projection, volumes)
+    }
+
+    /// Store a snapshotted source volume set as the explicit source-handoff
+    /// reminder. A true projection replaces the reminder; a repeated forget
+    /// with no projection left preserves an existing reminder and only seeds
+    /// one from a legacy association fallback when none exists yet.
+    fn store_source_migration_reminder(
+        &mut self,
+        vm_id: &str,
+        had_projection: bool,
+        volumes: BTreeSet<String>,
+    ) {
         if !volumes.is_empty() {
             if had_projection {
                 // The projection's exact disk set supersedes any previous
@@ -2141,11 +2165,6 @@ impl NodeCache {
         } else if had_projection {
             self.source_migration_volume_reminders.remove(vm_id);
         }
-        self.vm_generations.remove(vm_id);
-        self.vm_fragments.remove(vm_id);
-        self.vm_attachments.remove(vm_id);
-        self.vm_volume_associations.remove(vm_id);
-        self.vm_power_states.remove(vm_id);
     }
 
     /// #1070: retire the cached projection of an authority-unknown VM.
@@ -3286,6 +3305,31 @@ impl NodeCache {
                 )
             })
             .collect();
+        // #1395: an authority-known source VM omitted from the compatibility
+        // projection (a durably completed migration source) may still carry
+        // its pre-restart attachment projection/association but no reminder
+        // yet, because the agent crashed between recording source completion
+        // and retiring/forgetting its local projection. Snapshot those exact
+        // source disks into the reminder before clearing the VM axis so
+        // journal replay can still mark the source lease hints handed off.
+        let rebuilt_vm_ids: std::collections::HashSet<&str> =
+            vms.iter().map(|def| def.id.as_str()).collect();
+        let authority_vm_ids: std::collections::HashSet<&str> =
+            authority_vms.iter().map(|def| def.id.as_str()).collect();
+        let omitted_authority_vm_ids: Vec<String> = authority_vms
+            .iter()
+            .map(|def| def.id.as_str())
+            .filter(|vm_id| !rebuilt_vm_ids.contains(vm_id))
+            .map(str::to_string)
+            .collect();
+        for vm_id in &omitted_authority_vm_ids {
+            let (had_projection, volumes) = self.snapshot_vm_source_volumes(vm_id);
+            // Never discard an already-captured reminder just because the
+            // surviving projection carries no volume evidence.
+            if !volumes.is_empty() {
+                self.store_source_migration_reminder(vm_id, had_projection, volumes);
+            }
+        }
         self.vm_fragments.clear();
         self.vm_generations.clear();
         self.vm_attachments.clear();
@@ -3296,10 +3340,6 @@ impl NodeCache {
         // authoritative projection clears them; reminders for a
         // source-migrated VM intentionally omitted from the compatibility
         // projection set survive only while the VM remains authority-known.
-        let rebuilt_vm_ids: std::collections::HashSet<&str> =
-            vms.iter().map(|def| def.id.as_str()).collect();
-        let authority_vm_ids: std::collections::HashSet<&str> =
-            authority_vms.iter().map(|def| def.id.as_str()).collect();
         self.vm_volume_associations.clear();
         self.source_migration_volume_reminders.retain(|vm_id, _| {
             authority_vm_ids.contains(vm_id.as_str()) && !rebuilt_vm_ids.contains(vm_id.as_str())
@@ -4911,6 +4951,58 @@ mod tests {
         assert!(!cache
             .source_migration_volume_reminders
             .contains_key("vm-source"));
+    }
+
+    #[test]
+    fn rebuild_captures_omitted_source_projection_into_reminder_before_clear() {
+        let mut cache = NodeCache::new("node-1");
+        let source = projected_definition_with_volumes("vm-source", &["vol-source", "vol-owned"]);
+        cache.project_vm_with_generation(
+            &source,
+            "5".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        let owner = projected_definition_with_volumes("vm-owner", &["vol-owned"]);
+        cache.project_vm_with_generation(
+            &owner,
+            "4".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        assert!(
+            !cache
+                .source_migration_volume_reminders
+                .contains_key("vm-source"),
+            "the crash window leaves projection evidence but no reminder yet"
+        );
+
+        let authority = vec![source.clone(), owner.clone()];
+        cache.rebuild_from_core_with_generations_and_authority(
+            std::slice::from_ref(&owner),
+            &BTreeMap::new(),
+            &authority,
+        );
+
+        assert_eq!(
+            cache.source_migration_volume_reminders.get("vm-source"),
+            Some(&BTreeSet::from(["vol-source".to_string()])),
+            "rebuild snapshots the omitted source's exact disks before clearing the VM axis and excludes another VM's live volume"
+        );
+        assert!(cache.vm_attachment_state("vm-source").is_none());
+        assert!(!cache.vm_volume_associations.contains_key("vm-source"));
+        assert_eq!(
+            cache.vm_gate_volumes("vm-source"),
+            vec!["vol-source".to_string()]
+        );
+        assert_eq!(
+            cache.vm_source_handoff_volumes("vm-source"),
+            vec!["vol-source".to_string()]
+        );
+        assert_eq!(
+            cache.vm_volume_associations.get("vm-owner"),
+            Some(&BTreeSet::from(["vol-owned".to_string()]))
+        );
     }
 
     #[test]

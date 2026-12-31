@@ -7351,6 +7351,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebuild_after_restart_captures_source_projection_and_retires_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let vms_root = dir.path().join("vms");
+        std::fs::create_dir_all(&vms_root).unwrap();
+        let source = vm_definition_with_volume("vm-source", "vol-source");
+        let mut persisted = NodeCache::new("node-1");
+        persisted.project_vm_with_generation(
+            &source,
+            "5".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        insert_nfs_hint(&mut persisted, "vol-source", "node-1", 7);
+        assert!(!persisted
+            .source_migration_volume_reminders
+            .contains_key("vm-source"));
+        persisted.save(&cache_path).await.unwrap();
+
+        // Simulate restart: only persisted projection/association evidence
+        // survives, then startup rebuild omits the authority-known completed
+        // source from the compatibility projection.
+        let mut reloaded = NodeCache::load(&cache_path).await.unwrap();
+        let outcome =
+            crate::startup_retirement::rebuild_projection_from_core_at_startup_with_projection(
+                &mut reloaded,
+                std::slice::from_ref(&source),
+                &[],
+                |_| Ok(false),
+                |_| chv_agent_runtime_ch::process::VmRuntimeLiveness::None,
+                &vms_root,
+                &cache_path,
+                i64::MAX,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            crate::startup_retirement::StartupRebuildOutcome::Rebuilt
+        ));
+        assert_eq!(
+            reloaded.source_migration_volume_reminders.get("vm-source"),
+            Some(&std::collections::BTreeSet::from(
+                ["vol-source".to_string()]
+            )),
+            "startup rebuild seeds the reminder from pre-restart projection evidence"
+        );
+        assert!(reloaded.vm_attachment_state("vm-source").is_none());
+
+        let cache = Arc::new(Mutex::new(reloaded));
+        let manager = manager_with(
+            Arc::new(MockAuthority::default()),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        assert_eq!(
+            manager.mark_handed_off("vm-source").await,
+            1,
+            "journal replay can still retire the source hint after restart"
+        );
+        let cache = cache.lock().await;
+        assert!(
+            cache
+                .volume_leases
+                .get("vol-source")
+                .expect("hint remains")
+                .handed_off
+        );
+        let persisted = NodeCache::load(&cache_path).await.unwrap();
+        assert!(
+            persisted
+                .volume_leases
+                .get("vol-source")
+                .expect("persisted hint")
+                .handed_off
+        );
+    }
+
+    #[tokio::test]
     async fn mark_handed_off_retires_hints_after_projection_forget() {
         let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
         {
