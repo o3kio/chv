@@ -43,8 +43,11 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 ///     dependency closure exist, are confined under the module root (no
 ///     absolute paths, traversal, or symlink escape), and use loadable module
 ///     filenames (never `.sign`);
-///   - no modprobe config blacklists `8021q` or overrides its install to a
-///     no-op.
+///   - `/proc/cmdline` has no `module_blacklist=` entry naming `8021q`;
+///   - no modprobe config (`/etc/modprobe.conf`, `/etc/modprobe.d`,
+///     `/run/modprobe.d`, `/usr/lib/modprobe.d`,
+///     `/usr/local/lib/modprobe.d`, `/lib/modprobe.d`) blacklists `8021q` or
+///     overrides its `install` command (all install overrides fail closed).
 ///
 /// `CONFIG_VLAN_8021Q=m` alone is deliberately not proof: a host whose module
 /// files were removed (the #1398 node3 failure) still carries that config line
@@ -80,11 +83,14 @@ pub fn probe_vlan_8021q_support() -> bool {
             PathBuf::from("/usr/lib/modules"),
         ],
         &[
+            PathBuf::from("/etc/modprobe.conf"),
             PathBuf::from("/etc/modprobe.d"),
             PathBuf::from("/run/modprobe.d"),
             PathBuf::from("/usr/lib/modprobe.d"),
+            PathBuf::from("/usr/local/lib/modprobe.d"),
             PathBuf::from("/lib/modprobe.d"),
         ],
+        Path::new("/proc/cmdline"),
         release.as_deref(),
     )
 }
@@ -105,15 +111,14 @@ fn kernel_config_proves_builtin_vlan(path: &Path) -> bool {
     };
     let content = if bytes.starts_with(&[0x1f, 0x8b]) {
         let decoder = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut text = String::new();
-        if decoder
-            .take(MAX_CONFIG_BYTES)
-            .read_to_string(&mut text)
-            .is_err()
+        let mut limited = decoder.take(MAX_CONFIG_BYTES.saturating_add(1));
+        let mut decompressed = Vec::new();
+        if limited.read_to_end(&mut decompressed).is_err()
+            || decompressed.len() as u64 > MAX_CONFIG_BYTES
         {
             return false;
         }
-        text
+        String::from_utf8_lossy(&decompressed).into_owned()
     } else if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return false;
     } else {
@@ -165,36 +170,64 @@ fn modules_alias_proves_vlan_autoload(modules_root: &Path) -> bool {
     })
 }
 
-fn module_is_blacklisted(modprobe_dirs: &[PathBuf], module: &str) -> bool {
-    for dir in modprobe_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("conf"))
-            .collect();
-        files.sort();
-        for path in files {
-            let Ok(content) = std::fs::read_to_string(&path) else {
+fn cmdline_blacklists_module(cmdline_path: &Path, module: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(cmdline_path) else {
+        return false;
+    };
+    content.split_whitespace().any(|token| {
+        token
+            .strip_prefix("module_blacklist=")
+            .is_some_and(|entries| entries.split(',').any(|entry| entry.trim() == module))
+    })
+}
+
+fn modprobe_line_blocks_module(raw: &str, module: &str) -> bool {
+    let line = raw.split('#').next().unwrap_or("").trim();
+    let mut tokens = line.split_whitespace();
+    match (tokens.next(), tokens.next()) {
+        (Some("blacklist"), Some(name)) if name == module => true,
+        // Any install override for 8021q is treated as fail-closed: only a
+        // real module load proves support and arbitrary shell commands cannot
+        // be verified read-only.
+        (Some("install"), Some(name)) if name == module => true,
+        _ => false,
+    }
+}
+
+fn module_is_blacklisted(modprobe_paths: &[PathBuf], cmdline_path: &Path, module: &str) -> bool {
+    if cmdline_blacklists_module(cmdline_path, module) {
+        return true;
+    }
+    for path in modprobe_paths {
+        if path.is_file() {
+            let Ok(content) = std::fs::read_to_string(path) else {
                 continue;
             };
-            for raw in content.lines() {
-                let line = raw.split('#').next().unwrap_or("").trim();
-                let mut tokens = line.split_whitespace();
-                match (tokens.next(), tokens.next(), tokens.next()) {
-                    (Some("blacklist"), Some(name), _) if name == module => return true,
-                    (Some("install"), Some(name), Some(command)) if name == module => {
-                        let base = Path::new(command)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or(command);
-                        if matches!(base, "false" | "true") {
-                            return true;
-                        }
-                    }
-                    _ => {}
+            if content
+                .lines()
+                .any(|raw| modprobe_line_blocks_module(raw, module))
+            {
+                return true;
+            }
+        } else if path.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("conf"))
+                .collect();
+            files.sort();
+            for file in files {
+                let Ok(content) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                if content
+                    .lines()
+                    .any(|raw| modprobe_line_blocks_module(raw, module))
+                {
+                    return true;
                 }
             }
         }
@@ -226,8 +259,12 @@ fn confined_module_path(modules_root: &Path, relative: &str) -> Option<PathBuf> 
     Some(canonical)
 }
 
-fn modules_dep_has_loadable_vlan_module(modules_root: &Path, modprobe_dirs: &[PathBuf]) -> bool {
-    if module_is_blacklisted(modprobe_dirs, VLAN_MODULE_NAME)
+fn modules_dep_has_loadable_vlan_module(
+    modules_root: &Path,
+    modprobe_paths: &[PathBuf],
+    cmdline_path: &Path,
+) -> bool {
+    if module_is_blacklisted(modprobe_paths, cmdline_path, VLAN_MODULE_NAME)
         || !modules_alias_proves_vlan_autoload(modules_root)
     {
         return false;
@@ -264,10 +301,14 @@ fn modules_dep_has_loadable_vlan_module(modules_root: &Path, modprobe_dirs: &[Pa
             // repeated node as already verified for this traversal.
             return true;
         }
-        dependency_map.get(path).is_none_or(|dependencies| {
-            dependencies.iter().all(|dependency| {
-                closure_is_loadable(modules_root, dependency_map, dependency, visited)
-            })
+        let Some(dependencies) = dependency_map.get(path) else {
+            // Every node in the dependency closure must have its own explicit
+            // modules.dep entry (even leaves end with `:`); a present module
+            // file with no metadata entry is not proof of loadability.
+            return false;
+        };
+        dependencies.iter().all(|dependency| {
+            closure_is_loadable(modules_root, dependency_map, dependency, visited)
         })
     }
     for module_path in dependency_map.keys() {
@@ -295,7 +336,8 @@ fn probe_vlan_8021q_support_from_paths(
     proc_vlan_path: &Path,
     config_paths: &[PathBuf],
     module_roots: &[PathBuf],
-    modprobe_dirs: &[PathBuf],
+    modprobe_paths: &[PathBuf],
+    cmdline_path: &Path,
     kernel_release: Option<&str>,
 ) -> bool {
     if sys_module_path.exists() || proc_vlan_path.exists() {
@@ -316,7 +358,7 @@ fn probe_vlan_8021q_support_from_paths(
     module_roots.iter().any(|root| {
         let base = root.join(release);
         modules_builtin_lists_vlan(&base.join("modules.builtin"))
-            || modules_dep_has_loadable_vlan_module(&base, modprobe_dirs)
+            || modules_dep_has_loadable_vlan_module(&base, modprobe_paths, cmdline_path)
     })
 }
 
@@ -342,7 +384,9 @@ mod tests {
         );
         write_file(
             &release_dir.join("modules.dep"),
-            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst kernel/net/llc/llc.ko.zst\n",
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst kernel/net/llc/llc.ko.zst\n\
+              kernel/net/802/garp.ko.zst:\n\
+              kernel/net/llc/llc.ko.zst:\n",
         );
         write_file(&release_dir.join("kernel/net/8021q/8021q.ko.zst"), b"vlan");
         write_file(&release_dir.join("kernel/net/802/garp.ko.zst"), b"garp");
@@ -358,6 +402,7 @@ mod tests {
         let no_configs: Vec<PathBuf> = Vec::new();
         let no_roots: Vec<PathBuf> = Vec::new();
         let no_modprobe: Vec<PathBuf> = Vec::new();
+        let cmdline = base.path().join("proc-cmdline");
 
         // Nothing provable: fail closed.
         assert!(!probe_vlan_8021q_support_from_paths(
@@ -366,6 +411,7 @@ mod tests {
             &no_configs,
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
 
@@ -377,6 +423,7 @@ mod tests {
             &no_configs,
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
         std::fs::remove_dir(&sys_module).unwrap();
@@ -387,6 +434,7 @@ mod tests {
             &no_configs,
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
         std::fs::remove_dir(&proc_vlan).unwrap();
@@ -401,6 +449,7 @@ mod tests {
             std::slice::from_ref(&builtin_config),
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
         let module_config = base.path().join("config-m");
@@ -411,6 +460,7 @@ mod tests {
             std::slice::from_ref(&module_config),
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
 
@@ -432,6 +482,7 @@ mod tests {
             &no_configs,
             &roots,
             &no_modprobe,
+            &cmdline,
             Some(release),
         ));
         std::fs::write(
@@ -445,6 +496,7 @@ mod tests {
             &no_configs,
             &roots,
             &no_modprobe,
+            &cmdline,
             Some(release),
         ));
         std::fs::remove_file(release_dir.join("modules.builtin")).unwrap();
@@ -459,6 +511,7 @@ mod tests {
             &no_configs,
             std::slice::from_ref(&install_root),
             &no_modprobe,
+            &cmdline,
             Some(release),
         ));
 
@@ -470,6 +523,7 @@ mod tests {
             &no_configs,
             &roots,
             &no_modprobe,
+            &cmdline,
             Some("../escape"),
         ));
         assert!(!probe_vlan_8021q_support_from_paths(
@@ -478,6 +532,7 @@ mod tests {
             &no_configs,
             &roots,
             &no_modprobe,
+            &cmdline,
             None,
         ));
     }
@@ -489,6 +544,7 @@ mod tests {
         let proc_vlan = base.path().join("proc-net-vlan");
         let no_roots: Vec<PathBuf> = Vec::new();
         let no_modprobe: Vec<PathBuf> = Vec::new();
+        let cmdline = base.path().join("proc-cmdline");
 
         let config_gz = base.path().join("config.gz");
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -500,6 +556,7 @@ mod tests {
             std::slice::from_ref(&config_gz),
             &no_roots,
             &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
 
@@ -512,6 +569,40 @@ mod tests {
             std::slice::from_ref(&config_gz),
             &no_roots,
             &no_modprobe,
+            &cmdline,
+            Some("6.8.0-test"),
+        ));
+
+        // Over MAX_CONFIG_BYTES must fail closed even if the built-in line
+        // appears near the beginning and gzip compression makes the file tiny.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"CONFIG_VLAN_8021Q=y\n").unwrap();
+        encoder
+            .write_all(&vec![b'#'; MAX_CONFIG_BYTES as usize])
+            .unwrap();
+        write_file(&config_gz, &encoder.finish().unwrap());
+        assert!(!probe_vlan_8021q_support_from_paths(
+            &sys_module,
+            &proc_vlan,
+            std::slice::from_ref(&config_gz),
+            &no_roots,
+            &no_modprobe,
+            &cmdline,
+            Some("6.8.0-test"),
+        ));
+
+        // Plain configs over the same hard limit fail closed identically.
+        let config_plain = base.path().join("config-plain-oversize");
+        let mut plain = b"CONFIG_VLAN_8021Q=y\n".to_vec();
+        plain.resize(MAX_CONFIG_BYTES as usize + 1, b'#');
+        write_file(&config_plain, &plain);
+        assert!(!probe_vlan_8021q_support_from_paths(
+            &sys_module,
+            &proc_vlan,
+            std::slice::from_ref(&config_plain),
+            &no_roots,
+            &no_modprobe,
+            &cmdline,
             Some("6.8.0-test"),
         ));
     }
@@ -523,6 +614,7 @@ mod tests {
         let proc_vlan = base.path().join("proc-net-vlan");
         let no_configs: Vec<PathBuf> = Vec::new();
         let no_modprobe: Vec<PathBuf> = Vec::new();
+        let cmdline = base.path().join("proc-cmdline");
         let release = "6.8.0-test";
         let module_root = base.path().join("lib-modules");
         let release_dir = module_root.join(release);
@@ -534,6 +626,7 @@ mod tests {
                 &no_configs,
                 roots,
                 &no_modprobe,
+                &cmdline,
                 Some(release),
             )
         };
@@ -551,6 +644,14 @@ mod tests {
         write_file(&release_dir.join("kernel/net/8021q/8021q.ko.zst"), b"vlan");
         assert!(!probe(&roots));
         write_file(&release_dir.join("kernel/net/802/garp.ko.zst"), b"garp");
+        // A present dependency file with no explicit modules.dep entry is not
+        // a verified leaf in the closure.
+        assert!(!probe(&roots));
+        write_file(
+            &release_dir.join("modules.dep"),
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n\
+              kernel/net/802/garp.ko.zst:\n",
+        );
         assert!(probe(&roots));
 
         // Full closure: a transitive dependency listed for garp must also be
@@ -558,7 +659,8 @@ mod tests {
         write_file(
             &release_dir.join("modules.dep"),
             b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n\
-              kernel/net/802/garp.ko.zst: kernel/net/802/mrp.ko.zst\n",
+              kernel/net/802/garp.ko.zst: kernel/net/802/mrp.ko.zst\n\
+              kernel/net/802/mrp.ko.zst:\n",
         );
         assert!(!probe(&roots));
         write_file(&release_dir.join("kernel/net/802/mrp.ko.zst"), b"mrp");
@@ -576,7 +678,8 @@ mod tests {
         assert!(!probe(&roots));
         write_file(
             &release_dir.join("modules.dep"),
-            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n",
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n\
+              kernel/net/802/garp.ko.zst:\n",
         );
 
         // modules.alias must explicitly map the rtnl-link-vlan kind.
@@ -640,6 +743,7 @@ mod tests {
         let proc_vlan = base.path().join("proc-net-vlan");
         let no_configs: Vec<PathBuf> = Vec::new();
         let no_modprobe: Vec<PathBuf> = Vec::new();
+        let cmdline = base.path().join("proc-cmdline");
         let release = "6.8.0-test";
         let module_root = base.path().join("lib-modules");
         let release_dir = module_root.join(release);
@@ -652,6 +756,7 @@ mod tests {
                 &no_configs,
                 &roots,
                 &no_modprobe,
+                &cmdline,
                 Some(release),
             )
         };
@@ -694,7 +799,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("garp.ko.zst"), &dep_link).unwrap();
         write_file(
             &release_dir.join("modules.dep"),
-            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n",
+            b"kernel/net/8021q/8021q.ko.zst: kernel/net/802/garp.ko.zst\n\
+              kernel/net/802/garp.ko.zst:\n",
         );
         assert!(!probe());
 
@@ -705,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_rejects_blacklisted_or_install_disabled_module() {
+    fn probe_rejects_cmdline_and_all_modprobe_blocks_and_install_overrides() {
         let base = tempfile::tempdir().unwrap();
         let sys_module = base.path().join("sys-module-8021q");
         let proc_vlan = base.path().join("proc-net-vlan");
@@ -713,20 +819,29 @@ mod tests {
         let release = "6.8.0-test";
         let (module_root, _) = installable_tree(&base.path().join("lib-modules"), release);
         let modprobe_dir = base.path().join("modprobe.d");
+        let modprobe_conf = base.path().join("etc-modprobe.conf");
+        let local_modprobe_dir = base.path().join("usr-local-lib-modprobe.d");
+        let cmdline = base.path().join("proc-cmdline");
         let roots = vec![module_root];
-        let modprobe_dirs = vec![modprobe_dir.clone()];
+        let modprobe_paths = vec![
+            modprobe_conf.clone(),
+            modprobe_dir.clone(),
+            local_modprobe_dir.clone(),
+        ];
         let probe = || {
             probe_vlan_8021q_support_from_paths(
                 &sys_module,
                 &proc_vlan,
                 &no_configs,
                 &roots,
-                &modprobe_dirs,
+                &modprobe_paths,
+                &cmdline,
                 Some(release),
             )
         };
         assert!(probe());
 
+        // /etc/modprobe.d style directory.
         write_file(&modprobe_dir.join("blacklist.conf"), b"blacklist 8021q\n");
         assert!(!probe());
         write_file(
@@ -744,5 +859,53 @@ mod tests {
             b"install 8021q /bin/true\n",
         );
         assert!(!probe());
+        // Even a real-looking module-load override is rejected fail-closed.
+        write_file(
+            &modprobe_dir.join("blacklist.conf"),
+            b"install 8021q /sbin/modprobe --ignore-install 8021q\n",
+        );
+        assert!(!probe());
+        write_file(
+            &modprobe_dir.join("blacklist.conf"),
+            b"# restore unblocked directory\n",
+        );
+        assert!(probe());
+
+        // Explicit /etc/modprobe.conf file.
+        write_file(&modprobe_conf, b"blacklist 8021q\n");
+        assert!(!probe());
+        write_file(&modprobe_conf, b"# install 8021q /bin/false\n");
+        assert!(probe());
+        write_file(
+            &modprobe_conf,
+            b"install 8021q /sbin/modprobe --ignore-install 8021q\n",
+        );
+        assert!(!probe());
+        write_file(&modprobe_conf, b"options 8021q unused=1\n");
+        assert!(probe());
+
+        // /usr/local/lib/modprobe.d style extra source.
+        write_file(
+            &local_modprobe_dir.join("local-blacklist.conf"),
+            b"blacklist 8021q\n",
+        );
+        assert!(!probe());
+        write_file(
+            &local_modprobe_dir.join("local-blacklist.conf"),
+            b"# unblocked\n",
+        );
+        assert!(probe());
+
+        // Kernel command-line module_blacklist parses comma-separated entries.
+        write_file(
+            &cmdline,
+            b"console=ttyS0 module_blacklist=foo,8021q quiet\n",
+        );
+        assert!(!probe());
+        write_file(
+            &cmdline,
+            b"console=ttyS0 module_blacklist=foo,8021q_extra\n",
+        );
+        assert!(probe());
     }
 }

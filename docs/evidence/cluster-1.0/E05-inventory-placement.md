@@ -96,7 +96,7 @@ The integration rows that matter:
 | `vm_create_placement_row` (chvctl) | CLI `--placement least-allocated` + `--anti-affinity-group` reach the journal; `explicit` without `--node` is refused client-side |
 | `network_capabilities_withhold_vlan_when_8021q_support_is_unproven` (agent inventory) | gate on + declared uplinks still advertises only `bridge` when the shared 8021q probe reports false; disabled gate stays bridge-only |
 | `probe_unproven_bridge_only_node_places_legacy_bridge_and_refuses_vlan` (store) | a probe-false `bridge`-only inventory shape still places legacy bridge while `vlan-access` stays refused; no non-VLAN placement regression |
-| `probe_requires_alias_and_complete_dependency_closure_and_rejects_non_modules`, `probe_rejects_unconfined_module_paths_and_symlink_escape`, `probe_rejects_blacklisted_or_install_disabled_module`, `probe_supports_gzip_proc_config_builtin_vlan` (chv-common) | probe fails closed on missing/transitive dependencies, `.sign`/unknown suffixes, absent/stale metadata, path/symlink escapes, blacklist/no-op install, and accepts gzip built-in `=y`; see E03 for full probe contract |
+| `probe_requires_alias_and_complete_dependency_closure_and_rejects_non_modules`, `probe_rejects_unconfined_module_paths_and_symlink_escape`, `probe_rejects_cmdline_and_all_modprobe_blocks_and_install_overrides`, `probe_supports_gzip_proc_config_builtin_vlan` (chv-common) | probe fails closed on missing/transitive dependencies or explicit closure metadata entries, `.sign`/unknown suffixes, absent/stale metadata, path/symlink escapes, `/proc/cmdline module_blacklist`, modprobe blacklist/install overrides (including `/etc/modprobe.conf` and `/usr/local/lib/modprobe.d`), and oversized gzip/plain configs, while accepting built-in `=y`; see E03 for full probe contract |
 | `tagged_topology_refuses_unsupported_8021q_before_staging`, `recovery_refuses_tagged_topology_without_8021q_probe_before_executor`, `existing_tagged_topology_replay_succeeds_when_probe_false`, `bridge_only_and_untagged_access_topologies_accept_when_probe_false` (nwd) | nwd refuses new tagged/active-tagged recovery with typed `VLAN_UNSUPPORTED` before staging/host mutation, while existing tagged replay, bridge-only, and untagged accept paths remain unaffected; see E03 |
 
 ## 4. Projection and clients
@@ -143,9 +143,11 @@ under E05 and are listed in the epic's test plan.
   `vlan-uplink:<name>`, and `vlan-uplink:<name>:mtu=<n>`); with the gate off
   the list stays empty and a request that names a non-null network class is
   still refused. With the gate on but probe support unproven (including
-  `CONFIG_VLAN_8021Q=m` without loadable module metadata/closure, `.ko.sign`,
-  path escapes, modprobe blacklist/no-op install, or stale/missing metadata),
-  only `bridge` is advertised and VLAN placement is refused fail-closed.
+  `CONFIG_VLAN_8021Q=m` without loadable module metadata/closure and explicit
+  `modules.dep` entries, `.ko.sign`, path escapes, `/proc/cmdline
+  module_blacklist`, modprobe blacklist or any `install 8021q` override,
+  oversized config, or stale/missing metadata), only `bridge` is advertised and
+  VLAN placement is refused fail-closed.
   Default networks carry a null class and are unaffected. The probe is static
   and read-only in the agent/nwd mount namespace; container or minimal-host
   deployments must expose the matching host `/lib/modules` and config (or

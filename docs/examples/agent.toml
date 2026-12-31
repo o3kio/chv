@@ -147,9 +147,11 @@ production = true
 # is declared, AND a read-only probe proves the running host kernel can create
 # 8021q VLAN links (sysfs/proc, built-in CONFIG_VLAN_8021Q=y including gzip
 # /proc/config.gz, or modules.builtin / confined loadable modules.dep closure
-# with modules.alias `rtnl-link-vlan -> 8021q` and no modprobe blacklist/no-op
-# install). `CONFIG_VLAN_8021Q=m` alone, `.ko.sign`, path escapes, missing
-# dependencies, and metadata-absent directory scans fail closed and withhold
+# with modules.alias `rtnl-link-vlan -> 8021q`, explicit modules.dep entries for
+# every closure node, no /proc/cmdline module_blacklist, and no modprobe
+# blacklist or install override). `CONFIG_VLAN_8021Q=m` alone, `.ko.sign`, path
+# escapes, missing dependencies or metadata entries, oversized configs, and
+# metadata-absent directory scans fail closed and withhold
 # `vlan-access`/`vlan-uplink:*`; placement then refuses those VLAN requests,
 # while legacy bridge networks remain placeable. Container/minimal-host
 # deployments must expose the matching host /lib/modules and config (or
