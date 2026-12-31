@@ -113,10 +113,10 @@ approved scope and support-matrix/status update can create a claim. See the
   `GHSA-v7p5-939x-236r` / `CVE-2026-149223`). The fixed-baseline r4 six-leg
   campaign passed at leg/harness tier and root/non-root adapter/runtime TLS
   tier only. The 2026-12-30 lab evidence is partial lab evidence only, recorded
-  in the unmerged claim-approval-and-qualification/lab plan on
+  in the claim-approval-and-qualification/lab plan merged via
   [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
-  `evidence/1246-live-lab-20261230`, commit `4ce01b58`, pending merge; not on
-  `main`): an unmanaged direct-CH D-CL7 cross-host TLS migration passed
+  `evidence/1246-live-lab-20261230`, commit `4ce01b58`; merged to `main` as
+  `2a24e669`): an unmanaged direct-CH D-CL7 cross-host TLS migration passed
   (47,136 parsed TLS records, zero plaintext/canary hits, guest continuity/346
   heartbeats), wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals
   were captured, and restart-triggered rotation/advertise-inventory ordering

@@ -418,10 +418,10 @@ The CHV agent uses direct HTTP requests; operators can use `ch-remote` for manua
    visible high-severity advisory exposure (`GHSA-3r3x-6hgg-2m38`;
    `GHSA-v7p5-939x-236r` / `CVE-2026-149223`), and no full-stack
    qualification, pin move, advisory closure, or `#1262` row adoption is
-   claimed. The lab record is in the unmerged plan on
+   claimed. The lab record is in the plan merged via
    [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
-   `evidence/1246-live-lab-20261230`, commit `4ce01b58`, pending merge; not
-   present on `main`).
+   `evidence/1246-live-lab-20261230`, commit `4ce01b58`; merged to `main` as
+   `2a24e669`).
 
 ## Post-v53 upstream feature tracking (`#1262`)
 
