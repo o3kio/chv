@@ -2800,7 +2800,10 @@ impl VolumeLeaseManager {
         {
             let mut cache = self.cache.lock().await;
             if let Some(hint) = cache.volume_leases.get_mut(volume_id) {
-                if hint.epoch == epoch {
+                // Never mutate a hint that was retired (handed off) or is a
+                // destination's non-writable prepared ticket while the renewal
+                // RPC was in flight.
+                if hint.epoch == epoch && !hint.handed_off && !hint.is_prepared() {
                     hint.expires_unix_ms = lease.expires_unix_ms;
                     if let Some(path) = &self.cache_path {
                         if let Err(error) = cache.save(path).await {
@@ -2912,10 +2915,11 @@ impl VolumeLeaseManager {
     pub async fn mark_handed_off(&self, vm_id: &str) -> usize {
         let volume_ids = {
             let cache = self.cache.lock().await;
-            cache
-                .vm_attachment_state(vm_id)
-                .map(|state| state.volume_ids.clone())
-                .unwrap_or_default()
+            // Issue #1395: source success forgets the VM projection before
+            // some retirement paths run, so rely on the durable association
+            // map (unioned with the live attachment) rather than the
+            // disposable `vm_attachments` row alone.
+            cache.vm_associated_volumes(vm_id)
         };
         if volume_ids.is_empty() {
             tracing::debug!(vm_id, "no attached volumes to mark handed off");
@@ -2994,10 +2998,10 @@ impl VolumeLeaseManager {
     pub async fn verify_start_authority(&self, vm_id: &str) -> Result<(), ChvError> {
         let (mut volume_ids, hints, disk_specs, fenced_volume) = {
             let cache = self.cache.lock().await;
-            let volume_ids = cache
-                .vm_attachment_state(vm_id)
-                .map(|state| state.volume_ids.clone())
-                .unwrap_or_default();
+            // Issue #1395: include durable associations so a forgotten
+            // source projection cannot hide a handed-off or prepared hint
+            // from explicit start/reboot/resume authority verification.
+            let volume_ids = cache.vm_associated_volumes(vm_id);
             let hints = cache.volume_leases.clone();
             let disk_specs = cache.vm_volume_disk_specs();
             let fenced_volume = cache
@@ -3060,6 +3064,12 @@ impl VolumeLeaseManager {
                         .to_string(),
                 ));
             };
+            if hint.is_prepared() {
+                return Err(refuse(
+                    "cached lease hint is a prepared handoff ticket and grants no write authority"
+                        .to_string(),
+                ));
+            }
             if hint.handed_off {
                 return Err(refuse(
                     "cached lease hint was handed off to another node after migration completion"
@@ -3410,15 +3420,27 @@ impl VolumeLeaseManager {
     }
 
     /// Epoch of the cached lease hint for `volume_id` (the committed grant
-    /// this process last recorded), or `None` when the hint is gone. The
-    /// renewal worker uses it to discard a result for an epoch that was
-    /// superseded while its RPC was in flight.
+    /// this process last recorded), or `None` when the hint is gone.
     pub async fn cached_epoch(&self, volume_id: &str) -> Option<u64> {
         self.cache
             .lock()
             .await
             .volume_leases
             .get(volume_id)
+            .map(|hint| hint.epoch)
+    }
+
+    /// Epoch of the cached hint for `volume_id` only while it still
+    /// represents this process's writable authority. A handed-off source hint
+    /// or a destination's prepared ticket grants nothing; renewal/enforcement
+    /// must treat it as retired even if its epoch field matches.
+    pub async fn cached_write_epoch(&self, volume_id: &str) -> Option<u64> {
+        self.cache
+            .lock()
+            .await
+            .volume_leases
+            .get(volume_id)
+            .filter(|hint| !hint.handed_off && !hint.is_prepared())
             .map(|hint| hint.epoch)
     }
 
@@ -5689,6 +5711,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_start_authority_refuses_handed_off_hint_after_projection_forget() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-1");
+            let mut handed_off = hint("vol-1", 7, "nfs");
+            handed_off.handed_off = true;
+            cache.volume_leases.insert("vol-1".to_string(), handed_off);
+            cache.forget_vm_projection("vm-1");
+            assert!(
+                cache.vm_attachment_state("vm-1").is_none(),
+                "the source projection is gone"
+            );
+        }
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
+        let error = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache,
+            None,
+        )
+        .verify_start_authority("vm-1")
+        .await
+        .expect_err("durable associations must keep the handed-off hint visible");
+        assert_fenced(error, "handed off");
+        assert!(
+            authority.get_result.lock().unwrap().is_some(),
+            "the refusal must fail closed before consulting the CP"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_start_authority_refuses_prepared_hint_after_projection_forget() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-1", "vol-1");
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache.volume_leases.insert("vol-1".to_string(), prepared);
+            cache.forget_vm_projection("vm-1");
+            assert!(cache.vm_attachment_state("vm-1").is_none());
+        }
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 8)));
+        let error = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache,
+            None,
+        )
+        .verify_start_authority("vm-1")
+        .await
+        .expect_err("durable associations must keep the prepared ticket visible");
+        assert_fenced(error, "prepared handoff ticket");
+        assert!(
+            authority.get_result.lock().unwrap().is_some(),
+            "the refusal must fail closed before consulting the CP"
+        );
+    }
+
+    #[tokio::test]
     async fn verify_start_authority_accepts_the_current_held_epoch() {
         let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
         start_authority_refusal(authority)
@@ -7222,6 +7305,40 @@ mod tests {
         manager.mark_attached("vol-1", "vm-1");
         assert!(manager.is_attached("vol-1", "vm-1"));
         assert!(manager.has_live_open("vol-1"));
+    }
+
+    #[tokio::test]
+    async fn mark_handed_off_retires_hints_after_projection_forget() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            cache
+                .volume_leases
+                .insert("vol-1".to_string(), hint("vol-1", 7, "nfs"));
+            cache.forget_vm_projection("vm-1");
+            assert!(cache.vm_attachment_state("vm-1").is_none());
+        }
+        let manager = manager_with(
+            Arc::new(MockAuthority::default()),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.mark_handed_off("vm-1").await,
+            1,
+            "durable associations must replace the forgotten attachment projection"
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .expect("hint remains")
+                .handed_off
+        );
     }
 
     /// E09: after a successful send the source's E row becomes stale by

@@ -2924,6 +2924,86 @@ mod tests {
         );
     }
 
+    /// Issue #1395 review: the real production controller seam must retire
+    /// source lease hints through the durable VM->volume association after
+    /// `forget_vm_projection` has removed `vm_attachments`. Previously
+    /// `mark_handed_off` read only the attachment row and silently marked
+    /// zero hints, while the runtime mock masked the no-op.
+    #[tokio::test]
+    async fn source_handoff_retires_hints_after_projection_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut guard = cache.lock().await;
+            guard.observe_vm_attachment("vm-migrated", &["vol-1".to_string()], &[]);
+            guard.volume_leases.insert(
+                "vol-1".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 7,
+                    operation_id: "op-open".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                    options: HashMap::new(),
+                    purpose: String::new(),
+                    handed_off: false,
+                },
+            );
+            guard.forget_vm_projection("vm-migrated");
+            assert!(
+                guard.vm_attachment_state("vm-migrated").is_none(),
+                "source success removed the attachment projection"
+            );
+        }
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+
+        assert_eq!(
+            controller
+                .mark_migration_source_volume_leases_handed_off("vm-migrated")
+                .await
+                .expect("retirement succeeds"),
+            1,
+            "the real seam must mark the durable source hint"
+        );
+        {
+            let guard = cache.lock().await;
+            assert!(
+                guard
+                    .volume_leases
+                    .get("vol-1")
+                    .expect("hint retained")
+                    .handed_off
+            );
+            assert_eq!(
+                guard.vm_associated_volumes("vm-migrated"),
+                vec!["vol-1".to_string()],
+                "the association remains as the safety marker"
+            );
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded
+                .volume_leases
+                .get("vol-1")
+                .expect("hint persisted")
+                .handed_off,
+            "the handed-off marker must be durable"
+        );
+    }
+
     #[derive(Clone, Default)]
     struct StandbyOpenAuthority {
         releases: Arc<StdMutex<Vec<(String, u64, String)>>>,

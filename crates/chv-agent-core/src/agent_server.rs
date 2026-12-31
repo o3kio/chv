@@ -1207,26 +1207,20 @@ impl AgentServer {
         vm_id: &str,
         fence_action: &str,
     ) -> Result<Option<crate::cache::LeaseFence>, Status> {
-        // E09 (contract §4 rule 8): a VM whose attached `nfs` volume still
-        // has a prepared handoff ticket is a standby destination. A prepared
-        // hint grants no write authority, so an explicit boot must be refused
-        // exactly like a fenced one — the migration activates at E+1 before
-        // any guest vCPU may run. VMs with only write hints (or no nfs hints)
-        // are unchanged.
-        let prepared_volume = {
+        // E09 (contract §4 rule 8) + #1395: a VM whose associated `nfs`
+        // volume still has a prepared handoff ticket is a standby
+        // destination, and a VM whose hint was marked handed off is a
+        // migrated source. Neither grants write authority, so an explicit
+        // boot/reboot/resume must be refused before the fence short-circuit —
+        // independent of whether a stale or forgotten attachment projection
+        // still names the volume. VMs with only live write hints (or no nfs
+        // hints) are unchanged.
+        let (prepared_volume, handed_off_volume) = {
             let cache = self.cache.lock().await;
-            cache.vm_attachment_state(vm_id).and_then(|state| {
-                state
-                    .volume_ids
-                    .iter()
-                    .find(|volume_id| {
-                        cache
-                            .volume_leases
-                            .get(*volume_id)
-                            .is_some_and(|hint| hint.is_prepared() && hint.backend_class == "nfs")
-                    })
-                    .cloned()
-            })
+            (
+                cache.vm_has_prepared_hint(vm_id),
+                cache.vm_has_handed_off_hint(vm_id),
+            )
         };
         if let Some(volume_id) = prepared_volume {
             tracing::warn!(
@@ -1240,6 +1234,20 @@ impl AgentServer {
                 "NFS_LEASE_FENCED: vm {vm_id} is a standby destination holding only a prepared \
                  handoff ticket on volume {volume_id}; it must not be booted before the control \
                  plane promotes the destination at the next epoch"
+            )));
+        }
+        if let Some(volume_id) = handed_off_volume {
+            tracing::warn!(
+                marker = "NFS_LEASE_FENCED",
+                vm_id,
+                volume_id = %volume_id,
+                fence_action,
+                "refusing an explicit start/reboot/resume: the VM was handed off to another node"
+            );
+            return Err(Status::failed_precondition(format!(
+                "NFS_LEASE_FENCED: vm {vm_id} was handed off to another node after migration \
+                 completion on volume {volume_id}; it must not be started, rebooted, or resumed \
+                 on this source node"
             )));
         }
         let fence = {

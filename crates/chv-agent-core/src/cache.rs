@@ -4,7 +4,7 @@ use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -721,6 +721,15 @@ pub struct NodeCache {
     pub network_fragments: HashMap<String, DesiredStateFragment>,
     #[serde(default)]
     pub vm_attachments: HashMap<String, VmAttachmentState>,
+    /// Issue #1395: durable per-VM volume associations recorded independently
+    /// of the disposable attachment projection. `forget_vm_projection` clears
+    /// `vm_attachments` when a source migration succeeds, but the source still
+    /// needs to know which volumes belonged to the VM in order to refuse a
+    /// stale restart and retire its handed-off lease hints. Cleared only when
+    /// the VM is actually deleted (`remove_vm_state`). The legacy migration
+    /// schema declares and ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_volume_associations: BTreeMap<String, BTreeSet<String>>,
     /// B3: desired + observed power-state evidence for the VM axis. Absent in
     /// an old `cache.json` and omitted when empty. Declared/ignored by the
     /// legacy migration schema so pre-B3 caches still load and import.
@@ -1023,6 +1032,7 @@ impl NodeCache {
             volume_fragments: HashMap::new(),
             network_fragments: HashMap::new(),
             vm_attachments: HashMap::new(),
+            vm_volume_associations: BTreeMap::new(),
             vm_power_states: BTreeMap::new(),
             volume_handles: HashMap::new(),
             volume_leases: BTreeMap::new(),
@@ -1728,6 +1738,15 @@ impl NodeCache {
         nics: &[VmNicAttachment],
         attach_generation: Option<&str>,
     ) {
+        if !volume_ids.is_empty() {
+            let associated = self
+                .vm_volume_associations
+                .entry(vm_id.to_string())
+                .or_default();
+            for volume_id in volume_ids {
+                associated.insert(volume_id.clone());
+            }
+        }
         let state = self.vm_attachments.entry(vm_id.to_string()).or_default();
         for volume_id in volume_ids {
             if !state.volume_ids.contains(volume_id) {
@@ -1810,6 +1829,16 @@ impl NodeCache {
         volume_ids: &[String],
         nic_ids: &[String],
     ) {
+        let mut remove_associations = false;
+        if let Some(associated) = self.vm_volume_associations.get_mut(vm_id) {
+            for volume_id in volume_ids {
+                associated.remove(volume_id);
+            }
+            remove_associations = associated.is_empty();
+        }
+        if remove_associations {
+            self.vm_volume_associations.remove(vm_id);
+        }
         if let Some(state) = self.vm_attachments.get_mut(vm_id) {
             state
                 .volume_ids
@@ -1865,6 +1894,10 @@ impl NodeCache {
                 }
             }
         }
+        self.vm_volume_associations.retain(|_, associated| {
+            associated.remove(volume_id);
+            !associated.is_empty()
+        });
     }
 
     /// Drop every cached record for a deleted VM, including node-local safety
@@ -1881,6 +1914,7 @@ impl NodeCache {
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
+        self.vm_volume_associations.remove(vm_id);
         self.vm_power_states.remove(vm_id);
         self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
@@ -1893,11 +1927,33 @@ impl NodeCache {
     /// Clears the fragment, observed generation, power evidence, and
     /// attachment telemetry so a stale source node stops reporting the
     /// handed-off guest, while preserving node-local safety state
-    /// (`lease_fenced_vms`, `migration_intents`, and
-    /// `pre_existing_volume_generations`). Those markers describe durable
+    /// (`lease_fenced_vms`, `migration_intents`,
+    /// `pre_existing_volume_generations`, and
+    /// `vm_volume_associations`). Those markers describe durable
     /// fencing/ownership facts and must not be erased by a migration that
     /// transfers the VM rather than deleting it.
     pub fn forget_vm_projection(&mut self, vm_id: &str) {
+        // Backfill durable associations from the projection before removing
+        // it, so a cache written before the association map existed still
+        // retains the source volumes for retirement and start refusal.
+        let mut volumes: BTreeSet<String> = self
+            .vm_attachments
+            .get(vm_id)
+            .map(|state| state.volume_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(fragment) = self.vm_fragments.get(vm_id) {
+            if let Ok(raw) = std::str::from_utf8(&fragment.spec_json) {
+                if let Ok(spec) = crate::spec::VmSpec::from_json(raw) {
+                    volumes.extend(spec.disks.into_iter().map(|disk| disk.volume_id));
+                }
+            }
+        }
+        if !volumes.is_empty() {
+            self.vm_volume_associations
+                .entry(vm_id.to_string())
+                .or_default()
+                .extend(volumes);
+        }
         self.vm_generations.remove(vm_id);
         self.vm_fragments.remove(vm_id);
         self.vm_attachments.remove(vm_id);
@@ -2150,6 +2206,14 @@ impl NodeCache {
         if let Some(state) = self.vm_attachments.get_mut(vm_id) {
             state.volume_ids.retain(|id| id != volume_id);
         }
+        let mut remove_associations = false;
+        if let Some(associated) = self.vm_volume_associations.get_mut(vm_id) {
+            associated.remove(volume_id);
+            remove_associations = associated.is_empty();
+        }
+        if remove_associations {
+            self.vm_volume_associations.remove(vm_id);
+        }
         true
     }
 
@@ -2277,43 +2341,55 @@ impl NodeCache {
         true
     }
 
-    /// E09 (contract §4 rule 8): the first attached `nfs` volume whose lease
-    /// hint is a destination's prepared `handoff_prepare` ticket. A prepared
-    /// hint grants no write authority, so a VM holding one is a standby
-    /// destination and must not be booted before the control plane promotes
-    /// the destination at the next epoch. Scoped through the VM's recorded
-    /// attachment, exactly like `agent_server::require_current_start_authority`.
-    pub fn vm_has_prepared_hint(&self, vm_id: &str) -> Option<String> {
-        self.vm_attachment_state(vm_id).and_then(|state| {
-            state
-                .volume_ids
-                .iter()
-                .find(|volume_id| {
-                    self.volume_leases
-                        .get(*volume_id)
-                        .is_some_and(|hint| hint.is_prepared() && hint.backend_class == "nfs")
-                })
-                .cloned()
-        })
+    /// Volume ids durably associated with `vm_id`: the safety association map
+    /// survives `forget_vm_projection`, and the live attachment projection is
+    /// unioned for caches/hand-written states that predate the association
+    /// map. Sorted for deterministic refusal and retirement order.
+    pub fn vm_associated_volumes(&self, vm_id: &str) -> Vec<String> {
+        let mut volumes: BTreeSet<String> = self
+            .vm_volume_associations
+            .get(vm_id)
+            .map(|associated| associated.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(state) = self.vm_attachments.get(vm_id) {
+            volumes.extend(state.volume_ids.iter().cloned());
+        }
+        volumes.into_iter().collect()
     }
 
-    /// E09: the first attached volume whose hint records that the source has
-    /// already handed the VM to the destination (`send_migration` succeeded).
-    /// Reconciliation must never restart such a VM on the source; the CP is
-    /// about to activate the destination. Scoped through the VM's recorded
-    /// attachment so a hint on an unrelated volume cannot suppress a start.
+    /// E09 (contract §4 rule 8): the first associated `nfs` volume whose
+    /// lease hint is a destination's prepared `handoff_prepare` ticket. A
+    /// prepared hint grants no write authority, so a VM holding one is a
+    /// standby destination and must not be booted before the control plane
+    /// promotes the destination at the next epoch. Scoped through the VM's
+    /// durable associations plus live attachment so a hint on an unrelated
+    /// volume cannot suppress a start, while a forgotten projection cannot
+    /// hide the ticket.
+    pub fn vm_has_prepared_hint(&self, vm_id: &str) -> Option<String> {
+        self.vm_associated_volumes(vm_id)
+            .into_iter()
+            .find(|volume_id| {
+                self.volume_leases
+                    .get(volume_id)
+                    .is_some_and(|hint| hint.is_prepared() && hint.backend_class == "nfs")
+            })
+    }
+
+    /// E09: the first associated volume whose hint records that the source
+    /// has already handed the VM to the destination (`send_migration`
+    /// succeeded). Reconciliation must never restart such a VM on the source;
+    /// the CP is about to activate the destination. Scoped through durable
+    /// associations plus live attachment so a hint on an unrelated volume
+    /// cannot suppress a start, while a forgotten projection cannot hide the
+    /// handoff.
     pub fn vm_has_handed_off_hint(&self, vm_id: &str) -> Option<String> {
-        self.vm_attachment_state(vm_id).and_then(|state| {
-            state
-                .volume_ids
-                .iter()
-                .find(|volume_id| {
-                    self.volume_leases
-                        .get(*volume_id)
-                        .is_some_and(|hint| hint.handed_off)
-                })
-                .cloned()
-        })
+        self.vm_associated_volumes(vm_id)
+            .into_iter()
+            .find(|volume_id| {
+                self.volume_leases
+                    .get(volume_id)
+                    .is_some_and(|hint| hint.handed_off)
+            })
     }
 
     /// E09 B1: record the durable source migration intent for `vm_id`.
@@ -4235,6 +4311,11 @@ mod tests {
                 .contains_key("vm-migrated"),
             "pre-existing volume safety markers must survive source forget"
         );
+        assert_eq!(
+            cache.vm_associated_volumes("vm-migrated"),
+            vec!["vol-vm-migrated".to_string()],
+            "durable volume associations must survive source forget"
+        );
         let reports = crate::telemetry::volume_states_for_tick_from_cache(&cache);
         assert_eq!(
             reports
@@ -4244,6 +4325,32 @@ mod tests {
             "source forget stops reporting the attachment while preserving the volume itself"
         );
         cache.validate_projection_invariants().unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_vm_volume_associations_survive_forget_persist_and_scrub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache.forget_vm_projection("vm-1");
+        assert_eq!(
+            cache.vm_associated_volumes("vm-1"),
+            vec!["vol-1".to_string()],
+            "forgetting the projection keeps the durable association"
+        );
+        cache.save(&path).await.expect("save cache");
+        let mut reloaded = NodeCache::load(&path).await.expect("load cache");
+        assert_eq!(
+            reloaded.vm_associated_volumes("vm-1"),
+            vec!["vol-1".to_string()],
+            "the association survives a restart"
+        );
+        reloaded.forget_volume("vol-1");
+        assert!(
+            reloaded.vm_associated_volumes("vm-1").is_empty(),
+            "destroying the backing volume scrubs its stale association"
+        );
     }
 
     #[test]
@@ -4736,8 +4843,16 @@ mod tests {
                 resume_authorized_operation_id: None,
             },
         );
+        assert_eq!(
+            cache.vm_associated_volumes("vm-1"),
+            vec!["vol-1".to_string()]
+        );
         cache.remove_vm_state("vm-1");
         assert!(cache.vm_attachment_state("vm-1").is_none());
+        assert!(
+            cache.vm_associated_volumes("vm-1").is_empty(),
+            "an actual VM delete clears durable volume associations"
+        );
         assert!(cache.get_generation("vm", "vm-1").is_none());
         assert!(cache.get_fragment("vm", "vm-1").is_none());
         assert!(

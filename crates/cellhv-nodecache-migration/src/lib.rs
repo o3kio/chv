@@ -718,6 +718,13 @@ struct NodeCacheV1 {
     network_fragments: BTreeMap<String, LegacyFragment>,
     #[serde(default)]
     vm_attachments: BTreeMap<String, LegacyAttachments>,
+    /// #1395: durable per-VM volume associations that survive source
+    /// projection forgetting. They are node-local safety/retirement evidence
+    /// with no Core desired-state representation; declared so a post-#1395
+    /// cache still imports (`deny_unknown_fields`), accepted and ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    vm_volume_associations: BTreeMap<String, BTreeSet<String>>,
     /// B3: node-local desired+observed power-state evidence for the VM axis.
     /// Not Core desired state and has no migrated representation; declared so
     /// a post-B3 cache still imports (`deny_unknown_fields`), accepted and
@@ -1038,6 +1045,17 @@ mod tests {
                 "backend_class":"nfs","locator":"/mnt/chv-shared/vol-a.img"
             }
         });
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
+        assert_eq!(plan.definitions()[0].resource_version.get(), 3);
+    }
+
+    #[test]
+    fn source_volume_associations_are_accepted_and_ignored_by_the_migration() {
+        // #1395: a cache carrying durable source volume associations must not
+        // trip `deny_unknown_fields`; the definitions still migrate unchanged.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("3")).unwrap();
+        value["vm_volume_associations"] = json!({ "vm-a": ["vol-a"] });
         let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(plan.definitions()[0].resource_version.get(), 3);

@@ -694,12 +694,13 @@ fn spawn_enforcement_worker(
     (sender, worker)
 }
 
-/// A job only acts while the cached hint still names its epoch and this
-/// process still has a confirmed live open at that epoch. A release followed by
-/// a newer grant during the await invalidates the job instead of pausing a VM
-/// that is healthy under the new epoch.
+/// A job only acts while the cached hint still names its epoch as writable
+/// authority and this process still has a confirmed live open at that epoch.
+/// A release followed by a newer grant, a handed-off source hint, or a
+/// prepared destination ticket during the await invalidates the job instead
+/// of pausing a VM under authority this node no longer holds.
 async fn enforcement_epoch_is_current(manager: &VolumeLeaseManager, job: &EnforcementJob) -> bool {
-    manager.cached_epoch(&job.volume_id).await == Some(job.epoch)
+    manager.cached_write_epoch(&job.volume_id).await == Some(job.epoch)
         && manager.current_open_epoch(&job.volume_id) == Some(job.epoch)
 }
 
@@ -1157,7 +1158,7 @@ impl VolumeLeaseRenewer {
                         // this is a genuine wedge. Commit the failure episode
                         // instead of dropping it: the next tick must still see
                         // the volume and run the D-CL1 rule 3 ladder.
-                        let current_epoch = manager.cached_epoch(&volume_id).await;
+                        let current_epoch = manager.cached_write_epoch(&volume_id).await;
                         if current_epoch != Some(hint.epoch) {
                             let mut report = RenewalTickReport::default();
                             report.stale_discarded += 1;
@@ -1270,7 +1271,7 @@ async fn renew_one_volume(
     // Finding 5: the grant may have been released and a new epoch granted
     // while the RPC was in flight. Never write lost/episode state or pause
     // under the old epoch; the new epoch owns it.
-    let current_epoch = manager.cached_epoch(volume_id).await;
+    let current_epoch = manager.cached_write_epoch(volume_id).await;
     if current_epoch != Some(hint.epoch) {
         report.stale_discarded += 1;
         tracing::info!(
@@ -3757,6 +3758,140 @@ mod tests {
         assert!(
             cache.lock().await.volume_leases.contains_key("vol-1"),
             "the marker only suppresses the tick; cleanup removes the hint"
+        );
+    }
+
+    /// Issue #1395 review: a renewal RPC already in flight when the source is
+    /// marked handed off must be discarded after the RPC returns. A definitive
+    /// loss from that stale epoch must not record loss state or dispatch
+    /// enforcement over a VM whose authority was handed to the destination.
+    #[tokio::test]
+    async fn in_flight_renewal_crossing_handed_off_is_discarded_without_enforcement() {
+        let (authority, pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        let manager = renewer.manager.clone();
+        assert_eq!(grant_live(&renewer, "vol-1").await, 7);
+
+        let gate = authority.install_gate();
+        authority.push(
+            "vol-1",
+            RenewOutcome::AwaitThen(Box::new(RenewOutcome::Code("NFS_LEASE_STALE"))),
+        );
+        let renewer = Arc::new(Mutex::new(renewer));
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move { renewer.lock().await.tick(1_000).await })
+        };
+        yield_until(|| authority.call_count() == 1).await;
+
+        assert_eq!(manager.mark_handed_off("vm-1").await, 1);
+        gate.notify_one();
+
+        let report = tick.await.expect("tick completes");
+        assert_eq!(
+            report.stale_discarded, 1,
+            "the retired epoch's renewal result must be discarded"
+        );
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.lost, Vec::<String>::new());
+        assert_eq!(report.failed, 0);
+        assert!(
+            report.enforcement_dispatched.is_empty(),
+            "a handed-off hint must not dispatch enforcement"
+        );
+        assert!(pauser.calls().is_empty());
+        assert!(authority.reports().is_empty());
+        {
+            let guard = renewer.lock().await;
+            assert!(
+                !guard.state.contains_key("vol-1"),
+                "no failure episode state may be written for the retired hint"
+            );
+        }
+        let cache = cache.lock().await;
+        let hint = cache.volume_leases.get("vol-1").expect("hint retained");
+        assert!(hint.handed_off);
+    }
+
+    /// A successful renewal result that crosses retirement must also be
+    /// discarded and must not mutate the handed-off hint's cached expiry.
+    #[tokio::test]
+    async fn in_flight_successful_renewal_crossing_handed_off_is_discarded() {
+        let (authority, _pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        let manager = renewer.manager.clone();
+        assert_eq!(grant_live(&renewer, "vol-1").await, 7);
+        let before_expiry = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .expect("hint")
+            .expires_unix_ms;
+
+        let gate = authority.install_gate();
+        authority.push(
+            "vol-1",
+            RenewOutcome::AwaitThen(Box::new(RenewOutcome::Ok(before_expiry + 999_999))),
+        );
+        let renewer = Arc::new(Mutex::new(renewer));
+        let tick = {
+            let renewer = renewer.clone();
+            tokio::spawn(async move { renewer.lock().await.tick(1_000).await })
+        };
+        yield_until(|| authority.call_count() == 1).await;
+
+        assert_eq!(manager.mark_handed_off("vm-1").await, 1);
+        gate.notify_one();
+
+        let report = tick.await.expect("tick completes");
+        assert_eq!(report.stale_discarded, 1);
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        let cache = cache.lock().await;
+        let hint = cache.volume_leases.get("vol-1").expect("hint retained");
+        assert!(hint.handed_off);
+        assert_eq!(
+            hint.expires_unix_ms, before_expiry,
+            "the retired hint must not be mutated by the in-flight success"
+        );
+    }
+
+    /// Enforcement re-validates the hint before every VM action. A handed-off
+    /// source hint or a prepared destination ticket invalidates the episode
+    /// even though both still carry the old/unpromoted epoch.
+    #[tokio::test]
+    async fn enforcement_epoch_is_not_current_for_handed_off_or_prepared_hint() {
+        let (_authority, _pauser, cache, renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        assert_eq!(grant_live(&renewer, "vol-1").await, 7);
+        let job = EnforcementJob {
+            volume_id: "vol-1".to_string(),
+            epoch: 7,
+            reason: "test",
+            token: 1,
+        };
+        assert!(enforcement_epoch_is_current(&renewer.manager, &job).await);
+
+        assert_eq!(renewer.manager.mark_handed_off("vm-1").await, 1);
+        assert!(
+            !enforcement_epoch_is_current(&renewer.manager, &job).await,
+            "a handed-off hint must not be enforceable"
+        );
+
+        let mut prepared = hint("vol-1", 7, "nfs");
+        prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        assert!(
+            !enforcement_epoch_is_current(&renewer.manager, &job).await,
+            "a prepared ticket must not be enforceable"
         );
     }
 }

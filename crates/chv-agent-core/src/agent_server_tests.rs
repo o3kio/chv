@@ -22750,6 +22750,152 @@ async fn start_is_refused_while_a_prepared_hint_exists() {
     );
 }
 
+/// Issue #1395: a source VM whose lease hint was retired as handed off has
+/// no fence (it never went through lease-loss enforcement) and its
+/// compatibility projection was forgotten on migration success. The durable
+/// association map must still make the hint visible to the explicit lifecycle
+/// gates, and the CP must never be consulted.
+async fn handed_off_unfenced_forgotten_start_server(
+    dir: &std::path::Path,
+) -> (
+    AgentServer,
+    Arc<tokio::sync::Mutex<NodeCache>>,
+    Arc<MockCloudHypervisorAdapter>,
+    Arc<MockLeaseAuthority>,
+) {
+    let authority = MockLeaseAuthority::granting(7);
+    *authority.get_result.lock().unwrap() = Some(Some(current_test_lease("vol-1", "node-1", 7)));
+    let (server, cache, adapter, _cache_path) =
+        fenced_start_server(dir, authority.clone(), |cache| {
+            insert_start_hint(cache, "vol-1", 7);
+            cache
+                .volume_leases
+                .get_mut("vol-1")
+                .expect("seed hint")
+                .handed_off = true;
+            assert!(cache.clear_lease_fence("vm-1"));
+            cache.forget_vm_projection("vm-1");
+        })
+        .await;
+    assert!(
+        cache.lock().await.vm_attachment_state("vm-1").is_none(),
+        "the source projection is forgotten"
+    );
+    assert_eq!(
+        cache.lock().await.vm_associated_volumes("vm-1"),
+        vec!["vol-1".to_string()],
+        "durable association survives projection forgetting"
+    );
+    (server, cache, adapter, authority)
+}
+
+fn assert_handed_off_refusal(error: tonic::Status) {
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        error.message().contains("NFS_LEASE_FENCED"),
+        "the refusal must carry the contract marker: {error}"
+    );
+    assert!(
+        error.message().contains("handed off"),
+        "the refusal must name the handoff: {error}"
+    );
+}
+
+#[tokio::test]
+async fn start_refuses_handed_off_hint_without_fence_after_projection_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, cache, adapter, authority) =
+        handed_off_unfenced_forgotten_start_server(dir.path()).await;
+    let req = proto::StartVmRequest {
+        meta: Some(test_meta("2")),
+        node_id: "node-1".to_string(),
+        vm_id: "vm-1".to_string(),
+    };
+    let error =
+        proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+            .await
+            .expect_err("a handed-off source VM must not start");
+    assert_handed_off_refusal(error);
+    assert_eq!(
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-1")
+            .map(String::as_str),
+        Some("Stopped"),
+        "the runtime start must never be called"
+    );
+    assert!(
+        authority.get_result.lock().unwrap().is_some(),
+        "the handed-off refusal must not consult the CP"
+    );
+    assert!(cache.lock().await.lease_fence("vm-1").is_none());
+}
+
+#[tokio::test]
+async fn reboot_refuses_handed_off_hint_without_fence_after_projection_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, cache, adapter, authority) =
+        handed_off_unfenced_forgotten_start_server(dir.path()).await;
+    let req = proto::RebootVmRequest {
+        meta: Some(test_meta("2")),
+        node_id: "node-1".to_string(),
+        vm_id: "vm-1".to_string(),
+        force: false,
+    };
+    let error =
+        proto::lifecycle_service_server::LifecycleService::reboot_vm(&server, Request::new(req))
+            .await
+            .expect_err("a handed-off source VM must not reboot");
+    assert_handed_off_refusal(error);
+    assert_eq!(
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-1")
+            .map(String::as_str),
+        Some("Stopped"),
+        "the runtime reboot must never be called"
+    );
+    assert!(
+        authority.get_result.lock().unwrap().is_some(),
+        "the handed-off refusal must not consult the CP"
+    );
+    assert!(cache.lock().await.lease_fence("vm-1").is_none());
+}
+
+#[tokio::test]
+async fn resume_refuses_handed_off_hint_without_fence_after_projection_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, cache, adapter, authority) =
+        handed_off_unfenced_forgotten_start_server(dir.path()).await;
+    set_vm_paused(&adapter);
+    let error = proto::lifecycle_service_server::LifecycleService::resume_vm(
+        &server,
+        Request::new(resume_request()),
+    )
+    .await
+    .expect_err("a handed-off source VM must not resume");
+    assert_handed_off_refusal(error);
+    assert_eq!(
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-1")
+            .map(String::as_str),
+        Some("Paused"),
+        "the runtime resume must never be called"
+    );
+    assert!(
+        authority.get_result.lock().unwrap().is_some(),
+        "the handed-off refusal must not consult the CP"
+    );
+    assert!(cache.lock().await.lease_fence("vm-1").is_none());
+}
+
 /// E09 (spec §5.5/§5.6): shared-storage mode moves memory only. The
 /// destination already holds standby opens, so the source dispatch must
 /// carry no disk volumes, authorizations, destination stord endpoint, or
