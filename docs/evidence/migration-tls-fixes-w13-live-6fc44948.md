@@ -21,9 +21,17 @@ token, proto, migration, seccomp/TLS setting, CH pin, lab DB/runtime directory,
 node3 module/disk, release status, or issue state was modified by this work.
 All failed/partial attempts are preserved unchanged.
 
-**Raw evidence root (preserved, outside repository):**
+**Raw evidence root (preserved, outside repository; SECRET-BEARING):**
 `/tmp/opencode/qual-w13-fixes-6fc44948/` (130 MiB, 197 manifest-covered files,
 including `attempts/`, `scripts/`, `old-state/`, and `archive/`).
+The root contains manifest-covered compressed pre-deploy `/etc/chv` backups
+under `old-state/configs/` with real secret material (private keys, signing/JWT/
+encryption secrets, bootstrap tokens, initial admin password, env files); it
+**must not be distributed**. Original files and manifest-covered contents remain
+unchanged. Post-erratum permissions are `700` on the root, `archive/`,
+`old-state/configs/`, and additive `erratum/` directory, and `600` on the three
+config archives and erratum files; additive erratum files live under `erratum/`
+outside the original 197-entry manifest (see §3).
 Raw archive manifest: `archive/SHA256SUMS` (197 entries; manifest sha256
 `1d41536773a329009c0dd8c2f50fcc3f9b5f0ce8e2fa2dde850b37b72b7cf251`),
 recorded in `archive/SHA256SUMS.sha256`;
@@ -49,8 +57,10 @@ archive README sha256
   unchanged; candidate v54.2 unchanged; fresh `#1395` source/destination CH
   processes used production-default seccomp (`Seccomp: 2`,
   `Seccomp_filters: 1`); no plaintext migration fallback; no new node `:8444`
-  or new node port; no `jwt.secret`/private-key distribution; no default-off
-  gate enabled or advertised; no host-side qualification workaround.
+  or new node port; no new `jwt.secret`/private-key deployment to lab nodes by
+  the campaign (pre-existing node secret material was captured in the raw
+  pre-deploy backups under `old-state/configs/`; see §3 erratum); no
+  default-off gate enabled or advertised; no host-side qualification workaround.
 - **Lab preserved as-is:** existing nodes/VMs/state and node3 disk/export were
   not recreated, cleaned, or patched. Node2 and node3 were Degraded/
   schedulable=false during the run (node3 root free ~2.7 GiB); node1 was
@@ -70,9 +80,9 @@ archive README sha256
 | Stage | `/tmp/opencode/lab/stage-6fc44948/bin/` plus `SHA256SUMS`/`METADATA.txt`; old `/tmp/opencode/lab/stage-edd5bb6a/` untouched |
 | Host CH pin (unchanged) | `/usr/local/bin/cloud-hypervisor` v53.0 sha256 `448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc`; lab `/usr/bin/cloud-hypervisor` same hash |
 | Candidate CH | patched v54.2 sha256 `987a2323621bdde5c13db1e53a5f69796d862eb0d44530713aca890e91af7f02` at `/opt/chv-qual/v54.2/cloud-hypervisor` on all nodes; selected by `chv_binary_path`; not an upstream release artifact |
-| Pre-deploy state backup | SQLite Core/CP DB copies and `/etc/chv` tarballs under `old-state/`, hashes in `old-state/backups/SHA256SUMS`; bad mixed-stdout backup preserved in `attempts/backup-00-mixed-stdout-bad/` |
+| Pre-deploy state backup | SQLite Core/CP DB copies and **secret-bearing compressed `/etc/chv` backups** (`old-state/configs/node*-etc-chv.tar.gz`; PEM private keys, signing/JWT/encryption secret files, bootstrap tokens, initial admin password, env files) under `old-state/`, hashes in `old-state/backups/SHA256SUMS`; bad mixed-stdout backup preserved in `attempts/backup-00-mixed-stdout-bad/` |
 | Host guards | `00-host-guard-predeploy-preserved-bad-candidate-path.txt` (failed candidate path, preserved); `00b-host-guard-predeploy-corrected.txt` (pre-deploy); `05-final-host-guard.txt` (16:35:49Z, sha256 `701e39f172000d041da37cc3f153e8f02a9cd307ba1a7f5fd2303e51d027937c`); copies in `archive/host-guards/` |
-| Secret scan | `06-secret-scan.txt` initial: 11 secret values checked, 162 files / 135,005,725 bytes, 0 exact hits, 0 private-key PEM markers, 0 JWT-secret assignment lines; `06-secret-scan-final.txt` (sha256 `b012a8311c17964e633886e9f7bc604003369cdef76f4d346dc207f7e0d737c9`): 197 files / 135,327,025 bytes, same 0/0/0. Values never printed. |
+| Secret scan | Raw-byte-only scans: `06-secret-scan.txt` initial: 11 secret values checked, 162 files / 135,005,725 bytes, 0 exact hits, 0 private-key PEM markers, 0 JWT-secret assignment lines; `06-secret-scan-final.txt` (sha256 `b012a8311c17964e633886e9f7bc604003369cdef76f4d346dc207f7e0d737c9`): 197 files / 135,327,025 bytes, same raw-byte 0/0/0. These did **not** decompress gzip/tar archives. Additive archive-member scan (`erratum/archive-secret-scan.txt`, sha256 `289ed29eb226667d7c0cefef2ed217ce38c7949c6b29ed341deb9ee63558242c`): all 3 gzip/tar archives (105 regular members, 139,438 uncompressed bytes) contained **21 PEM private-key member files, 22 `.key` members, 8 named secret files, 2 env files, 22 `jwt_secret =` assignment config files; 53 member files matched ≥1 secret category**. Raw root is **secret-bearing** and must not be distributed; values never printed. |
 
 Lab node service/static state at final capture (`40`, 16:35:19Z; `05` final host
 guard 16:35:49Z): node1 agent/stord/nwd active (`MainPID` 116988/110949/110951;
@@ -125,8 +135,9 @@ Key raw artifact hashes (full manifest in `archive/SHA256SUMS`):
   2026-12-29 before this work) remained with `Seccomp: 0`,
   `Seccomp_filters: 0` and were not restarted or changed; they were not
   launched by this campaign.
-- **Secrets unchanged / not redistributed.** `/etc/chv/jwt.secret` existed only
-  on node2 (`sha256 787f905fbe13a8e7ba4d251bc9a106e0c27ba9a92898e694ac88bb147580a013`);
+- **Lab-node secrets unchanged; no new lab distribution; raw backups are
+  secret-bearing (erratum).** `/etc/chv/jwt.secret` existed only on node2
+  (`sha256 787f905fbe13a8e7ba4d251bc9a106e0c27ba9a92898e694ac88bb147580a013`);
   `/etc/chv/encryption.key` only on node2; migration signing secret present on
   all nodes with unchanged hash `9e75756a87257f58273f1ddb8a9a0e64a294ed3d757e27c06fe477328272ba79`;
   CP private keys only on node2; node1/node3 lacked CP/JWT/encryption key
@@ -134,8 +145,46 @@ Key raw artifact hashes (full manifest in `archive/SHA256SUMS`):
   node1 agent/stord/nwd `6bb68011...`/`130e8038...`/`7803e442...`;
   node2 agent/CP/stord/nwd `3e980100...`/`1e539623...`/`03d8440f...`/`7803e442...`;
   node3 agent/stord/nwd `5017bea8...`/`25b29b03...`/`7803e442...`.
-  No secret values are present in the raw captures or this doc; the count-only
-  scans found zero exact secret-value hits and zero private-key PEM markers.
+  **Retracted false claim:** the earlier statement that no secret values are
+  present in the raw captures was false. The raw evidence root **does** contain
+  real secret material inside the three manifest-covered compressed pre-deploy
+  `/etc/chv` backups (`old-state/configs/node1-etc-chv.tar.gz`,
+  `node2-etc-chv.tar.gz`, `node3-etc-chv.tar.gz`): PEM private keys,
+  `migration/signing-secret`, `jwt.secret`, `encryption.key`,
+  `bootstrap.token`, `initial_admin_password`, and env files. The original
+  `06-secret-scan.txt`/`06-secret-scan-final.txt` count-only scans walked raw
+  file bytes only and **did not decompress** gzip/tar members, so their zero
+  exact-hit/PEM-marker/JWT-assignment results apply only to raw bytes and do not
+  show absence of secrets. This doc itself contains no secret values; hash
+  strings cited are file SHA-256 digests, not secret values.
+- **Additive archive-member erratum scan (count-only; no values printed).**
+  `erratum/archive-secret-scan.py` (sha256
+  `3beef6b16193fc82aeccb00405cdfd12b2b02a2b16d49750f1b3f09b2fe80cf3`) read
+  member bytes in memory only (no extraction) across all 3 gzip/tar archives
+  discovered under the root (the only compressed archives): 3 archives, 120
+  members, 105 regular files, 139,438 uncompressed bytes. Output
+  `erratum/archive-secret-scan.txt` (sha256
+  `289ed29eb226667d7c0cefef2ed217ce38c7949c6b29ed341deb9ee63558242c`) found:
+  21 member files with private-key PEM markers; 22 `.key` filename members
+  (including non-PEM `encryption.key`); 8 named secret files (3
+  `signing-secret`, 1 `jwt.secret`, 1 `encryption.key`, 2 `bootstrap.token`, 1
+  `initial_admin_password`); 2 env files (`encryption.env`, `webui.env`); 22
+  config-member files containing `jwt_secret =` assignment syntax; 53 member
+  files matched at least one secret category. Original manifest-covered files
+  were not modified: `archive/SHA256SUMS` (197 entries, sha256
+  `1d41536773a329009c0dd8c2f50fcc3f9b5f0ce8e2fa2dde850b37b72b7cf251`),
+  `archive/SHA256SUMS.sha256`, and `old-state/backups/SHA256SUMS` (7 entries)
+  all verify with `sha256sum -c` (`erratum/manifest-verification.txt`, sha256
+  `049502e0464bb3e008d14d8aa81f5088fbfcc3e9b48905397e94950bd1ae86ea`).
+  New additive `erratum/` files are outside the original manifest:
+  `README.md` sha256
+  `647cb7a6d57b6da3f7e41c809f0e6362e694a80244f760cebfd0154f0e0cad7b`,
+  `archive-secret-scan.py` as above, `archive-secret-scan.txt` as above, and
+  `manifest-verification.txt` as above. Quarantine: do not distribute the root;
+  permissions tightened to `700` on root/`archive/`/`old-state/configs/`/
+  `erratum/` and `600` on the three config archives and erratum files; if
+  sharing, use non-secret raw captures or a separate sanitized copy without
+  overwriting this preserved root.
 
 ## 4. Issue-by-issue results
 
@@ -321,8 +370,10 @@ full `local_precopy` NOT EXECUTED.**
 
 ## 5. Preserved failures, partial captures, and harness notes
 
-All original files/attempts remain unchanged under the raw root; `archive/`
-contains copies only. Notable preserved items:
+All original manifest-covered files/attempts remain unchanged under the raw
+root; `archive/` contains copies only. Additive erratum/quarantine files live
+under `erratum/` outside the original manifest (see §3), and the root is
+**secret-bearing** and must not be distributed. Notable preserved items:
 
 - `attempts/backup-00-mixed-stdout-bad/`: mixed-stdout backup failure;
   corrected DB backups under `old-state/backups/`.
@@ -375,5 +426,7 @@ contains copies only. Notable preserved items:
   tombstone cases were live-tested, that source start/reboot/resume refusal was
   live-tested, or that legacy non-VLAN/`local_precopy` paths were live-tested.
 - No product code, config, secret, TLS/authority, seccomp, or lab DB/runtime
-  repair was made; no failure was hidden or overwritten. The single evidence
-  doc commit is additive and uses `Refs` only, not `Fixes`/`Closes`.
+  repair was made on lab nodes; no failure was hidden or overwritten. Raw
+  pre-deploy backups captured existing secret material; this erratum discloses
+  and quarantines that evidence without changing original hashes (see §3).
+  Evidence-doc commits are additive and use `Refs` only, not `Fixes`/`Closes`.
