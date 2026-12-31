@@ -13214,12 +13214,13 @@ impl CloudHypervisorCoreRuntime {
             let volume_id = storage.storage_ref.as_str();
             let (_volume_id, handle, _export_path) = match self
                 .resources
-                .open_volume_standby(
+                .open_volume_standby_with_attachment(
                     volume_id,
                     &backend_class,
                     &locator,
                     open_options,
                     Some(op_id),
+                    Some(storage.attachment_id.as_str()),
                 )
                 .await
             {

@@ -10330,6 +10330,206 @@ mod tests {
         assert_eq!(sessions[0].open_options, stored_options);
     }
 
+    /// #1396: a destination standby replay of a session created with an
+    /// explicit durable attachment identity must succeed only when the replay
+    /// carries the same explicit id. The stored protocol handle (the explicit
+    /// id) and backend handle stay distinct; missing or mismatched ids remain
+    /// fail-closed Conflicts without calling the backend or rewriting the
+    /// witness/session.
+    #[tokio::test]
+    async fn standby_migration_replay_preserves_explicit_attachment_id_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stord.db");
+        let mount = dir.path().to_string_lossy().to_string();
+        let locator = dir.path().join("vol-1.img").to_string_lossy().to_string();
+        let carrier = dir.path().join("vol-1.img");
+        let seed = dir.path().join("lab-guest.qcow2");
+        std::fs::write(&seed, b"seed-image").unwrap();
+        let seed = seed.to_string_lossy().to_string();
+        let base_options = || {
+            std::collections::HashMap::from([
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "true".to_string()),
+                ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+                ("nfs_mount_path".to_string(), mount.clone()),
+                ("seed_from".to_string(), seed.clone()),
+                ("size_bytes".to_string(), "6442450944".to_string()),
+                ("volume_id".to_string(), "vol-1".to_string()),
+            ])
+        };
+        let attachment_id = "disk-shared-7";
+        let request = |options: std::collections::HashMap<String, String>,
+                       lease: Option<proto::VolumeLeaseGrant>,
+                       standby: bool,
+                       attachment_id: &str,
+                       op: &str| proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: op.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: "vol-1".to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "nfs".to_string(),
+                locator: locator.clone(),
+                options,
+            }),
+            policy: None,
+            lease,
+            standby,
+            attachment_id: attachment_id.to_string(),
+        };
+
+        let (mut creator, creator_backend) = make_witness_service(dir.path());
+        creator.set_store(crate::store::SessionStore::new(&db).unwrap());
+        let created = proto::storage_service_server::StorageService::open_volume(
+            &creator,
+            Request::new(request(
+                base_options(),
+                Some(lease_grant(1, "node-a", "op-create")),
+                false,
+                attachment_id,
+                "op-create",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            created.result.as_ref().unwrap().status,
+            "OK",
+            "{:?}",
+            created.result
+        );
+        assert_eq!(created.attachment_handle, attachment_id);
+        assert_eq!(creator_backend.opens(), 1);
+        std::fs::write(&carrier, b"payload").unwrap();
+        let export_path = created.export_path.clone();
+
+        let stored = crate::store::SessionStore::new(&db)
+            .unwrap()
+            .list()
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].attachment_handle, attachment_id);
+        assert!(
+            !stored[0].backend_handle.is_empty() && stored[0].backend_handle != attachment_id,
+            "explicit-id session must retain a distinct backend handle: {}",
+            stored[0].backend_handle
+        );
+        let stored_options = stored[0].open_options.clone();
+        let stored_backend_handle = stored[0].backend_handle.clone();
+
+        let (rehydrated, rehydrated_backend) = make_witness_service(dir.path());
+        for session in stored {
+            rehydrated.sessions().upsert(session);
+        }
+        let witness_before = std::fs::read(witness_path(dir.path())).unwrap();
+        std::fs::remove_file(&seed).unwrap();
+        let mut replay_options = base_options();
+        replay_options.remove("seed_from");
+        let replayed = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                replay_options.clone(),
+                None,
+                true,
+                attachment_id,
+                "op-migration-standby",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replayed.result.as_ref().unwrap().status,
+            "OK",
+            "explicit-id standby replay must succeed: {:?}",
+            replayed.result
+        );
+        assert_eq!(replayed.attachment_handle, attachment_id);
+        assert_eq!(replayed.export_path, export_path);
+        assert_eq!(rehydrated_backend.opens(), 0);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before,
+            "standby explicit-id replay must not rewrite the witness"
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].attachment_handle, attachment_id);
+        assert_eq!(sessions[0].backend_handle, stored_backend_handle);
+        assert_eq!(sessions[0].open_options, stored_options);
+
+        // A mismatched explicit attachment id still fails closed without
+        // touching the backend or stored session.
+        let mismatched = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                replay_options.clone(),
+                None,
+                true,
+                "disk-shared-other",
+                "op-migration-standby-wrong-id",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let mismatched_result = mismatched.result.as_ref().expect("result");
+        assert_eq!(mismatched_result.status, "error", "{mismatched_result:?}");
+        assert_eq!(
+            mismatched_result.error_code,
+            ErrorCode::CONFLICT,
+            "{mismatched_result:?}"
+        );
+        assert!(mismatched.attachment_handle.is_empty());
+        assert_eq!(rehydrated_backend.opens(), 0);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].attachment_handle, attachment_id);
+        assert_eq!(sessions[0].backend_handle, stored_backend_handle);
+        assert_eq!(sessions[0].open_options, stored_options);
+
+        // A missing (empty) explicit id would be a legacy replay of an
+        // explicit-id session and must fail closed the same way.
+        let missing = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                replay_options,
+                None,
+                true,
+                "",
+                "op-migration-standby-missing-id",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let missing_result = missing.result.as_ref().expect("result");
+        assert_eq!(missing_result.status, "error", "{missing_result:?}");
+        assert_eq!(
+            missing_result.error_code,
+            ErrorCode::CONFLICT,
+            "{missing_result:?}"
+        );
+        assert!(missing.attachment_handle.is_empty());
+        assert_eq!(rehydrated_backend.opens(), 0);
+        assert_eq!(
+            std::fs::read(witness_path(dir.path())).unwrap(),
+            witness_before
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].attachment_handle, attachment_id);
+        assert_eq!(sessions[0].backend_handle, stored_backend_handle);
+        assert_eq!(sessions[0].open_options, stored_options);
+    }
+
     /// #1396: the ordinary local replay path also accepts a request that
     /// omits the stored initial `seed_from` only while the carrier exists: it
     /// must not re-seed, depend on the original seed source, or recreate a

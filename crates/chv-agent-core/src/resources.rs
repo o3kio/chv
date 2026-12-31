@@ -77,6 +77,170 @@ impl AgentResourceController {
         self.volume_leases.is_some()
     }
 
+    async fn open_volume_standby_inner(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        if backend_class != "nfs" {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
+                ),
+            });
+        }
+        let manager = self
+            .volume_leases
+            .as_ref()
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                "standby open for volume {volume_id} requires a configured volume lease authority"
+            ),
+            })?;
+        // Verify/acquire the destination's non-writable handoff ticket and
+        // reserve this attempt's local standby-open reference atomically. This
+        // returns no write grant; presenting one here would fence the live
+        // source at E. The reservation means a failed duplicate open can only
+        // release its own reference and can never decrement/release another
+        // live standby open's prepared ticket.
+        if let Err(error) = manager
+            .reserve_handoff_prepare_with_options(
+                volume_id,
+                backend_class,
+                locator,
+                &options,
+                operation_id,
+            )
+            .await
+        {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: {error}"
+                ),
+            });
+        }
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                // Drop this attempt's reserved reference. If another live
+                // standby open exists it remains counted and keeps the ticket.
+                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %release_error,
+                        "standby ticket release after stord connect failure also failed"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        match client
+            .open_volume_with_options_and_attachment(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                None,
+                true,
+                Some(operation_id),
+                attachment_id,
+            )
+            .await
+        {
+            Ok(opened) => {
+                // An explicit durable attachment identity is a protocol
+                // identity, not a hint: never let the caller attach a handle
+                // stord did not return under that identity. Close the
+                // mismatched handle first; a successful close also drops this
+                // attempt's reserved standby reference through the existing
+                // close_volume release path (once, never twice). If the
+                // close fails, preserve both causes because the session may
+                // still exist and leak its lease.
+                if let Some(expected) = attachment_id {
+                    if opened.1 != expected {
+                        let returned = opened.1.clone();
+                        let original_detail = format!(
+                            "stord opened standby volume {volume_id} with handle '{returned}', expected explicit attachment_id '{expected}'"
+                        );
+                        match HostResourceController::close_volume(
+                            self,
+                            volume_id,
+                            &returned,
+                            Some(operation_id),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                tracing::warn!(
+                                    volume_id,
+                                    operation_id,
+                                    expected_attachment_id = expected,
+                                    returned_attachment_handle = %returned,
+                                    "stord returned a mismatched explicit standby attachment handle; closed the mismatched handle"
+                                );
+                                return Err(ChvError::Conflict {
+                                    resource: "standby volume attachment handle".to_string(),
+                                    id: format!(
+                                        "{volume_id} (returned '{returned}', expected '{expected}')"
+                                    ),
+                                });
+                            }
+                            Err(close_error) => {
+                                tracing::error!(
+                                    volume_id,
+                                    operation_id,
+                                    expected_attachment_id = expected,
+                                    returned_attachment_handle = %returned,
+                                    original = %original_detail,
+                                    error = %close_error,
+                                    "stord returned a mismatched explicit standby attachment handle and the follow-up close also failed; the session may leak its lease"
+                                );
+                                return Err(ChvError::BackendUnavailable {
+                                    backend: "stord".to_string(),
+                                    reason: format!(
+                                        "{original_detail}; follow-up close_volume failed: {close_error}; the session may leak its lease"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                // The reservation taken at acquisition becomes the live
+                // standby open reference; do not count it a second time.
+                Ok(opened)
+            }
+            Err(error) => {
+                // No standby handle exists: drop only this attempt's reserved
+                // reference. When no other open remains this releases the
+                // prepared ticket (and never touches the source's E witness).
+                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %release_error,
+                        "standby ticket release after failed open also failed"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Network ids nwd currently owns in its in-memory topology table.
     ///
     /// The startup replay uses this to leave an already-owned topology alone:
@@ -285,101 +449,35 @@ impl HostResourceController for AgentResourceController {
         options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
-        let operation_id = operation_id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| ChvError::Precondition {
-                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                reason: format!(
-                    "standby open for volume {volume_id} requires a non-empty operation id"
-                ),
-            })?;
-        if backend_class != "nfs" {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                reason: format!(
-                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
-                ),
-            });
-        }
-        let manager = self
-            .volume_leases
-            .as_ref()
-            .ok_or_else(|| ChvError::Precondition {
-                code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                reason: format!(
-                "standby open for volume {volume_id} requires a configured volume lease authority"
-            ),
-            })?;
-        // Verify/acquire the destination's non-writable handoff ticket and
-        // reserve this attempt's local standby-open reference atomically. This
-        // returns no write grant; presenting one here would fence the live
-        // source at E. The reservation means a failed duplicate open can only
-        // release its own reference and can never decrement/release another
-        // live standby open's prepared ticket.
-        if let Err(error) = manager
-            .reserve_handoff_prepare_with_options(
-                volume_id,
-                backend_class,
-                locator,
-                &options,
-                operation_id,
-            )
-            .await
-        {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                reason: format!(
-                    "standby ticket verification failed for volume {volume_id}: {error}"
-                ),
-            });
-        }
-        let mut client = match StordClient::connect(&self.stord_socket).await {
-            Ok(client) => client,
-            Err(error) => {
-                // Drop this attempt's reserved reference. If another live
-                // standby open exists it remains counted and keeps the ticket.
-                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
-                    tracing::warn!(
-                        volume_id,
-                        error = %release_error,
-                        "standby ticket release after stord connect failure also failed"
-                    );
-                }
-                return Err(error);
-            }
-        };
-        match client
-            .open_volume_with_options(
-                volume_id,
-                backend_class,
-                locator,
-                options,
-                None,
-                true,
-                Some(operation_id),
-            )
-            .await
-        {
-            Ok(opened) => {
-                // The reservation taken at acquisition becomes the live
-                // standby open reference; do not count it a second time.
-                Ok(opened)
-            }
-            Err(error) => {
-                // No standby handle exists: drop only this attempt's reserved
-                // reference. When no other open remains this releases the
-                // prepared ticket (and never touches the source's E witness).
-                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
-                    tracing::warn!(
-                        volume_id,
-                        error = %release_error,
-                        "standby ticket release after failed open also failed"
-                    );
-                }
-                Err(error)
-            }
-        }
+        self.open_volume_standby_inner(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    async fn open_volume_standby_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        self.open_volume_standby_inner(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            attachment_id,
+        )
+        .await
     }
 
     async fn promote_standby_volume(
@@ -2133,7 +2231,10 @@ mod tests {
         resize_calls: Arc<StdMutex<Vec<stord_proto::ResizeVolumeRequest>>>,
         resize_response: Arc<StdMutex<Option<stord_proto::Result>>>,
         pending_online_resize_claims: Arc<StdMutex<Vec<String>>>,
+        open_requests: Arc<StdMutex<Vec<stord_proto::OpenVolumeRequest>>>,
         open_error: Arc<StdMutex<Option<String>>>,
+        open_handle_override: Arc<StdMutex<Option<String>>>,
+        close_error: Arc<StdMutex<Option<String>>>,
     }
 
     #[tonic::async_trait]
@@ -2192,11 +2293,24 @@ mod tests {
             &self,
             req: Request<stord_proto::OpenVolumeRequest>,
         ) -> Result<Response<stord_proto::OpenVolumeResponse>, Status> {
+            let inner = req.into_inner();
+            self.open_requests.lock().unwrap().push(inner.clone());
+            self.leases.lock().unwrap().push(inner.lease.clone());
             if let Some(message) = self.open_error.lock().unwrap().clone() {
                 return Err(Status::unavailable(message));
             }
-            let inner = req.into_inner();
-            self.leases.lock().unwrap().push(inner.lease.clone());
+            let attachment_handle = self
+                .open_handle_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    if inner.attachment_id.is_empty() {
+                        "handle-1".to_string()
+                    } else {
+                        inner.attachment_id.clone()
+                    }
+                });
             Ok(Response::new(stord_proto::OpenVolumeResponse {
                 result: Some(stord_proto::Result {
                     status: "ok".to_string(),
@@ -2204,7 +2318,7 @@ mod tests {
                     human_summary: String::new(),
                 }),
                 volume_id: inner.volume_id,
-                attachment_handle: "handle-1".to_string(),
+                attachment_handle,
                 export_kind: String::new(),
                 export_path: String::new(),
             }))
@@ -2252,6 +2366,9 @@ mod tests {
                 "close:{}:{}",
                 inner.volume_id, inner.attachment_handle
             ));
+            if let Some(message) = self.close_error.lock().unwrap().clone() {
+                return Err(Status::unavailable(message));
+            }
             self.sessions.lock().unwrap().retain(|session| {
                 !(session.volume_id == inner.volume_id
                     && session.attachment_handle == inner.attachment_handle)
@@ -3090,6 +3207,338 @@ mod tests {
         ) -> Result<bool, ChvError> {
             Ok(true)
         }
+    }
+
+    /// #1396: destination standby opens carrying the VM definition's explicit
+    /// durable attachment identity must forward that id to stord while still
+    /// opening with `standby=true` and no lease grant. A failed duplicate
+    /// explicit-id open must only drop its own reserved reference and must
+    /// leave the live standby open's prepared ticket/cached hint intact.
+    #[tokio::test]
+    async fn standby_open_with_attachment_forwards_explicit_id_and_preserves_ticket_release_semantics(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(StandbyOpenAuthority::default());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let opts = HashMap::new();
+        let locator = "/mnt/chv-shared/vol-1.img";
+        let attachment_id = "disk-shared-7";
+        let sink = RecordingStord::default();
+        let open_requests = sink.open_requests.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                locator,
+                opts.clone(),
+                Some("op-standby-1"),
+                Some(attachment_id),
+            )
+            .await
+            .expect("explicit-id standby open establishes the live prepared open");
+        {
+            let requests = open_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.volume_id, "vol-1");
+            assert_eq!(request.attachment_id, attachment_id);
+            assert!(request.standby, "standby open must keep standby=true");
+            assert!(
+                request.lease.is_none(),
+                "standby open must not present a write lease grant"
+            );
+            assert_eq!(
+                request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+                Some("op-standby-1")
+            );
+        }
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        let live_hint_identity = cache.lock().await.volume_leases.get("vol-1").map(|hint| {
+            (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )
+        });
+        assert_eq!(
+            live_hint_identity,
+            Some(("node-1".to_string(), 8, true, locator.to_string())),
+            "the explicit-id standby open persisted the prepared ticket"
+        );
+        assert!(authority.releases.lock().unwrap().is_empty());
+
+        // A duplicate explicit-id open whose stord refusal fails must only
+        // abandon its own reserved reference, not the live open's ticket.
+        let failing_sink = RecordingStord::default();
+        let failing_requests = failing_sink.open_requests.clone();
+        *failing_sink.open_error.lock().unwrap() = Some("open refused".to_string());
+        let failing_socket = spawn_recording_stord(&dir, failing_sink).await;
+        let failing_open =
+            AgentResourceController::new(failing_socket, dir.path().join("nwd.sock"))
+                .with_volume_leases(manager.clone());
+        failing_open
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                locator,
+                opts,
+                Some("op-standby-2"),
+                Some(attachment_id),
+            )
+            .await
+            .expect_err("duplicate explicit-id standby open with stord refusal must fail");
+        {
+            let requests = failing_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].attachment_id, attachment_id);
+            assert!(requests[0].standby);
+            assert!(requests[0].lease.is_none());
+        }
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(manager.has_prepared_open("vol-1"));
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "a failed duplicate explicit-id open must not release the live CP ticket"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").map(|hint| (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )),
+            live_hint_identity,
+            "a failed duplicate explicit-id open must not clear the live prepared hint"
+        );
+
+        // The original live explicit-id open still owns the only reference
+        // and releases the ticket exactly once when it closes.
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect("closing the live standby open releases its ticket");
+        assert_eq!(manager.prepared_open_count("vol-1"), 0);
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 8, REASON_VM_DELETE.to_string())]
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    /// #1396: an explicit-id standby open that receives a different handle
+    /// from stord must never return success. It closes the returned handle
+    /// (releasing only that attempt's reservation through close_volume), keeps
+    /// any other live standby open's prepared ticket intact, and returns a
+    /// typed fail-closed conflict.
+    #[tokio::test]
+    async fn standby_open_with_explicit_id_mismatch_closes_returned_handle_without_double_release()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(StandbyOpenAuthority::default());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let opts = HashMap::new();
+        let locator = "/mnt/chv-shared/vol-1.img";
+        let expected_attachment_id = "disk-shared-7";
+        let live_sink = RecordingStord::default();
+        let live_socket = spawn_recording_stord(&dir, live_sink).await;
+        let live_controller =
+            AgentResourceController::new(live_socket, dir.path().join("nwd.sock"))
+                .with_volume_leases(manager.clone());
+        let (_volume_id, live_handle, _export_path) = live_controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                locator,
+                opts.clone(),
+                Some("op-standby-live"),
+                Some(expected_attachment_id),
+            )
+            .await
+            .expect("live explicit-id standby open succeeds");
+        assert_eq!(live_handle, expected_attachment_id);
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        let live_hint_identity = cache.lock().await.volume_leases.get("vol-1").map(|hint| {
+            (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )
+        });
+        assert_eq!(
+            live_hint_identity,
+            Some(("node-1".to_string(), 8, true, locator.to_string()))
+        );
+        assert!(authority.releases.lock().unwrap().is_empty());
+
+        let mismatch_sink = RecordingStord::default();
+        let mismatch_requests = mismatch_sink.open_requests.clone();
+        let mismatch_events = mismatch_sink.events.clone();
+        *mismatch_sink.open_handle_override.lock().unwrap() =
+            Some("stord-returned-wrong-handle".to_string());
+        let mismatch_socket = spawn_recording_stord(&dir, mismatch_sink).await;
+        let mismatch_controller =
+            AgentResourceController::new(mismatch_socket, dir.path().join("nwd.sock"))
+                .with_volume_leases(manager.clone());
+        let error = mismatch_controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                locator,
+                opts,
+                Some("op-standby-mismatch"),
+                Some(expected_attachment_id),
+            )
+            .await
+            .expect_err("mismatched explicit-id standby handle must never return success");
+        match &error {
+            ChvError::Conflict { resource, id } => {
+                assert_eq!(resource, "standby volume attachment handle");
+                assert!(
+                    id.contains("stord-returned-wrong-handle")
+                        && id.contains(expected_attachment_id),
+                    "conflict must preserve both identities: {id}"
+                );
+            }
+            other => panic!("expected typed Conflict, got {other:?}"),
+        }
+        {
+            let requests = mismatch_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].attachment_id, expected_attachment_id);
+            assert!(requests[0].standby);
+            assert!(requests[0].lease.is_none());
+        }
+        assert_eq!(
+            mismatch_events.lock().unwrap().as_slice(),
+            ["close:vol-1:stord-returned-wrong-handle".to_string()],
+            "the mismatched returned handle must be closed (and never attached)"
+        );
+        // The failed mismatch attempt released only its own reservation: the
+        // live duplicate standby open still owns the prepared ticket.
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(manager.has_prepared_open("vol-1"));
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "closing a mismatch while another standby open lives must not release the ticket"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").map(|hint| (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )),
+            live_hint_identity
+        );
+
+        // Closing the remaining live open releases the ticket exactly once.
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect("closing the live standby open releases its ticket");
+        assert_eq!(manager.prepared_open_count("vol-1"), 0);
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 8, REASON_VM_DELETE.to_string())],
+            "mismatch cleanup plus live close must release the CP ticket exactly once"
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
+    }
+
+    /// #1396: if closing a mismatched explicit standby handle fails, the
+    /// returned error must preserve both the identity mismatch and the cleanup
+    /// failure. The reserved live reference/ticket stays visible for later
+    /// cleanup because the stord session may still exist.
+    #[tokio::test]
+    async fn standby_open_with_explicit_id_mismatch_close_failure_preserves_both_causes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(StandbyOpenAuthority::default());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let opts = HashMap::new();
+        let locator = "/mnt/chv-shared/vol-1.img";
+        let expected_attachment_id = "disk-shared-7";
+        let sink = RecordingStord::default();
+        let events = sink.events.clone();
+        *sink.open_handle_override.lock().unwrap() =
+            Some("stord-returned-wrong-handle".to_string());
+        *sink.close_error.lock().unwrap() = Some("close refused".to_string());
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        let error = controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                locator,
+                opts,
+                Some("op-standby-mismatch-close-fail"),
+                Some(expected_attachment_id),
+            )
+            .await
+            .expect_err("mismatch with failed close must fail closed");
+        match &error {
+            ChvError::BackendUnavailable { backend, reason } => {
+                assert_eq!(backend, "stord");
+                assert!(
+                    reason.contains("stord-returned-wrong-handle")
+                        && reason.contains(expected_attachment_id)
+                        && reason.contains("close refused")
+                        && reason.contains("may leak"),
+                    "cleanup failure must preserve mismatch, close cause, and leak risk: {reason}"
+                );
+            }
+            other => {
+                panic!("expected BackendUnavailable preserving cleanup failure, got {other:?}")
+            }
+        }
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["close:vol-1:stord-returned-wrong-handle".to_string()],
+            "the failed close attempt must still target the mismatched handle"
+        );
+        // close_volume did not release after a failed close: the session may
+        // still hold the export, so the reservation/ticket remain for cleanup.
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(manager.has_prepared_open("vol-1"));
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect("explicit cleanup after the failed close releases the ticket");
+        assert_eq!(manager.prepared_open_count("vol-1"), 0);
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 8, REASON_VM_DELETE.to_string())]
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
     }
 
     /// A failed duplicate standby open must only abandon its own reserved
