@@ -1007,12 +1007,22 @@ call:
   plaintext retry occurs. Logs identify role/stage/peer/classification without
   PEM bodies or private keys.
 - **Qualification gap:** unit/integration/wire tests are present, but the
-  nested-KVM packet-capture qualification (shared-storage and `local_precopy`
-  tcp paths, TLS records/no plaintext guest memory, mismatched-CA handshake,
+  nested-KVM packet-capture qualification for the Core-managed shared-storage
+  path (TLS records/no plaintext guest memory, mismatched-CA handshake,
   rotation isolation) has not been recorded; see
   [`docs/evidence/migration-memory-stream-tls-1246.md`](evidence/migration-memory-stream-tls-1246.md).
-  Do not claim encrypted migration qualification until that evidence exists and
-  is reviewed.
+  Per the approved 2026-12-31 issue #1399 limitation decision
+  ([approved disposition](plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
+  Core-managed pause-first `local_precopy` is out of current Core-managed
+  qualification scope; the separate `local_precopy` `tcp:` leg is not a
+  prerequisite for shared-storage qualification, #1246 closure, or a
+  conditional pin decision, but `local_precopy` `tcp:` TLS remains explicitly
+  unqualified/blocked with no encrypted-migration claim and shared-storage
+  evidence does not substitute for it. `unix:` legacy remains
+  unchanged/unqualified. Do not claim encrypted migration qualification for
+  the shared-storage path until its evidence exists and is reviewed, or for
+  `local_precopy` `tcp:` without its own separately recorded evidence and
+  ADR/security decision.
 
 ---
 

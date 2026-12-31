@@ -63,17 +63,21 @@ for the smallest truthful increment that closes a named acceptance gap.
 | P5 | Hugepage slice 2 design/decomposition | `#1256` | Valuable but cross-layer and likely migration/proto carrier work. | Design host inventory, durable reservations, restore/migration preservation, destination preflight before any implementation PR. |
 | P6 | Larger design-first/epic lanes | `#1204`, `#1255`, `#1257`, `#1261`, E-series, `#1050`, `#1051`, `#1024`, `#1028` | Too large, high risk, decision-blocked, or explicitly post-stable. | Keep out of fast-spicy waves until prerequisites are decided. |
 
-**2026-12-31 scope note (proposed, pending maintainer approval):** the
-[proposed issue #1399 Core `local_precopy` limitation and Q1/W1.3 scope
+**2026-12-31 scope note (approved and effective 2026-12-31):** the
+[approved issue #1399 Core `local_precopy` limitation and Q1/W1.3 scope
 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
-would track `local_precopy` `tcp:` separately as unqualified/blocked and not a
-shared-storage prerequisite after maintainer approval and required ADR-056 §11
-/ cluster spec §14 item 6 / contract amendment (or accepted limitation
-disposition); `#1246` closure still requires the separate evidence or accepted
-limitation disposition. The `#1246` row and P2 lane above are preserved as
-historical/current-acceptance text as of their date and remain in force until
-that approval/amendment is recorded; this note does not rewrite historical
-evidence.
+(approved by maintainer `senolcolak`,
+[decision comment](https://github.com/o3kio/chv/issues/1399#issuecomment-8266932078))
+records Core-managed pause-first `local_precopy` as out of current
+Core-managed qualification scope and tracks `local_precopy` `tcp:` separately
+as unqualified/blocked with no encrypted-migration claim, not a shared-storage
+prerequisite; the authoritative ADR-056 §11 / cluster spec §14 item 6 /
+contract §3.5/§11 item 6 amendments are recorded in the 2026-12-31 docs PR.
+`#1246` closure no longer requires the separate `local_precopy` evidence under
+this accepted limitation but remains open/unqualified until its other gates
+pass; open follow-up #1416 tracks the `receiver_url` CLI/BFF carrier. The
+`#1246` row and P2 lane above are preserved as historical/current-acceptance
+text as of their date; this note does not rewrite historical evidence.
 
 ## 3. Selected lane: `#1253` boot-identity reuse evidence
 

@@ -604,12 +604,24 @@ is unchanged and owned by
    with source `Running`/resumable and attributable logs; rotation during an
    in-flight migration does not break its pinned snapshot; `unix:` same-node
    migration remains unchanged; D-CL7 isolation is still enforced with no
-   toggle/downgrade. The `local_precopy` (pause-first disk+memory) `tcp:` path
-   requires its own separate nested-KVM evidence with the same checks and
-   no-plaintext packet capture; shared-storage evidence does not substitute for
-   it, and until it is recorded `local_precopy` `tcp:` TLS remains explicitly
+   toggle/downgrade. Per the approved 2026-12-31 issue #1399 limitation
+   decision
+   ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
+   Core-managed pause-first `local_precopy` is out of current Core-managed
+   qualification scope and the separate `local_precopy` (pause-first
+   disk+memory) `tcp:` leg is not a prerequisite for Core-managed
+   `shared_storage_memory` qualification, #1246 closure, or a conditional pin
+   decision. The `local_precopy` `tcp:` path itself requires its own separate
+   nested-KVM evidence with the same checks and no-plaintext packet capture if
+   it is ever claimed; shared-storage evidence does not substitute for it, and
+   until it is recorded `local_precopy` `tcp:` TLS remains explicitly
    unqualified/blocked with no encrypted-migration claim covering that path.
-   Keep #1246 open without this evidence.
+   Any future Core-managed `local_precopy` support or encrypted-migration claim
+   for that path requires a separate ADR/security decision, implementation, and
+   qualification plan. `unix:` legacy remains unchanged/unqualified and
+   end-to-end legacy CLI/BFF proof remains blocked by #1416/out of current
+   scope. Keep #1246 open until its other shared-storage/D-CL7/security/
+   advisory/provenance/independent-review/approval gates pass.
 
 ## 15. Open questions
 

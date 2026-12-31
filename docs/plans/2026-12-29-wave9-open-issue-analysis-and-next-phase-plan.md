@@ -428,17 +428,21 @@ Only after all six legs pass:
   cleanup/orphan sweep, unchanged `unix:`, and live CP-orchestrated
   preflight/journal/rotation/CSR ordering plus remaining ADR-056 refusal-matrix
   items where lab supports them.
-  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
-    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
-    would track `local_precopy` `tcp:` separately as unqualified/blocked and
-    not a shared-storage prerequisite after maintainer approval and required
-    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
-    limitation disposition); `#1246` closure still requires the separate
-    evidence or accepted limitation disposition. This historical/current
-    acceptance text above remains in force until that approval/amendment is
-    recorded and does not rewrite historical evidence; `unix:` unchanged is
-    satisfied by existing automated/legacy regression evidence, not a
-    Core-managed full-stack leg.
+  - **2026-12-31 scope note (approved and effective 2026-12-31):** the
+    [approved issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    (approved by maintainer `senolcolak`,
+    [decision comment](https://github.com/o3kio/chv/issues/1399#issuecomment-8266932078))
+    records Core-managed pause-first `local_precopy` as out of current
+    Core-managed qualification scope and tracks `local_precopy` `tcp:` separately
+    as unqualified/blocked with no encrypted-migration claim, not a shared-storage
+    prerequisite; the authoritative ADR-056 §11 / cluster spec §14 item 6 /
+    contract §3.5/§11 item 6 amendments are recorded in the 2026-12-31 docs PR.
+    `#1246` closure no longer requires the separate `local_precopy` evidence under
+    this accepted limitation but remains open/unqualified until its other gates
+    pass; open follow-up #1416 tracks the `receiver_url` CLI/BFF carrier. This
+    historical/current acceptance text above is preserved as of its date and does
+    not rewrite historical evidence; `unix:` unchanged is satisfied by existing
+    automated/legacy regression evidence, not a Core-managed full-stack leg.
 - No migration; high-risk disclosure mandatory. `--seccomp false/log/errno`
   remains forbidden. `#1246` stays open until criteria pass; no capability or
   migration-qualification claim beyond recorded evidence.
