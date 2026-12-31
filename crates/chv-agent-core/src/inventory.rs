@@ -2,7 +2,7 @@ use chv_config::{AgentAuthorityMode, AgentGrpcConfig};
 use control_plane_node_api::control_plane_node_api as proto;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::stord_backend::StordBackendInfo;
 
@@ -75,9 +75,15 @@ pub struct InventoryReporter {
     /// address is never substituted.
     migration_advertise_addr: Option<std::net::Ipv4Addr>,
     /// E03 `[network]` declaration. Advertised as `vlan-access` in
-    /// `network_capabilities` when enabled so placement can schedule VLAN
-    /// networks only on nodes whose nwd realizes them.
+    /// `network_capabilities` only when enabled, at least one uplink is
+    /// declared, and the host kernel can actually realize 8021q VLAN links, so
+    /// placement can schedule VLAN networks only on nodes whose nwd realizes
+    /// them.
     network_features: chv_config::NetworkFeatures,
+    /// Read-only probe of kernel 8021q VLAN support (#1398). Production uses
+    /// [`probe_vlan_8021q_support`]; tests inject a deterministic answer so
+    /// capability assertions do not depend on the CI host's kernel modules.
+    vlan_support_probe: Arc<dyn Fn() -> bool + Send + Sync>,
     /// ADR-056 migration TLS identity paths for the active generation. Shared
     /// so rotation can update the paths without rebuilding the reporter;
     /// inventory reads and reports only public certificate metadata.
@@ -113,6 +119,7 @@ impl InventoryReporter {
             agent_grpc: None,
             migration_advertise_addr: None,
             network_features: chv_config::NetworkFeatures::default(),
+            vlan_support_probe: Arc::new(chv_common::vlan_support::probe_vlan_8021q_support),
             migration_tls_paths: Arc::new(RwLock::new(None)),
             compute_reservation_support: false,
             live_compute_update_support: false,
@@ -143,11 +150,22 @@ impl InventoryReporter {
     }
 
     /// Set the agent's `[network]` declaration (E03). When VLAN access mode is
-    /// enabled the inventory advertises `vlan-access`; otherwise it does not,
+    /// enabled, an uplink is declared, and the kernel probe proves 8021q VLAN
+    /// support, the inventory advertises `vlan-access`; otherwise it does not,
     /// so a VLAN-scoped network is never placed on a node that cannot realize
     /// it.
     pub fn with_network_features(mut self, features: chv_config::NetworkFeatures) -> Self {
         self.network_features = features;
+        self
+    }
+
+    /// Override the host 8021q VLAN support probe (#1398). Production uses the
+    /// read-only host probe; tests inject a deterministic result.
+    pub fn with_vlan_support_probe(
+        mut self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.vlan_support_probe = Arc::new(probe);
         self
     }
 
@@ -282,14 +300,25 @@ impl InventoryReporter {
         // A node always realizes ordinary bridge networks (nwd has done so
         // since before E03), so advertise that truthfully instead of leaving
         // placement to guess. `vlan-access` is advertised only when the
-        // operator both enabled the gate and declared at least one uplink:
-        // with no uplink nwd has nowhere to realize a VLAN network, so
-        // advertising the class would let placement schedule it and fail
+        // operator both enabled the gate, declared at least one uplink, AND
+        // the host kernel can actually create 8021q VLAN links (#1398): with
+        // no uplink nwd has nowhere to realize a VLAN network, and without
+        // 8021q `ip link add ... type vlan` fails with "Unknown device type",
+        // so advertising the class would let placement schedule it and fail
         // after commit. A declared uplink also advertises its name so the
         // control plane can refuse a network that names an uplink this node
         // does not have.
         let mut network_capabilities = vec!["bridge".to_string()];
-        if self.network_features.vlan.enabled && !self.network_features.uplinks.is_empty() {
+        let vlan_declared =
+            self.network_features.vlan.enabled && !self.network_features.uplinks.is_empty();
+        let vlan_supported = vlan_declared && (self.vlan_support_probe)();
+        if vlan_declared && !vlan_supported {
+            debug!(
+                "network.vlan is enabled with declared uplinks but host 8021q VLAN support \
+                 could not be proven; withholding vlan-access capability"
+            );
+        }
+        if vlan_supported {
             network_capabilities.push("vlan-access".to_string());
             for uplink in &self.network_features.uplinks {
                 network_capabilities.push(format!("vlan-uplink:{}", uplink.name.trim()));
@@ -989,50 +1018,55 @@ mod tests {
         assert_eq!(inventory.storage_classes, vec!["lvm"]);
     }
 
-    #[test]
-    fn network_capabilities_advertise_vlan_access_and_declared_uplink_mtus() {
+    fn vlan_features(enabled: bool, with_uplinks: bool) -> chv_config::NetworkFeatures {
         use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
 
+        NetworkFeatures {
+            vlan: FeatureGate { enabled },
+            uplinks: if with_uplinks {
+                vec![
+                    NetworkUplinkConfig {
+                        name: "bond0".to_string(),
+                        roles: vec!["tenant".to_string()],
+                        mtu: Some(9000),
+                    },
+                    NetworkUplinkConfig {
+                        name: "eno2".to_string(),
+                        roles: vec!["migration".to_string()],
+                        mtu: None,
+                    },
+                ]
+            } else {
+                vec![]
+            },
+            default_uplink: None,
+            reserved_interfaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn network_capabilities_advertise_vlan_access_and_declared_uplink_mtus() {
         // A node always realizes bridge networks; access-mode is fail-closed
         // until the operator enables it.
-        let off = InventoryReporter::new("n", "h").build_inventory();
+        let off = InventoryReporter::new("n", "h")
+            .with_vlan_support_probe(|| true)
+            .build_inventory();
         assert_eq!(off.network_capabilities, vec!["bridge"]);
 
         // Gate on but no declared uplinks: access-mode is NOT advertised.
         // nwd has nowhere to realize a VLAN network, so advertising the class
         // would let placement schedule it and fail after commit (E03 M2).
-        let enabled = NetworkFeatures {
-            vlan: FeatureGate { enabled: true },
-            uplinks: vec![],
-            default_uplink: None,
-            reserved_interfaces: Vec::new(),
-        };
         let on = InventoryReporter::new("n", "h")
-            .with_network_features(enabled)
+            .with_network_features(vlan_features(true, false))
+            .with_vlan_support_probe(|| true)
             .build_inventory();
         assert_eq!(on.network_capabilities, vec!["bridge"]);
 
         // Declared MTUs are advertised verbatim; an undeclared uplink MTU is
         // never invented (migration preflight fails closed on a missing fact).
-        let with_uplinks = NetworkFeatures {
-            vlan: FeatureGate { enabled: true },
-            uplinks: vec![
-                NetworkUplinkConfig {
-                    name: "bond0".to_string(),
-                    roles: vec!["tenant".to_string()],
-                    mtu: Some(9000),
-                },
-                NetworkUplinkConfig {
-                    name: "eno2".to_string(),
-                    roles: vec!["migration".to_string()],
-                    mtu: None,
-                },
-            ],
-            default_uplink: None,
-            reserved_interfaces: Vec::new(),
-        };
         let advertised = InventoryReporter::new("n", "h")
-            .with_network_features(with_uplinks)
+            .with_network_features(vlan_features(true, true))
+            .with_vlan_support_probe(|| true)
             .build_inventory();
         assert_eq!(
             advertised.network_capabilities,
@@ -1044,6 +1078,24 @@ mod tests {
                 "vlan-uplink:bond0:mtu=9000"
             ]
         );
+    }
+
+    #[test]
+    fn network_capabilities_withhold_vlan_when_8021q_support_is_unproven() {
+        // #1398: enabled gate + declared uplinks is not enough when the host
+        // cannot create 8021q VLAN links; fail closed to bridge only.
+        let unsupported = InventoryReporter::new("n", "h")
+            .with_network_features(vlan_features(true, true))
+            .with_vlan_support_probe(|| false)
+            .build_inventory();
+        assert_eq!(unsupported.network_capabilities, vec!["bridge"]);
+
+        // Disabled gate stays bridge-only even when the kernel supports VLANs.
+        let disabled = InventoryReporter::new("n", "h")
+            .with_network_features(vlan_features(false, true))
+            .with_vlan_support_probe(|| true)
+            .build_inventory();
+        assert_eq!(disabled.network_capabilities, vec!["bridge"]);
     }
 
     #[test]

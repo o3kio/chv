@@ -75,7 +75,7 @@ type PlannedVolumeRow = (
 
 /// The raw NIC/network projection preflight validates against ADR-032:
 /// `(network_id, class, nat_enabled, vni, migratable, dhcp_mode, mtu,
-/// l2_segment_id, vlan_id, uplink_iface)`.
+/// l2_segment_id, vlan_id, uplink_iface, role)`.
 type MigrationNicRow = (
     String,
     Option<String>,
@@ -87,6 +87,7 @@ type MigrationNicRow = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    String,
 );
 
 /// A volume the shared path will hand off.
@@ -1106,6 +1107,7 @@ pub(crate) async fn preflight_local_precopy_request(
             ),
         ));
     }
+    preflight_local_precopy_vlan_capabilities(pool, vm_id, source_node_id, dest_node_id).await?;
     crate::migration_tls::preflight_migration_tls(
         pool,
         policy,
@@ -1517,28 +1519,73 @@ pub(crate) async fn shared_preflight_for(
         }
     }
 
+    preflight_shared_storage_networks(
+        pool,
+        &target.vm_id,
+        &target.source_node_id,
+        &target.dest_node_id,
+    )
+    .await?;
+
+    // Migration network proof (D-CL7): both nodes must advertise a fresh
+    // address inside the operator-declared exclusive segment. No toggle.
+    let Some(cidr) = cidr else {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            "control plane has no [migration] network_cidr; shared-storage migration is refused",
+        ));
+    };
+    let now = now_ms();
+    let source_address = migration_address(pool, &target.source_node_id, cidr, now).await?;
+    let dest_address = migration_address(pool, &target.dest_node_id, cidr, now).await?;
+    if source_address == dest_address {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!(
+                "source and destination both advertise {source_address}; each node needs its \
+                 own migration address"
+            ),
+        ));
+    }
+
+    // ADR-056 §5: every TCP memory-stream migration requires both nodes to
+    // advertise native TLS support and fresh, trustworthy, unexpired migration
+    // identity material bound to their migration addresses. Read-only, before
+    // journaling or any side effect.
+    crate::migration_tls::preflight_migration_tls(
+        pool,
+        policy,
+        &target.source_node_id,
+        &target.dest_node_id,
+        source_address,
+        dest_address,
+        deadline_unix_ms,
+    )
+    .await?;
+
+    let generation = get_vm_generation(pool, &target.vm_id).await?;
+    Ok(SharedPlan {
+        volumes,
+        dest_address,
+        generation,
+    })
+}
+
+/// Read-only shared-storage migration-network preflight. Refuses overlay/NAT/
+/// CHV-DHCP and non-migratable networks and requires complete access-mode L2
+/// identity. Access-mode VLAN/uplinked networks additionally require both hosts
+/// to advertise `vlan-access` plus matching, sufficient declared uplink MTUs
+/// before any operation, migration, or staging side effect.
+async fn preflight_shared_storage_networks(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+    source_node_id: &str,
+    dest_node_id: &str,
+) -> Result<(), ChvError> {
+    let nic_rows = read_migration_nic_rows(pool, vm_id).await?;
     // Networks: access-mode/bridged only. Overlay, NAT, CHV DHCP and
     // non-migratable networks are refused, and a tagged network's L2 identity
     // must be complete (ADR-032 §3-§7).
-    let nic_rows: Vec<MigrationNicRow> = sqlx::query_as(
-        r#"SELECT vn.network_id, n.network_class,
-                  COALESCE(nds.nat_enabled, 0) != 0,
-                  COALESCE(n.vni, 0),
-                  COALESCE(n.migratable, 0),
-                  COALESCE(n.dhcp_mode, 'chv'),
-                  COALESCE(n.mtu, 1500),
-                  n.l2_segment_id, n.vlan_id, n.uplink_iface
-           FROM vm_nic_desired_state vn
-           JOIN networks n ON n.network_id = vn.network_id
-           LEFT JOIN network_desired_state nds ON nds.network_id = vn.network_id
-           WHERE vn.vm_id = ?"#,
-    )
-    .bind(&target.vm_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to read VM NICs: {e}"),
-    })?;
     for (
         network_id,
         _class,
@@ -1550,6 +1597,7 @@ pub(crate) async fn shared_preflight_for(
         l2_segment_id,
         vlan_id,
         uplink_iface,
+        _role,
     ) in &nic_rows
     {
         if *nat_enabled {
@@ -1614,6 +1662,132 @@ pub(crate) async fn shared_preflight_for(
         }
     }
 
+    preflight_vlan_access_and_uplink_mtus(pool, vm_id, source_node_id, dest_node_id, &nic_rows)
+        .await
+}
+
+/// Legacy pause-first (`local_precopy`) network preflight. It deliberately
+/// does not apply shared-storage-only migratability/NAT/overlay/CHV-DHCP
+/// restrictions: the contract keeps pause-first as the fallback for
+/// local-disk, NAT, overlay, passthrough, and non-shared-memory VMs. Only a
+/// NIC whose network is access-mode/VLAN needs host 8021q capability proof and
+/// matching, sufficient declared uplink MTUs on both migration endpoints.
+async fn preflight_local_precopy_vlan_capabilities(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+    source_node_id: &str,
+    dest_node_id: &str,
+) -> Result<(), ChvError> {
+    let nic_rows = read_migration_nic_rows(pool, vm_id).await?;
+    let access_mode_rows: Vec<MigrationNicRow> = nic_rows
+        .into_iter()
+        .filter(migration_nic_requires_vlan_access)
+        .collect();
+    preflight_vlan_access_and_uplink_mtus(
+        pool,
+        vm_id,
+        source_node_id,
+        dest_node_id,
+        &access_mode_rows,
+    )
+    .await
+}
+
+/// A network is access-mode when any definition-time field asserts that its L2
+/// is carried by a host NIC (ADR-032 §1-§2). A legacy host-local bridge/NAT/
+/// overlay network has every one of these at its migration default.
+fn migration_nic_requires_vlan_access(row: &MigrationNicRow) -> bool {
+    let (
+        _network_id,
+        class,
+        _nat_enabled,
+        _vni,
+        migratable,
+        _dhcp_mode,
+        _mtu,
+        l2_segment_id,
+        vlan_id,
+        uplink_iface,
+        role,
+    ) = row;
+    class
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|class| class.eq_ignore_ascii_case("vlan-access"))
+        || vlan_id.is_some()
+        || uplink_iface
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|uplink| !uplink.is_empty())
+        || l2_segment_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|segment| !segment.is_empty())
+        || *migratable != 0
+        || (!role.trim().is_empty() && !role.eq_ignore_ascii_case("tenant"))
+}
+
+async fn read_migration_nic_rows(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+) -> Result<Vec<MigrationNicRow>, ChvError> {
+    sqlx::query_as(
+        r#"SELECT vn.network_id, n.network_class,
+                  COALESCE(nds.nat_enabled, 0) != 0,
+                  COALESCE(n.vni, 0),
+                  COALESCE(n.migratable, 0),
+                  COALESCE(n.dhcp_mode, 'chv'),
+                  COALESCE(n.mtu, 1500),
+                  n.l2_segment_id, n.vlan_id, n.uplink_iface,
+                  COALESCE(n.role, 'tenant')
+           FROM vm_nic_desired_state vn
+           JOIN networks n ON n.network_id = vn.network_id
+           LEFT JOIN network_desired_state nds ON nds.network_id = vn.network_id
+           WHERE vn.vm_id = ?"#,
+    )
+    .bind(vm_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ChvError::Internal {
+        reason: format!("failed to read VM NICs: {e}"),
+    })
+}
+
+/// Access-mode VLAN/uplinked networks can be realized only when both hosts
+/// affirmatively advertise `vlan-access`. A host whose kernel lacks 8021q
+/// withholds that token (#1398); refuse before any destination dispatch or
+/// staging instead of letting nwd fail `ip link add ... type vlan`.
+async fn preflight_vlan_access_and_uplink_mtus(
+    pool: &chv_controlplane_store::StorePool,
+    vm_id: &str,
+    source_node_id: &str,
+    dest_node_id: &str,
+    nic_rows: &[MigrationNicRow],
+) -> Result<(), ChvError> {
+    if nic_rows.is_empty() {
+        return Ok(());
+    }
+    let source_caps = advertised_network_capabilities(pool, source_node_id).await?;
+    let dest_caps = advertised_network_capabilities(pool, dest_node_id).await?;
+    for (role, node_id, capabilities) in [
+        ("source", source_node_id, &source_caps),
+        ("destination", dest_node_id, &dest_caps),
+    ] {
+        let offers_vlan_access = capabilities
+            .iter()
+            .any(|cap| cap.trim().eq_ignore_ascii_case("vlan-access"));
+        if !offers_vlan_access {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "{role} node {node_id} does not advertise vlan-access; its host \
+                     cannot realize the access-mode VLAN/uplinked networks required by \
+                     vm {}",
+                    vm_id
+                ),
+            ));
+        }
+    }
     // ADR-032 §7: every migratable NIC network must fit the uplink MTU on
     // both hosts, and the two hosts must agree on that MTU. The facts come
     // from each node's `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`).
@@ -1621,99 +1795,54 @@ pub(crate) async fn shared_preflight_for(
     // not a live measurement: nwd checks the measured link MTU against the
     // network MTU at realize time and refuses a too-small uplink. An
     // undeclared MTU is never guessed; the migration fails closed.
-    if !nic_rows.is_empty() {
-        let source_uplinks = advertised_uplink_mtus(pool, &target.source_node_id).await?;
-        let dest_uplinks = advertised_uplink_mtus(pool, &target.dest_node_id).await?;
-        for (network_id, _class, _nat, _vni, _migratable, _dhcp, mtu, _segment, _vlan, uplink) in
-            &nic_rows
-        {
-            let Some(uplink) = uplink.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
-                continue;
-            };
-            let source_mtu = source_uplinks.get(uplink).copied();
-            let dest_mtu = dest_uplinks.get(uplink).copied();
-            let (Some(source_mtu), Some(dest_mtu)) = (source_mtu, dest_mtu) else {
-                return Err(refusal(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {network_id} uplink {uplink:?} has no declared MTU on the \
-                         source and destination; declare [network.uplinks].mtu on both hosts"
-                    ),
-                ));
-            };
-            if source_mtu != dest_mtu {
-                return Err(refusal(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {network_id} uplink {uplink:?} MTU differs between hosts: \
-                         source {source_mtu}, destination {dest_mtu}"
-                    ),
-                ));
-            }
-            if i64::from(source_mtu) < *mtu {
-                return Err(refusal(
-                    "MIGRATION_UNSUPPORTED_NETWORK",
-                    format!(
-                        "network {network_id} MTU {mtu} exceeds uplink {uplink:?} MTU \
-                         {source_mtu}; large frames would blackhole after migration"
-                    ),
-                ));
-            }
+    let source_uplinks = uplink_mtus_from_capabilities(&source_caps);
+    let dest_uplinks = uplink_mtus_from_capabilities(&dest_caps);
+    for (network_id, _class, _nat, _vni, _migratable, _dhcp, mtu, _segment, _vlan, uplink, _role) in
+        nic_rows
+    {
+        let Some(uplink) = uplink.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let source_mtu = source_uplinks.get(uplink).copied();
+        let dest_mtu = dest_uplinks.get(uplink).copied();
+        let (Some(source_mtu), Some(dest_mtu)) = (source_mtu, dest_mtu) else {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {network_id} uplink {uplink:?} has no declared MTU on the \
+                     source and destination; declare [network.uplinks].mtu on both hosts"
+                ),
+            ));
+        };
+        if source_mtu != dest_mtu {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {network_id} uplink {uplink:?} MTU differs between hosts: \
+                     source {source_mtu}, destination {dest_mtu}"
+                ),
+            ));
+        }
+        if i64::from(source_mtu) < *mtu {
+            return Err(refusal(
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                format!(
+                    "network {network_id} MTU {mtu} exceeds uplink {uplink:?} MTU \
+                     {source_mtu}; large frames would blackhole after migration"
+                ),
+            ));
         }
     }
-
-    // Migration network proof (D-CL7): both nodes must advertise a fresh
-    // address inside the operator-declared exclusive segment. No toggle.
-    let Some(cidr) = cidr else {
-        return Err(refusal(
-            "MIGRATION_NETWORK_UNISOLATED",
-            "control plane has no [migration] network_cidr; shared-storage migration is refused",
-        ));
-    };
-    let now = now_ms();
-    let source_address = migration_address(pool, &target.source_node_id, cidr, now).await?;
-    let dest_address = migration_address(pool, &target.dest_node_id, cidr, now).await?;
-    if source_address == dest_address {
-        return Err(refusal(
-            "MIGRATION_NETWORK_UNISOLATED",
-            format!(
-                "source and destination both advertise {source_address}; each node needs its \
-                 own migration address"
-            ),
-        ));
-    }
-
-    // ADR-056 §5: every TCP memory-stream migration requires both nodes to
-    // advertise native TLS support and fresh, trustworthy, unexpired migration
-    // identity material bound to their migration addresses. Read-only, before
-    // journaling or any side effect.
-    crate::migration_tls::preflight_migration_tls(
-        pool,
-        policy,
-        &target.source_node_id,
-        &target.dest_node_id,
-        source_address,
-        dest_address,
-        deadline_unix_ms,
-    )
-    .await?;
-
-    let generation = get_vm_generation(pool, &target.vm_id).await?;
-    Ok(SharedPlan {
-        volumes,
-        dest_address,
-        generation,
-    })
+    Ok(())
 }
 
-/// Resolve one node's advertised per-uplink MTUs from its inventory
-/// `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`, E03/ADR-032 §7).
-/// An absent row or an unrecognized entry is simply not a fact; callers fail
-/// closed when a required uplink is missing.
-async fn advertised_uplink_mtus(
+/// Read one node's advertised inventory `network_capabilities`. A missing row
+/// or malformed JSON is an empty list; callers fail closed when a required
+/// capability is missing.
+async fn advertised_network_capabilities(
     pool: &chv_controlplane_store::StorePool,
     node_id: &str,
-) -> Result<std::collections::HashMap<String, u32>, ChvError> {
+) -> Result<Vec<String>, ChvError> {
     let raw: Option<String> =
         sqlx::query_scalar("SELECT network_capabilities FROM node_inventory WHERE node_id = ?")
             .bind(node_id)
@@ -1722,12 +1851,21 @@ async fn advertised_uplink_mtus(
             .map_err(|e| ChvError::Internal {
                 reason: format!("failed to read network capabilities for {node_id}: {e}"),
             })?;
-    let mut result = std::collections::HashMap::new();
     let Some(raw) = raw else {
-        return Ok(result);
+        return Ok(Vec::new());
     };
-    let caps: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    for cap in caps {
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+/// Resolve a node's advertised per-uplink MTUs from its inventory
+/// `network_capabilities` (`vlan-uplink:<name>:mtu=<n>`, E03/ADR-032 §7).
+/// An unrecognized entry is simply not a fact; callers fail closed when a
+/// required uplink is missing.
+fn uplink_mtus_from_capabilities(
+    capabilities: &[String],
+) -> std::collections::HashMap<String, u32> {
+    let mut result = std::collections::HashMap::new();
+    for cap in capabilities {
         if let Some(rest) = cap.strip_prefix("vlan-uplink:") {
             if let Some((name, mtu)) = rest.rsplit_once(":mtu=") {
                 if let Ok(mtu) = mtu.parse::<u32>() {
@@ -1736,7 +1874,7 @@ async fn advertised_uplink_mtus(
             }
         }
     }
-    Ok(result)
+    result
 }
 
 /// Resolve and validate one node's advertised migration address.
@@ -5580,6 +5718,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_precopy_preserves_legacy_nat_and_overlay_pause_first_fallback() {
+        let pool = create_test_pool().await;
+        let _state = seed_valid_migration(&pool).await;
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state (nic_id, vm_id, network_id, mac_address, ip_address) \
+             VALUES ('nic-a', 'vm-a', 'net-a', '02:00:00:00:00:01', '10.0.0.5')",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach legacy NIC");
+        let policy = crate::migration_tls::test_support::test_policy();
+        let deadline = chv_common::now_unix_ms() + 60_000;
+
+        // Legacy host-local bridge defaults (migratable=0, chv DHCP, no VLAN):
+        // pause-first remains the documented fallback even though neither host
+        // advertises vlan-access.
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("legacy bridge must remain admissible for local_precopy");
+
+        // NAT is refused by shared-storage live migration, but pause-first is
+        // the contract fallback and must not be newly rejected here.
+        sqlx::query(
+            "INSERT INTO network_desired_state (network_id, desired_generation, nat_enabled) \
+             VALUES ('net-a', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("enable NAT");
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("NAT network must remain admissible for local_precopy");
+
+        // Overlay/VXLAN likewise stays on the pause-first fallback path.
+        sqlx::query("UPDATE network_desired_state SET nat_enabled = 0 WHERE network_id = 'net-a'")
+            .execute(&pool)
+            .await
+            .expect("disable NAT");
+        sqlx::query("UPDATE networks SET vni = 42 WHERE network_id = 'net-a'")
+            .execute(&pool)
+            .await
+            .expect("make overlay");
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("overlay network must remain admissible for local_precopy");
+    }
+
+    #[tokio::test]
+    async fn local_precopy_preflight_requires_vlan_access_on_source_and_destination() {
+        let pool = create_test_pool().await;
+        let _state = seed_valid_migration(&pool).await;
+        seed_access_mode_network(&pool, true).await;
+        let policy = crate::migration_tls::test_support::test_policy();
+        let deadline = chv_common::now_unix_ms() + 60_000;
+
+        // Source lacks vlan-access.
+        set_uplink_capabilities(&pool, "node-a", &["bridge"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        let err = preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect_err("local_precopy must refuse a source without vlan-access");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("source node node-a does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // Destination lacks vlan-access.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge"]).await;
+        let err = preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect_err("local_precopy must refuse a destination without vlan-access");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("destination node node-b does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // Both advertise it with matching, sufficient uplink MTU: admissible.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        preflight_local_precopy_request(
+            &pool,
+            Some(cidr()),
+            &policy,
+            "vm-a",
+            "node-a",
+            "node-b",
+            deadline,
+        )
+        .await
+        .expect("both hosts with vlan-access and matching MTU pass local_precopy preflight");
+    }
+
+    #[tokio::test]
     async fn shared_preflight_refuses_v1_boot_architecture_mismatch() {
         let pool = create_test_pool().await;
         let state = seed_valid_migration(&pool).await;
@@ -6120,7 +6416,46 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, Some(cidr()));
         seed_access_mode_network(&pool, true).await;
 
-        // No advertised MTU on either host: never guessed.
+        // #1398: a destination whose kernel lacks 8021q stops advertising
+        // vlan-access (and its uplink caps). Preflight must refuse with the
+        // typed network refusal before any destination dispatch/staging.
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge"]).await;
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a destination without vlan-access must refuse");
+        let text = err.to_string();
+        assert!(text.contains("MIGRATION_UNSUPPORTED_NETWORK"), "{text}");
+        assert!(
+            text.contains("destination node node-b does not advertise vlan-access"),
+            "{text}"
+        );
+
+        // The source must advertise it too.
+        set_uplink_capabilities(&pool, "node-a", &["bridge"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        let err = shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a source without vlan-access must refuse");
+        assert!(
+            err.to_string()
+                .contains("source node node-a does not advertise vlan-access"),
+            "{err}"
+        );
+
+        // Both advertise vlan-access but no uplink MTU: never guessed.
+        set_uplink_capabilities(&pool, "node-a", &["bridge", "vlan-access"]).await;
+        set_uplink_capabilities(&pool, "node-b", &["bridge", "vlan-access"]).await;
         let err = shared_preflight(&orchestrator, &state)
             .await
             .expect_err("an undeclared uplink MTU must refuse");
@@ -6145,15 +6480,30 @@ mod tests {
         assert!(err.to_string().contains("MTU differs"), "{err}");
 
         // Both 1500 but the network needs 9000.
-        set_uplink_capabilities(&pool, "node-a", &["vlan-uplink:eno1:mtu=1500"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["vlan-access", "vlan-uplink:eno1:mtu=1500"],
+        )
+        .await;
         let err = shared_preflight(&orchestrator, &state)
             .await
             .expect_err("a network MTU larger than the uplink must refuse");
         assert!(err.to_string().contains("exceeds uplink"), "{err}");
 
         // Both 9000: the migration is admissible.
-        set_uplink_capabilities(&pool, "node-a", &["vlan-uplink:eno1:mtu=9000"]).await;
-        set_uplink_capabilities(&pool, "node-b", &["vlan-uplink:eno1:mtu=9000"]).await;
+        set_uplink_capabilities(
+            &pool,
+            "node-a",
+            &["vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        set_uplink_capabilities(
+            &pool,
+            "node-b",
+            &["vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
         shared_preflight(&orchestrator, &state)
             .await
             .expect("matching, sufficient uplink MTUs pass preflight");

@@ -8119,6 +8119,59 @@ async fn seed_local_precopy_admission_fixture(pool: &StorePool) {
     }
 }
 
+async fn seed_vlan_migration_network(pool: &StorePool, vm_id: &str) {
+    sqlx::query(
+        "INSERT INTO networks \
+         (network_id, display_name, network_class, vlan_id, uplink_iface, l2_segment_id, \
+          mtu, dhcp_mode, migratable, role) \
+         VALUES ('net-vlan', 'net-vlan', 'vlan-access', 100, 'eno1', 'rack-a/leaf1', \
+                 9000, 'external', 1, 'tenant')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_nic_desired_state \
+         (nic_id, vm_id, network_id, mac_address, ip_address) \
+         VALUES ('nic-vlan', ?, 'net-vlan', '02:00:00:00:00:31', '10.30.0.31')",
+    )
+    .bind(vm_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_node_network_capabilities(pool: &StorePool, node_id: &str, caps: &[&str]) {
+    let json = serde_json::to_string(caps).unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, storage_classes, \
+          last_reported_at, network_capabilities) \
+         VALUES (?, 'x86_64', 8, 8589934592, '[\"nfs\"]', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?) \
+         ON CONFLICT(node_id) DO UPDATE SET network_capabilities = excluded.network_capabilities",
+    )
+    .bind(node_id)
+    .bind(json)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn migration_admission_side_effects(pool: &StorePool) -> (i64, i64, i64, i64, i64, String) {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations), \
+                (SELECT COUNT(*) FROM migrations), \
+                (SELECT COUNT(*) FROM audit_outbox), \
+                (SELECT COUNT(*) FROM volume_lease), \
+                (SELECT COUNT(*) FROM events), \
+                COALESCE((SELECT target_node_id FROM vm_desired_state WHERE vm_id = 'vm-656'), '')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 fn migrate_vm_request(
     node_id: &str,
     config: Option<proto::MigrationConfig>,
@@ -8648,6 +8701,83 @@ async fn test_lifecycle_migrate_vm_refuses_tls_preflight_before_journaling() {
                 "refusal {expected_code} must happen before operation/migration/audit journaling"
             );
         }
+    }
+}
+
+/// #1398: a host that cannot prove 8021q VLAN support withholds `vlan-access`.
+/// Both migration modes must refuse a tagged VM before journaling any
+/// operation/migration/audit row, lease/handoff ticket, event, or destination
+/// staging/tombstone side effect.
+#[tokio::test]
+async fn test_lifecycle_migrate_vm_refuses_unproven_vlan_capability_before_side_effects() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Shared,
+        LocalPrecopy,
+    }
+    for mode in [Mode::Shared, Mode::LocalPrecopy] {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        match mode {
+            Mode::Shared => {
+                seed_migration_fixture(&pool, "node-656-a").await;
+                seed_e09_shared_admission_fixture(&pool).await;
+            }
+            Mode::LocalPrecopy => seed_local_precopy_admission_fixture(&pool).await,
+        }
+        seed_vlan_migration_network(&pool, "vm-656").await;
+        set_node_network_capabilities(
+            &pool,
+            "node-656-a",
+            &["bridge", "vlan-access", "vlan-uplink:eno1:mtu=9000"],
+        )
+        .await;
+        // Destination node lacks vlan-access: its kernel cannot realize 8021q.
+        set_node_network_capabilities(&pool, "node-656-b", &["bridge"]).await;
+        let before = migration_admission_side_effects(&pool).await;
+
+        let service = lifecycle_service_for_migration_test(&pool)
+            .with_migration_network_cidr(Some("10.44.0.0/24".parse().unwrap()));
+        let config = match mode {
+            Mode::Shared => proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                ..Default::default()
+            },
+            Mode::LocalPrecopy => proto::MigrationConfig {
+                pause_first: true,
+                ..Default::default()
+            },
+        };
+        let err = service
+            .migrate_vm(migrate_vm_request("node-656-a", Some(config)), None)
+            .await
+            .expect_err("missing destination vlan-access must refuse admission");
+        match err {
+            ControlPlaneServiceError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, "MIGRATION_UNSUPPORTED_NETWORK", "{message}");
+                assert!(
+                    message.contains("destination node node-656-b does not advertise vlan-access"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected typed network refusal, got {other:?}"),
+        }
+        let after = migration_admission_side_effects(&pool).await;
+        assert_eq!(
+            after, before,
+            "VLAN capability refusal must occur before operation/migration/audit, \
+             volume handoff/staging, event, or desired-state tombstone side effects"
+        );
+        let expected_target = match mode {
+            Mode::Shared => "node-656-a",
+            Mode::LocalPrecopy => "",
+        };
+        assert_eq!(after, (0, 0, 0, 0, 0, expected_target.to_string()));
     }
 }
 

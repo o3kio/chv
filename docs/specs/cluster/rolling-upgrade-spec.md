@@ -191,9 +191,13 @@ fields and must not be asked to realize it.
 - `network.vlan.enabled` is default-off, so an N-1 agent cannot be driven into
   access mode by an upgraded CP unless the operator enables the gate.
 - The inventory advertises `vlan-access` and `vlan-uplink:<name>` only when the
-  gate is enabled and an uplink is declared. Placement therefore refuses an
-  access-mode request on a node whose agent has not advertised the capability,
-  instead of committing intent the agent cannot apply.
+  gate is enabled, an uplink is declared, and the host kernel proves 8021q VLAN
+  support (read-only module/sysfs/config probe, fail closed). Placement
+  therefore refuses an access-mode request on a node whose agent has not
+  advertised the capability, instead of committing intent the agent cannot
+  apply. Migration preflight also requires `vlan-access` on both hosts, and nwd
+  refuses a tagged topology pre-staging with `VLAN_UNSUPPORTED` if support is
+  unproven (#1398).
 - A CP-first upgrade must not strand legacy bridge networks. An N-1 agent
   persists an empty `network_capabilities` list and realizes only the
   historical bridge datapath. Placement reads an empty list as "legacy: bridge

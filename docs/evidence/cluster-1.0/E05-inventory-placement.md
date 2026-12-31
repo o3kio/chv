@@ -41,7 +41,7 @@ general scheduler; HA restart placement is E12.
 | least-allocated | lowest committed vCPU ratio, then memory ratio, then `node_id` ascending |
 | capacity | committed = `SUM` over `live_vms` using `COALESCE(vm_desired_state.target_node_id, vms.node_id)`; tombstones excluded; a live VM without a desired-state row fails placement closed instead of consuming zero |
 | storage | `node_offers_storage_class` (fail open on unreported classes) |
-| network | a requested `networks.network_class` is binding against a node's advertised list; an empty list means "legacy: bridge only", so a `bridge` network still places through a CP-first upgrade while `vlan-access`/a named uplink stay fail-closed until the agent advertises them (E03). An ambiguous network name that maps to different classes is a `400` rather than a silent drop |
+| network | a requested `networks.network_class` is binding against a node's advertised list; an empty list means "legacy: bridge only", so a `bridge` network still places through a CP-first upgrade while `vlan-access`/a named uplink stay fail-closed until the agent advertises them (E03). The agent advertises `vlan-access`/`vlan-uplink:*` only when the host's read-only 8021q capability probe proves support; a probe failure advertises only `bridge`, so placement refuses VLAN requests and leaves legacy/non-VLAN bridge placement unaffected (#1398). An ambiguous network name that maps to different classes is a `400` rather than a silent drop |
 | anti-affinity | hard; membership joined against `live_vms` so tombstoned VMs do not block |
 | freshness | one predicate in `chv-controlplane-types::cluster`: D-CL3 heartbeat (suspect >15 s, unreachable >30 s, strict `>`) plus the 45 s inventory bound, also used by E06 observability and the orchestrator |
 
@@ -94,6 +94,10 @@ The integration rows that matter:
 | `compare_and_set_commits_exactly_once` (store) | one winner; second writer `STALE_GENERATION` |
 | `committed_capacity_counts_live_vms_only` (store) | delete tombstones release capacity |
 | `vm_create_placement_row` (chvctl) | CLI `--placement least-allocated` + `--anti-affinity-group` reach the journal; `explicit` without `--node` is refused client-side |
+| `network_capabilities_withhold_vlan_when_8021q_support_is_unproven` (agent inventory) | gate on + declared uplinks still advertises only `bridge` when the shared 8021q probe reports false; disabled gate stays bridge-only |
+| `probe_unproven_bridge_only_node_places_legacy_bridge_and_refuses_vlan` (store) | a probe-false `bridge`-only inventory shape still places legacy bridge while `vlan-access` stays refused; no non-VLAN placement regression |
+| `probe_requires_alias_and_complete_dependency_closure_and_rejects_non_modules`, `probe_rejects_unconfined_module_paths_and_symlink_escape`, `probe_rejects_cmdline_and_all_modprobe_blocks_and_install_overrides`, `probe_supports_gzip_proc_config_builtin_vlan` (chv-common) | probe fails closed on missing/transitive dependencies or explicit closure metadata entries, `.sign`/unknown suffixes, absent/stale metadata, path/symlink escapes, `/proc/cmdline module_blacklist`, modprobe blacklist/install overrides (including `/etc/modprobe.conf` and `/usr/local/lib/modprobe.d`), and oversized gzip/plain configs, while accepting built-in `=y`; see E03 for full probe contract |
+| `tagged_topology_refuses_unsupported_8021q_before_staging`, `recovery_refuses_tagged_topology_without_8021q_probe_before_executor`, `existing_tagged_topology_replay_succeeds_when_probe_false`, `bridge_only_and_untagged_access_topologies_accept_when_probe_false` (nwd) | nwd refuses new tagged/active-tagged recovery with typed `VLAN_UNSUPPORTED` before staging/host mutation, while existing tagged replay, bridge-only, and untagged accept paths remain unaffected; see E03 |
 
 ## 4. Projection and clients
 
@@ -134,7 +138,19 @@ under E05 and are listed in the epic's test plan.
   facade/registry the control plane scrapes; the durable
   `placement_decisions` row remains the per-decision audit source.
 - The agent now advertises real `network_capabilities` when `network.vlan` is
-  enabled and uplinks are declared (`vlan-access`, `vlan-uplink:<name>`, and
-  `vlan-uplink:<name>:mtu=<n>`); with the gate off the list stays empty and a
-  request that names a non-null network class is still refused. Default
-  networks carry a null class and are unaffected.
+  enabled, uplinks are declared, and `chv_common::vlan_support` proves the
+  running host kernel can realize 8021q VLAN links (`vlan-access`,
+  `vlan-uplink:<name>`, and `vlan-uplink:<name>:mtu=<n>`); with the gate off
+  the list stays empty and a request that names a non-null network class is
+  still refused. With the gate on but probe support unproven (including
+  `CONFIG_VLAN_8021Q=m` without loadable module metadata/closure and explicit
+  `modules.dep` entries, `.ko.sign`, path escapes, `/proc/cmdline
+  module_blacklist`, modprobe blacklist or any `install 8021q` override,
+  oversized config, or stale/missing metadata), only `bridge` is advertised and
+  VLAN placement is refused fail-closed.
+  Default networks carry a null class and are unaffected. The probe is static
+  and read-only in the agent/nwd mount namespace; container or minimal-host
+  deployments must expose the matching host `/lib/modules` and config (or
+  `/proc/config.gz`) or modular VLAN support fails closed. Targeted review-fix
+  tests are listed in E03 §2/§3; they are not a production or multi-node
+  qualification claim and do not replace the unrun 3-node/5-node lanes above.

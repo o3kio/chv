@@ -16,6 +16,7 @@ hmac = "0.13"
 time = { workspace = true }
 jsonwebtoken = { workspace = true }
 aws-lc-rs = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

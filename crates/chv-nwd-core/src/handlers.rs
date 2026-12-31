@@ -87,6 +87,19 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// #1398: typed pre-staging refusal for a tagged access-mode topology on a
+/// host whose kernel cannot prove 8021q VLAN link support.
+fn vlan_unsupported_error(network_id: &str, vlan_id: u32, uplink_iface: &str) -> ChvError {
+    ChvError::Precondition {
+        code: "VLAN_UNSUPPORTED".to_string(),
+        reason: format!(
+            "network {network_id} requests VLAN {vlan_id} on uplink {uplink_iface:?} but this \
+             host kernel cannot realize 8021q VLAN links; install/enable the 8021q module and \
+             restart nwd, or disable network.vlan on this node"
+        ),
+    }
+}
+
 /// Ownership is nwd's local fact, not control-plane intent: the CP never
 /// sends `vlan_device_owned`. Carry the stored bit forward on a same-identity
 /// re-ensure so the idempotency comparison and the journal rewrite cannot
@@ -133,6 +146,11 @@ pub struct NetworkServiceImpl<E: NetworkExecutor> {
     /// the fail-closed empty configuration, so a composition that does not
     /// opt in refuses every access-mode VLAN request.
     network_features: chv_config::NetworkFeatures,
+    /// Read-only proof that this host kernel can realize 8021q VLAN links
+    /// (#1398). Production uses [`chv_common::vlan_support::probe_vlan_8021q_support`];
+    /// tests inject a deterministic answer so refusal behavior is independent
+    /// of the CI host's kernel modules.
+    vlan_support_probe: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Serialized per-network DHCP hosts-file persistence. Production uses the
     /// default state dir; tests can inject a tempdir store shared with the
     /// executor.
@@ -166,6 +184,7 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             policy_persist: AsyncMutex::new(()),
             fabric_ops: AsyncMutex::new(()),
             network_features: chv_config::NetworkFeatures::default(),
+            vlan_support_probe: Arc::new(chv_common::vlan_support::probe_vlan_8021q_support),
             dhcp: DhcpStore::default(),
             nic_ops: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             attachment_metadata: Arc::new(DashMap::new()),
@@ -206,6 +225,12 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
     /// declared uplinks, so every tagged/cluster request fails closed.
     pub fn set_network_features(&mut self, features: chv_config::NetworkFeatures) {
         self.network_features = features;
+    }
+
+    /// Override the host 8021q VLAN support probe (#1398). Production uses the
+    /// read-only host probe; tests inject a deterministic result.
+    pub fn set_vlan_support_probe(&mut self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        self.vlan_support_probe = Arc::new(probe);
     }
 
     /// Opt into the durable bridge-only topology journal. Production wiring
@@ -384,6 +409,40 @@ impl<E: NetworkExecutor> NetworkServiceImpl<E> {
             dir = %store.dir().display(),
             "recovering journaled network topologies"
         );
+
+        // #1398: prove 8021q support for every tagged topology that recovery
+        // will actually re-apply before invoking the executor at all. A
+        // partial recovery would leave host bridges/namespaces staged on a
+        // kernel that cannot create VLAN links. Gate-off replay is excluded
+        // because it preserves the existing datapath without re-applying it.
+        for spec in &specs {
+            if spec.fabric.is_some() {
+                continue;
+            }
+            let cluster_l2 = spec.vlan_id.is_some()
+                || spec.migratable
+                || !spec.l2_segment_id.trim().is_empty()
+                || !spec.uplink_iface.trim().is_empty()
+                || (!spec.role.trim().is_empty() && spec.role.trim() != "tenant");
+            if cluster_l2 && !self.network_features.vlan.enabled {
+                continue;
+            }
+            if let Some(vlan_id) = spec.vlan_id {
+                if !(self.vlan_support_probe)() {
+                    warn!(
+                        network_id = %spec.network_id,
+                        vlan_id,
+                        uplink = %spec.uplink_iface,
+                        "refusing to recover tagged topology: host kernel cannot prove 8021q VLAN support"
+                    );
+                    return Err(vlan_unsupported_error(
+                        &spec.network_id,
+                        vlan_id,
+                        &spec.uplink_iface,
+                    ));
+                }
+            }
+        }
 
         let mut failures = Vec::new();
         for spec in specs {
@@ -1309,6 +1368,23 @@ impl<E: NetworkExecutor> proto::network_service_server::NetworkService for Netwo
         // against the snapshot taken before the other operation landed.
         if _fabric_guard.is_some() {
             existing = self.topologies.get(&spec.network_id);
+        }
+        // #1398: a tagged access-mode topology needs the kernel 8021q link
+        // type. Refuse a new tagged ensure before any host command or journal
+        // write when support cannot be proven, so migration destination
+        // preparation fails with a typed refusal instead of a half-staged
+        // bridge/namespace after `ip link add ... type vlan` fails.
+        if let Some(vlan_id) = spec.vlan_id {
+            if existing.is_none() && !(self.vlan_support_probe)() {
+                warn!(
+                    network_id = %spec.network_id,
+                    vlan_id,
+                    uplink = %spec.uplink_iface,
+                    "refusing tagged topology: host kernel cannot prove 8021q VLAN support"
+                );
+                let e = vlan_unsupported_error(&spec.network_id, vlan_id, &spec.uplink_iface);
+                return Ok(Response::new(Self::err_result(&e)));
+            }
         }
         // Ownership is nwd's local fact, not control-plane intent: the CP
         // never sends `vlan_device_owned`. Carry the stored bit forward on a

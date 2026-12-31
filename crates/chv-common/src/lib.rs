@@ -144,6 +144,7 @@ pub mod migration_tuning;
 pub mod platform;
 pub mod restore_options;
 pub mod restore_pin;
+pub mod vlan_support;
 
 pub use boot::BootMode;
 pub use clock::{Clock, ManualClock, SystemClock};

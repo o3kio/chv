@@ -1824,6 +1824,322 @@ async fn gate_off_replay_preserves_an_access_topology_without_reapplying() {
     );
 }
 
+/// #1398: a host whose kernel cannot realize 8021q VLAN links must refuse a
+/// tagged topology pre-staging with a typed precondition and leave no
+/// topology/journal residue. Once support is proven, the same ensure applies.
+#[tokio::test]
+async fn tagged_topology_refuses_unsupported_8021q_before_staging() {
+    use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let table = Arc::new(TopologyTable::new());
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(MockExecutor),
+        table.clone(),
+        Arc::new(Metrics::new()),
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+    service.set_network_features(NetworkFeatures {
+        vlan: FeatureGate { enabled: true },
+        uplinks: vec![NetworkUplinkConfig {
+            name: "eno1".to_string(),
+            roles: vec!["tenant".to_string()],
+            mtu: Some(9000),
+        }],
+        default_uplink: None,
+        reserved_interfaces: Vec::new(),
+    });
+    service.set_vlan_support_probe(|| false);
+
+    let network_id = "net-vlan-unsupported";
+    let request = || {
+        TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(TopologySpec {
+                network_id: network_id.to_string(),
+                tenant_id: "t1".to_string(),
+                bridge_name: chv_common::bridge_name_for_network(network_id),
+                namespace_name: format!("ns-{network_id}"),
+                subnet_cidr: "10.30.0.0/24".to_string(),
+                gateway_ip: "10.30.0.1".to_string(),
+                vlan_id: Some(120),
+                uplink_iface: "eno1".to_string(),
+                l2_segment_id: "rack-a/leaf1".to_string(),
+                mtu: 9000,
+                dhcp_mode: "external".to_string(),
+                ..Default::default()
+            }),
+        })
+    };
+
+    let refusal = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(refusal.status, "OK");
+    assert_eq!(refusal.error_code, "FAILED_PRECONDITION");
+    assert!(
+        refusal.human_summary.contains("VLAN_UNSUPPORTED"),
+        "{refusal:?}"
+    );
+    assert!(refusal.human_summary.contains("8021q"), "{refusal:?}");
+    assert!(
+        table.get(network_id).is_none(),
+        "refusal must not leave a staged topology state"
+    );
+    assert!(
+        store.load(network_id).await.unwrap().is_none(),
+        "refusal must not journal a staged topology"
+    );
+
+    service.set_vlan_support_probe(|| true);
+    let accepted = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(accepted.status, "OK", "{accepted:?}");
+    assert!(table.get(network_id).is_some());
+    assert!(store.load(network_id).await.unwrap().is_some());
+}
+
+fn vlan_features() -> chv_config::NetworkFeatures {
+    use chv_config::{FeatureGate, NetworkFeatures, NetworkUplinkConfig};
+    NetworkFeatures {
+        vlan: FeatureGate { enabled: true },
+        uplinks: vec![NetworkUplinkConfig {
+            name: "eno1".to_string(),
+            roles: vec!["tenant".to_string()],
+            mtu: Some(9000),
+        }],
+        default_uplink: None,
+        reserved_interfaces: Vec::new(),
+    }
+}
+
+fn tagged_access_spec(network_id: &str) -> TopologySpec {
+    TopologySpec {
+        network_id: network_id.to_string(),
+        tenant_id: "t1".to_string(),
+        bridge_name: chv_common::bridge_name_for_network(network_id),
+        namespace_name: format!("ns-{network_id}"),
+        subnet_cidr: "10.30.0.0/24".to_string(),
+        gateway_ip: "10.30.0.1".to_string(),
+        vlan_id: Some(120),
+        uplink_iface: "eno1".to_string(),
+        l2_segment_id: "rack-a/leaf1".to_string(),
+        migratable: true,
+        mtu: 9000,
+        dhcp_mode: "external".to_string(),
+        ..Default::default()
+    }
+}
+
+fn recording_service_with_probe(
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+    active_mutations: Arc<std::sync::atomic::AtomicUsize>,
+    max_active_mutations: Arc<std::sync::atomic::AtomicUsize>,
+    table: Arc<TopologyTable>,
+    probe: impl Fn() -> bool + Send + Sync + 'static,
+) -> NetworkServiceImpl<RecordingExecutor> {
+    let mut service = NetworkServiceImpl::new(
+        Arc::new(RecordingExecutor {
+            calls,
+            recover_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_multi_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_firewall: false,
+            reject_nat: false,
+            attach_tap_created: true,
+            rollback_fails: false,
+            dhcp: None,
+            active_mutations,
+            max_active_mutations,
+            mutation_delay_ms: 0,
+            gates: Arc::new(ExecutorGates::default()),
+        }),
+        table,
+        Arc::new(Metrics::new()),
+    );
+    service.set_network_features(vlan_features());
+    service.set_vlan_support_probe(probe);
+    service
+}
+
+/// #1398: an already-applied tagged topology remains idempotently
+/// re-ensurable even if the host probe currently reports false. The refusal
+/// is for new staging, not for confirming durable state that already exists.
+#[tokio::test]
+async fn existing_tagged_topology_replay_succeeds_when_probe_false() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut service = recording_service_with_probe(
+        calls.clone(),
+        active.clone(),
+        max_active.clone(),
+        Arc::new(TopologyTable::new()),
+        || true,
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+    let spec = tagged_access_spec("net-replay-tagged");
+    let request = || {
+        TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(spec.clone()),
+        })
+    };
+
+    let first = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.status, "OK", "{first:?}");
+    assert!(store.load("net-replay-tagged").await.unwrap().is_some());
+    max_active.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    service.set_vlan_support_probe(|| false);
+    let replay = service
+        .ensure_network_topology(request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.status, "OK", "{replay:?}");
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "idempotent replay must not invoke the executor"
+    );
+    assert!(store.load("net-replay-tagged").await.unwrap().is_some());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// #1398: the probe gates only 8021q VLAN creation. Bridge-only and untagged
+/// access-mode topologies do not need `ip link add ... type vlan` and remain
+/// accepted when the probe reports false.
+#[tokio::test]
+async fn bridge_only_and_untagged_access_topologies_accept_when_probe_false() {
+    use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut service = recording_service_with_probe(
+        calls.clone(),
+        active,
+        max_active,
+        Arc::new(TopologyTable::new()),
+        || false,
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+
+    let bridge = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(bridge_only_spec("net-bridge-probe-false")),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bridge.status, "OK", "{bridge:?}");
+    assert!(store
+        .load("net-bridge-probe-false")
+        .await
+        .unwrap()
+        .is_some());
+
+    let untagged = TopologySpec {
+        vlan_id: None,
+        uplink_iface: "eno1".to_string(),
+        l2_segment_id: "rack-a/leaf1".to_string(),
+        migratable: true,
+        mtu: 9000,
+        dhcp_mode: "external".to_string(),
+        role: "tenant".to_string(),
+        ..bridge_only_spec("net-untagged-probe-false")
+    };
+    let untagged_result = service
+        .ensure_network_topology(TonicRequest::new(EnsureNetworkTopologyRequest {
+            meta: None,
+            topology: Some(untagged),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(untagged_result.status, "OK", "{untagged_result:?}");
+    assert!(store
+        .load("net-untagged-probe-false")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// #1398: recovery must not touch the host for a journaled tagged topology
+/// when 8021q support is unproven. It returns the typed precondition before
+/// any executor call, leaves the journal intact, and does not rebuild the
+/// in-memory table as if the topology had been applied.
+#[tokio::test]
+async fn recovery_refuses_tagged_topology_without_8021q_probe_before_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TopologyStore::new(dir.path().join("topologies"));
+    let spec = tagged_access_spec("net-recover-tagged");
+    store.persist(&spec).await.unwrap();
+    let table = Arc::new(TopologyTable::new());
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut service = recording_service_with_probe(
+        calls.clone(),
+        active,
+        max_active.clone(),
+        table.clone(),
+        || false,
+    );
+    service.set_topology_store(Arc::new(store.clone()));
+
+    match service.recover_topologies().await {
+        Err(ChvError::Precondition { code, reason }) => {
+            assert_eq!(code, "VLAN_UNSUPPORTED");
+            assert!(reason.contains("net-recover-tagged"), "{reason}");
+            assert!(reason.contains("8021q"), "{reason}");
+        }
+        other => panic!("expected VLAN_UNSUPPORTED recovery refusal, got {other:?}"),
+    }
+    assert!(
+        table.get("net-recover-tagged").is_none(),
+        "refused recovery must not publish a partially staged topology"
+    );
+    assert_eq!(
+        store.load("net-recover-tagged").await.unwrap(),
+        Some(spec.clone()),
+        "refused recovery must leave the journal intact"
+    );
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "refusal must happen before any host executor mutation"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    service.set_vlan_support_probe(|| true);
+    service
+        .recover_topologies()
+        .await
+        .expect("probe-proven recovery applies the journaled tagged topology");
+    assert!(table.get("net-recover-tagged").is_some());
+    assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+}
+
 fn bridge_only_spec(network_id: &str) -> TopologySpec {
     TopologySpec {
         network_id: network_id.to_string(),

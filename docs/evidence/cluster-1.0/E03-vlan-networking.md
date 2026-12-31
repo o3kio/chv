@@ -13,7 +13,7 @@ qualification.
 
 | Field | Value |
 |---|---|
-| Source | `feat/e03-vlan-networking`, rebased on main `6268ae34`; second review-fix commit |
+| Source | `feat/e03-vlan-networking`, rebased on main `6268ae34`; review-fix commits |
 | OS | Linux (container host), single kernel |
 | Privileges | root + `CAP_NET_ADMIN`; host fixture run inside `unshare -n -m` |
 | Kernel datapath | `ip` / Linux bridge / 802.1Q VLAN / bond |
@@ -64,17 +64,41 @@ Verified here:
    identity immutability rules, and preserves an omitted `network_class`. An
    access-mode fragment that omits `dhcp_mode` resolves to `external` once and
    that resolved value is what the store writes (no NULL→`chv` mismatch).
-6. **Placement.** A pre-E03 agent that persists an empty capability list is
-   treated as legacy "bridge only", but only for a network whose row is
-   genuinely legacy-compatible: class `bridge`/unclassed, `dhcp_mode` `chv`/
-   NULL, MTU 1500/NULL, role `tenant`/NULL, not migratable, no
-   `l2_segment_id`, no VLAN, and no uplink. A bridge row carrying post-E03
+6. **Placement and host capability probe.** A pre-E03 agent that persists an
+   empty capability list is treated as legacy "bridge only", but only for a
+   network whose row is genuinely legacy-compatible: class `bridge`/unclassed,
+   `dhcp_mode` `chv`/NULL, MTU 1500/NULL, role `tenant`/NULL, not migratable,
+   no `l2_segment_id`, no VLAN, and no uplink. A bridge row carrying post-E03
    intent is refused on that agent (it would run CHV DHCP or the wrong
    MTU/role), while `vlan-access` and a named uplink stay fail-closed. A
    non-empty list is binding for every class. The inventory advertises
-   `vlan-access` only when the gate is enabled and at least one uplink is
-   declared, plus `vlan-uplink:<name>` and `vlan-uplink:<name>:mtu=<n>`. A
-   requested uplink must be advertised exactly.
+   `vlan-access`, `vlan-uplink:<name>`, and `vlan-uplink:<name>:mtu=<n>` only
+   when the gate is enabled, at least one uplink is declared, **and** the
+   shared read-only `chv_common::vlan_support` probe proves the running host
+   kernel can realize 8021q VLAN links. Positive proof is `/sys/module/8021q`
+   or `/proc/net/vlan`, built-in `CONFIG_VLAN_8021Q=y` (plain config or gzip
+   `/proc/config.gz`), `modules.builtin`, or loadable module metadata:
+   `modules.alias` must map `alias rtnl-link-vlan 8021q`, `modules.dep` must
+   list an exact `8021q.ko`/`.ko.gz`/`.ko.xz`/`.ko.zst`/`.ko.bz2`/`.ko.lz4`
+   module whose module file and full recursive dependency closure exist under
+   the module root, with an explicit `modules.dep` metadata entry for every
+   closure node (a present leaf file with no metadata entry is not accepted),
+   and neither `/proc/cmdline` (`module_blacklist=` entries) nor modprobe config
+   (`/etc/modprobe.conf`, `/etc/modprobe.d`, `/run/modprobe.d`,
+   `/usr/lib/modprobe.d`, `/usr/local/lib/modprobe.d`, `/lib/modprobe.d`) may
+   blacklist `8021q` or carry any `install 8021q ...` override (all install
+   overrides fail closed unless support is otherwise proven). Gzip
+   `/proc/config.gz` (and plain configs) enforce a hard `MAX_CONFIG_BYTES`
+   decompressed/read limit and fail closed when exceeded. `.ko.sign` and
+   unknown suffixes are rejected, `modules.dep` paths must be relative and
+   canonically confined under the module root (no absolute/traversal/symlink
+   escape), `CONFIG_VLAN_8021Q=m` alone is not proof, and a directory scan is
+   never accepted as a fallback. A requested uplink must be advertised exactly.
+   Container/minimal-host assumption: the probe inspects the mount namespace
+   visible to the agent/nwd; a containerized daemon must bind-mount the matching
+   host `/lib/modules` (or expose the matching config/`/proc/config.gz`),
+   otherwise a modular 8021q host fails closed and its VLAN capability is
+   withheld.
 7. **API validation.** The BFF rejects unknown top-level network fields, an
    explicit `trunk`/trunk-list request, a contradictory
    `untagged = false` + uplink + no tag, and reads back the resolved `untagged`
@@ -90,7 +114,23 @@ Verified here:
    an actionable reason naming `uplink_iface`, `l2_segment_id`, and the upgrade
    behavior. Declared uplink MTUs are treated as operator intent; nwd checks
    the measured link MTU at realize time, and migration refuses an undeclared
-   or host-mismatched MTU rather than guessing.
+   or host-mismatched MTU rather than guessing. Shared-storage migration keeps
+   the full ADR-032 preflight (refusing NAT, overlay/VXLAN, CHV DHCP,
+   non-migratable or identity-incomplete networks) and, for access-mode/VLAN
+   networks, requires both endpoints to advertise `vlan-access` with matching,
+   sufficient uplink MTUs. Legacy pause-first `local_precopy` uses only that
+   extracted access-mode/VLAN capability and uplink-MTU proof: legacy
+   host-local, NAT, overlay, and non-shared-memory VMs remain admissible
+   pause-first fallbacks, while an access-mode/VLAN NIC without both-host
+   capability is refused before any operation, migration, audit,
+   lease/handoff, event, or destination staging/tombstone side effect with a
+   typed refusal (`FAILED_PRECONDITION`/`MIGRATION_UNSUPPORTED_NETWORK`). nwd
+   independently checks the same probe for a new tagged topology and for active
+   tagged topology recovery, returning typed `VLAN_UNSUPPORTED` before any host
+   command/journal write or executor mutation. An already-applied tagged
+   topology stays idempotently replayable when the probe reports false;
+   bridge-only and untagged access-mode topologies remain accepted because they
+   do not create an 8021q link.
 
 ## 2. Commands and observed results
 
@@ -152,6 +192,13 @@ Deterministic review-fix rows (run per package):
 | Fragment gate/shape/identity | `chv-controlplane-service --lib network_fragment_tests` | 3 passed |
 | Pre-E03 migration refusal | `chv-controlplane-service --lib a_pre_e03_default_network_refusal_is_actionable` | 1 passed |
 | BFF routes/read model/scope | `chv-webui-bff --test network_delete` | 17 passed |
+| 8021q probe hardened cases | `chv-common --lib vlan_support` | 5 passed |
+| Inventory probe-gated capability | `chv-agent-core --lib network_capabilities` | 2 passed |
+| nwd pre-staging/refusal/replay/untagged | `chv-nwd-core --test nwd_daemon tagged_topology_refuses_unsupported_8021q_before_staging`, `existing_tagged_topology_replay_succeeds_when_probe_false`, `bridge_only_and_untagged_access_topologies_accept_when_probe_false` | 3 passed |
+| nwd recovery probe refusal | `chv-nwd-core --test nwd_daemon recovery_refuses_tagged_topology_without_8021q_probe_before_executor` | 1 passed |
+| CP shared/local_precopy capability preflight | `chv-controlplane-service --lib shared_preflight_requires_matching_declared_uplink_mtus`, `local_precopy_preflight_requires_vlan_access_on_source_and_destination`, `local_precopy_preserves_legacy_nat_and_overlay_pause_first_fallback` | 3 passed |
+| CP admission refusal side-effect absence | `chv-controlplane-service --lib test_lifecycle_migrate_vm_refuses_unproven_vlan_capability_before_side_effects` | 1 passed |
+| Legacy/non-VLAN placement unaffected | `chv-controlplane-store --lib probe_unproven_bridge_only_node_places_legacy_bridge_and_refuses_vlan` | 1 passed |
 
 The workspace run is the release gate:
 
@@ -188,6 +235,18 @@ The workspace run is the release gate:
 | `post_e03_node_accepts_a_bridge_with_non_default_intent` | a non-empty capability list keeps normal class matching, so post-E03 bridge intent is allowed |
 | `vm_create_refuses_post_e03_bridge_intent_on_empty_capability_agent` | external DHCP, MTU 9000, non-tenant role, or migratable is refused on a pre-E03 agent |
 | `vm_create_accepts_post_e03_bridge_intent_on_post_e03_agent` | the same bridge intent places once the agent advertises `bridge`/`vlan-access` |
+| `probe_requires_alias_and_complete_dependency_closure_and_rejects_non_modules` | missing direct/transitive dependency, missing explicit `modules.dep` entry for a present closure leaf, missing `rtnl-link-vlan` alias, `.sign`/unknown suffix module and dependency files, and metadata-absent/stale fallback all fail closed |
+| `probe_rejects_unconfined_module_paths_and_symlink_escape` | traversal, absolute paths, and module/dependency symlink escapes are refused |
+| `probe_rejects_cmdline_and_all_modprobe_blocks_and_install_overrides` | `/proc/cmdline module_blacklist=`, `blacklist 8021q` in `/etc/modprobe.conf`/modprobe directories (including `/usr/local/lib/modprobe.d`), and any `install 8021q ...` override refuse support; comments/options do not |
+| `probe_supports_gzip_proc_config_builtin_vlan` | gzip `/proc/config.gz` proves built-in `=y`; `=m` alone still does not; oversized gzip and plain configs over `MAX_CONFIG_BYTES` fail closed |
+| `network_capabilities_withhold_vlan_when_8021q_support_is_unproven` | probe false withholds `vlan-access`/uplink facts while bridge remains advertised |
+| `tagged_topology_refuses_unsupported_8021q_before_staging` | nwd refuses new tagged ensure with typed `VLAN_UNSUPPORTED` before state/journal/host mutation |
+| `recovery_refuses_tagged_topology_without_8021q_probe_before_executor` | recovery refuses journaled tagged topology before executor mutation and leaves journal/table untouched |
+| `existing_tagged_topology_replay_succeeds_when_probe_false` | existing tagged topology replay is idempotent with no executor call even when probe false |
+| `bridge_only_and_untagged_access_topologies_accept_when_probe_false` | probe gates only 8021q creation; bridge-only and untagged access topologies still apply |
+| `local_precopy_preflight_requires_vlan_access_on_source_and_destination` | legacy local_precopy refuses access-mode/VLAN NICs unless both hosts advertise capability/MTU proof |
+| `local_precopy_preserves_legacy_nat_and_overlay_pause_first_fallback` | pause-first local_precopy still accepts legacy host-local, NAT, and overlay networks (only access-mode/VLAN NICs require 8021q proof) |
+| `test_lifecycle_migrate_vm_refuses_unproven_vlan_capability_before_side_effects` | CP admission refusal types `MIGRATION_UNSUPPORTED_NETWORK` and leaves operations/migrations/audit/lease/events/desired-state unchanged |
 
 ## 4. Not run
 
@@ -240,3 +299,11 @@ container leg or several processes on one kernel does not count as
 - Unreleased-branch limitation: migration `0089` is final for this branch and
   was not re-created. A database that applied an earlier unreleased `0089`
   must be rebuilt; there is no in-place upgrade from those throwaway schemas.
+- The 8021q probe is a static read-only check of sysfs/proc/config/module
+  metadata in the caller's mount namespace. It does not execute `modprobe` or
+  create a test VLAN link; stale module metadata, a kernel/module mismatch, or
+  a container that does not expose the host's matching `/lib/modules`/
+  `/proc/config.gz` fails closed (withholds VLAN capability), never open.
+- Targeted review-fix rows were run in this environment; they are not a
+  production or multi-host qualification claim and do not replace the unrun
+  lanes in §4.
