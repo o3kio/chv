@@ -16329,6 +16329,301 @@ mod tests {
         }
     }
 
+    /// Temp-file SQLite pool with the production pragma profile. An in-memory
+    /// pool cannot exercise the cross-connection `BEGIN IMMEDIATE` lock that
+    /// serializes two concurrent create-failure completions.
+    async fn marked_reclaim_race_pool() -> (tempfile::TempDir, StorePool) {
+        use std::str::FromStr as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!(
+            "sqlite://{}",
+            dir.path().join("marked-reclaim.db").display()
+        );
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+            .expect("sqlite options")
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("foreign_keys", "ON")
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_with(options)
+            .await
+            .expect("race pool");
+        crate::run_migrations(&pool, None)
+            .await
+            .expect("migrations");
+        (dir, pool)
+    }
+
+    /// #974 lost-race regression: two real connections race to terminalize the
+    /// same failed create and reclaim its marked boot volume. SQLite's
+    /// `BEGIN IMMEDIATE` write lock plus the guarded status transition must let
+    /// exactly one writer win; the loser must be a pure no-op that mints no
+    /// generation, journals no second DeleteVolume, never detaches the row into
+    /// a `Detached` orphan, and leaves one retained tombstone/delete operation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn marked_reclaim_concurrent_create_failure_writers_serialize_single_reclaim() {
+        const GENERATION_SEQUENCE_FLOOR: i64 = 9_000_000_000_000;
+        let expected_generation = GENERATION_SEQUENCE_FLOOR + 1;
+
+        for (label, completion_kind, initial_status) in [
+            ("complete_create_vm_failed", "vm", "Running"),
+            ("complete_create_effect_failed", "effect", "Succeeded"),
+        ] {
+            let (_dir, pool) = marked_reclaim_race_pool().await;
+            seed_marked_create_case(&pool, initial_status).await;
+            // Keep the durable sequence above wall-clock time so each
+            // allocation is exactly +1; a duplicate reclaim bump would be
+            // observable as +2.
+            sqlx::query("UPDATE generation_sequence SET last_generation = ? WHERE singleton = 1")
+                .bind(GENERATION_SEQUENCE_FLOOR)
+                .execute(&pool)
+                .await
+                .expect("seed generation floor");
+
+            let repo = OperationRepository::new(pool.clone());
+            let input = marked_failure_input("INVALID_REQUEST");
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let repo = repo.clone();
+                let input = input.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    // Rely on the pool's busy_timeout and transaction
+                    // serialization: any database/commit error is a hard test
+                    // failure, never an ambiguous whole-call retry.
+                    if completion_kind == "vm" {
+                        repo.complete_create_vm_failed(&input, MARKED_VM_ID)
+                            .await
+                            .expect("complete_create_vm_failed")
+                    } else {
+                        repo.complete_create_effect_failed(&input, MARKED_VM_ID)
+                            .await
+                            .expect("complete_create_effect_failed")
+                    }
+                }));
+            }
+
+            let mut completions = Vec::new();
+            for handle in handles {
+                completions.push(handle.await.expect("completion task"));
+            }
+
+            let winners: Vec<_> = completions
+                .iter()
+                .filter(|completion| completion.status_applied)
+                .collect();
+            let losers: Vec<_> = completions
+                .iter()
+                .filter(|completion| !completion.status_applied)
+                .collect();
+            assert_eq!(
+                winners.len(),
+                1,
+                "{label}: exactly one terminal transition may win: {completions:?}"
+            );
+            assert_eq!(
+                losers.len(),
+                1,
+                "{label}: exactly one writer observes replay/no-op: {completions:?}"
+            );
+
+            let winner = winners[0];
+            assert_eq!(winner.detached_volumes, 0, "{label}: no blind detach");
+            assert_eq!(
+                winner.reclaimed_volumes, 1,
+                "{label}: the winner journals the reclaim"
+            );
+            assert_eq!(
+                winner.create_reclaim,
+                CreateReclaimOutcome::Reclaimed,
+                "{label}: winner outcome"
+            );
+
+            let loser = losers[0];
+            assert_eq!(loser.detached_volumes, 0, "{label}: loser detaches nothing");
+            assert_eq!(
+                loser.reclaimed_volumes, 0,
+                "{label}: loser journals no reclaim"
+            );
+            assert_eq!(
+                loser.create_reclaim,
+                CreateReclaimOutcome::NoMarker,
+                "{label}: a losing writer observes only the guarded status no-op"
+            );
+
+            let (attached, status, generation, marker) =
+                marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                attached, None,
+                "{label}: failed VM attachment retired on the tombstone"
+            );
+            assert_eq!(
+                status, "Deleting",
+                "{label}: Option A tombstone retained, not Detached"
+            );
+            assert_eq!(
+                marker.as_deref(),
+                Some(MARKED_OP_ID),
+                "{label}: immutable create marker kept"
+            );
+            assert_eq!(
+                generation, expected_generation,
+                "{label}: exactly one fresh generation bump, no second bump"
+            );
+            let detached_orphans: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM volume_desired_state \
+                 WHERE volume_id = ? AND desired_status = 'Detached'",
+            )
+            .bind(MARKED_VOLUME_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("count detached rows");
+            assert_eq!(
+                detached_orphans, 0,
+                "{label}: concurrent losers must not create a Detached orphan"
+            );
+
+            let ops = reclaim_operations(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                ops.len(),
+                1,
+                "{label}: exactly one deterministic DeleteVolume operation"
+            );
+            let (op_id, kind, op_type, op_status, desired, expected, correlation) = &ops[0];
+            assert_eq!(kind, "volume", "{label}: reclaim resource kind");
+            assert_eq!(op_type, "DeleteVolume", "{label}: reclaim operation type");
+            assert_eq!(op_status, "Accepted", "{label}: reclaim starts Accepted");
+            assert_eq!(
+                *desired,
+                Some(expected_generation),
+                "{label}: reclaim consumes the one fresh generation"
+            );
+            assert_eq!(
+                *expected,
+                Some(5),
+                "{label}: reclaim anchors the pre-reclaim generation"
+            );
+            assert_eq!(
+                correlation.as_deref(),
+                Some("create-reclaim:op=op-create-marked-974:vm=vm-marked-974"),
+                "{label}: deterministic reclaim correlation"
+            );
+            let (key, requested_by): (String, Option<String>) = sqlx::query_as(
+                "SELECT idempotency_key, requested_by FROM operations WHERE operation_id = ?",
+            )
+            .bind(op_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read reclaim identity");
+            assert_eq!(
+                key,
+                create_reclaim_idempotency_key(MARKED_OP_ID, MARKED_VOLUME_ID),
+                "{label}: stable deterministic reclaim key"
+            );
+            assert_eq!(
+                requested_by.as_deref(),
+                Some(CREATE_RECLAIM_REQUESTED_BY),
+                "{label}: reclaim audit requester"
+            );
+            let duplicate_keys: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = ?")
+                    .bind(&key)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count deterministic key");
+            assert_eq!(
+                duplicate_keys, 1,
+                "{label}: no duplicate deterministic key/orphan operation"
+            );
+
+            let sequence_after: i64 = sqlx::query_scalar(
+                "SELECT last_generation FROM generation_sequence WHERE singleton = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read generation sequence");
+            assert_eq!(
+                sequence_after, expected_generation,
+                "{label}: no second generation was reserved"
+            );
+            let (create_status, create_code): (String, Option<String>) =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                    .bind(MARKED_OP_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read create operation");
+            assert_eq!(create_status, "Failed", "{label}: create terminal status");
+            assert_eq!(
+                create_code.as_deref(),
+                Some("INVALID_REQUEST"),
+                "{label}: create failure code"
+            );
+
+            // Complete the journaled DeleteVolume through the existing
+            // lifecycle; the Option A row remains a tombstone and the view
+            // excludes it while the physical row is retained (no hard delete).
+            let reclaim_desired = ops[0].4.expect("reclaim desired generation");
+            let mutated = repo
+                .complete_volume_mutation_succeeded(
+                    &OperationStatusUpdateInput {
+                        operation_id: OperationId::new(op_id.clone()).expect("op id"),
+                        status: OperationStatus::Succeeded,
+                        error_code: None,
+                        error_message: None,
+                        observed_generation: Some(Generation::new(
+                            u64::try_from(reclaim_desired).expect("positive"),
+                        )),
+                        updated_by: Some("tester".to_string()),
+                        updated_unix_ms: 5_000,
+                    },
+                    "DeleteVolume",
+                    MARKED_VOLUME_ID,
+                    Some(Generation::new(
+                        u64::try_from(reclaim_desired).expect("positive"),
+                    )),
+                    "Available",
+                )
+                .await
+                .expect("complete DeleteVolume");
+            assert!(mutated, "{label}: DeleteVolume completion applied");
+            let tombstone = marked_vds_row(&pool, MARKED_VOLUME_ID).await;
+            assert_eq!(
+                tombstone.1, "Deleting",
+                "{label}: Option A tombstone status retained"
+            );
+            assert_eq!(
+                tombstone.2, expected_generation,
+                "{label}: tombstone generation retained"
+            );
+            let volume_exists: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                    .bind(MARKED_VOLUME_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count volume row");
+            assert_eq!(
+                volume_exists, 1,
+                "{label}: tombstone row retained, not hard-deleted"
+            );
+            let live: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM live_volumes WHERE volume_id = ?")
+                    .bind(MARKED_VOLUME_ID)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count live volumes");
+            assert_eq!(
+                live, 0,
+                "{label}: succeeded DeleteVolume excludes tombstone from live_volumes"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn marked_reclaim_existing_exact_operation_replays_without_bump() {
         let pool = create_test_pool().await;
