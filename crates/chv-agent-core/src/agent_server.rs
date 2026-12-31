@@ -11381,6 +11381,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 staging_migration_id: String::new(),
                 staging_operation_id: String::new(),
                 staging_role: proto::MigrationRole::Unspecified as i32,
+                source_migration_id: String::new(),
+                source_operation_id: String::new(),
+                source_role: proto::MigrationRole::Unspecified as i32,
             }
         };
         // Authenticated-node binding is checked before payload parsing: a
@@ -11474,6 +11477,19 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                             && provenance.operation_id == *operation_id
                     })
                 });
+        let reclaimable_provenance =
+            requested_staging_scope
+                .as_ref()
+                .and_then(|(requested_migration_id, _)| {
+                    observed.staging_provenance.as_ref().filter(|provenance| {
+                        provenance.role == cellhv_core_types::MigrationRole::Destination
+                            && provenance.migration_id != *requested_migration_id
+                    })
+                });
+        let completed_source_provenance = observed
+            .source_provenance
+            .as_ref()
+            .filter(|provenance| provenance.role == cellhv_core_types::MigrationRole::Source);
         let status = match observed.status {
             cellhv_core_operations::VmCoreStateStatus::Found => {
                 proto::ObserveVmCoreStateStatus::Found
@@ -11492,11 +11508,27 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     proto::ObserveVmCoreStateStatus::Found
                 }
             }
+            cellhv_core_operations::VmCoreStateStatus::ReclaimableCleanStagingTombstone => {
+                if reclaimable_provenance.is_some() {
+                    proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone
+                } else {
+                    proto::ObserveVmCoreStateStatus::Found
+                }
+            }
+            cellhv_core_operations::VmCoreStateStatus::CompletedSource => {
+                if completed_source_provenance.is_some() {
+                    proto::ObserveVmCoreStateStatus::CompletedSource
+                } else {
+                    proto::ObserveVmCoreStateStatus::Found
+                }
+            }
         };
         let resource_version = observed.resource_version.map(|v| v.get()).unwrap_or(0);
         match status {
             proto::ObserveVmCoreStateStatus::Found
             | proto::ObserveVmCoreStateStatus::CleanStagingTombstone
+            | proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone
+            | proto::ObserveVmCoreStateStatus::CompletedSource
                 if resource_version == 0 =>
             {
                 return Err(Status::unavailable(
@@ -11533,12 +11565,29 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             requested_power_state,
             observed_power_state,
         );
-        if status == proto::ObserveVmCoreStateStatus::CleanStagingTombstone {
-            if let Some(provenance) = exact_requested_provenance {
-                response.staging_migration_id = provenance.migration_id.as_str().to_owned();
-                response.staging_operation_id = provenance.operation_id.as_str().to_owned();
-                response.staging_role = proto::MigrationRole::Destination as i32;
+        match status {
+            proto::ObserveVmCoreStateStatus::CleanStagingTombstone => {
+                if let Some(provenance) = exact_requested_provenance {
+                    response.staging_migration_id = provenance.migration_id.as_str().to_owned();
+                    response.staging_operation_id = provenance.operation_id.as_str().to_owned();
+                    response.staging_role = proto::MigrationRole::Destination as i32;
+                }
             }
+            proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone => {
+                if let Some(provenance) = reclaimable_provenance {
+                    response.staging_migration_id = provenance.migration_id.as_str().to_owned();
+                    response.staging_operation_id = provenance.operation_id.as_str().to_owned();
+                    response.staging_role = proto::MigrationRole::Destination as i32;
+                }
+            }
+            proto::ObserveVmCoreStateStatus::CompletedSource => {
+                if let Some(provenance) = completed_source_provenance {
+                    response.source_migration_id = provenance.migration_id.as_str().to_owned();
+                    response.source_operation_id = provenance.operation_id.as_str().to_owned();
+                    response.source_role = proto::MigrationRole::Source as i32;
+                }
+            }
+            _ => {}
         }
         Ok(Response::new(response))
     }

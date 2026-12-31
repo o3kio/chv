@@ -25311,11 +25311,15 @@ async fn observe_vm_core_state_is_identity_bound_read_only_and_reports_typed_sta
     .unwrap();
     assert_eq!(
         foreign.status,
-        proto::ObserveVmCoreStateStatus::Found as i32,
-        "a tombstone owned by another migration must be reported as ordinary Found"
+        proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone as i32,
+        "a tombstone owned by another valid migration must expose its actual owner provenance"
     );
-    assert!(foreign.staging_migration_id.is_empty());
-    assert!(foreign.staging_operation_id.is_empty());
+    assert_eq!(foreign.staging_migration_id, migration_id.as_str());
+    assert_eq!(foreign.staging_operation_id, op_id.as_str());
+    assert_eq!(
+        foreign.staging_role,
+        proto::MigrationRole::Destination as i32
+    );
 
     let wrong_operation = cellhv_core_types::migration_operation_id(
         &migration_id,
@@ -25355,6 +25359,136 @@ async fn observe_vm_core_state_is_identity_bound_read_only_and_reports_typed_sta
     assert_eq!(
         mismatched_role.status,
         proto::ObserveVmCoreStateStatus::Found as i32
+    );
+    assert!(mismatched_role.staging_migration_id.is_empty());
+    assert!(mismatched_role.staging_operation_id.is_empty());
+
+    // Exact completed source row: a destination-scoped observation exposes
+    // CompletedSource with canonical foreign source provenance at the exact
+    // row version; unscoped observation is equally explicit.
+    let completed_vm = "vm-observe-completed-source";
+    let completed_version = ensure_status_vm(&authority, completed_vm, true).await;
+    let source_migration =
+        cellhv_core_types::MigrationId::new("mig-observe-source-complete").unwrap();
+    let source_op = cellhv_core_types::migration_operation_id(
+        &source_migration,
+        cellhv_core_types::MigrationRole::Source,
+    )
+    .unwrap();
+    let migrate = core_migrate_request(
+        "op-observe-source-complete",
+        source_migration.as_str(),
+        completed_vm,
+        "node-1",
+        "node-2",
+        proto::MigrationRole::Source,
+        completed_version.get(),
+    );
+    proto::lifecycle_service_server::LifecycleService::migrate_vm(&server, Request::new(migrate))
+        .await
+        .expect("completed-source migration accepted");
+    let record = wait_for_core_migration_record(
+        &authority,
+        source_migration.as_str(),
+        cellhv_core_types::MigrationRole::Source,
+    )
+    .await;
+    let source_token = claim_status_row(
+        &authority,
+        &record.operation_id,
+        "attempt-observe-source-complete",
+    )
+    .await;
+    authority
+        .record_migration_source_intent(
+            source_migration.clone(),
+            record.operation_id.clone(),
+            Some(source_token.clone()),
+        )
+        .await
+        .unwrap();
+    authority
+        .record_migration_send_invoked(
+            source_migration.clone(),
+            record.operation_id.clone(),
+            Some(source_token.clone()),
+        )
+        .await
+        .unwrap();
+    authority
+        .record_migration_cutover_observed(
+            source_migration.clone(),
+            record.operation_id.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    authority
+        .record_migration_source_completed(
+            source_migration.clone(),
+            record.operation_id.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    authority
+        .persist_observed_vm_state(
+            cellhv_core_types::VmId::new(completed_vm).unwrap(),
+            cellhv_core_types::ObservedPowerState::Stopped,
+        )
+        .await
+        .unwrap();
+    let return_migration = cellhv_core_types::MigrationId::new("mig-observe-return").unwrap();
+    let return_op = cellhv_core_types::migration_operation_id(
+        &return_migration,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    let completed_source = observe_core_state(
+        &server,
+        observe_core_state_scoped_request(
+            "node-1",
+            completed_vm,
+            "node-1",
+            return_migration.as_str(),
+            return_op.as_str(),
+            proto::MigrationRole::Destination,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        completed_source.status,
+        proto::ObserveVmCoreStateStatus::CompletedSource as i32
+    );
+    assert_eq!(
+        completed_source.resource_version,
+        completed_version.get(),
+        "completed-source proof is exact-version fenced"
+    );
+    assert_eq!(
+        completed_source.source_migration_id,
+        source_migration.as_str()
+    );
+    assert_eq!(completed_source.source_operation_id, source_op.as_str());
+    assert_eq!(
+        completed_source.source_role,
+        proto::MigrationRole::Source as i32
+    );
+    assert!(completed_source.staging_migration_id.is_empty());
+    let unscoped_completed = observe_core_state(
+        &server,
+        observe_core_state_request("node-1", completed_vm, "node-1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unscoped_completed.status,
+        proto::ObserveVmCoreStateStatus::CompletedSource as i32
+    );
+    assert_eq!(
+        unscoped_completed.source_migration_id,
+        source_migration.as_str()
     );
 
     authority.shutdown().await.unwrap();

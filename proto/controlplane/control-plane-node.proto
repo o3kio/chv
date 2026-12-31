@@ -1737,6 +1737,14 @@ enum ObserveVmCoreStateStatus {
   OBSERVE_VM_CORE_STATE_STATUS_CLEAN_STAGING_TOMBSTONE = 3;
   OBSERVE_VM_CORE_STATE_STATUS_OBSERVATION_UNSUPPORTED = 4;
   OBSERVE_VM_CORE_STATE_STATUS_IDENTITY_MISMATCH = 5;
+  // Exact cleaned destination staging tombstone owned by a different valid
+  // migration, safe as a new destination staging base only under exact version
+  // fencing and canonical owner provenance.
+  OBSERVE_VM_CORE_STATE_STATUS_RECLAIMABLE_CLEAN_STAGING_TOMBSTONE = 6;
+  // Live VM row exactly proven to be a completed migration source at its
+  // current resource version, safe as a new destination staging base without
+  // modifying historical migration provenance.
+  OBSERVE_VM_CORE_STATE_STATUS_COMPLETED_SOURCE = 7;
 }
 
 message ObserveVmCoreStateRequest {
@@ -1758,19 +1766,25 @@ message ObserveVmCoreStateResponse {
   string node_id = 2;
   string vm_id = 3;
   ObserveVmCoreStateStatus status = 4;
-  // Positive Core VM resource version for FOUND / CLEAN_STAGING_TOMBSTONE;
-  // zero otherwise.
+  // Positive Core VM resource version for FOUND / CLEAN_STAGING_TOMBSTONE /
+  // RECLAIMABLE_CLEAN_STAGING_TOMBSTONE / COMPLETED_SOURCE; zero otherwise.
   uint64 resource_version = 5;
   string requested_power_state = 6;
   string observed_power_state = 7;
   // Server-generated observation timestamp.
   int64 observed_at_ms = 8;
-  // Provenance echoed only for CLEAN_STAGING_TOMBSTONE. Control plane rejects
-  // CLEAN_STAGING_TOMBSTONE whose echoed provenance is missing or differs
-  // from the expected migration destination operation.
+  // Provenance echoed for CLEAN_STAGING_TOMBSTONE and
+  // RECLAIMABLE_CLEAN_STAGING_TOMBSTONE. CLEAN_STAGING_TOMBSTONE must match the
+  // requested migration destination operation; a reclaimable tombstone carries
+  // the actual canonical destination provenance of its owning migration.
   string staging_migration_id = 9;
   string staging_operation_id = 10;
   MigrationRole staging_role = 11;
+  // Provenance echoed only for COMPLETED_SOURCE: the actual completed source
+  // migration and its canonical source operation.
+  string source_migration_id = 12;
+  string source_operation_id = 13;
+  MigrationRole source_role = 14;
 }
 
 message MigrationProgress {
