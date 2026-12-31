@@ -3333,6 +3333,7 @@ impl CoreStore {
             });
         }
         promote_destination_staging(&tx, &record, activation_staging.as_ref())?;
+        supersede_source_migration_intents_for_activated_destination(&tx, &record)?;
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         tx.commit()?;
         Ok(updated)
@@ -3980,6 +3981,9 @@ impl CoreStore {
         }
         if let Some(activation_staging) = destination_activation_staging.as_ref() {
             promote_destination_staging(&tx, &record, activation_staging.as_ref())?;
+        }
+        if role == MigrationRole::Destination {
+            supersede_source_migration_intents_for_activated_destination(&tx, &record)?;
         }
         let updated = require_migration_record(&tx, migration_id, role)?;
         let prior_events: i64 = tx.query_row(
@@ -10448,6 +10452,81 @@ fn migration_pre_send_boundary_reached(record: &MigrationRecord) -> bool {
                 || progressed_phase
         }
     }
+}
+
+/// Dedicated provenance reason for superseding a historical source intent
+/// when a valid destination migration completes activation for the same VM
+/// on this node (for example after a migration-back). Source history remains
+/// intact: only the unresolved-intent clearance markers are recorded.
+const SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON: &str =
+    "superseded_by_destination_activation";
+
+fn supersede_source_migration_intents_for_activated_destination(
+    conn: &Connection,
+    record: &MigrationRecord,
+) -> Result<()> {
+    if record.role != MigrationRole::Destination {
+        return Err(StoreError::Integrity(
+            "only an activated destination may supersede historical source intents".to_owned(),
+        ));
+    }
+    let source_records: Vec<(String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT migration_id,operation_id FROM migration_records WHERE vm_id=?1 AND role='source' AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL ORDER BY created_at,rowid",
+        )?;
+        let rows = statement.query_map([record.vm_id.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if source_records.is_empty() {
+        return Ok(());
+    }
+    let changed = conn.execute(
+        "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason=?1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vm_id=?2 AND role='source' AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+        params![
+            SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON,
+            record.vm_id.as_str(),
+        ],
+    )?;
+    if changed != source_records.len() {
+        return Err(StoreError::Conflict {
+            kind: "migration",
+            id: format!(
+                "{} (source intent supersession raced during destination activation)",
+                record.migration_id
+            ),
+        });
+    }
+    let superseded_sources: Vec<serde_json::Value> = source_records
+        .iter()
+        .map(|(migration_id, operation_id)| {
+            serde_json::json!({
+                "migration_id": migration_id,
+                "operation_id": operation_id,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "vm_id": record.vm_id.as_str(),
+        "destination_migration_id": record.migration_id.as_str(),
+        "destination_operation_id": record.operation_id.as_str(),
+        "reason": SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON,
+        "superseded_sources": superseded_sources,
+    });
+    conn.execute(
+        "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'migration.source_intent_superseded',?4)",
+        params![
+            format!(
+                "{}:source-intent-superseded",
+                record.operation_id.as_str()
+            ),
+            record.operation_id.as_str(),
+            record.vm_id.as_str(),
+            canonical_json(&payload)?,
+        ],
+    )?;
+    Ok(())
 }
 
 const MIGRATION_RECORD_SELECT: &str = "SELECT r.migration_id,r.role,r.operation_id,r.vm_id,r.peer_node_id,r.mode,r.placement_generation,r.handoff_epoch,r.receiver_url,r.local_phase,r.intent_recorded_at,r.intent_cleared_at,r.intent_clear_reason,r.send_invoked_at,r.receiver_ready_at,r.receive_started_at,r.receive_completed_at,r.cutover_observed_at,r.activation_observed_at,r.activated_at,r.refusal_code,r.refusal_reason,r.resolution_note,r.resolution_completed,r.resolution_recorded_at,r.terminal_at,r.active FROM migration_records r";
@@ -19614,16 +19693,25 @@ mod tests {
             cellhv_core_types::ObservedPowerState::Running
         );
         let return_vm = VmId::new("vm-proj-return").unwrap();
-        assert!(store
+        assert!(!store
             .unresolved_source_migration_intent(&return_vm)
             .unwrap());
+        assert!(store
+            .migration_start_fence_for_vm(&return_vm)
+            .unwrap()
+            .is_none());
+        let returned_source = store
+            .migration_record(
+                &MigrationId::new("m-proj-return-src").unwrap(),
+                MigrationRole::Source,
+            )
+            .unwrap()
+            .expect("historical source record remains");
+        assert_eq!(returned_source.local_phase, MigrationPhase::Completed);
+        assert!(returned_source.intent_cleared_at.is_some());
         assert_eq!(
-            store
-                .migration_start_fence_for_vm(&return_vm)
-                .unwrap()
-                .expect("returned VM retains source no-resume fence")
-                .restart_class,
-            MigrationRestartClass::PostCutover
+            returned_source.intent_clear_reason.as_deref(),
+            Some(SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON)
         );
     }
 
@@ -28683,8 +28771,10 @@ mod tests {
             .unwrap();
         assert_eq!(attachment_row_version, 2);
 
-        // The retried destination migration completes normally through
-        // activation while the historical source proof and fence remain.
+        // The retried destination migration stages fenced, then completes
+        // normally through activation. Activation supersedes the historical
+        // source no-resume intent in the same transaction so the returned VM
+        // becomes startable again, while preserving the source history.
         store
             .claim_operation(&return_op, "attempt-return-destination")
             .unwrap();
@@ -28724,20 +28814,83 @@ mod tests {
             .expect("activated staging provenance");
         assert_eq!(activated_staging.state, "activated");
         assert_eq!(activated_staging.activated_vm_version, Some(version(3)));
+        let source_after_activation = store
+            .migration_record(&source_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            store
-                .migration_record(&source_migration, MigrationRole::Source)
-                .unwrap()
-                .unwrap(),
-            completed_before
+            source_after_activation.local_phase,
+            MigrationPhase::Completed
+        );
+        assert!(!source_after_activation.active);
+        assert_eq!(
+            source_after_activation.terminal_at,
+            completed_before.terminal_at
         );
         assert_eq!(
-            store
-                .migration_start_fence_for_vm(&vm_id)
+            source_after_activation.intent_recorded_at,
+            completed_before.intent_recorded_at
+        );
+        assert_eq!(
+            source_after_activation.send_invoked_at,
+            completed_before.send_invoked_at
+        );
+        assert_eq!(
+            source_after_activation.cutover_observed_at,
+            completed_before.cutover_observed_at
+        );
+        assert!(source_after_activation.intent_cleared_at.is_some());
+        assert_eq!(
+            source_after_activation.intent_clear_reason.as_deref(),
+            Some(SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON)
+        );
+        assert!(!source_after_activation.has_unresolved_source_intent());
+        assert!(!store.unresolved_source_migration_intent(&vm_id).unwrap());
+        assert!(store
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .is_none());
+        let supersession_events: Vec<serde_json::Value> = {
+            let mut statement = store
+                .conn
+                .prepare("SELECT payload_json FROM events WHERE kind='migration.source_intent_superseded' AND operation_id=?1")
+                .unwrap();
+            let rows = statement
+                .query_map([return_op.as_str()], |row| row.get::<_, String>(0))
                 .unwrap()
-                .expect("historical source fence remains")
-                .migration_id,
-            source_migration
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            rows.into_iter()
+                .map(|payload| serde_json::from_str(&payload).unwrap())
+                .collect()
+        };
+        assert_eq!(supersession_events.len(), 1);
+        assert_eq!(
+            supersession_events[0]["reason"],
+            SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON
+        );
+        assert_eq!(
+            supersession_events[0]["destination_migration_id"],
+            return_migration.as_str()
+        );
+        assert_eq!(
+            supersession_events[0]["destination_operation_id"],
+            return_op.as_str()
+        );
+        assert_eq!(
+            supersession_events[0]["superseded_sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            supersession_events[0]["superseded_sources"][0]["migration_id"],
+            source_migration.as_str()
+        );
+        assert_eq!(
+            supersession_events[0]["superseded_sources"][0]["operation_id"],
+            source_op.as_str()
         );
 
         // Once the row version advanced away from the completed-source proof
@@ -28759,6 +28912,177 @@ mod tests {
             matches!(refused_live, StoreError::InvalidDomain(ref message) if message.contains("MIGRATION_DEST_CONFLICT") && message.contains("live definition")),
             "{refused_live:?}"
         );
+    }
+
+    #[test]
+    fn destination_forward_completion_supersedes_historical_source_intent_transactionally() {
+        use cellhv_core_types::ObservedPowerState;
+
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        let source_vm = "vm-return-forward";
+        let vm_id = VmId::new(source_vm).unwrap();
+        let definition = migration_vm(source_vm);
+        store.create_vm(&definition).unwrap();
+        let source_request = serde_json::json!({
+            "command": "migrate_vm",
+            "migration_id": "m-return-fwd-source",
+            "vm_id": source_vm,
+            "role": "source",
+            "expected_vm_version": 1,
+        });
+        accept_source_migration(
+            &mut store,
+            "m-return-fwd-source",
+            source_vm,
+            "migration:m-return-fwd-source:source",
+            "key-return-fwd-source",
+            &source_request,
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let source_migration = MigrationId::new("m-return-fwd-source").unwrap();
+        let source_op = OperationId::new("migration:m-return-fwd-source:source").unwrap();
+        store
+            .claim_operation(&source_op, "attempt-return-fwd-source")
+            .unwrap();
+        store
+            .record_migration_source_intent(&source_migration, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&source_migration, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&source_migration, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_source_completed(&source_migration, &source_op, None)
+            .unwrap();
+        store
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let source_completed = store
+            .migration_record(&source_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert!(source_completed.has_unresolved_source_intent());
+
+        let return_migration = MigrationId::new("m-return-fwd").unwrap();
+        let return_op = OperationId::new("migration:m-return-fwd:destination").unwrap();
+        accept_staged_destination_migration(
+            &mut store,
+            "m-return-fwd",
+            source_vm,
+            &definition,
+            1,
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .migration_start_fence_for_vm(&vm_id)
+                .unwrap()
+                .expect("staging remains fenced")
+                .migration_id,
+            source_migration
+        );
+        store
+            .claim_operation(&return_op, "attempt-return-fwd")
+            .unwrap();
+        store
+            .record_migration_standby_preparing(&return_migration, &return_op, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&return_migration, &return_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&return_migration, &return_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_completed(&return_migration, &return_op, None)
+            .unwrap();
+        store
+            .record_migration_activation_observed(&return_migration, &return_op, None)
+            .unwrap();
+        let quarantined = store
+            .record_migration_needs_attention(
+                &return_migration,
+                MigrationRole::Destination,
+                &return_op,
+                Some("MIGRATION_ACTIVATION_FAILED"),
+                "destination activation proof required operator confirmation",
+            )
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(
+            store
+                .migration_record(&source_migration, MigrationRole::Source)
+                .unwrap()
+                .unwrap()
+                .has_unresolved_source_intent(),
+            "destination quarantine must not release the source fence"
+        );
+
+        let resolved = store
+            .resolve_migration_needs_attention_forward_complete(
+                &return_migration,
+                MigrationRole::Destination,
+                &return_op,
+                "operator re-verified destination activation",
+            )
+            .unwrap();
+        assert_eq!(resolved.local_phase, MigrationPhase::Completed);
+        assert!(!resolved.active);
+        assert!(resolved.activated_at.is_some());
+        assert_eq!(resolved.resolution_completed, Some(true));
+
+        let source_after = store
+            .migration_record(&source_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source_after.local_phase, MigrationPhase::Completed);
+        assert!(!source_after.active);
+        assert_eq!(source_after.terminal_at, source_completed.terminal_at);
+        assert_eq!(
+            source_after.send_invoked_at,
+            source_completed.send_invoked_at
+        );
+        assert_eq!(
+            source_after.cutover_observed_at,
+            source_completed.cutover_observed_at
+        );
+        assert!(source_after.intent_cleared_at.is_some());
+        assert_eq!(
+            source_after.intent_clear_reason.as_deref(),
+            Some(SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON)
+        );
+        assert!(!source_after.has_unresolved_source_intent());
+        assert!(!store.unresolved_source_migration_intent(&vm_id).unwrap());
+        assert!(store
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .is_none());
+        let supersession_event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind='migration.source_intent_superseded' AND operation_id=?1",
+                [return_op.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(supersession_event_count, 1);
+        let resolution_event_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1",
+                [return_op.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(resolution_event_count, 1);
     }
 
     #[test]

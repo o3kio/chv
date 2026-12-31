@@ -10614,6 +10614,119 @@ mod tests {
                 .restart_class,
             MigrationRestartClass::PostCutover
         );
+
+        // Completing the return destination activation supersedes the
+        // historical source intent transactionally, preserves its history,
+        // and leaves the VM startable again.
+        let return_token = AttemptToken::new("attempt-dest-return").unwrap();
+        service
+            .claim_attempt(&return_operation, &return_token)
+            .unwrap();
+        service
+            .record_migration_standby_preparing(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receiver_ready(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receive_started(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receive_completed(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_activation_observed(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        let completed_return = service
+            .record_migration_activated(&return_migration, &return_operation, Some(&return_token))
+            .unwrap();
+        assert_eq!(completed_return.local_phase, MigrationPhase::Completed);
+        assert!(!completed_return.active);
+        assert!(completed_return.activated_at.is_some());
+        let source_after_return = service
+            .migration_record(&source_migration, MigrationRole::Source)
+            .unwrap()
+            .expect("historical source record remains auditable");
+        assert_eq!(source_after_return.local_phase, MigrationPhase::Completed);
+        assert!(!source_after_return.active);
+        assert_eq!(
+            source_after_return.intent_recorded_at,
+            completed_source.intent_recorded_at
+        );
+        assert_eq!(
+            source_after_return.send_invoked_at,
+            completed_source.send_invoked_at
+        );
+        assert_eq!(
+            source_after_return.cutover_observed_at,
+            completed_source.cutover_observed_at
+        );
+        assert_eq!(
+            source_after_return.terminal_at,
+            completed_source.terminal_at
+        );
+        assert!(source_after_return.intent_cleared_at.is_some());
+        assert_eq!(
+            source_after_return.intent_clear_reason.as_deref(),
+            Some("superseded_by_destination_activation")
+        );
+        assert!(!source_after_return.has_unresolved_source_intent());
+        assert!(!service
+            .unresolved_source_migration_intent(&source_vm)
+            .unwrap());
+        assert!(service
+            .migration_start_fence_for_vm(&source_vm)
+            .unwrap()
+            .is_none());
+        let returned_version = service.vm(&source_vm).unwrap().resource_version.get();
+        for (kind, suffix, expected_version) in [
+            (OperationKind::StartVm, "start", returned_version),
+            (OperationKind::RebootVm, "reboot", returned_version + 1),
+            (OperationKind::ResumeVm, "resume", returned_version + 2),
+        ] {
+            let command = match kind {
+                OperationKind::StartVm => MutationCommand::StartVm {
+                    vm_id: source_vm.clone(),
+                },
+                OperationKind::RebootVm => MutationCommand::RebootVm {
+                    vm_id: source_vm.clone(),
+                },
+                OperationKind::ResumeVm => MutationCommand::ResumeVm {
+                    vm_id: source_vm.clone(),
+                },
+                _ => unreachable!(),
+            };
+            let accepted = service
+                .submit(submission(
+                    command,
+                    &format!("{suffix}-after-return"),
+                    &format!("{suffix}-after-return-key"),
+                    expected_version,
+                ))
+                .unwrap();
+            assert_eq!(accepted.disposition, Acceptance::Accepted);
+            assert_eq!(accepted.operation.kind, kind);
+        }
     }
 
     #[test]
