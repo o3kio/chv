@@ -312,9 +312,15 @@ unchanged.
   because the preserved `definition_json` still references them and startup
   validation requires exact agreement. Staging revival atomically replaces the
   projection with the revived definition's rows. Additive Core migration
-  `0021_repair_cleaned_staging_attachments.sql` repairs exact cleaned staging
-  tombstones left by earlier builds that deleted those rows, inserting only
-  missing rows from `definition_json`.
+  `0021_repair_cleaned_staging_attachments.sql` validates and repairs only
+  exact cleaned staging rows that are still soft-deleted tombstones at
+  `cleaned_vm_version` with matching full staging/tombstone provenance left by
+  earlier builds that deleted those rows, inserting only missing rows from
+  `definition_json` and failing closed (rolling back) on malformed
+  still-tombstoned targets. Cleaned staging rows whose VM row was revived, is
+  live, or has advanced to a different version are historical: migration 0021
+  neither validates nor modifies them, and runtime observation/acceptance
+  continues to enforce their provenance.
 - **After `send_invoked_at` or local send marker:** cancellation is **not**
   rollback. The CP records the cancel request, does not resume/restart/delete
   the source, does not release/rewrite `E+1` if activation occurred, and does
