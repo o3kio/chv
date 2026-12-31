@@ -554,6 +554,22 @@ pub struct MigrationIntent {
     pub recorded_unix_ms: i64,
 }
 
+/// #1395: durable node-local record of a source migration volume retirement
+/// that has not yet completed every stord detach/close. Persisted before stord
+/// cleanup so a retry after a partial failure (for example a session that was
+/// detached but whose close failed) still knows which volume ids belong to the
+/// retirement even though the detached session no longer carries the source VM
+/// id. Cleared only after detach and close succeed for every candidate. The
+/// legacy migration schema declares and ignores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSourceRetirement {
+    /// The control-plane operation id that owns this retirement attempt.
+    pub operation_id: String,
+    /// Every volume id discovered for this source retirement so far,
+    /// including session-only volumes found in stord's session table.
+    pub volume_ids: Vec<String>,
+}
+
 /// The [`LeaseRecordHint::purpose`] value for a migration destination's
 /// prepared (non-writable) handoff ticket (E09).
 pub const LEASE_HINT_PURPOSE_HANDOFF_PREPARE: &str = "handoff_prepare";
@@ -738,6 +754,13 @@ pub struct NodeCache {
     /// automatic start/restart of the VM on this node.
     #[serde(default)]
     pub migration_intents: BTreeMap<String, MigrationIntent>,
+    /// #1395: pending source migration volume retirements, keyed by VM id.
+    /// Written before stord detach/close and cleared only after both succeed,
+    /// so retries still match sessions that were already detached (and thus
+    /// lost their `vm_id`). Absent in an old `cache.json`; the legacy migration
+    /// schema declares and ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_source_retirements: BTreeMap<String, PendingSourceRetirement>,
     /// E07 D-CL1: VMs fenced by lease-loss enforcement, keyed by VM id.
     /// `serde(default)` keeps an old `cache.json` (which has no such key)
     /// loadable. Durable on purpose: a restart must not resurrect a VM that
@@ -1027,6 +1050,7 @@ impl NodeCache {
             volume_handles: HashMap::new(),
             volume_leases: BTreeMap::new(),
             migration_intents: BTreeMap::new(),
+            pending_source_retirements: BTreeMap::new(),
             lease_fenced_vms: BTreeMap::new(),
             retired_vm_fragments: BTreeMap::new(),
             pending_control_plane: Vec::new(),

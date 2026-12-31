@@ -5294,6 +5294,8 @@ async fn source_forward_completion_replay_from_durable_cutover_proof_is_idempote
 async fn source_send_marker_without_cutover_proof_parks_needs_attention_without_resend_or_resume() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_running_source("vm-src-no-cutover").await;
+    h.controller
+        .add_volume_session("vol-0", vm_id.as_str(), "h-src-no-cutover");
     let source_entry = h
         .submit_and_claim(migrate_submission(
             "m-src-no-cutover",
@@ -5340,6 +5342,26 @@ async fn source_send_marker_without_cutover_proof_parks_needs_attention_without_
     assert!(h.migration_calls().is_empty());
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(
+        h.controller.source_retire_calls.lock().unwrap().is_empty(),
+        "an ambiguous send-invoked marker is not send-success proof, so replay must not retire hints/handles"
+    );
+    assert!(
+        h.controller
+            .volume_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.vm_id == vm_id.as_str()
+                && session.attachment_handle == "h-src-no-cutover"),
+        "source handles remain intact until send success is proven or an operator resolves the record"
+    );
+    assert!(
+        !h.controller_calls()
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "ambiguous replay must not touch stord handles"
+    );
     let cancel_op = cancel_operation_id("m-src-no-cutover", MigrationRole::Source);
     let marker = h
         .authority
@@ -5530,8 +5552,23 @@ async fn destination_forward_completion_replay_from_durable_activation_proof_is_
     };
 
     // Once CP promotion and running state are observable, replay forward
-    // completes idempotently, drains any pending cancellation as
-    // PostSendForward, and never repeats receive/cleanup.
+    // completes idempotently, drains a cancellation arriving after the
+    // confirmation confirmation-attempt poll as PostSendForward, and never
+    // repeats receive/cleanup.
+    let cancel_op = cancel_operation_id("m-dst-forward", MigrationRole::Destination);
+    h.controller.activate_migration();
+    h.adapter.seed_vm("vm-dst-forward", "Running");
+    h.controller.pause_step_once("confirm_standby:1");
+    let completed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    let completed_runtime = completed.clone();
+    let completed_entry = destination_entry.clone();
+    let execution = tokio::spawn(async move { completed_runtime.execute(completed_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.controller.pause_step_reached.notified(),
+    )
+    .await
+    .expect("forward completion should pause at the witness confirmation step");
     h.authority
         .submit(cancel_submission(
             "m-dst-forward",
@@ -5541,12 +5578,13 @@ async fn destination_forward_completion_replay_from_durable_activation_proof_is_
         ))
         .await
         .unwrap();
-    let cancel_op = cancel_operation_id("m-dst-forward", MigrationRole::Destination);
-    h.controller.activate_migration();
-    h.adapter.seed_vm("vm-dst-forward", "Running");
-    let completed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    h.controller.pause_step_release.notify_one();
     assert_eq!(
-        completed.execute(destination_entry.clone()).await.unwrap(),
+        tokio::time::timeout(Duration::from_secs(5), execution)
+            .await
+            .expect("forward completion should converge")
+            .unwrap()
+            .unwrap(),
         None
     );
     let record = h.record("m-dst-forward", MigrationRole::Destination).await;
@@ -9639,6 +9677,119 @@ async fn destination_forward_completion_requires_witness_confirmation_and_retrie
     h.finish().await;
 }
 
+/// #1395 LOW: the forward-completion witness-confirmation loop polls pending
+/// post-cutover cancellation before each confirmation attempt, exactly like the
+/// normal activation confirmation loop. A cancellation arriving during a
+/// retrying confirmation is parked as NeedsAttention/CutoverUnknown and
+/// consumed as NeedsAttention, never re-parked as ActivationFailed and never
+/// rolled back.
+#[tokio::test]
+async fn destination_forward_completion_confirmation_retry_parks_cancellation() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h
+        .create_destination_vm("vm-dst-forward-confirm-cancel")
+        .await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-forward-confirm-cancel",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-dst-forward-confirm-cancel").unwrap();
+    h.authority
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receiver_ready(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_started(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_completed(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_activation_observed(migration_id, op_id, None)
+        .await
+        .unwrap();
+    h.adapter
+        .seed_vm("vm-dst-forward-confirm-cancel", "Running");
+    h.controller
+        .set_standby_hint("vol-0", MockStandbyHintState::Active);
+    h.controller
+        .fail_next_standby_confirm_with(ChvError::Internal {
+            reason: "transient forward witness confirmation failure".to_owned(),
+        });
+    h.controller.pause_step_once("confirm_standby:1");
+
+    let runtime = fresh_bound_runtime(&h, Duration::from_secs(5)).await;
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.controller.pause_step_reached.notified(),
+    )
+    .await
+    .expect("forward completion should pause at the witness confirmation step");
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-forward-confirm-cancel",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-forward-confirm-cancel", MigrationRole::Destination);
+    h.controller.pause_step_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("forward completion cancellation should converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+
+    let record = h
+        .record("m-dst-forward-confirm-cancel", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.activation_observed_at.is_some());
+    assert!(record.activated_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(*h.controller.standby_confirm_attempts.lock().unwrap(), 1);
+    assert!(h.migration_calls().is_empty());
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "forward-completion cancellation must not roll back: {calls:?}"
+    );
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn source_send_success_retires_source_volumes_and_replay_is_idempotent() {
     let h = MigrationHarness::new().await;
@@ -9784,7 +9935,7 @@ async fn source_send_success_retires_before_cutover_proof_persistence_failure() 
 }
 
 #[tokio::test]
-async fn source_post_send_needs_attention_replay_retries_failed_retirement() {
+async fn source_ambiguous_send_invoked_replay_parks_without_retiring_source_state() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_running_source("vm-src-retire-retry").await;
     h.controller
@@ -9830,9 +9981,16 @@ async fn source_post_send_needs_attention_replay_retries_failed_retirement() {
         1,
         "the injected retirement failure left the source handle behind"
     );
+    let record = h.record("m-src-retire-retry", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.active);
 
-    // Replaying the durable post-send record retries retirement even though
-    // cutover proof is absent and parking still fails closed.
+    // Replaying an ambiguous send-invoked record without durable cutover proof
+    // must not retire source hints/handles: the marker alone is not send-success
+    // proof, so the handle and local hints remain for inspection/operator
+    // resolution.
     let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
     assert_eq!(
         replayed.execute(source_entry).await.unwrap_err(),
@@ -9840,19 +9998,21 @@ async fn source_post_send_needs_attention_replay_retries_failed_retirement() {
     );
     assert_eq!(
         h.controller.source_retire_calls.lock().unwrap().as_slice(),
-        [
-            (vm_id.as_str().to_owned(), Some(op_id.to_string())),
-            (vm_id.as_str().to_owned(), Some(op_id.to_string())),
-        ],
-        "post-send replay retries retirement idempotently with the exact operation id"
+        [(vm_id.as_str().to_owned(), Some(op_id.to_string()))],
+        "ambiguous post-send replay must not attempt retirement again"
     );
-    assert!(
-        h.controller.volume_sessions.lock().unwrap().is_empty(),
-        "the retry removes the source handle"
+    assert_eq!(
+        h.controller.volume_sessions.lock().unwrap().len(),
+        1,
+        "source handles stay intact while send success remains unproven"
     );
     let calls = h.controller_calls();
-    assert!(calls.iter().any(|line| line == "detach:vol-0"));
-    assert!(calls.iter().any(|line| line == "close:vol-0"));
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "ambiguous replay must not detach/close source handles"
+    );
     assert_eq!(h.migration_calls().len(), 1);
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
@@ -9972,5 +10132,142 @@ async fn source_pre_send_and_non_success_outcomes_never_retire_source_volumes() 
     );
     assert!(h.adapter.start_calls.lock().unwrap().is_empty());
     assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+/// #1395 regression: terminal non-success `RolledBack` source records that keep
+/// a stale `send_invoked_at` marker (source_resumed, timeout_canceled,
+/// tls_handshake_failed) must never retire source hints/handles on replay.
+/// The source remains authoritative and startable after the failure.
+#[tokio::test]
+async fn terminal_non_success_source_replays_never_retire_source_state_and_remain_startable() {
+    let h = MigrationHarness::new().await;
+    let scenarios = [
+        (
+            "vm-src-terminal-resumed",
+            "m-src-terminal-resumed",
+            RuntimeFailure::MigrationSourceResumed,
+            "source_resumed",
+            0u8,
+        ),
+        (
+            "vm-src-terminal-timeout",
+            "m-src-terminal-timeout",
+            RuntimeFailure::MigrationTimeoutCanceled,
+            "timeout_canceled",
+            1u8,
+        ),
+        (
+            "vm-src-terminal-tls",
+            "m-src-terminal-tls",
+            RuntimeFailure::MigrationTlsHandshakeFailed,
+            "tls_handshake_failed",
+            2u8,
+        ),
+    ];
+    for (vm_name, migration_id, expected_failure, reason, kind) in scenarios {
+        let vm_id = h.create_running_source(vm_name).await;
+        h.controller
+            .add_volume_session("vol-0", vm_id.as_str(), "h-source");
+        let source_entry = h
+            .submit_and_claim(migrate_submission(
+                migration_id,
+                &vm_id,
+                MigrationRole::Source,
+                2,
+                RECEIVER_URL,
+            ))
+            .await;
+        match kind {
+            0 => *h.adapter.migration_definitive_failure.lock().unwrap() = true,
+            1 => *h.adapter.migration_timeout_canceled.lock().unwrap() = true,
+            _ => *h.adapter.migration_source_handshake_failure.lock().unwrap() = true,
+        }
+        let result = h.runtime.execute(source_entry.clone()).await.unwrap_err();
+        match kind {
+            0 => *h.adapter.migration_definitive_failure.lock().unwrap() = false,
+            1 => *h.adapter.migration_timeout_canceled.lock().unwrap() = false,
+            _ => *h.adapter.migration_source_handshake_failure.lock().unwrap() = false,
+        }
+        assert_eq!(result, expected_failure, "{migration_id}");
+        let record = h.record(migration_id, MigrationRole::Source).await;
+        assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+        assert_eq!(record.intent_clear_reason.as_deref(), Some(reason));
+        assert!(record.send_invoked_at.is_some());
+        assert!(record.cutover_observed_at.is_none());
+        assert!(!record.active);
+        assert!(record.terminal_at.is_some());
+        assert!(
+            h.controller.source_retire_calls.lock().unwrap().is_empty(),
+            "{migration_id}: terminal non-success must not retire hints/handles"
+        );
+        assert!(
+            h.controller
+                .volume_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|session| session.vm_id == vm_id.as_str()
+                    && session.attachment_handle == "h-source"),
+            "{migration_id}: source stord handle must remain"
+        );
+        assert!(
+            !h.controller_calls()
+                .iter()
+                .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+            "{migration_id}: terminal non-success must not touch stord handles"
+        );
+
+        // Replay the terminal record on a fresh runtime: same typed failure,
+        // still no retirement/detach/close, and the source stays startable.
+        let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+        assert_eq!(
+            replayed.execute(source_entry).await.unwrap_err(),
+            expected_failure,
+            "{migration_id} replay"
+        );
+        assert!(
+            h.controller.source_retire_calls.lock().unwrap().is_empty(),
+            "{migration_id}: replay must not retire hints/handles"
+        );
+        assert!(
+            h.controller
+                .volume_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|session| session.vm_id == vm_id.as_str()
+                    && session.attachment_handle == "h-source"),
+            "{migration_id}: replay must leave source handles intact"
+        );
+        assert!(
+            !h.controller_calls()
+                .iter()
+                .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+            "{migration_id}: replay must not detach/close source handles"
+        );
+        assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+        let start_entry = entry(
+            OperationKind::StartVm,
+            vm_name,
+            &format!("op-start-after-{reason}"),
+            MutationCommand::StartVm {
+                vm_id: vm_id.clone(),
+            },
+        );
+        assert_eq!(
+            replayed.execute(start_entry).await.unwrap(),
+            None,
+            "{migration_id}: source remains startable after terminal non-success replay"
+        );
+        assert!(h
+            .adapter
+            .start_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == vm_id.as_str()));
+    }
+    assert_eq!(h.migration_calls().len(), 3);
     h.finish().await;
 }

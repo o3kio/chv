@@ -9223,6 +9223,15 @@ enum DestinationStagingError {
     Invalid(ChvError),
 }
 
+/// Outcome of destination activation re-verification during forward
+/// completion. A pending cancellation/authority failure has already parked
+/// durable `NeedsAttention` (via the shared post-cutover cancellation poll), so
+/// the caller returns that failure directly instead of re-parking it.
+enum ForwardCompletionVerificationError {
+    Cancellation(RuntimeFailure),
+    Failed(String),
+}
+
 impl CloudHypervisorCoreRuntime {
     fn require_migration_authority(&self) -> Result<AuthorityHandle, RuntimeFailure> {
         self.bound_migration_authority().ok_or_else(|| {
@@ -11248,6 +11257,24 @@ impl CloudHypervisorCoreRuntime {
         Ok(())
     }
 
+    /// Whether durable source state proves send success/cutover well enough to
+    /// retire this node's epoch-`E` source hints/handles (#1395).
+    ///
+    /// `Completed` is terminal success. Otherwise only durable
+    /// `cutover_observed_at` proves the handoff succeeded, and non-success
+    /// terminal states such as `RolledBack` (resumed/timeout/TLS failures that
+    /// leave the source authoritative and startable) never qualify even if
+    /// stale cutover evidence were present. The send-invoked marker alone is
+    /// an ambiguity marker, not send-success proof.
+    fn source_send_success_proven(record: &MigrationRecord) -> bool {
+        record.local_phase == MigrationPhase::Completed
+            || (record.cutover_observed_at.is_some()
+                && !matches!(
+                    record.local_phase,
+                    MigrationPhase::RolledBack | MigrationPhase::Refused
+                ))
+    }
+
     fn source_requested_failure(record: &MigrationRecord) -> RuntimeFailure {
         if record.role == MigrationRole::Source && record.send_invoked_at.is_some() {
             match record.intent_clear_reason.as_deref() {
@@ -11383,11 +11410,11 @@ impl CloudHypervisorCoreRuntime {
                 }
                 return result;
             }
-            if record.send_invoked_at.is_some() {
+            if Self::source_send_success_proven(&record) {
                 self.retire_source_migration_volumes(
                     &vm_id,
                     operation_id.as_str(),
-                    "terminal post-send source replay",
+                    "terminal cutover-proven source replay",
                 )
                 .await;
             }
@@ -11486,11 +11513,11 @@ impl CloudHypervisorCoreRuntime {
         // withholds consumption so operator finalization and terminal replay
         // can drain it as PreSendRollback once the record is resolved.
         if record.local_phase == MigrationPhase::NeedsAttention {
-            if record.send_invoked_at.is_some() {
+            if Self::source_send_success_proven(&record) {
                 self.retire_source_migration_volumes(
                     &vm_id,
                     operation_id.as_str(),
-                    "source post-send NeedsAttention replay",
+                    "source cutover-proven NeedsAttention replay",
                 )
                 .await;
             }
@@ -11520,14 +11547,10 @@ impl CloudHypervisorCoreRuntime {
         // Already-set send marker: never invoke send a second time and never
         // re-run live preflight (the source may already be stopped at
         // cutover). Without cutover proof, park in NeedsAttention/CutoverUnknown
-        // for bounded inspection and never resume the source.
+        // for bounded inspection and never resume the source. Hints and
+        // handles stay intact until send success/cutover is proven or an
+        // operator resolves the record.
         if record.send_invoked_at.is_some() {
-            self.retire_source_migration_volumes(
-                &vm_id,
-                operation_id.as_str(),
-                "source send-invoked replay",
-            )
-            .await;
             let failure = RuntimeFailure::MigrationCutoverUnknown;
             warn!(
                 migration_id = migration_id.as_str(),
@@ -12435,17 +12458,22 @@ impl CloudHypervisorCoreRuntime {
     /// crash/failure of the final activated transition.
     async fn verify_destination_activation_for_forward_completion(
         &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        operation_id: &cellhv_core_types::OperationId,
         definition: &VmDefinition,
         vm_id: &str,
         op_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ForwardCompletionVerificationError> {
         let volume_ids: Vec<String> = definition
             .storage
             .iter()
             .map(|storage| storage.storage_ref.clone())
             .collect();
         if volume_ids.is_empty() {
-            return Err("destination has no standby volume to verify activation".to_string());
+            return Err(ForwardCompletionVerificationError::Failed(
+                "destination has no standby volume to verify activation".to_string(),
+            ));
         }
         let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
         let mut promoted = vec![false; volume_ids.len()];
@@ -12478,14 +12506,15 @@ impl CloudHypervisorCoreRuntime {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(match last_promotion_error {
-                    Some(error) => format!(
+                return Err(ForwardCompletionVerificationError::Failed(
+                    match last_promotion_error {
+                        Some(error) => format!(
                         "CP activation was not re-observed before the bounded deadline: {error}"
                     ),
-                    None => {
-                        "CP activation was not re-observed before the bounded deadline".to_string()
-                    }
-                });
+                        None => "CP activation was not re-observed before the bounded deadline"
+                            .to_string(),
+                    },
+                ));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -12496,6 +12525,18 @@ impl CloudHypervisorCoreRuntime {
         let mut confirmed = vec![false; volume_ids.len()];
         let mut last_confirmation_error: Option<String> = None;
         loop {
+            if let Some(failure) = self
+                .post_cutover_cancellation_failure(
+                    authority,
+                    migration_id,
+                    operation_id,
+                    "cancelled while waiting for promoted standby witness confirmation; forward completion not proven",
+                    "destination cancellation poll while waiting for promoted standby witness confirmation during forward completion",
+                )
+                .await
+            {
+                return Err(ForwardCompletionVerificationError::Cancellation(failure));
+            }
             let mut all_confirmed = true;
             for (index, volume_id) in volume_ids.iter().enumerate() {
                 if confirmed[index] {
@@ -12522,24 +12563,24 @@ impl CloudHypervisorCoreRuntime {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(match last_confirmation_error {
+                return Err(ForwardCompletionVerificationError::Failed(match last_confirmation_error {
                     Some(error) => format!(
                         "promoted standby witness was not confirmed before the bounded deadline: {error}"
                     ),
                     None => "promoted standby witness was not confirmed before the bounded deadline"
                         .to_string(),
-                });
+                }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         match self.adapter.get_vm_state(vm_id).await {
             Ok(state) if state.eq_ignore_ascii_case("running") => Ok(()),
-            Ok(state) => Err(format!(
+            Ok(state) => Err(ForwardCompletionVerificationError::Failed(format!(
                 "destination is not running after activation re-verification: {state}"
-            )),
-            Err(error) => Err(format!(
+            ))),
+            Err(error) => Err(ForwardCompletionVerificationError::Failed(format!(
                 "destination running-state probe failed during forward completion: {error}"
-            )),
+            ))),
         }
     }
 
@@ -12668,33 +12709,42 @@ impl CloudHypervisorCoreRuntime {
                     }
                 }
             };
-            if let Err(reason) = self
+            match self
                 .verify_destination_activation_for_forward_completion(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
                     &definition,
                     vm_id.as_str(),
                     op_id,
                 )
                 .await
             {
-                warn!(
-                    vm_id = vm_id.as_str(),
-                    migration_id = migration_id.as_str(),
-                    operation_id = op_id,
-                    reason = %reason,
-                    "destination activation forward-completion re-verification failed; parking NeedsAttention without cleanup"
-                );
-                return Err(self
-                    .park_migration_needs_attention(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Destination,
-                        &operation_id,
-                        RuntimeFailure::MigrationActivationFailed.code(),
-                        reason,
-                        RuntimeFailure::MigrationActivationFailed,
-                        true,
-                    )
-                    .await);
+                Ok(()) => {}
+                Err(ForwardCompletionVerificationError::Cancellation(failure)) => {
+                    return Err(failure);
+                }
+                Err(ForwardCompletionVerificationError::Failed(reason)) => {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        reason = %reason,
+                        "destination activation forward-completion re-verification failed; parking NeedsAttention without cleanup"
+                    );
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            RuntimeFailure::MigrationActivationFailed.code(),
+                            reason,
+                            RuntimeFailure::MigrationActivationFailed,
+                            true,
+                        )
+                        .await);
+                }
             }
             self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
                 .await;

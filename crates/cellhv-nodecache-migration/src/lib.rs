@@ -749,6 +749,13 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     migration_intents: BTreeMap<String, serde_json::Value>,
+    /// #1395: node-local pending source migration volume-retirement records
+    /// (`{ operation_id, volume_ids }` per VM). They describe an interrupted
+    /// agent-side stord cleanup, not Core desired state, so the field is
+    /// accepted and ignored instead of rejected by `deny_unknown_fields`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pending_source_retirements: BTreeMap<String, serde_json::Value>,
     /// #1070: bounded node-local audit records for authority-unknown VM
     /// fragments retired at startup. They are not desired state and have no
     /// Core representation; declare the field so a cache written by a

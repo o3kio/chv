@@ -61,7 +61,9 @@ use chv_stord_api::chv_stord_api as stord_proto;
 use control_plane_node_api::control_plane_node_api as proto;
 use tokio::sync::Mutex;
 
-use crate::cache::{LeaseRecordHint, NodeCache, LEASE_HINT_PURPOSE_HANDOFF_PREPARE};
+use crate::cache::{
+    LeaseRecordHint, NodeCache, PendingSourceRetirement, LEASE_HINT_PURPOSE_HANDOFF_PREPARE,
+};
 use crate::control_plane::ControlPlaneClient;
 use crate::daemon_clients::StordClient;
 
@@ -2921,6 +2923,73 @@ impl VolumeLeaseManager {
             .vm_attachment_state(vm_id)
             .map(|state| state.volume_ids.clone())
             .unwrap_or_default()
+    }
+
+    /// Volume ids recorded by an incomplete prior source retirement for
+    /// `vm_id` (#1395). Used on retry to match sessions that were already
+    /// detached and therefore no longer carry the source VM id.
+    pub async fn pending_source_retirement_volumes(&self, vm_id: &str) -> Vec<String> {
+        let cache = self.cache.lock().await;
+        cache
+            .pending_source_retirements
+            .get(vm_id)
+            .map(|pending| pending.volume_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Persist or merge the pending source-retirement record for `vm_id`
+    /// BEFORE stord detach/close (#1395). The record retains the operation id
+    /// and every discovered volume id so a replay after a partial failure can
+    /// finish cleaning detached sessions without touching CP/witness
+    /// authority. It is cleared only after every detach and close succeeds.
+    pub async fn record_pending_source_retirement(
+        &self,
+        vm_id: &str,
+        operation_id: &str,
+        volume_ids: &[String],
+    ) {
+        let mut cache = self.cache.lock().await;
+        let pending = cache
+            .pending_source_retirements
+            .entry(vm_id.to_string())
+            .or_insert_with(|| PendingSourceRetirement {
+                operation_id: operation_id.to_string(),
+                volume_ids: Vec::new(),
+            });
+        pending.operation_id = operation_id.to_string();
+        for volume_id in volume_ids {
+            if !pending.volume_ids.contains(volume_id) {
+                pending.volume_ids.push(volume_id.clone());
+            }
+        }
+        if let Some(path) = &self.cache_path {
+            if let Err(error) = cache.save(path).await {
+                tracing::warn!(
+                    vm_id,
+                    operation_id,
+                    error = %error,
+                    "failed to persist pending source migration volume retirement"
+                );
+            }
+        }
+    }
+
+    /// Clear the pending source-retirement record for `vm_id` after every
+    /// stord detach and close succeeded (#1395).
+    pub async fn clear_pending_source_retirement(&self, vm_id: &str) {
+        let mut cache = self.cache.lock().await;
+        if cache.pending_source_retirements.remove(vm_id).is_none() {
+            return;
+        }
+        if let Some(path) = &self.cache_path {
+            if let Err(error) = cache.save(path).await {
+                tracing::warn!(
+                    vm_id,
+                    error = %error,
+                    "failed to persist clearing of pending source migration volume retirement"
+                );
+            }
+        }
     }
 
     /// Mark every write hint for the volumes attached to `vm_id` as handed

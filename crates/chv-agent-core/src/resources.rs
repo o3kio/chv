@@ -470,12 +470,30 @@ impl HostResourceController for AgentResourceController {
             Some(manager) => manager.attached_volume_ids(vm_id).await,
             None => Vec::new(),
         };
+        let mut candidates = projection_volumes.clone();
+        if let Some(manager) = &self.volume_leases {
+            // Include any volume ids left pending by a prior incomplete
+            // retirement so detached sessions that already lost their source
+            // vm_id can still be matched and closed.
+            for volume_id in manager.pending_source_retirement_volumes(vm_id).await {
+                if !candidates.contains(&volume_id) {
+                    candidates.push(volume_id);
+                }
+            }
+        }
         // Mark durable projection hints first so any later failure cannot make
-        // renewal/enforcement act on the stale source epoch.
+        // renewal/enforcement act on the stale source epoch. Persist the
+        // pending retirement record before contacting stord so a failed or
+        // interrupted cleanup remains retryable.
         if let Some(manager) = &self.volume_leases {
             if !projection_volumes.is_empty() {
                 manager
                     .mark_handed_off_with_volumes(vm_id, &projection_volumes)
+                    .await;
+            }
+            if !candidates.is_empty() {
+                manager
+                    .record_pending_source_retirement(vm_id, operation_id, &candidates)
                     .await;
             }
         }
@@ -501,7 +519,6 @@ impl HostResourceController for AgentResourceController {
                 return Err(error);
             }
         };
-        let mut candidates = projection_volumes;
         for session in &sessions {
             if session.vm_id == vm_id
                 && !session.volume_id.is_empty()
@@ -511,6 +528,13 @@ impl HostResourceController for AgentResourceController {
             }
         }
         if let Some(manager) = &self.volume_leases {
+            // Persist the complete candidate set (including session-only
+            // volumes only discoverable from stord) before any detach/close.
+            if !candidates.is_empty() {
+                manager
+                    .record_pending_source_retirement(vm_id, operation_id, &candidates)
+                    .await;
+            }
             manager
                 .mark_handed_off_with_volumes(vm_id, &candidates)
                 .await;
@@ -558,7 +582,12 @@ impl HostResourceController for AgentResourceController {
         }
         match first_error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                if let Some(manager) = &self.volume_leases {
+                    manager.clear_pending_source_retirement(vm_id).await;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2275,6 +2304,7 @@ mod tests {
         resize_calls: Arc<StdMutex<Vec<stord_proto::ResizeVolumeRequest>>>,
         resize_response: Arc<StdMutex<Option<stord_proto::Result>>>,
         pending_online_resize_claims: Arc<StdMutex<Vec<String>>>,
+        close_error: Arc<StdMutex<Option<String>>>,
         open_error: Arc<StdMutex<Option<String>>>,
         open_calls: Arc<StdMutex<Vec<stord_proto::OpenVolumeRequest>>>,
         detach_calls: Arc<StdMutex<Vec<stord_proto::DetachVolumeFromVmRequest>>>,
@@ -2398,6 +2428,9 @@ mod tests {
                 "close:{}:{}",
                 inner.volume_id, inner.attachment_handle
             ));
+            if let Some(message) = self.close_error.lock().unwrap().take() {
+                return Err(Status::unavailable(message));
+            }
             self.sessions.lock().unwrap().retain(|session| {
                 !(session.volume_id == inner.volume_id
                     && session.attachment_handle == inner.attachment_handle)
@@ -4160,6 +4193,141 @@ mod tests {
             .await
             .volume_leases
             .contains_key("vol-1"));
+    }
+
+    /// #1395: a session-only source volume whose detach succeeded but whose
+    /// close failed once leaves a detached session with no `vm_id`. The
+    /// pending-retirement cache record persisted before stord cleanup lets a
+    /// restarted replay match and close that detached candidate, clear the
+    /// pending record, and never release CP/witness authority.
+    #[tokio::test]
+    async fn retire_migration_source_volumes_retries_detached_session_only_after_close_failure_without_release(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let sink = RecordingStord::default();
+        let events = sink.events.clone();
+        let sessions = sink.sessions.clone();
+        let release_calls = sink.release_calls.clone();
+        let detach_calls = sink.detach_calls.clone();
+        *sink.close_error.lock().unwrap() = Some("one-shot close failure".to_string());
+        *sink.sessions.lock().unwrap() = vec![stord_proto::VolumeSession {
+            volume_id: "vol-session-only".to_string(),
+            vm_id: "vm-1".to_string(),
+            attachment_handle: "hs".to_string(),
+            export_kind: "nfs".to_string(),
+            export_path: String::new(),
+            runtime_status: "attached".to_string(),
+        }];
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            // Deliberately absent from the VM attachment projection: the
+            // volume is only discoverable from stord's session table plus its
+            // stale source hint/handle.
+            cache.volume_leases.insert(
+                "vol-session-only".to_string(),
+                promoted_resource_hint("vol-session-only", 7, "op-open-s", HashMap::new()),
+            );
+            cache
+                .volume_handles
+                .insert("vol-session-only".to_string(), "hs".to_string());
+            cache.save(&cache_path).await.unwrap();
+        }
+        let authority = ConfirmationAuthority::default();
+        let witness_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let controller = AgentResourceController::new(socket.clone(), dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        controller
+            .retire_migration_source_volumes("vm-1", Some("op-send"))
+            .await
+            .expect_err("one-shot close failure surfaces a retirement error");
+
+        {
+            let cache = cache.lock().await;
+            assert!(
+                !cache.volume_leases.contains_key("vol-session-only"),
+                "the handed-off hint is forgotten immediately so renewal stays silent"
+            );
+            assert!(!cache.volume_handles.contains_key("vol-session-only"));
+            let pending = cache
+                .pending_source_retirements
+                .get("vm-1")
+                .expect("pending retirement record survives partial cleanup");
+            assert_eq!(pending.operation_id, "op-send");
+            assert_eq!(pending.volume_ids, vec!["vol-session-only".to_string()]);
+        }
+        {
+            // The stord session was detached before the failed close, so it
+            // no longer carries the source vm_id.
+            let live = sessions.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert!(live[0].vm_id.is_empty());
+            assert_eq!(live[0].runtime_status, "detached");
+            assert_eq!(live[0].attachment_handle, "hs");
+        }
+
+        // Replay on a fresh runtime after restart (loading the persisted cache)
+        // must find the detached session via the pending volume ids and finish
+        // the close.
+        let restarted_cache = Arc::new(tokio::sync::Mutex::new(
+            NodeCache::load(&cache_path).await.unwrap(),
+        ));
+        let restarted_manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(CountingWitness {
+                releases: witness_releases.clone(),
+            }),
+            "node-1",
+            restarted_cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let restarted = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(restarted_manager);
+        restarted
+            .retire_migration_source_volumes("vm-1", Some("op-send"))
+            .await
+            .expect("replay closes the detached session-only handle");
+
+        assert!(restarted_cache
+            .lock()
+            .await
+            .pending_source_retirements
+            .is_empty());
+        assert!(
+            sessions.lock().unwrap().is_empty(),
+            "the detached session-only handle is closed on replay"
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                "detach:vol-session-only:vm-1".to_string(),
+                "close:vol-session-only:hs".to_string(),
+                "close:vol-session-only:hs".to_string(),
+            ],
+            "fail once after detach, then close the detached session on replay without detaching again"
+        );
+        assert_eq!(detach_calls.lock().unwrap().len(), 1);
+        assert!(release_calls.lock().unwrap().is_empty());
+        assert!(authority.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            witness_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert!(reloaded.pending_source_retirements.is_empty());
+        assert!(reloaded.volume_leases.is_empty());
     }
 
     /// #1395: even when stord cannot be reached to list/clean sessions, the
