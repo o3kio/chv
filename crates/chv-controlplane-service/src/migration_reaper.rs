@@ -5846,6 +5846,9 @@ mod tests {
                         staging_migration_id: inner.staging_migration_id,
                         staging_operation_id: inner.staging_operation_id,
                         staging_role: inner.staging_role,
+                        source_migration_id: String::new(),
+                        source_operation_id: String::new(),
+                        source_role: proto::MigrationRole::Unspecified as i32,
                     }))
                 }
 

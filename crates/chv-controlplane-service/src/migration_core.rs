@@ -256,12 +256,14 @@ pub(crate) fn validate_source_core_observation(
 
 /// Validate the destination observation for synchronous read-only preflight.
 ///
-/// Destination must be absent (`expected_vm_version = 1`) or a provenance-bound
-/// clean staging tombstone (`expected_vm_version = observed version`). A clean
-/// staging tombstone is accepted only when its echoed provenance names this
-/// migration and its canonical destination operation with the Destination role;
-/// missing, foreign, or mismatched provenance is refused. A live destination or
-/// normal tombstone conflicts.
+/// Destination must be absent (`expected_vm_version = 1`), a provenance-bound
+/// clean staging tombstone (`expected_vm_version = observed version`), an exact
+/// cleaned staging tombstone owned by a prior canonical migration, or a live VM
+/// exactly proven to be a completed migration source at its current version.
+/// Clean and reclaimable staging provenance must name a canonical destination
+/// operation with the Destination role; missing, self-mismatched, non-canonical,
+/// or malformed provenance is refused. A live destination without exact
+/// completed-source proof or a normal tombstone conflicts.
 pub(crate) fn validate_destination_core_observation(
     response: &proto::ObserveVmCoreStateResponse,
     expected_operation_id: &str,
@@ -344,6 +346,128 @@ pub(crate) fn validate_destination_core_observation(
                         response.staging_migration_id,
                         response.staging_operation_id,
                         response.staging_role
+                    ),
+                });
+            }
+            Ok(CorePreflightVersion {
+                expected_vm_version: response.resource_version,
+                observed_at_ms: response.observed_at_ms,
+            })
+        }
+        proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone => {
+            if response.resource_version == 0 {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "reclaimable clean staging tombstone for destination Core VM \
+                         {expected_vm_id} has no positive resource version"
+                    ),
+                });
+            }
+            let expected_migration_id =
+                MigrationId::new(expected_migration_id).map_err(|error| {
+                    ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot bind reclaimable staging tombstone for destination Core VM \
+                             {expected_vm_id} to invalid migration id {expected_migration_id:?}: \
+                             {error}"
+                        ),
+                    }
+                })?;
+            let owner_migration_id = MigrationId::new(response.staging_migration_id.clone())
+                .map_err(|error| ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "reclaimable clean staging tombstone for destination Core VM \
+                             {expected_vm_id} has invalid owner migration id {:?}: {error}",
+                        response.staging_migration_id
+                    ),
+                })?;
+            let canonical_destination_operation =
+                migration_operation_id(&owner_migration_id, MigrationRole::Destination).map_err(
+                    |error| ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot derive canonical destination operation id for reclaimable \
+                             tombstone owner migration {owner_migration_id}: {error}"
+                        ),
+                    },
+                )?;
+            if owner_migration_id == expected_migration_id
+                || response.staging_operation_id != canonical_destination_operation.as_str()
+                || response.staging_role != proto::MigrationRole::Destination as i32
+            {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "reclaimable clean staging tombstone for destination Core VM \
+                         {expected_vm_id} lacks canonical foreign provenance (response \
+                         migration={:?} operation={:?} role={}, expected \
+                         migration={expected_migration_id})",
+                        response.staging_migration_id,
+                        response.staging_operation_id,
+                        response.staging_role
+                    ),
+                });
+            }
+            Ok(CorePreflightVersion {
+                expected_vm_version: response.resource_version,
+                observed_at_ms: response.observed_at_ms,
+            })
+        }
+        proto::ObserveVmCoreStateStatus::CompletedSource => {
+            if response.resource_version == 0 {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "completed-source destination Core VM {expected_vm_id} has no positive \
+                         resource version"
+                    ),
+                });
+            }
+            let expected_migration_id =
+                MigrationId::new(expected_migration_id).map_err(|error| {
+                    ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot bind completed-source destination Core VM {expected_vm_id} \
+                             to invalid migration id {expected_migration_id:?}: {error}"
+                        ),
+                    }
+                })?;
+            let owner_migration_id = MigrationId::new(response.source_migration_id.clone())
+                .map_err(|error| ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "completed-source destination Core VM {expected_vm_id} has invalid \
+                             owner migration id {:?}: {error}",
+                        response.source_migration_id
+                    ),
+                })?;
+            let canonical_source_operation =
+                migration_operation_id(&owner_migration_id, MigrationRole::Source).map_err(
+                    |error| ChvError::Precondition {
+                        code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                        reason: format!(
+                            "cannot derive canonical source operation id for completed-source \
+                             owner migration {owner_migration_id}: {error}"
+                        ),
+                    },
+                )?;
+            if owner_migration_id == expected_migration_id
+                || response.source_operation_id != canonical_source_operation.as_str()
+                || response.source_role != proto::MigrationRole::Source as i32
+            {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                    reason: format!(
+                        "completed-source destination Core VM {expected_vm_id} lacks canonical \
+                         foreign source provenance (response migration={:?} operation={:?} \
+                         role={}, expected migration={expected_migration_id})",
+                        response.source_migration_id,
+                        response.source_operation_id,
+                        response.source_role
                     ),
                 });
             }
@@ -2407,6 +2531,200 @@ pub(crate) mod tests {
             .unwrap_err(),
             "MIGRATION_PRECONDITION_FAILED",
         );
+        // A foreign canonical cleaned staging tombstone carries explicit
+        // owner provenance and is accepted as a reclaimable staging base at
+        // its exact observed version.
+        let mut reclaimable = observe_response(
+            "op-dst",
+            "node-b",
+            "vm-1",
+            proto::ObserveVmCoreStateStatus::ReclaimableCleanStagingTombstone,
+            4,
+            now,
+        );
+        reclaimable.staging_migration_id = "mig-prior".to_string();
+        reclaimable.staging_operation_id = "migration:mig-prior:destination".to_string();
+        reclaimable.staging_role = proto::MigrationRole::Destination as i32;
+        assert_eq!(
+            validate_destination_core_observation(
+                &reclaimable,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap()
+            .expected_vm_version,
+            4
+        );
+        let mut reclaimable_missing = reclaimable.clone();
+        reclaimable_missing.staging_migration_id.clear();
+        reclaimable_missing.staging_operation_id.clear();
+        reclaimable_missing.staging_role = proto::MigrationRole::Unspecified as i32;
+        expect_core_code(
+            validate_destination_core_observation(
+                &reclaimable_missing,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut reclaimable_self = reclaimable.clone();
+        reclaimable_self.staging_migration_id = migration_id.to_string();
+        reclaimable_self.staging_operation_id = destination_operation.to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &reclaimable_self,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut reclaimable_bad_operation = reclaimable.clone();
+        reclaimable_bad_operation.staging_operation_id = "migration:mig-prior:source".to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &reclaimable_bad_operation,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut reclaimable_bad_role = reclaimable.clone();
+        reclaimable_bad_role.staging_role = proto::MigrationRole::Source as i32;
+        expect_core_code(
+            validate_destination_core_observation(
+                &reclaimable_bad_role,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+
+        // A live row proven to be a completed foreign source at its exact
+        // version is accepted as a destination staging base. Missing,
+        // self-owned, non-canonical, or zero-version provenance fails closed.
+        let mut completed_source = observe_response(
+            "op-dst",
+            "node-b",
+            "vm-1",
+            proto::ObserveVmCoreStateStatus::CompletedSource,
+            3,
+            now,
+        );
+        completed_source.source_migration_id = "mig-prior-src".to_string();
+        completed_source.source_operation_id = "migration:mig-prior-src:source".to_string();
+        completed_source.source_role = proto::MigrationRole::Source as i32;
+        assert_eq!(
+            validate_destination_core_observation(
+                &completed_source,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap()
+            .expected_vm_version,
+            3
+        );
+        let mut completed_missing = completed_source.clone();
+        completed_missing.source_migration_id.clear();
+        completed_missing.source_operation_id.clear();
+        completed_missing.source_role = proto::MigrationRole::Unspecified as i32;
+        expect_core_code(
+            validate_destination_core_observation(
+                &completed_missing,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut completed_self = completed_source.clone();
+        completed_self.source_migration_id = migration_id.to_string();
+        completed_self.source_operation_id = "migration:mig-dst:source".to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &completed_self,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut completed_bad_operation = completed_source.clone();
+        completed_bad_operation.source_operation_id =
+            "migration:mig-prior-src:destination".to_string();
+        expect_core_code(
+            validate_destination_core_observation(
+                &completed_bad_operation,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut completed_bad_role = completed_source.clone();
+        completed_bad_role.source_role = proto::MigrationRole::Destination as i32;
+        expect_core_code(
+            validate_destination_core_observation(
+                &completed_bad_role,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        let mut completed_zero_version = completed_source.clone();
+        completed_zero_version.resource_version = 0;
+        expect_core_code(
+            validate_destination_core_observation(
+                &completed_zero_version,
+                "op-dst",
+                "node-b",
+                "vm-1",
+                migration_id,
+                now,
+            )
+            .unwrap_err(),
+            "MIGRATION_PRECONDITION_FAILED",
+        );
+        expect_core_code(
+            validate_source_core_observation(&completed_source, "op-dst", "node-b", "vm-1", now)
+                .unwrap_err(),
+            "MIGRATION_VM_UNHEALTHY",
+        );
+
         let found = observe_response(
             "op-dst",
             "node-b",

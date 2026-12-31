@@ -7744,6 +7744,245 @@ async fn migration_source_preserves_network_mtu_in_live_definition() {
 }
 
 #[tokio::test]
+async fn migration_back_activation_lifts_historical_source_fence_for_start_reboot_resume() {
+    let h = MigrationHarness::new().await;
+    let vm_name = "vm-return-runtime";
+    let vm_id = h.create_running_source(vm_name).await;
+    let source_version = h
+        .authority
+        .vm(vm_id.clone())
+        .await
+        .unwrap()
+        .resource_version
+        .get();
+
+    // Complete the outbound source migration on this node, leaving the
+    // historical source record unresolved and permanently no-resume fenced
+    // until a legitimate destination migration back here completes activation.
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-return-out",
+            &vm_id,
+            MigrationRole::Source,
+            source_version,
+            RECEIVER_URL,
+        ))
+        .await;
+    let source_op = source_entry.operation.id.clone();
+    let source_migration = MigrationId::new("m-return-out").unwrap();
+    h.authority
+        .record_migration_source_intent(source_migration.clone(), source_op.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_send_invoked(source_migration.clone(), source_op.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_cutover_observed(source_migration.clone(), source_op.clone(), None)
+        .await
+        .unwrap();
+    let source_completed = h
+        .authority
+        .record_migration_source_completed(source_migration.clone(), source_op.clone(), None)
+        .await
+        .unwrap();
+    assert!(source_completed.has_unresolved_source_intent());
+    h.authority
+        .execution_handle()
+        .finish(
+            source_op.clone(),
+            AttemptToken::new("attempt-1").unwrap(),
+            TerminalOutcome::Succeeded(None),
+        )
+        .await
+        .unwrap();
+    h.authority
+        .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Stopped)
+        .await
+        .unwrap();
+
+    let source_fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("source-only completion remains start-fenced");
+    assert_eq!(source_fence.migration_id, source_migration);
+    assert_eq!(
+        source_fence.restart_class,
+        MigrationRestartClass::PostCutover
+    );
+    let blocked_source_start = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-start-blocked-by-source-fence",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(
+        h.runtime.execute(blocked_source_start).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // The source VMM is gone after cutover; the VM row is now an exact
+    // completed-source base that a return destination migration re-adopts.
+    h.adapter.vms.lock().unwrap().remove(vm_name);
+    h.adapter.vm_states.lock().unwrap().remove(vm_name);
+    let return_definition = migration_definition(vm_name);
+    let return_entry = h
+        .submit_and_claim(migrate_submission_with_definition(
+            "m-return-in",
+            &vm_id,
+            return_definition,
+            source_version,
+            RECEIVER_URL,
+        ))
+        .await;
+    let return_op = return_entry.operation.id.clone();
+    let return_migration = MigrationId::new("m-return-in").unwrap();
+    let staging_fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("return destination staging remains start-fenced");
+    assert_eq!(staging_fence.migration_id, source_migration);
+    assert_eq!(
+        h.authority
+            .migration_record(source_migration.clone(), MigrationRole::Source)
+            .await
+            .unwrap()
+            .expect("historical source record remains"),
+        source_completed
+    );
+    let blocked_staging_start = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-start-blocked-by-return-staging-fence",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(
+        h.runtime.execute(blocked_staging_start).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // Execute the return destination receive + CP activation. Activation
+    // atomically supersedes the historical source intent and releases the
+    // start-family fence.
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    assert_eq!(h.runtime.execute(return_entry).await.unwrap(), None);
+    let completed_return = h
+        .authority
+        .migration_record(return_migration.clone(), MigrationRole::Destination)
+        .await
+        .unwrap()
+        .expect("completed return destination record");
+    assert_eq!(completed_return.local_phase, MigrationPhase::Completed);
+    assert!(!completed_return.active);
+    assert!(completed_return.activated_at.is_some());
+
+    let source_after = h
+        .authority
+        .migration_record(source_migration.clone(), MigrationRole::Source)
+        .await
+        .unwrap()
+        .expect("historical source record remains auditable");
+    assert_eq!(source_after.local_phase, MigrationPhase::Completed);
+    assert!(!source_after.active);
+    assert_eq!(source_after.terminal_at, source_completed.terminal_at);
+    assert_eq!(
+        source_after.send_invoked_at,
+        source_completed.send_invoked_at
+    );
+    assert_eq!(
+        source_after.cutover_observed_at,
+        source_completed.cutover_observed_at
+    );
+    assert!(source_after.intent_cleared_at.is_some());
+    assert_eq!(
+        source_after.intent_clear_reason.as_deref(),
+        Some("superseded_by_destination_activation")
+    );
+    assert!(!source_after.has_unresolved_source_intent());
+    assert!(!h
+        .authority
+        .unresolved_source_migration_intent(vm_id.clone())
+        .await
+        .unwrap());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    let events = h
+        .authority
+        .list_operation_events(return_op.clone())
+        .await
+        .unwrap();
+    let supersession = events
+        .iter()
+        .find(|event| event.kind == "migration.source_intent_superseded")
+        .expect("source intent supersession event");
+    assert_eq!(
+        supersession.payload["reason"],
+        "superseded_by_destination_activation"
+    );
+    assert_eq!(
+        supersession.payload["destination_migration_id"],
+        return_migration.as_str()
+    );
+    assert_eq!(
+        supersession.payload["superseded_sources"][0]["migration_id"],
+        source_migration.as_str()
+    );
+
+    let start = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-start-after-return",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(h.runtime.execute(start).await.unwrap(), None);
+    assert_eq!(
+        h.adapter.start_calls.lock().unwrap().as_slice(),
+        [vm_name.to_owned()]
+    );
+    let reboot = entry(
+        OperationKind::RebootVm,
+        vm_name,
+        "op-reboot-after-return",
+        MutationCommand::RebootVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(h.runtime.execute(reboot).await.unwrap(), None);
+    let resume = entry(
+        OperationKind::ResumeVm,
+        vm_name,
+        "op-resume-after-return",
+        MutationCommand::ResumeVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(h.runtime.execute(resume).await.unwrap(), None);
+    assert_eq!(
+        h.adapter.resume_calls.lock().unwrap().as_slice(),
+        [vm_name.to_owned()]
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn staged_destination_preserves_network_mtu_in_standby_config_and_sidecar() {
     let h = MigrationHarness::new().await;
     let vm_id = VmId::new("vm-staged-mtu").unwrap();

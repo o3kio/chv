@@ -2928,7 +2928,9 @@ impl OperationService {
                                 });
                             }
                         }
-                        cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone => {
+                        cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone
+                            if observed.staging_provenance.is_some() =>
+                        {
                             if observed.resource_version != Some(expected) {
                                 return Err(OperationServiceError::Refused {
                                     code: "MIGRATION_DEST_CONFLICT".to_owned(),
@@ -2938,7 +2940,44 @@ impl OperationService {
                                 });
                             }
                         }
-                        cellhv_core_store::VmCoreStateStatus::Found => {
+                        cellhv_core_store::VmCoreStateStatus::ReclaimableCleanStagingTombstone
+                            if observed
+                                .staging_provenance
+                                .as_ref()
+                                .is_some_and(|provenance| {
+                                    provenance.migration_id != *migration_id
+                                }) =>
+                        {
+                            if observed.resource_version != Some(expected) {
+                                return Err(OperationServiceError::Refused {
+                                    code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                    reason: format!(
+                                        "reclaimable cleaned destination tombstone {vm_id} version mismatch"
+                                    ),
+                                });
+                            }
+                        }
+                        cellhv_core_store::VmCoreStateStatus::CompletedSource
+                            if observed
+                                .source_provenance
+                                .as_ref()
+                                .is_some_and(|provenance| {
+                                    provenance.migration_id != *migration_id
+                                }) =>
+                        {
+                            if observed.resource_version != Some(expected) {
+                                return Err(OperationServiceError::Refused {
+                                    code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                    reason: format!(
+                                        "completed-source destination {vm_id} version mismatch"
+                                    ),
+                                });
+                            }
+                        }
+                        cellhv_core_store::VmCoreStateStatus::Found
+                        | cellhv_core_store::VmCoreStateStatus::CleanStagingTombstone
+                        | cellhv_core_store::VmCoreStateStatus::ReclaimableCleanStagingTombstone
+                        | cellhv_core_store::VmCoreStateStatus::CompletedSource => {
                             return Err(OperationServiceError::Refused {
                                 code: "MIGRATION_DEST_CONFLICT".to_owned(),
                                 reason: format!(
@@ -3098,7 +3137,9 @@ impl OperationService {
                                 // marker path without creating a VM.
                                 Ok(None)
                             }
-                            VmCoreStateStatus::Found | VmCoreStateStatus::CleanStagingTombstone => {
+                            VmCoreStateStatus::Found
+                            | VmCoreStateStatus::CleanStagingTombstone
+                            | VmCoreStateStatus::ReclaimableCleanStagingTombstone => {
                                 if *target_role != MigrationRole::Destination {
                                     return Err(cellhv_core_store::StoreError::NotFound {
                                         kind: "vm",
@@ -3134,6 +3175,12 @@ impl OperationService {
                                     });
                                 }
                                 Ok(None)
+                            }
+                            VmCoreStateStatus::CompletedSource => {
+                                Err(OperationServiceError::Refused {
+                                    code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                    reason: "cancellation target is not a clean destination staging tombstone".to_owned(),
+                                })
                             }
                         }
                     }
@@ -10274,6 +10321,412 @@ mod tests {
             )
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn migration_destination_preflight_reuses_exact_cleaned_tombstone_and_completed_source() {
+        let (_dir, _path, mut service) = service();
+        let destination_definition = |id: &str| {
+            let mut definition = vm(id);
+            definition.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
+                memory_shared: Some(true),
+                ..cellhv_core_types::HypervisorTuning::default()
+            });
+            definition
+        };
+
+        // A pre-send failed destination staging migration cleans its staged row
+        // into a tombstone at version 2. A new destination migration observes
+        // that exact foreign provenance, refuses a stale version, and can stage
+        // at the exact tombstone version.
+        let cleanup_vm = VmId::new("dest-retry-cleanup").unwrap();
+        let mut first = migrate_command(
+            "m-dest-cleanup-first",
+            &cleanup_vm,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut first
+        {
+            *destination_vm_definition = Some(destination_definition("dest-retry-cleanup"));
+        }
+        service
+            .submit(submission(
+                first,
+                "migration:m-dest-cleanup-first:destination",
+                "migrate-dest-cleanup-first",
+                1,
+            ))
+            .unwrap();
+        let first_migration = MigrationId::new("m-dest-cleanup-first").unwrap();
+        let first_operation =
+            OperationId::new("migration:m-dest-cleanup-first:destination").unwrap();
+        let first_token = AttemptToken::new("attempt-dest-cleanup-first").unwrap();
+        service
+            .claim_attempt(&first_operation, &first_token)
+            .unwrap();
+        service
+            .cleanup_migration_destination_staging(&first_migration, &first_operation)
+            .unwrap();
+        service
+            .record_migration_refused(
+                &first_migration,
+                MigrationRole::Destination,
+                &first_operation,
+                "MIGRATION_DEST_CONFLICT",
+                "pre-send cleanup completed",
+            )
+            .unwrap();
+        let second_migration = MigrationId::new("m-dest-cleanup-second").unwrap();
+        let second_operation =
+            OperationId::new("migration:m-dest-cleanup-second:destination").unwrap();
+        let observed = service
+            .observe_vm_core_state_for_migration(
+                &cleanup_vm,
+                &second_migration,
+                &second_operation,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(
+            observed.status,
+            cellhv_core_store::VmCoreStateStatus::ReclaimableCleanStagingTombstone
+        );
+        assert_eq!(observed.resource_version, Some(version(2)));
+        assert_eq!(
+            observed.staging_provenance,
+            Some(cellhv_core_store::VmCoreStateStagingProvenance {
+                migration_id: first_migration.clone(),
+                operation_id: first_operation.clone(),
+                role: MigrationRole::Destination,
+            })
+        );
+
+        let mut stale = migrate_command(
+            "m-dest-cleanup-stale",
+            &cleanup_vm,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut stale
+        {
+            *destination_vm_definition = Some(destination_definition("dest-retry-cleanup"));
+        }
+        let stale_error = service
+            .submit(submission(
+                stale,
+                "migration:m-dest-cleanup-stale:destination",
+                "migrate-dest-cleanup-stale",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_error,
+                OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_DEST_CONFLICT"
+            ),
+            "{stale_error:?}"
+        );
+
+        let mut retry = migrate_command(
+            "m-dest-cleanup-second",
+            &cleanup_vm,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut retry
+        {
+            *destination_vm_definition = Some(destination_definition("dest-retry-cleanup"));
+        }
+        let accepted = service
+            .submit(submission(
+                retry,
+                "migration:m-dest-cleanup-second:destination",
+                "migrate-dest-cleanup-second",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let restaged = service
+            .migration_destination_staging(&second_migration, &cleanup_vm)
+            .unwrap()
+            .expect("second destination staging provenance");
+        assert_eq!(restaged.state, "staged");
+        assert_eq!(restaged.staged_vm_version, version(3));
+        assert_eq!(
+            service.vm(&cleanup_vm).unwrap().resource_version,
+            version(3)
+        );
+
+        // A live row exactly proven as a completed migration source at its
+        // current version is likewise accepted as a destination staging base;
+        // stale expected version and any non-provenance live row remain fenced.
+        let (source_vm, source_version, _) = running_vm(&mut service, "dest-retry-source");
+        let source_migration = MigrationId::new("m-dest-return-source").unwrap();
+        let source_operation = OperationId::new("migration:m-dest-return-source:source").unwrap();
+        service
+            .submit(submission(
+                migrate_command(
+                    "m-dest-return-source",
+                    &source_vm,
+                    MigrationRole::Source,
+                    3,
+                    4,
+                ),
+                source_operation.as_str(),
+                "migrate-dest-return-source",
+                source_version,
+            ))
+            .unwrap();
+        let token = AttemptToken::new("attempt-dest-return-source").unwrap();
+        service.claim_attempt(&source_operation, &token).unwrap();
+        service
+            .record_migration_source_intent(&source_migration, &source_operation, Some(&token))
+            .unwrap();
+        service
+            .record_migration_send_invoked(&source_migration, &source_operation, Some(&token))
+            .unwrap();
+        service
+            .record_migration_cutover_observed(&source_migration, &source_operation, None)
+            .unwrap();
+        let completed_source = service
+            .record_migration_source_completed(&source_migration, &source_operation, None)
+            .unwrap();
+        service
+            .persist_observed_vm_state(&source_vm, ObservedPowerState::Stopped)
+            .unwrap();
+        let return_migration = MigrationId::new("m-dest-return").unwrap();
+        let return_operation = OperationId::new("migration:m-dest-return:destination").unwrap();
+        let observed_source = service
+            .observe_vm_core_state_for_migration(
+                &source_vm,
+                &return_migration,
+                &return_operation,
+                MigrationRole::Destination,
+            )
+            .unwrap();
+        assert_eq!(
+            observed_source.status,
+            cellhv_core_store::VmCoreStateStatus::CompletedSource
+        );
+        assert_eq!(
+            observed_source.resource_version,
+            Some(version(source_version))
+        );
+        assert_eq!(
+            observed_source.source_provenance,
+            Some(cellhv_core_store::VmCoreStateSourceProvenance {
+                migration_id: source_migration.clone(),
+                operation_id: source_operation.clone(),
+                role: MigrationRole::Source,
+            })
+        );
+
+        let mut stale_return = migrate_command(
+            "m-dest-return-stale",
+            &source_vm,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut stale_return
+        {
+            *destination_vm_definition = Some(destination_definition("dest-retry-source"));
+        }
+        let stale_return_error = service
+            .submit(submission(
+                stale_return,
+                "migration:m-dest-return-stale:destination",
+                "migrate-dest-return-stale",
+                source_version + 1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_return_error,
+                OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_DEST_CONFLICT"
+            ),
+            "{stale_return_error:?}"
+        );
+
+        let mut return_command = migrate_command(
+            "m-dest-return",
+            &source_vm,
+            MigrationRole::Destination,
+            3,
+            4,
+        );
+        if let MutationCommand::MigrateVm {
+            destination_vm_definition,
+            ..
+        } = &mut return_command
+        {
+            *destination_vm_definition = Some(destination_definition("dest-retry-source"));
+        }
+        let accepted_return = service
+            .submit(submission(
+                return_command,
+                "migration:m-dest-return:destination",
+                "migrate-dest-return",
+                source_version,
+            ))
+            .unwrap();
+        assert_eq!(accepted_return.disposition, Acceptance::Accepted);
+        let return_staging = service
+            .migration_destination_staging(&return_migration, &source_vm)
+            .unwrap()
+            .expect("return destination staging provenance");
+        assert_eq!(return_staging.state, "staged");
+        assert_eq!(
+            return_staging.staged_vm_version,
+            version(source_version + 1)
+        );
+        assert_eq!(
+            service
+                .migration_record(&source_migration, MigrationRole::Source)
+                .unwrap()
+                .unwrap(),
+            completed_source
+        );
+        assert!(service
+            .unresolved_source_migration_intent(&source_vm)
+            .unwrap());
+        assert_eq!(
+            service
+                .migration_start_fence_for_vm(&source_vm)
+                .unwrap()
+                .expect("historical source fence remains")
+                .restart_class,
+            MigrationRestartClass::PostCutover
+        );
+
+        // Completing the return destination activation supersedes the
+        // historical source intent transactionally, preserves its history,
+        // and leaves the VM startable again.
+        let return_token = AttemptToken::new("attempt-dest-return").unwrap();
+        service
+            .claim_attempt(&return_operation, &return_token)
+            .unwrap();
+        service
+            .record_migration_standby_preparing(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receiver_ready(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receive_started(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_receive_completed(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        service
+            .record_migration_activation_observed(
+                &return_migration,
+                &return_operation,
+                Some(&return_token),
+            )
+            .unwrap();
+        let completed_return = service
+            .record_migration_activated(&return_migration, &return_operation, Some(&return_token))
+            .unwrap();
+        assert_eq!(completed_return.local_phase, MigrationPhase::Completed);
+        assert!(!completed_return.active);
+        assert!(completed_return.activated_at.is_some());
+        let source_after_return = service
+            .migration_record(&source_migration, MigrationRole::Source)
+            .unwrap()
+            .expect("historical source record remains auditable");
+        assert_eq!(source_after_return.local_phase, MigrationPhase::Completed);
+        assert!(!source_after_return.active);
+        assert_eq!(
+            source_after_return.intent_recorded_at,
+            completed_source.intent_recorded_at
+        );
+        assert_eq!(
+            source_after_return.send_invoked_at,
+            completed_source.send_invoked_at
+        );
+        assert_eq!(
+            source_after_return.cutover_observed_at,
+            completed_source.cutover_observed_at
+        );
+        assert_eq!(
+            source_after_return.terminal_at,
+            completed_source.terminal_at
+        );
+        assert!(source_after_return.intent_cleared_at.is_some());
+        assert_eq!(
+            source_after_return.intent_clear_reason.as_deref(),
+            Some("superseded_by_destination_activation")
+        );
+        assert!(!source_after_return.has_unresolved_source_intent());
+        assert!(!service
+            .unresolved_source_migration_intent(&source_vm)
+            .unwrap());
+        assert!(service
+            .migration_start_fence_for_vm(&source_vm)
+            .unwrap()
+            .is_none());
+        let returned_version = service.vm(&source_vm).unwrap().resource_version.get();
+        for (kind, suffix, expected_version) in [
+            (OperationKind::StartVm, "start", returned_version),
+            (OperationKind::RebootVm, "reboot", returned_version + 1),
+            (OperationKind::ResumeVm, "resume", returned_version + 2),
+        ] {
+            let command = match kind {
+                OperationKind::StartVm => MutationCommand::StartVm {
+                    vm_id: source_vm.clone(),
+                },
+                OperationKind::RebootVm => MutationCommand::RebootVm {
+                    vm_id: source_vm.clone(),
+                },
+                OperationKind::ResumeVm => MutationCommand::ResumeVm {
+                    vm_id: source_vm.clone(),
+                },
+                _ => unreachable!(),
+            };
+            let accepted = service
+                .submit(submission(
+                    command,
+                    &format!("{suffix}-after-return"),
+                    &format!("{suffix}-after-return-key"),
+                    expected_version,
+                ))
+                .unwrap();
+            assert_eq!(accepted.disposition, Acceptance::Accepted);
+            assert_eq!(accepted.operation.kind, kind);
+        }
     }
 
     #[test]
