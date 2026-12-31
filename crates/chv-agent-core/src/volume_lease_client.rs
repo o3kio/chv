@@ -2913,20 +2913,19 @@ impl VolumeLeaseManager {
     ///
     /// Returns the number of hints that were newly marked.
     pub async fn mark_handed_off(&self, vm_id: &str) -> usize {
-        let volume_ids = {
-            let cache = self.cache.lock().await;
-            // Issue #1395: source success forgets the VM projection before
-            // some retirement paths run, so rely on the durable association
-            // map (unioned with the live attachment) rather than the
-            // disposable `vm_attachments` row alone.
-            cache.vm_associated_volumes(vm_id)
-        };
+        let mut cache = self.cache.lock().await;
+        // Issue #1395: use the exact current source volume set (live
+        // projection first, explicit source reminder only after projection
+        // forget) and exclude any volume currently owned by another VM.
+        // Historical associations must never retire a different VM's live
+        // lease. Selection and marking share one lock so a concurrent
+        // ownership transfer cannot slip between the two steps.
+        let volume_ids = cache.vm_source_handoff_volumes(vm_id);
         if volume_ids.is_empty() {
             tracing::debug!(vm_id, "no attached volumes to mark handed off");
             return 0;
         }
         let mut marked = 0usize;
-        let mut cache = self.cache.lock().await;
         for volume_id in &volume_ids {
             let Some(hint) = cache.volume_leases.get_mut(volume_id) else {
                 continue;
@@ -2998,10 +2997,12 @@ impl VolumeLeaseManager {
     pub async fn verify_start_authority(&self, vm_id: &str) -> Result<(), ChvError> {
         let (mut volume_ids, hints, disk_specs, fenced_volume) = {
             let cache = self.cache.lock().await;
-            // Issue #1395: include durable associations so a forgotten
-            // source projection cannot hide a handed-off or prepared hint
-            // from explicit start/reboot/resume authority verification.
-            let volume_ids = cache.vm_associated_volumes(vm_id);
+            // Issue #1395: inspect the live attachment projection when one
+            // exists so a stale historical association cannot suppress a
+            // valid start; fall back to durable associations/source reminders
+            // only when the projection is absent (legacy cache or forgotten
+            // source).
+            let volume_ids = cache.vm_gate_volumes(vm_id);
             let hints = cache.volume_leases.clone();
             let disk_specs = cache.vm_volume_disk_specs();
             let fenced_volume = cache
@@ -5618,6 +5619,48 @@ mod tests {
         cache.observe_vm_attachment(vm_id, &[volume_id.to_string()], &[]);
     }
 
+    fn vm_definition_with_volume(vm_id: &str, volume_id: &str) -> cellhv_core_types::VmDefinition {
+        use cellhv_core_types::{
+            BootSpec, ComputeSpec, ObservedPowerState, RequestedPowerState, ResourceVersion,
+            StorageAttachmentRef, VmDefinition, VmId,
+        };
+        VmDefinition {
+            balloon: None,
+            id: VmId::new(vm_id).unwrap(),
+            display_name: None,
+            description: None,
+            labels: Default::default(),
+            name: format!("{vm_id}-guest"),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(1, 512).unwrap(),
+            storage: vec![StorageAttachmentRef {
+                attachment_id: format!("disk-{volume_id}"),
+                storage_ref: volume_id.to_string(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
+                locator: None,
+                qos: None,
+            }],
+            networks: Vec::new(),
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+            platform: None,
+            media: Vec::new(),
+            boot_order: Vec::new(),
+        }
+    }
+
     fn insert_nfs_hint(cache: &mut NodeCache, volume_id: &str, node_id: &str, epoch: u64) {
         cache.volume_leases.insert(
             volume_id.to_string(),
@@ -5734,7 +5777,7 @@ mod tests {
         )
         .verify_start_authority("vm-1")
         .await
-        .expect_err("durable associations must keep the handed-off hint visible");
+        .expect_err("the source reminder must keep the handed-off hint visible");
         assert_fenced(error, "handed off");
         assert!(
             authority.get_result.lock().unwrap().is_some(),
@@ -5763,7 +5806,7 @@ mod tests {
         )
         .verify_start_authority("vm-1")
         .await
-        .expect_err("durable associations must keep the prepared ticket visible");
+        .expect_err("the source reminder must keep the prepared ticket visible");
         assert_fenced(error, "prepared handoff ticket");
         assert!(
             authority.get_result.lock().unwrap().is_some(),
@@ -7328,7 +7371,7 @@ mod tests {
         assert_eq!(
             manager.mark_handed_off("vm-1").await,
             1,
-            "durable associations must replace the forgotten attachment projection"
+            "the explicit source reminder must replace the forgotten attachment projection"
         );
         assert!(
             cache
@@ -7339,6 +7382,144 @@ mod tests {
                 .expect("hint remains")
                 .handed_off
         );
+    }
+
+    #[tokio::test]
+    async fn mark_handed_off_retires_only_exact_source_disks_after_round_trip() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let manager = manager_with(
+            Arc::new(MockAuthority::default()),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        {
+            let mut cache = cache.lock().await;
+            cache.project_vm_with_generation(
+                &vm_definition_with_volume("vm-1", "vol-old"),
+                "5".to_string(),
+                "t".to_string(),
+                "cp".to_string(),
+            );
+            insert_nfs_hint(&mut cache, "vol-old", "node-1", 7);
+            cache.forget_vm_projection("vm-1");
+            assert_eq!(
+                cache.vm_source_handoff_volumes("vm-1"),
+                vec!["vol-old".to_string()]
+            );
+        }
+        assert_eq!(manager.mark_handed_off("vm-1").await, 1);
+        {
+            let mut cache = cache.lock().await;
+            assert!(cache.volume_leases.get("vol-old").unwrap().handed_off);
+            // Leave an unrelated stale write hint on the old volume and
+            // return the VM as a destination with a changed disk set.
+            cache.volume_leases.get_mut("vol-old").unwrap().handed_off = false;
+            insert_nfs_hint(&mut cache, "vol-new", "node-1", 8);
+            assert!(cache.project_vm_with_generation(
+                &vm_definition_with_volume("vm-1", "vol-new"),
+                "9".to_string(),
+                "t2".to_string(),
+                "cp".to_string(),
+            ));
+            assert_eq!(
+                cache.vm_source_handoff_volumes("vm-1"),
+                vec!["vol-new".to_string()]
+            );
+        }
+        assert_eq!(
+            manager.mark_handed_off("vm-1").await,
+            1,
+            "the next source handoff retires only the exact new source disk"
+        );
+        let cache = cache.lock().await;
+        assert!(cache.volume_leases.get("vol-new").unwrap().handed_off);
+        assert!(
+            !cache.volume_leases.get("vol-old").unwrap().handed_off,
+            "the old historical disk is not part of the current source set"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_association_does_not_refuse_start_of_live_projection() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.project_vm_with_generation(
+                &vm_definition_with_volume("vm-1", "vol-new"),
+                "9".to_string(),
+                "t".to_string(),
+                "cp".to_string(),
+            );
+            // Emulate a pre-fix persisted cache that still carries the old
+            // monotonic association/reminder next to a live projection.
+            cache
+                .vm_volume_associations
+                .get_mut("vm-1")
+                .unwrap()
+                .insert("vol-old".to_string());
+            cache.source_migration_volume_reminders.insert(
+                "vm-1".to_string(),
+                std::collections::BTreeSet::from(["vol-old".to_string()]),
+            );
+            insert_nfs_hint(&mut cache, "vol-old", "node-1", 7);
+            cache.volume_leases.get_mut("vol-old").unwrap().handed_off = true;
+            insert_nfs_hint(&mut cache, "vol-new", "node-1", 8);
+            assert_eq!(cache.vm_has_handed_off_hint("vm-1"), None);
+            assert_eq!(
+                cache.vm_gate_volumes("vm-1"),
+                vec!["vol-new".to_string()],
+                "the live attachment projection is authoritative for start gates"
+            );
+        }
+        let authority = authority_with_live_lease(Some(current_lease("vol-new", "node-1", 8)));
+        manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-1")
+            .await
+            .expect("a stale historical association must not refuse a projected VM's start");
+    }
+
+    #[tokio::test]
+    async fn stale_association_cannot_retire_other_vm_lease_and_new_vm_start_works() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            attach_volume(&mut cache, "vm-new", "vol-1");
+            // Emulate a stale historical association/reminder left on another
+            // VM after the volume was reassigned.
+            let stale = std::collections::BTreeSet::from(["vol-1".to_string()]);
+            cache
+                .vm_volume_associations
+                .insert("vm-old".to_string(), stale.clone());
+            cache
+                .source_migration_volume_reminders
+                .insert("vm-old".to_string(), stale);
+            insert_nfs_hint(&mut cache, "vol-1", "node-1", 7);
+        }
+        let manager = manager_with(
+            Arc::new(MockAuthority::default()),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.mark_handed_off("vm-old").await,
+            0,
+            "source retirement must not mark a volume live-owned by another VM"
+        );
+        {
+            let cache = cache.lock().await;
+            assert!(
+                !cache.volume_leases.get("vol-1").unwrap().handed_off,
+                "the new owner's write hint remains writable"
+            );
+            assert_eq!(cache.vm_has_handed_off_hint("vm-new"), None);
+        }
+        let authority = authority_with_live_lease(Some(current_lease("vol-1", "node-1", 7)));
+        manager_with(authority, Arc::new(MockWitness::default()), cache, None)
+            .verify_start_authority("vm-new")
+            .await
+            .expect("the new owner's start authority remains valid");
     }
 
     /// E09: after a successful send the source's E row becomes stale by

@@ -2990,7 +2990,18 @@ mod tests {
             assert_eq!(
                 guard.vm_associated_volumes("vm-migrated"),
                 vec!["vol-1".to_string()],
-                "the association remains as the safety marker"
+                "the explicit source reminder remains as the safety marker"
+            );
+            assert!(
+                !guard.vm_volume_associations.contains_key("vm-migrated"),
+                "source forget removed current membership"
+            );
+            assert_eq!(
+                guard
+                    .source_migration_volume_reminders
+                    .get("vm-migrated")
+                    .map(|volumes| volumes.iter().cloned().collect::<Vec<_>>()),
+                Some(vec!["vol-1".to_string()])
             );
         }
         let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");

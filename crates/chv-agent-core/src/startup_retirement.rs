@@ -407,7 +407,11 @@ where
     } = plan;
     let unadopted = cache.unadopted_cache_vm_ids(authority_vms);
     if unadopted.is_empty() {
-        cache.rebuild_from_core_with_generations(projection_vms, projection_generations);
+        cache.rebuild_from_core_with_generations_and_authority(
+            projection_vms,
+            projection_generations,
+            authority_vms,
+        );
         persist(cache, cache_path).await;
         return StartupRebuildOutcome::Rebuilt;
     }
@@ -553,7 +557,11 @@ where
     // crash between the two leaves the retired ids removed and the known ids
     // rebuilt on the next start (retirement is idempotent).
     persist(cache, cache_path).await;
-    cache.rebuild_from_core_with_generations(projection_vms, projection_generations);
+    cache.rebuild_from_core_with_generations_and_authority(
+        projection_vms,
+        projection_generations,
+        authority_vms,
+    );
     persist(cache, cache_path).await;
     StartupRebuildOutcome::RetiredAndRebuilt {
         retired,
@@ -1279,6 +1287,100 @@ mod tests {
         let reloaded = NodeCache::load(&cache_path).await.unwrap();
         assert!(!reloaded.vm_fragments.contains_key("vm-source"));
         assert!(reloaded.vm_fragments.contains_key("vm-known"));
+    }
+
+    #[tokio::test]
+    async fn startup_rebuild_preserves_authority_known_source_reminder_and_prunes_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let cache_path = dir.path().join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        project(&mut cache, "vm-source", "5");
+        project(&mut cache, "vm-known", "3");
+        project(&mut cache, "vm-deleted", "4");
+        cache.source_migration_volume_reminders.insert(
+            "vm-source".to_string(),
+            BTreeSet::from(["vol-source".to_string()]),
+        );
+        cache.vm_volume_associations.insert(
+            "vm-source".to_string(),
+            BTreeSet::from(["vol-source".to_string()]),
+        );
+        cache.vm_volume_associations.insert(
+            "vm-known".to_string(),
+            BTreeSet::from(["vol-stale".to_string()]),
+        );
+        cache.vm_volume_associations.insert(
+            "vm-deleted".to_string(),
+            BTreeSet::from(["vol-d".to_string()]),
+        );
+        cache.source_migration_volume_reminders.insert(
+            "vm-deleted".to_string(),
+            BTreeSet::from(["vol-d".to_string()]),
+        );
+        let authority = vec![vm("vm-source"), vm("vm-known")];
+        let projection = vec![vm("vm-known")];
+
+        let outcome = rebuild_projection_from_core_at_startup_with_projection(
+            &mut cache,
+            &authority,
+            &projection,
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+            &cache_path,
+            i64::MAX,
+        )
+        .await;
+        match outcome {
+            StartupRebuildOutcome::RetiredAndRebuilt { retired, .. } => {
+                assert_eq!(retired.len(), 1);
+                assert_eq!(retired[0].vm_id, "vm-deleted");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            cache.source_migration_volume_reminders.get("vm-source"),
+            Some(&BTreeSet::from(["vol-source".to_string()])),
+            "an authority-known completed source keeps its exact retirement reminder"
+        );
+        assert!(
+            !cache.vm_volume_associations.contains_key("vm-source"),
+            "the omitted source has no current local membership"
+        );
+        assert!(
+            !cache.vm_volume_associations.contains_key("vm-known"),
+            "a projected VM's stale membership is replaced by its authoritative disk set"
+        );
+        assert!(
+            !cache.vm_volume_associations.contains_key("vm-deleted")
+                && !cache
+                    .source_migration_volume_reminders
+                    .contains_key("vm-deleted"),
+            "an authority-unknown deleted VM is pruned from associations and reminders"
+        );
+        let reloaded = NodeCache::load(&cache_path).await.unwrap();
+        assert_eq!(
+            reloaded.source_migration_volume_reminders.get("vm-source"),
+            Some(&BTreeSet::from(["vol-source".to_string()]))
+        );
+        assert!(!reloaded
+            .source_migration_volume_reminders
+            .contains_key("vm-deleted"));
+
+        // Re-projecting the source as an authoritative local VM clears the
+        // now-historical reminder.
+        cache.project_vm_with_generation(
+            &vm("vm-source"),
+            "6".to_string(),
+            "core".to_string(),
+            "core".to_string(),
+        );
+        assert!(!cache
+            .source_migration_volume_reminders
+            .contains_key("vm-source"));
     }
 
     /// End-to-end startup shape (#1070): a persisted pre-fix cache is loaded

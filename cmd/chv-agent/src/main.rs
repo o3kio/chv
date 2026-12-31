@@ -808,10 +808,18 @@ async fn start_core_native(
                 "core-native startup projection: cannot read durable Core projection generations: {error}"
             )
         })?;
+    let authority_vms: &[cellhv_core_types::VmDefinition] = match &startup_vms {
+        Ok(vms) => vms.as_slice(),
+        Err(_) => projection_vms.as_slice(),
+    };
     cache
         .lock()
         .await
-        .rebuild_from_core_with_generations(&projection_vms, &projection_generations);
+        .rebuild_from_core_with_generations_and_authority(
+            &projection_vms,
+            &projection_generations,
+            authority_vms,
+        );
     let volume_leases = core_native_volume_leases(config, &cache).await;
     // Adoption never re-opens volumes for VMs that survived the restart.
     // Rebuild live-open authority from the restored hints and the projection

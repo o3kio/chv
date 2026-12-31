@@ -718,13 +718,21 @@ struct NodeCacheV1 {
     network_fragments: BTreeMap<String, LegacyFragment>,
     #[serde(default)]
     vm_attachments: BTreeMap<String, LegacyAttachments>,
-    /// #1395: durable per-VM volume associations that survive source
-    /// projection forgetting. They are node-local safety/retirement evidence
-    /// with no Core desired-state representation; declared so a post-#1395
-    /// cache still imports (`deny_unknown_fields`), accepted and ignored.
+    /// #1395: durable per-VM volume associations for current local
+    /// membership. They are node-local safety/retirement evidence with no
+    /// Core desired-state representation; declared so a post-#1395 cache
+    /// still imports (`deny_unknown_fields`), accepted and ignored.
     #[serde(default)]
     #[allow(dead_code)]
     vm_volume_associations: BTreeMap<String, BTreeSet<String>>,
+    /// #1395: explicit source-handoff reminders retained after a source
+    /// migration projection is forgotten. Node-local safety/retirement
+    /// evidence with no Core desired-state representation; declared so a
+    /// post-#1395 cache still imports (`deny_unknown_fields`), accepted and
+    /// ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    source_migration_volume_reminders: BTreeMap<String, BTreeSet<String>>,
     /// B3: node-local desired+observed power-state evidence for the VM axis.
     /// Not Core desired state and has no migrated representation; declared so
     /// a post-B3 cache still imports (`deny_unknown_fields`), accepted and
@@ -1056,6 +1064,7 @@ mod tests {
         // trip `deny_unknown_fields`; the definitions still migrate unchanged.
         let mut value: serde_json::Value = serde_json::from_slice(&source("3")).unwrap();
         value["vm_volume_associations"] = json!({ "vm-a": ["vol-a"] });
+        value["source_migration_volume_reminders"] = json!({ "vm-a": ["vol-a"] });
         let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(plan.definitions()[0].resource_version.get(), 3);

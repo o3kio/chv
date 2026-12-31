@@ -10862,6 +10862,54 @@ async fn fenced_resume_fails_closed_when_the_cp_is_unavailable() {
     assert_resume_refused(&server, &cache, &adapter, &cache_path, "unavailable").await;
 }
 
+/// Issue #1395 HIGH: a stale historical association / handed-off source hint
+/// for a disk no longer in the VM's live attachment projection must not
+/// refuse an explicit start of the re-projected VM.
+#[tokio::test]
+async fn stale_handed_off_association_does_not_refuse_start_of_live_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = MockLeaseAuthority::granting(7);
+    *authority.get_result.lock().unwrap() = Some(Some(current_test_lease("vol-1", "node-1", 7)));
+    let (server, cache, _adapter, _cache_path) =
+        fenced_start_server(dir.path(), authority, |cache| {
+            insert_start_hint(cache, "vol-1", 7);
+            insert_start_hint(cache, "vol-old", 7);
+            cache
+                .volume_leases
+                .get_mut("vol-old")
+                .expect("old hint")
+                .handed_off = true;
+            cache
+                .vm_volume_associations
+                .entry("vm-1".to_string())
+                .or_default()
+                .insert("vol-old".to_string());
+            cache.source_migration_volume_reminders.insert(
+                "vm-1".to_string(),
+                std::collections::BTreeSet::from(["vol-old".to_string()]),
+            );
+        })
+        .await;
+    let req = proto::StartVmRequest {
+        meta: Some(test_meta("2")),
+        node_id: "node-1".to_string(),
+        vm_id: "vm-1".to_string(),
+    };
+    proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+        .await
+        .expect("stale historical association must not suppress a projected VM's start");
+    let cache = cache.lock().await;
+    assert!(cache.lease_fence("vm-1").is_none());
+    assert!(
+        cache
+            .volume_leases
+            .get("vol-old")
+            .expect("old hint retained")
+            .handed_off,
+        "only the live projection's volumes participate in the start gate"
+    );
+}
+
 /// A resume is epoch-gated but is not a fence-lifting operation: contract
 /// §4 rule 8 names only a successful explicit StartVm/RebootVm or a delete.
 #[tokio::test]
@@ -22752,8 +22800,8 @@ async fn start_is_refused_while_a_prepared_hint_exists() {
 
 /// Issue #1395: a source VM whose lease hint was retired as handed off has
 /// no fence (it never went through lease-loss enforcement) and its
-/// compatibility projection was forgotten on migration success. The durable
-/// association map must still make the hint visible to the explicit lifecycle
+/// compatibility projection was forgotten on migration success. The explicit
+/// source reminder must still make the hint visible to the explicit lifecycle
 /// gates, and the CP must never be consulted.
 async fn handed_off_unfenced_forgotten_start_server(
     dir: &std::path::Path,
@@ -22784,7 +22832,7 @@ async fn handed_off_unfenced_forgotten_start_server(
     assert_eq!(
         cache.lock().await.vm_associated_volumes("vm-1"),
         vec!["vol-1".to_string()],
-        "durable association survives projection forgetting"
+        "the explicit source reminder survives projection forgetting"
     );
     (server, cache, adapter, authority)
 }

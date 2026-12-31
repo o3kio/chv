@@ -3761,6 +3761,44 @@ mod tests {
         );
     }
 
+    /// Issue #1395 HIGH: a stale historical association/reminder on an
+    /// unrelated VM must not retire the live owner's write hint or prevent
+    /// its renewal worker from renewing it.
+    #[tokio::test]
+    async fn stale_association_does_not_stop_live_owner_renewal() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-new", "vol-1").await;
+        {
+            let mut guard = cache.lock().await;
+            let stale = std::collections::BTreeSet::from(["vol-1".to_string()]);
+            guard
+                .vm_volume_associations
+                .insert("vm-old".to_string(), stale.clone());
+            guard
+                .source_migration_volume_reminders
+                .insert("vm-old".to_string(), stale);
+        }
+        assert_eq!(
+            renewer.manager.mark_handed_off("vm-old").await,
+            0,
+            "the stale owner cannot retire the new owner's hint"
+        );
+        authority.push("vol-1", RenewOutcome::Ok(1_700_000_099_000));
+
+        let report = renewer.tick(1_000).await;
+
+        assert_eq!(report.renewed, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.enforcement_dispatched.is_empty());
+        assert!(pauser.calls().is_empty());
+        let guard = cache.lock().await;
+        let hint = guard.volume_leases.get("vol-1").expect("hint retained");
+        assert!(!hint.handed_off, "the live owner's hint stays writable");
+        assert_eq!(hint.expires_unix_ms, 1_700_000_099_000);
+        assert_eq!(guard.vm_has_handed_off_hint("vm-new"), None);
+    }
+
     /// Issue #1395 review: a renewal RPC already in flight when the source is
     /// marked handed off must be discarded after the RPC returns. A definitive
     /// loss from that stale epoch must not record loss state or dispatch
