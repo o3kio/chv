@@ -303,12 +303,13 @@ does not qualify or authorize an encrypted-migration support claim.
   cover only stord per-volume authorization tokens and MUST NOT bypass
   memory-stream TLS. The stord disk-migration channel (already mTLS) is
   unchanged.
-- Qualification evidence MUST cover the `shared_storage_memory` and
-  `local_precopy` `tcp:` paths separately (nested-KVM packet capture showing
-  TLS records and no plaintext guest memory, plus the preflight/refusal,
-  mismatched-CA handshake/source-running, rotation, and `unix:` checks).
-  Shared-storage evidence does not qualify the `local_precopy` path; absence of
-  separate `local_precopy` evidence keeps `local_precopy` `tcp:` TLS explicitly
+- Qualification evidence MUST cover each claimed `tcp:` migration path
+  (nested-KVM packet capture showing TLS records and no plaintext guest memory,
+  plus the preflight/refusal, mismatched-CA handshake/source-running, rotation,
+  and `unix:` checks). In particular, a `local_precopy` `tcp:` claim requires
+  its own separate `local_precopy` qualification evidence. Shared-storage
+  evidence does not qualify the `local_precopy` path; absence of separate
+  `local_precopy` evidence keeps `local_precopy` `tcp:` TLS explicitly
   unqualified/blocked and no encrypted-migration claim may cover it. Per the
   approved 2026-12-31 issue #1399 limitation decision
   ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
@@ -665,11 +666,12 @@ Cutover:
    and mandatory D-CL7 isolation; `unix:` and stord are unchanged. The pinned
    CH v53 runtime assumptions in ADR-056 §12 and nested-KVM packet-capture
    qualification have not been recorded; the implementation remains
-   unqualified. Qualification evidence must cover `shared_storage_memory` and
-   `local_precopy` `tcp:` paths separately; shared-storage evidence does not
-   qualify `local_precopy`, and absence of `local_precopy` evidence keeps that
-   path explicitly unqualified/blocked with no encrypted-migration claim
-   covering it. Per the approved 2026-12-31 issue #1399 limitation decision
+   unqualified. Qualification evidence must cover each claimed `tcp:`
+   migration path; a `local_precopy` `tcp:` claim requires its own separate
+   qualification evidence. Shared-storage evidence does not qualify
+   `local_precopy`, and absence of `local_precopy` evidence keeps that path
+   explicitly unqualified/blocked with no encrypted-migration claim covering
+   it. Per the approved 2026-12-31 issue #1399 limitation decision
    ([approved disposition](../../plans/2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)),
    Core-managed pause-first `local_precopy` is out of current Core-managed
    qualification scope and that separate `local_precopy` `tcp:` leg is not a

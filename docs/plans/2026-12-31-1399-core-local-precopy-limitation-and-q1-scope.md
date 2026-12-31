@@ -99,22 +99,26 @@ The constraint is recorded in the authoritative design/spec/code as follows:
   #1246 open until its other shared-storage/D-CL7/security/advisory/
   provenance/independent-review/approval gates pass.
 - **Contract qualification wording:** [`chv-live-migration-v1`](../specs/contracts/chv-live-migration-v1.md)
-  §3.5 and §11 item 6 require qualification evidence to cover
+  §3.5 and §11 item 6 originally required qualification evidence to cover
   `shared_storage_memory` and `local_precopy` `tcp:` paths separately, state
   shared-storage evidence does not qualify the `local_precopy` path, and keep
   `local_precopy` `tcp:` TLS explicitly unqualified/blocked until separate
   evidence is recorded. As amended in this PR by the approved limitation
-  decision, they also record the accepted limitation/scope disposition, the
-  non-prerequisite rule for `local_precopy` evidence, and the requirement for a
-  separate ADR/security decision and separately recorded evidence before any
-  future Core-managed `local_precopy` support or encrypted-migration claim.
+  decision, they require qualification evidence for each claimed `tcp:` path
+  (a `local_precopy` `tcp:` claim requires its own separate evidence), keep the
+  unqualified/blocked/no-encrypted-claim fence and non-substitution rule, and
+  record the accepted limitation/scope disposition, the non-prerequisite rule
+  for `local_precopy` evidence, and the requirement for a separate ADR/security
+  decision and separately recorded evidence before any future Core-managed
+  `local_precopy` support or encrypted-migration claim.
 - **ADR-056 TLS scope and qualification expectation:** ADR-056 §1 applies
   native mTLS to every `tcp:` migration, shared-storage and pause-first
   `local_precopy` alike, and this amendment leaves that mandatory TLS rule
-  unchanged. §11 requires a separately recorded TCP `local_precopy` nested-KVM
-  qualification leg and states that if it is not recorded, that path "remains
-  explicitly unqualified/blocked and no encrypted-migration claim may cover
-  that path." As amended in this PR by the approved limitation decision, §11
+  unchanged. Before this amendment, §11 required a separately recorded TCP
+  `local_precopy` nested-KVM qualification leg and stated that if it is not
+  recorded, that path "remains explicitly unqualified/blocked and no
+  encrypted-migration claim may cover that path." As amended in this PR by the
+  approved limitation decision, §11
   records Core-managed pause-first `local_precopy` as out of current
   Core-managed qualification scope and its separate `tcp:` leg as not a
   prerequisite for Core-managed `shared_storage_memory` qualification, #1246
@@ -167,10 +171,14 @@ The constraint is recorded in the authoritative design/spec/code as follows:
    `chvctl → BFF → CP → agent → stord/nwd`, including actual stord/CP lease
    handling, successful cutover, cancellation, failure/cleanup paths, and the
    existing D-CL7/TLS/isolation/mismatched-CA/rotation-ordering evidence
-   requirements. This target remains gated on the W1.1/W1.2 baseline fixes,
-   post-W1.3 fixes (`#1395`–`#1398`) or recorded approver dispositions, complete
-   archive/host-guard provenance (or recorded approver dispositions), fresh
-   advisory/CVE and security-regression checks, independent review, and
+   requirements. This target remains gated on a clean fixed baseline:
+   `f4ada4ae` already includes the W1.1/W1.2 fixes (`#1380`) and the
+   `#1395`–`#1398` product fixes (`#1404`/`#1405`/`#1406`, with `#1412`/`#1415`
+   follow-ups); `#1395`/`#1397`/`#1398` are closed, while `#1396` remains open
+   pending fresh fixed-baseline live rerun/qualification evidence (`#1411`/
+   `#1414` are partial/failed, not qualification). It also remains gated on
+   complete archive/host-guard provenance (or recorded approver dispositions),
+   fresh advisory/CVE and security-regression checks, independent review, and
    G0–G3/D1 approval; it is **not** qualified by this document.
 3. **`local_precopy` `tcp:` TLS remains explicitly separate,
    unqualified/blocked per ADR-056 §11** (as amended, and cluster spec §14
@@ -262,9 +270,13 @@ Issue closure decision and follow-up issues: #1399 is closed on the accepted lim
   explicit-endpoint CLI/BFF gap remains open as follow-up issue
   [#1416](https://github.com/o3kio/chv/issues/1416) (see §2 item 7); no code
   change is authorized.
-- **W1.1/W1.2:** unchanged. Both baseline full-stack defects still require
-  their fixes, regression coverage, and independent review. Post-W1.3
-  follow-ups `#1395`–`#1398` remain their own gates.
+- **W1.1/W1.2 and post-W1.3 fixes:** resolved on baseline `f4ada4ae` by merged
+  PR `#1380` (W1.1/W1.2 fixes, regression coverage, and independent review) and
+  merged fixes `#1404`/`#1405`/`#1406` for `#1395`–`#1398` with `#1412`/`#1415`
+  follow-ups. `#1395`/`#1397`/`#1398` are closed; `#1396` remains open pending
+  fresh fixed-baseline live rerun/qualification evidence (`#1411`/`#1414` are
+  partial/failed, not qualification). W1.3/Q1 qualification itself remains
+  unqualified until the fresh fixed-baseline live legs and other gates pass.
 - **W1.3:** under the approved disposition, the rerun target is Core-managed
   shared-storage memory only (production-default TLS full stack with stord/CP
   lease handling and cutover/failure/cleanup evidence). The pause-first
@@ -329,11 +341,15 @@ Issue closure decision and follow-up issues: #1399 is closed on the accepted lim
    `local_precopy` `tcp:` evidence prerequisite for shared-storage-only
    qualification/#1246 closure/pin is replaced by the approved limitation; that
    path remains unqualified/blocked with no encrypted-migration claim.
-2. Complete W1.1/W1.2 fixes and independent review (plus the remaining
-   post-W1.3 gates `#1395`–`#1398`), then execute the narrowed W1.3/Q1
-   Core-managed shared-storage full-stack and D-CL7/security evidence package on
-   the fixed baseline with preserved failures, provenance, and fresh
-   advisory/CVE checks.
+2. On fixed baseline `f4ada4ae`—which includes merged W1.1/W1.2 fixes
+   (`#1380`) and merged `#1395`–`#1398` product fixes (`#1404`/`#1405`/`#1406`,
+   with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed; `#1396`
+   open pending fresh fixed-baseline live rerun/qualification evidence, since
+   `#1411`/`#1414` are partial/failed, not qualification)—execute the narrowed
+   W1.3/Q1 Core-managed shared-storage full-stack and D-CL7/security evidence
+   package with preserved failures, provenance, and fresh advisory/CVE checks,
+   and close `#1396` only if its own fresh fixed-baseline live rerun evidence
+   passes.
 3. Track issue #1399 item 2 (no supported `receiver_url` CLI/BFF carrier;
    `chvctl migrate start --receiver-url` rejected) in open follow-up issue
    [#1416](https://github.com/o3kio/chv/issues/1416), including the `unix:`/

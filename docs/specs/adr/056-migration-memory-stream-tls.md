@@ -687,10 +687,15 @@ qualification):
    and store `migration_tls_handshake_failed_requires_active_transferring_pre_cutover_record`
    tests. Live CH v53 source restoration remains a qualification item.
 
-Nested-KVM qualification (record under `docs/evidence/` with exact CHV commit,
-CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open without it):
+Nested-KVM qualification for the required Core-managed `shared_storage_memory`
+path and other `#1246` gates (record under `docs/evidence/` with exact CHV
+commit, CH v53 hash, topology, and exact pass/fail/gaps; keep #1246 open until
+its other shared-storage/D-CL7/security/advisory/provenance/
+independent-review/approval gates pass, consistent with cluster spec §14 item
+6):
 
-- TCP shared-storage migration succeeds with TLS on both sides; guest memory
+- Core-managed TCP `shared_storage_memory` migration succeeds with TLS on both
+  sides; guest memory
   canary intact; packet capture at a point where plaintext would be visible
   absent TLS (inside/decapsulated from the operator tunnel or on the exclusive
   migration segment before encapsulation) shows TLS records and **no plaintext
