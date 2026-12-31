@@ -1045,6 +1045,15 @@ done
 grep -Fq -- 'securitypolicyviolation' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
     && pass "webui-browser-smoke.mjs fails on CSP violations" \
     || fail "webui-browser-smoke.mjs lost the CSP-violation guard"
+if grep -Fq -- 'new WebSocket(' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+    && grep -Fq -- '/ws/vms/' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+    && grep -Fq -- 'isConnectSrcViolation' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+    && grep -Fq -- 'console WebSocket connect-src CSP violations:' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
+    && grep -Fq -- 'unexpectedly opened with an invalid ticket' "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs"; then
+    pass "webui-browser-smoke.mjs probes same-origin console WSS under connect-src"
+else
+    fail "webui-browser-smoke.mjs lost the console WSS CSP probe"
+fi
 grep -Fq 'chv_session=.*; Secure' "$smoke_webui" \
     && pass "smoke-webui.sh asserts the Secure session cookie" \
     || fail "smoke-webui.sh no longer checks the Secure cookie attribute"
