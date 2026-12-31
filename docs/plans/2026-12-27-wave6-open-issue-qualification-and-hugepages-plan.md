@@ -198,6 +198,15 @@ was performed. The remaining list is:
 - separate live runs of both `shared_storage_memory` and `local_precopy` `tcp:`
   paths, with explicit disclosure if either path is proven only at adapter
   level rather than through full CP orchestration;
+  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
+    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    would track `local_precopy` `tcp:` separately as unqualified/blocked and
+    not a shared-storage prerequisite after maintainer approval and required
+    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
+    limitation disposition); `#1246` closure still requires the separate
+    evidence or accepted limitation disposition. This historical/current
+    acceptance requirement above remains in force until that approval/amendment
+    is recorded and does not rewrite historical evidence.
 - packet capture on the migration port range (`49152–49200`) showing TLS
   records and no plaintext guest-memory canary absent TLS;
 - the complete ADR-056 §11 refusal matrix before journaling/`migration_intent`

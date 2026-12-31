@@ -30,6 +30,7 @@ false`; multi-host remains `[CODE-SUPPORTED, UNQUALIFIED]`. See
 (high-risk disclosure rule), the
 [Wave 9 maintainer decisions](2026-12-29-wave9-maintainer-decisions.md), the
 [Wave 11 open-issue analysis plan](2026-12-29-wave11-open-issue-analysis-and-next-phase-plan.md),
+the proposed [issue #1399 Core `local_precopy` limitation and Q1 scope disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md) (pending maintainer approval and authoritative spec/ADR/contract amendment; see its §2 item 8),
 the [`#1246` r4 evidence](../evidence/vmm-requalification/v54.2-restart-syscall-patched-requal-r4/README.md),
 the [`#1246` advisory-discharge plan](2026-12-29-1246-v53-advisory-discharge-plan.md),
 the [`#1262` dispositions](../specs/ops/cloud-hypervisor-reference.md#post-v53-upstream-feature-tracking-1262),
@@ -155,7 +156,7 @@ independent review remain separate.
 
 | Issue(s) | Claim dimension | Current truthful state | Requested next claim / tier | Remaining qualification gates | Approval / decision required |
 |---|---|---|---|---|---|
-| `#1246`, `#1262` | Cloud Hypervisor migration memory-stream mTLS; VMM pin; advisory exposure | Implementation merged; r4 six-leg PASS at leg/harness tier; TLS PASS at adapter/runtime tier root+non-root; pin v53.0 with two high-severity advisories visible; `#1262` dispositions recorded (no adopt; 11 defer; `cpus.kvm_hint_realtime` won't-do). 2026-12-30 lab run (§6): unmanaged direct-CH D-CL7 TLS migration PASS with zero plaintext/isolation hits and guest continuity; wrong-CA + CP isolation-preflight refusals captured; restart-triggered rotation/advertise ordering observed; full-stack shared-storage attempt blocked by two baseline defects (`NFS_LEASE_HELD` owner mismatch; dest-absent cleanup deadlock). | Production-default migration TLS claim at the qualified pin envelope; conditional atomic pin move and advisory closure. | Fix the baseline full-stack defects, then live full-stack CP-orchestrated production-default TLS (shared-storage + pause-first local `tcp:`), full CP orchestration/rotation/CSR/advertise ordering, actual stord disk transfer, complete archive/host-guard provenance or approved disposition, fresh advisory/CVE and security regression, independent review. | Maintainer + security/release approval of candidate/pin move and claim; interim stay on v53.0 + advisory-discharge plan if any gate fails. |
+| `#1246`, `#1262` | Cloud Hypervisor migration memory-stream mTLS; VMM pin; advisory exposure | Implementation merged; r4 six-leg PASS at leg/harness tier; TLS PASS at adapter/runtime tier root+non-root; pin v53.0 with two high-severity advisories visible; `#1262` dispositions recorded (no adopt; 11 defer; `cpus.kvm_hint_realtime` won't-do). 2026-12-30 lab run (§6): unmanaged direct-CH D-CL7 TLS migration PASS with zero plaintext/isolation hits and guest continuity; wrong-CA + CP isolation-preflight refusals captured; restart-triggered rotation/advertise ordering observed; full-stack shared-storage attempt blocked by two baseline defects (`NFS_LEASE_HELD` owner mismatch; dest-absent cleanup deadlock). | Production-default migration TLS claim at the qualified pin envelope; conditional atomic pin move and advisory closure. | Fix the baseline full-stack defects, then live full-stack CP-orchestrated production-default TLS for Core-managed shared-storage memory (per the proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md), pending maintainer approval and required ADR-056 §11 / cluster spec §14 item 6 / contract qualification-wording amendment or accepted limitation disposition), full CP orchestration/rotation/CSR/advertise ordering, actual stord/CP lease handling and cutover, complete archive/host-guard provenance or approved disposition, fresh advisory/CVE and security regression, independent review. Under the proposal, Core-managed pause-first `local_precopy` is out of scope and `local_precopy` `tcp:` TLS remains separately unqualified/blocked per ADR-056 §11; until the limitation disposition is approved and specs/contract amended (or separate evidence recorded), the separate `local_precopy` leg and "Keep #1246 open without this evidence" still gate `#1246` closure/pin move. Issue #1399 item 2 (no supported `receiver_url` CLI/BFF carrier; `chvctl migrate start --receiver-url` rejected) remains an open follow-up/limitation with no code change authorized. | Maintainer + security/release approval of candidate/pin move and claim; interim stay on v53.0 + advisory-discharge plan if any gate fails. |
 | `#1350` | WebUI Add-host and CLI one-liner node enrollment | Implementation merged (`#1371`), CP migration `0117`, automated Rust/UI/installer/packaging tests and independent review. | Live two-node nested-KVM qualification of both enrollment flows and zero-interruption invariants; no general multi-host support claim. | Fresh-host package/tarball/helper join, WebUI bundle flow, token-only CSR one-liner, refusal matrix (expired/wrong-node/cancelled/active/tombstone/legacy/max-uses/concurrent), pre-`0117` upgrade with planned CP restart, packaging smoke, PID/start-time/`NRestarts`/continuous-probe/in-flight-VM evidence, no `jwt.secret`/CP-held key/new port; Phase 4 per-node console trust, WebUI CSR migration, legacy retirement. | Security/authz review + maintainer approval for live qualification claim; keep multi-host support unqualified until E13-style gate; close only after evidence and Phase 4 disposition. |
 | `#1348`, `#1345` | Managed serial console and boot-log relay; nginx-free WebUI/console path | Relay implementation merged (`#1372`); CSP/nginx/browser smoke fixes merged (`#1356`/`#1361`); current state `[CODE-SUPPORTED, UNQUALIFIED]`; keys manual, missing keys fail closed; legacy direct mode default-off. | Live single-host UDS and multi-host mTLS console/boot-log qualification; supported nginx-free serial-console path or explicit limitation acceptance. | Live browser/CLI end-to-end through the BFF edge and direct `[http_tls]`; cross-node ticket rejection/replay/expiry/audience/node binding; key provisioning/rotation/revocation; old-agent/missing-capability typed refusal with no `:8444` fallback; VM stop/delete drain; reconnect/backpressure; frame/idle/scrollback/boot-log bounds; content-free audit/metrics; firewall proof that `:8444` is not exposed and no new port exists; verify direct-CP/installed-edge CSP/browser flow on current baseline. | Security/authz review + maintainer claim/enablement decision; close `#1348`/`#1345` only after live evidence and accepted nginx-free/limitation decision. |
 | `#974` | Never-materialised boot-volume reclamation (data-loss path) | Implementation merged (`#1370`), CP migration `0118`, guards/exact locator/cleanup/regression tests, high-risk disclosure, independent review. | KVM/full-stack qualification of the reclamation safety matrix; no capability token claim. | Full-stack deterministic failed-create → VM delete reclamation; materialised boot-volume retention (`#792`); partially materialised `DeleteVolume` convergence; lease/competing/dependency/backup/generation/provenance guards; `#1015`/`#1036` retention; legacy/unmarked typed refusal; symlink/sibling/alternate-locator refusal; stord partial residue cleanup and idempotent replay; crash/restart recovery; upgrade ordering agents/Core before CP emits create-reclaim; migration immutability and rollback verification. | Data-loss/high-risk approver + maintainer approval of lab evidence and closure/claim. |
@@ -232,16 +233,39 @@ unqualified. See §6 for the evidence index and limitations.
    contains both `SYS_open`/`SYS_stat` fixes and `SYS_restart_syscall` in both
    migration rule sets. Record exact source tag/commit, patch, build
    instructions, binary hashes, and review. Do not weaken seccomp.
-2. **Fixed-baseline full-stack run:** on a clean fixed baseline containing
-   `#1355`, `#1362`, `#1368` and the current stack, run the full
-   `chvctl → BFF → CP → agent → stord/nwd` production-default path for both
-   shared-storage memory migration and pause-first `local_precopy` `tcp:`
-   migration. Prove CP preflight before journaling/`migration_intent` with
-   no side effects on refusal, actual stord disk transfer for `local_precopy`,
-   CP-orchestrated rotation/CSR/advertise ordering, old/new peer compatibility,
-   mismatched-CA refusal with source `Running`/resumable and attributable
-   diagnostics, cleanup/orphan sweep, `unix:` unchanged, and no plaintext
-   fallback under production-default seccomp.
+2. **Fixed-baseline full-stack run (proposed narrowed scope, pending the
+   issue #1399 limitation approval and spec amendment):** on a clean fixed
+   baseline containing `#1355`, `#1362`, `#1368` and the current stack, run
+   the full `chvctl → BFF → CP → agent → stord/nwd` production-default TLS
+   path for **Core-managed shared-storage memory migration** with actual
+   stord/CP lease handling and successful cutover, cancellation, and
+   failure/cleanup paths. Prove CP preflight before journaling/
+   `migration_intent` with no side effects on refusal, CP-orchestrated
+   rotation/CSR/advertise ordering, old/new peer compatibility, mismatched-CA
+   refusal with source `Running`/resumable and attributable diagnostics,
+   cleanup/orphan sweep, `unix:` unchanged (satisfied by existing automated/
+   legacy regression evidence, not a Core-managed full-stack migration leg;
+   end-to-end `unix:` legacy CLI/BFF proof remains blocked by issue #1399 item
+   2 and is out of current scope/follow-up), and no plaintext fallback under
+   production-default seccomp.
+   Under the proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md),
+   Core-managed pause-first `local_precopy` would be out of current
+   qualification scope: the Core lane admits `shared_storage_memory` only and
+   refuses `local_precopy`/absent mode and pause-first, while legacy is fenced
+   off for multi-host/cluster configs. `local_precopy` `tcp:` TLS remains
+   explicitly separate unqualified/blocked per ADR-056 §11 and cluster spec
+   §14 item 6 and would not be a prerequisite for shared-storage qualification
+   under the proposal; however, the proposal is not yet effective, and
+   ADR-056 §11 / cluster spec §14 item 6 (including "Keep #1246 open without
+   this evidence") / contract §3.5 qualification wording require amendment or
+   an approved limitation disposition before shared-storage-only qualification
+   or any pin move, and `#1246` closure still requires that separate evidence
+   or accepted limitation disposition. Issue #1399 item 2 (no supported
+   `receiver_url` CLI/BFF carrier; `chvctl migrate start --receiver-url`
+   rejected) remains an open follow-up/limitation; no code change is
+   authorized. Any future Core-managed support requires a separate ADR/
+   security decision and full implementation plan without weakening authority
+   fences or defaults.
 3. **Dedicated D-CL7 cross-host run:** execute a real cross-host/inter-host
    network migration (not loopback inside one namespace) with D-CL7 isolation
    enforcement, packet capture/raw-payload scan showing TLS records and zero
@@ -270,10 +294,16 @@ unqualified. See §6 for the evidence index and limitations.
    open for its tracking role until its acceptance criteria/decision record
    are accepted.
 
-**Stop conditions:** missing full-stack or D-CL7 leg; any seccomp/plaintext
+**Stop conditions:** missing full-stack Core-managed shared-storage or D-CL7
+leg; failure to obtain the maintainer limitation approval and required
+ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or to record the
+separately required `local_precopy` `tcp:` evidence); any attempt to qualify
+Core-managed `local_precopy` by weakening the shared-storage-only authority
+fence/lane, default-off gate, or config fence; any seccomp/plaintext
 weakening; missing advisory/CVE re-check; missing independent review; any
-failing leg. There is no partial pin move and no evidence transfer from r2/r4
-to another candidate.
+failing leg. Under the proposal, `local_precopy` `tcp:` remains separately
+unqualified/blocked and is not a prerequisite or substitute. There is no
+partial pin move and no evidence transfer from r2/r4 to another candidate.
 
 ### Q2 — `#1350`: node enrollment (P1)
 
@@ -609,11 +639,13 @@ E08/E09 gated on prerequisites/lab/`#1246`; no field qualification claim.
 3. **`#870` E08:** run after E07/lab with declared offline volume migration
    matrix; separate review.
 4. **`#871` E09:** only after E07/E08, `#1246` qualified pin/TLS, P7-5/P7-6
-   lab evidence, and lab baseline; run live-migration qualification matrix
-   (including pause-first stop-the-world scope, failure/refusal paths, leases,
-   no plaintext, D-CL7) and then a separate token-enablement review. Do not
-   claim live/concurrent-write migration, multi-host support, HA, or automatic
-   failover.
+   lab evidence, and lab baseline; run the shared-storage live-migration
+   qualification matrix (including pause-first refusal/negative-check scope
+   only, not a Core-managed pause-first stop-the-world migration leg — see the
+   proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md);
+   failure/refusal paths, leases, no plaintext, D-CL7) and then a separate
+   token-enablement review. Do not claim live/concurrent-write migration,
+   multi-host support, HA, or automatic failover.
 5. **`#875` / `#1050` / `#1112`:** maintain explicit tiered qualification
    scope/exclusions; keep `#1050` OPEN/NO-GO and legacy compatibility until
    named row gates close; keep `#1112` implementation/HA/DR held behind E09
@@ -628,8 +660,11 @@ E08/E09 gated on prerequisites/lab/`#1246`; no field qualification claim.
    Approval Records for each lane, reserve exclusive lab slots, and keep all
    default-off gates off.
 2. **Q1 (`#1246`/`#1262`) first:** highest-risk security/VMM blocker and
-   prerequisite to cross-host migration. Run full-stack TLS and dedicated
-   D-CL7 legs on the fixed baseline; then conditional pin move/advisory
+   prerequisite to cross-host migration. Run full-stack Core-managed
+   shared-storage memory TLS and dedicated D-CL7 legs on the fixed baseline
+   (per the proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md),
+   subject to its §2 item 8 maintainer-approval and spec-amendment gate or
+   separate `local_precopy` evidence); then conditional pin move/advisory
    decision. Do not run other live lab legs concurrently without exclusive
    `/dev/kvm`/deployment-root coordination.
 3. **Parallel non-lab planning while Q1 runs:** Q2/Q3/Q4/Q5/Q6/Q7/Q8/Q9/Q10
@@ -651,9 +686,13 @@ E08/E09 gated on prerequisites/lab/`#1246`; no field qualification claim.
 
 - **D0:** Claim Approval Records and lane owners accepted; baseline/issue
   truth reconciled; no capability changes.
-- **D1:** `#1246` candidate/full-stack/D-CL7/security package accepted →
-  conditional atomic pin move/advisory claim decision (`#1262` rows
-  revisited). If failed, STOP and retain v53.0 + advisory-discharge plan.
+- **D1:** `#1246` candidate/full-stack Core-managed shared-storage/D-CL7/security
+  package accepted with the §2 item 8 limitation approval and required
+  ADR/spec/contract amendment (or the separately required `local_precopy`
+  `tcp:` evidence) → conditional atomic pin move/advisory claim decision
+  (`#1262` rows revisited). Under the proposal, `local_precopy` `tcp:` remains
+  separately unqualified/blocked and is not a prerequisite. If failed, STOP
+  and retain v53.0 + advisory-discharge plan.
 - **D2:** `#1350` and `#1348`/`#1345` live evidence accepted → enrollment/
   console claim decision; Phase 4 follow-up and any enablement separately.
 - **D3:** `#974`, `#1208`, `#1213`, `#1203`, `#1253` evidence/limitations
@@ -859,8 +898,14 @@ intended, existing smoke VMs untouched, and node3 free space ~5.1 GiB.
 
 - Fix/review the two baseline full-stack defects (CP/agent operation-id
   handshake ownership and destination-absent cleanup idempotence), then rerun
-  the full CP → agent → stord/nwd shared-storage path and `local_precopy`
-  with actual stord disk transfer.
+  the full CP → agent → stord/nwd Core-managed shared-storage path with actual
+  stord/CP lease handling, cutover, cancellation, and cleanup. Under the
+  proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+  (pending maintainer approval and spec/ADR/contract amendment), Core-managed
+  `local_precopy` would be out of current scope and `local_precopy` `tcp:`
+  TLS remains separately unqualified/blocked per ADR-056 §11 and would not be
+  a prerequisite; until that approval/amendment or separate evidence, the
+  current requirements still gate `#1246` closure/pin move.
 - Full L1 exit criteria, `chvctl → BFF → CP → agent → stord/nwd`
   production-default orchestration, complete archive/host-guard provenance,
   fresh advisory/CVE snapshot, independent high-risk review, and recorded
@@ -879,6 +924,19 @@ intended, existing smoke VMs untouched, and node3 free space ~5.1 GiB.
   adoption is claimed. The 2026-12-30 live lab run recorded in §6 is partial
   supporting evidence only; it does not satisfy full L1 exits or replace
   merged evidence/review/approval.
+- The proposed [issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+  proposes to place Core-managed pause-first `local_precopy` out of current
+  qualification scope and narrow Q1/W1.3 to Core-managed shared-storage
+  memory, pending maintainer approval and ADR-056 §11 / cluster spec §14 item
+  6 / contract qualification-wording amendment (or accepted limitation
+  disposition); it does not by itself qualify shared-storage memory, weaken
+  authority/default/config fences, or close `#1246` or `#1262`. `local_precopy`
+  `tcp:` TLS remains explicitly separate unqualified/blocked per ADR-056 §11;
+  `#1246` closure still requires that separate evidence or an accepted
+  limitation disposition; `unix:` legacy behavior is unchanged (satisfied by
+  existing automated/legacy regression evidence, not a Core-managed full-stack
+  leg; end-to-end `unix:` CLI/BFF proof remains blocked by item 2's
+  `receiver_url` carrier gap and is out of current scope/follow-up).
 - `#1350` and `#1348`/`#1345` are code-supported/unqualified until their live
   lab/security evidence and decisions pass; multi-host support remains
   unqualified; joined-node console remains disabled pending per-node trust.

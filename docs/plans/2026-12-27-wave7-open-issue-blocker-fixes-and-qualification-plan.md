@@ -281,6 +281,16 @@ Constraints verified during analysis:
 - Update or add a dated addendum/linked evidence file; preserve the Wave 6
   evidence document as historical record. Record exact commits, binary hashes,
   commands, logs, captures, canary checks, state transitions, and non-claims.
+  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
+    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    would track `local_precopy` `tcp:` separately as unqualified/blocked and
+    not a shared-storage prerequisite after maintainer approval and required
+    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
+    limitation disposition); `#1246` closure still requires the separate
+    evidence or accepted limitation disposition. The L1b requirement above is
+    historical/current-acceptance text as of its date and remains in force
+    until that approval/amendment is recorded; this note does not rewrite
+    historical evidence.
 - Re-run the automated test set from Wave 6 L2 and record results separately
   from live evidence.
 

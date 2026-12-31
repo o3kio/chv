@@ -145,6 +145,18 @@ Wave 11 has four thrusts:
 | L11 | P2 lab-enabling | `#480`, then `#869`/`#870`/`#871` conditional | `lab/480-repeatable-nested-virt-lab` then `evidence/869-e07-nfs-qual` | Build repeatable 3/5-node nested-virt topology/harness and declared scenario matrix; run E07 NFS qualification (nonzero `fsid`, different mount paths, lease race, cross-host, `write_unfenced`) once lab exists; E08/E09 lanes only after prerequisites + `#1246` + P7 evidence; coordinate with E13 `#875` scope/exclusions | None |
 | Optional | P2 | `#1051`, `#1050` row 15, `#875` scope, `#1262` | Small independent docs/refactor PRs | Opportunistic non-conflicting refactor; ship legacy deprecation/migration guidance and rollback-matrix wording without removal date; declare E13 tiered qualification exclusions; no qualification claim | None |
 
+**2026-12-31 scope note (proposed, pending maintainer approval):** the
+[proposed issue #1399 Core `local_precopy` limitation and Q1/W1.3 scope
+disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+would narrow L1/shared-storage qualification to Core-managed shared-storage
+memory after maintainer approval and required ADR-056 §11 / cluster spec §14
+item 6 / contract amendment (or accepted limitation disposition), with
+`local_precopy` `tcp:` tracked separately as unqualified/blocked; `#1246`
+closure still requires that separate evidence or accepted limitation
+disposition. The L1 row above is preserved as historical/current-acceptance
+text as of its date and remains in force until that approval/amendment is
+recorded; this note does not rewrite historical evidence.
+
 **Suggested order and dependencies:**
 
 1. **L1 starts first** with a fresh six-leg campaign on the fixed baseline
@@ -248,6 +260,17 @@ Wave 11 has four thrusts:
   CSR/advertise ordering, cleanup/orphan sweep, `unix:` unchanged, and
   non-root/permission checks. No seccomp weakening, no `--seccomp false`
   qualification, no plaintext fallback.
+  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
+    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    would track `local_precopy` `tcp:` separately as unqualified/blocked and
+    not a shared-storage prerequisite after maintainer approval and required
+    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
+    limitation disposition); `#1246` closure still requires the separate
+    evidence or accepted limitation disposition. This historical/current
+    acceptance text above remains in force until that approval/amendment is
+    recorded and does not rewrite historical evidence; `unix:` unchanged is
+    satisfied by existing automated/legacy regression evidence, not a
+    Core-managed full-stack leg.
 - If any gate fails: STOP, keep pinned v53.0 and the advisory-discharge plan
   in force, record failure, no partial closure.
 
