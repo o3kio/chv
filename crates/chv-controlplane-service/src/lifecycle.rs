@@ -8608,6 +8608,27 @@ impl LifecycleServiceImplementation {
                     _ => ControlPlaneServiceError::FailedPrecondition(refusal.message(durable_vm)),
                 });
             }
+            // #1203: online resize is node-local to the volume's owning node.
+            // Require the attached VM's authoritative placement to match it
+            // and fail closed when placement is missing or unknown, before
+            // any operation or resize marker is journaled.
+            let vm_node_id = crate::attach_placement::resolve_vm_authoritative_node(
+                self.desired_state_repo.pool(),
+                durable_vm,
+            )
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to resolve the authoritative node for attached VM {durable_vm}: {e}"
+                ))
+            })?;
+            if vm_node_id.as_deref() != Some(node_id.as_str()) {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "online volume resize requires attached VM {durable_vm} to be durably placed \
+                     on volume owning node {node_id}, found {:?}",
+                    vm_node_id
+                )));
+            }
             // #1203: admission proves the durable attachment identity for
             // every operation-backed/durable row. Legacy pointer-only rows
             // (no durable id and no owning attachment operation) keep the
