@@ -553,6 +553,17 @@ Only after all six legs pass:
   preflight/journal/rotation/CSR ordering, plus remaining ADR-056 §11/§12
   refusal-matrix items where the lab supports them. Record gaps honestly and
   keep `#1246` open until production-default criteria pass.
+  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
+    [proposed issue #1399 disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    would track `local_precopy` `tcp:` separately as unqualified/blocked and
+    not a shared-storage prerequisite after maintainer approval and required
+    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
+    limitation disposition); `#1246` closure still requires the separate
+    evidence or accepted limitation disposition. This historical/current
+    acceptance text above remains in force until that approval/amendment is
+    recorded and does not rewrite historical evidence; `unix:` unchanged is
+    satisfied by existing automated/legacy regression evidence, not a
+    Core-managed full-stack leg.
 - No migration expected; high-risk disclosure (mTLS/authz, migration path,
   security pin). No capability/token or migration-qualification claim beyond
   the evidence actually recorded. `--seccomp false/log/errno` remains forbidden.

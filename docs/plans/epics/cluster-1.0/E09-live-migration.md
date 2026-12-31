@@ -167,6 +167,18 @@ otherwise ambiguous/no-source-resume; never a plaintext retry).
   absent separate `local_precopy` evidence keeps that path explicitly
   unqualified/blocked. Evidence goes under `docs/evidence/`; keep #1246 open
   without it.
+  - **2026-12-31 scope note (proposed, pending maintainer approval):** the
+    [proposed issue #1399 Core `local_precopy` limitation and Q1/W1.3 scope
+    disposition](../../2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+    would track `local_precopy` `tcp:` separately as unqualified/blocked and
+    not a shared-storage prerequisite after maintainer approval and required
+    ADR-056 §11 / cluster spec §14 item 6 / contract amendment (or accepted
+    limitation disposition); `#1246` closure still requires the separate
+    evidence or accepted limitation disposition. This historical/current
+    acceptance requirement remains in force until that approval/amendment is
+    recorded and does not rewrite historical evidence; `unix:` unchanged is
+    satisfied by existing automated/legacy regression evidence, not a
+    Core-managed full-stack leg.
 
 ### 9.1 Lane split (E09-lab vs E09-qual)
 

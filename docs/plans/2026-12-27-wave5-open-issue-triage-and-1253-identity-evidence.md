@@ -58,6 +58,18 @@ for the smallest truthful increment that closes a named acceptance gap.
 | P0 (this wave) | Live boot-identity reuse evidence increment | `#1253` | Cheapest remaining qualification gap; existing code already persists config/sidecar; closes explicit restart/reboot identity-reuse requirement with real KVM/CH v53.0 instead of reimplementing merged code. | Ignored live harness at `6db401bb`; compare persisted config/sidecar bytes, boot-set digest, payload, cmdline, platform across reboot and stop/start; update evidence only. Done in this wave; issue remains open. |
 | P1 | Online disk-resize lab qualification | `#1203` | Code already merged behind default-off gate; closes acceptance gate with lab run; high user value. | Nested-KVM host plus guest filesystem growth evidence; only then consider capability enablement. Not this wave. |
 | P2 | Live mTLS migration qualification | `#1246` | Highest security-value unqualified lane; bounded by existing ADR-056 and merged implementation. | Nested-KVM migration with packet capture, mismatched-CA handshake, source-running/resumable check, both `tcp:` paths. Heavier lab setup; not docs-only. |
+
+**2026-12-31 scope note (proposed, pending maintainer approval):** the
+[proposed issue #1399 Core `local_precopy` limitation and Q1/W1.3 scope
+disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)
+would track `local_precopy` `tcp:` separately as unqualified/blocked and not a
+shared-storage prerequisite after maintainer approval and required ADR-056 §11
+/ cluster spec §14 item 6 / contract amendment (or accepted limitation
+disposition); `#1246` closure still requires the separate evidence or accepted
+limitation disposition. The `#1246` row and P2 lane above are preserved as
+historical/current-acceptance text as of their date and remain in force until
+that approval/amendment is recorded; this note does not rewrite historical
+evidence.
 | P3 | Remaining `#1253` qualification gaps | `#1253` | Needs full stack and snapshot/migration/host coverage beyond adapter harness. | Full-stack `chvctl -> BFF -> CP -> agent -> nwd`, snapshot/restore, cross-host migration, full agent process restart, broader distro/image family. |
 | P4 | Maintainer decision checkpoints | `#974`, `#1208`, `#1213` | Coding is intentionally blocked; unblocking requires explicit product/architecture decisions. | Record decisions, then create bounded implementation plans only for chosen options. |
 | P5 | Hugepage slice 2 design/decomposition | `#1256` | Valuable but cross-layer and likely migration/proto carrier work. | Design host inventory, durable reservations, restore/migration preservation, destination preflight before any implementation PR. |
