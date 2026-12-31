@@ -18,7 +18,11 @@
 #                                    without script-src 'unsafe-inline'
 #   1a. Browser (Playwright)      -> GET / through the TLS edge executes the
 #                                    SvelteKit inline bootstrap, renders the
-#                                    login form, and reports no CSP violations
+#                                    login form, probes a same-origin
+#                                    wss://<edge>/ws/vms/.../console request
+#                                    (auth/route failure acceptable, CSP
+#                                    connect-src block not), and reports no
+#                                    CSP violations
 #      login via BFF /v1/auth/login -> Secure HttpOnly SameSite session cookie
 #   2. GET /_app/immutable/...    -> 200, 1-year immutable cache header
 #   3. GET /observability         -> 200, HTML shell (hard-load, the
@@ -346,7 +350,8 @@ else
     pass "GET / CSP script-src does not use 'unsafe-inline'"
 fi
 
-# 1a. Browser login-page render through the TLS edge (#1345) -----------------
+# 1a. Browser login-page render + console-WSS CSP probe through the TLS edge
+# (#1345/#1348) ---------------------------------------------------------------
 if [ "${WEBUI_SMOKE_SKIP_BROWSER:-0}" = "1" ]; then
     info "browser login-page smoke skipped (WEBUI_SMOKE_SKIP_BROWSER=1)"
 elif [ "${PORTS_PUBLISHED}" -ne 1 ]; then
@@ -356,10 +361,10 @@ else
         node "${REPO_ROOT}/scripts/package/webui-browser-smoke.mjs" \
             > "${TMP}/browser.log" 2>&1; then
         sed 's/^/[webui-smoke] /' "${TMP}/browser.log"
-        pass "browser rendered the login page through the TLS edge with no CSP violations"
+        pass "browser rendered the login page and probed same-origin console WSS under CSP connect-src with no CSP violations"
     else
         sed 's/^/[webui-smoke] /' "${TMP}/browser.log" >&2 || true
-        error "browser login-page smoke failed (#1345): the SvelteKit inline bootstrap must execute under the served CSP"
+        error "browser smoke failed (#1345/#1348): the SvelteKit inline bootstrap must execute and same-origin console WSS must not be blocked by CSP connect-src"
     fi
 fi
 

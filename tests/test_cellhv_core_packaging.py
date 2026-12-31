@@ -686,6 +686,19 @@ class CellHvCorePackagingTests(unittest.TestCase):
         ).read_text()
         self.assertIn("securitypolicyviolation", browser_smoke)
         self.assertIn("authenticate session", browser_smoke)
+        self.assertIn("/ws/vms/", browser_smoke)
+        self.assertIn("new WebSocket(", browser_smoke)
+        self.assertIn("isConnectSrcViolation", browser_smoke)
+        self.assertIn("console WebSocket connect-src CSP violations:", browser_smoke)
+        self.assertIn("unexpectedly opened with an invalid ticket", browser_smoke)
+        self.assertIn("wss:", browser_smoke)
+        # wsProbe is read after the outer try/finally; it must be declared at
+        # top level (block-scoped declarations inside try are not visible).
+        outer_try = browser_smoke.index("\ntry {\n")
+        ws_probe_decl = browser_smoke.find("let wsProbe = null;")
+        self.assertNotEqual(ws_probe_decl, -1)
+        self.assertLess(ws_probe_decl, outer_try)
+        self.assertEqual(browser_smoke.count("let wsProbe = null;"), 1)
         workflow = (ROOT / ".github/workflows/package-pr.yml").read_text()
         self.assertIn("playwright install --with-deps chromium", workflow)
         entrypoint = (ROOT / "packaging/container/webui-smoke-entrypoint.sh").read_text()
@@ -693,6 +706,102 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("CHV_COOKIE_SECURE=1", entrypoint)
         dockerfile = (ROOT / "packaging/container/Dockerfile.webui-smoke").read_text()
         self.assertIn("EXPOSE 80 443", dockerfile)
+
+    def test_webui_browser_smoke_executes_without_block_scope_error(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        source = (ROOT / "scripts/package/webui-browser-smoke.mjs").read_text()
+        playwright_stub = r"""
+global.window = {};
+const docListeners = {};
+global.document = {
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+  removeEventListener(type, fn) {
+    docListeners[type] = (docListeners[type] || []).filter((item) => item !== fn);
+  }
+};
+global.location = { protocol: 'https:', host: '127.0.0.1:18443' };
+class FakeWebSocket {
+  static CLOSED = 3;
+  constructor(url, protocols) {
+    this.url = url;
+    this.protocols = protocols;
+    this.readyState = 0;
+    this.listeners = {};
+    setTimeout(() => {
+      this.readyState = 3;
+      for (const fn of this.listeners.error || []) fn({});
+      for (const fn of this.listeners.close || []) fn({ code: 1006 });
+    }, 0);
+  }
+  addEventListener(type, fn) {
+    (this.listeners[type] ||= []).push(fn);
+  }
+  close() {
+    this.readyState = 3;
+  }
+}
+global.WebSocket = FakeWebSocket;
+const page = {
+  addInitScript(fn) {
+    fn();
+  },
+  on() {},
+  async goto() {
+    return { status: () => 200 };
+  },
+  getByRole() {
+    return { waitFor: async () => {} };
+  },
+  locator() {
+    return { waitFor: async () => {} };
+  },
+  async evaluate(fn, arg) {
+    return fn(arg);
+  }
+};
+const browser = {
+  async newContext() {
+    return { async newPage() { return page; } };
+  },
+  async close() {}
+};
+module.exports = {
+  chromium: { async launch() { return browser; } }
+};
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            script = root / "scripts/package/webui-browser-smoke.mjs"
+            script.parent.mkdir(parents=True)
+            script.write_text(source)
+            ui = root / "ui"
+            package = ui / "node_modules/@playwright/test"
+            package.mkdir(parents=True)
+            (ui / "package.json").write_text('{"name":"ui","private":true}\n')
+            (package / "package.json").write_text(
+                '{"name":"@playwright/test","version":"0.0.0","main":"index.cjs"}\n'
+            )
+            (package / "index.cjs").write_text(playwright_stub)
+            result = subprocess.run(
+                [node, str(script)],
+                cwd=root,
+                env={**os.environ, "WEBUI_SMOKE_WS_TIMEOUT_MS": "500"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+            self.assertIn("PASS:", result.stdout)
+            self.assertIn("same-origin console WSS probe settled", result.stdout)
 
     def test_credential_bearing_curl_calls_avoid_process_argv(self):
         scripts = [
