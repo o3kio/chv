@@ -1837,17 +1837,41 @@ pub enum VmRuntimeLiveness {
     Unreadable(String),
 }
 
+/// Probes the real `/proc` scan for a live VMM owning the exact API socket
+/// path.
+fn probe_api_socket_liveness(api_socket: &Path) -> VmRuntimeLiveness {
+    match scan_live_vmm_on_socket(api_socket) {
+        UntrackedVmmScan::None => VmRuntimeLiveness::None,
+        UntrackedVmmScan::Found(pid) => VmRuntimeLiveness::Found(pid),
+        UntrackedVmmScan::Unreadable(reason) => VmRuntimeLiveness::Unreadable(reason),
+    }
+}
+
 /// Probes the real `/proc` scan for a live VMM owning `<vm_dir>/vm.sock`.
 ///
 /// This is the only supported way for non-runtime callers (the agent's
 /// startup retirement path) to decide whether a runtime directory is safe to
 /// quarantine: a bare `Path::exists()` proves nothing about a live VMM.
 pub fn probe_vm_runtime_liveness(vm_dir: &Path) -> VmRuntimeLiveness {
-    match scan_live_vmm_on_socket(&vm_dir.join("vm.sock")) {
-        UntrackedVmmScan::None => VmRuntimeLiveness::None,
-        UntrackedVmmScan::Found(pid) => VmRuntimeLiveness::Found(pid),
-        UntrackedVmmScan::Unreadable(reason) => VmRuntimeLiveness::Unreadable(reason),
-    }
+    probe_api_socket_liveness(&vm_dir.join("vm.sock"))
+}
+
+/// Whether a Cloud Hypervisor API failure is the missing-or-refused socket
+/// connect error that a stopped VMM's stale runtime directory produces. The
+/// path must match the tracked API socket exactly and the OS error kind must
+/// be `NotFound` (missing socket) or `ConnectionRefused` (stale socket leaf
+/// with no listener); every other error remains ambiguous and is preserved.
+fn ch_api_socket_missing_or_refused(error: &ChvError, api_socket: &Path) -> bool {
+    let expected_path = api_socket.to_string_lossy();
+    matches!(
+        error,
+        ChvError::Io { path, source }
+            if path.as_str() == expected_path.as_ref()
+                && matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+    )
 }
 
 /// The retryable refusal a lifecycle op returns when the agent's
@@ -20592,7 +20616,37 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         let (status, body) =
-            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await?;
+            match Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    // A stopped/tombstoned VM's stale runtime dir adopted at
+                    // agent restart keeps a dead `Adopted(pid)` entry and
+                    // `vm.sock` path even though no process owns the socket.
+                    // Only for such an adopted entry, and only after the same
+                    // `/proc` socket-owner proof used for restore markers
+                    // proves no live VMM owns the socket, may this become
+                    // NotFound; a live VMM, unreadable `/proc`, and non-adopted
+                    // tracked entries (e.g. owned lifecycle probes) preserve
+                    // the original error fail-closed.
+                    let adopted = self
+                        .vms
+                        .read()
+                        .await
+                        .get(vm_id)
+                        .is_some_and(|proc| matches!(proc.child, VmmChild::Adopted(_)));
+                    if adopted
+                        && ch_api_socket_missing_or_refused(&error, &api_socket)
+                        && probe_api_socket_liveness(&api_socket) == VmRuntimeLiveness::None
+                    {
+                        return Err(ChvError::NotFound {
+                            resource: "vm".to_string(),
+                            id: vm_id.to_string(),
+                        });
+                    }
+                    return Err(error);
+                }
+            };
         if status != 200 {
             return Err(ChvError::Internal {
                 reason: format!("vm.info returned unexpected status {}", status),
@@ -33477,6 +33531,192 @@ done
 
         reap_shell_standin(&mut orphan, orphan_pid).await;
         acceptor.join().expect("acceptor thread");
+    }
+
+    /// The `vm_info` NotFound reclassification is limited to the exact
+    /// tracked socket's missing/refused connect error. Arbitrary disk errors,
+    /// permission failures, path mismatches, and non-Io errors must stay
+    /// ambiguous so only proven-dead adopted sockets can become NotFound.
+    #[test]
+    fn ch_api_socket_missing_or_refused_only_matches_exact_socket_connect_errors() {
+        let socket = Path::new("/tmp/chv-test-vm/vm.sock");
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let error = ChvError::Io {
+                path: socket.to_string_lossy().into_owned(),
+                source: std::io::Error::from(kind),
+            };
+            assert!(
+                super::ch_api_socket_missing_or_refused(&error, socket),
+                "{kind:?} on the tracked socket must match"
+            );
+        }
+
+        let wrong_path = ChvError::Io {
+            path: "/tmp/chv-test-vm/other.sock".to_string(),
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        };
+        assert!(
+            !super::ch_api_socket_missing_or_refused(&wrong_path, socket),
+            "a different socket path must not match"
+        );
+
+        let other_kind = ChvError::Io {
+            path: socket.to_string_lossy().into_owned(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        assert!(
+            !super::ch_api_socket_missing_or_refused(&other_kind, socket),
+            "non-connect Io errors must not match"
+        );
+
+        let internal = ChvError::Internal {
+            reason: "injected probe failure".to_string(),
+        };
+        assert!(
+            !super::ch_api_socket_missing_or_refused(&internal, socket),
+            "non-Io errors must never be reclassified from this connect proof"
+        );
+    }
+
+    /// A stopped/tombstoned VM's stale runtime directory adopted at agent
+    /// restart still tracks its dead `Adopted(pid)` entry and its missing or
+    /// stale `vm.sock`. `vm_info` must report NotFound only after the `/proc`
+    /// socket-owner probe proves no live VMM owns the socket, so a migration
+    /// destination conflict probe treats the residue as absent instead of
+    /// failing with `destination conflict probe failed`.
+    #[tokio::test]
+    async fn vm_info_returns_not_found_for_adopted_dead_stale_runtime_dirs() {
+        // Keep the runtime socket paths under SUN_LEN.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vms_base = runtime_root.join("vms");
+
+        // Variant 1: dead pid and missing vm.sock.
+        let missing_socket_dir = vms_base.join("vm-stale-missing-socket");
+        std::fs::create_dir_all(&missing_socket_dir).unwrap();
+        let mut dead_child = tokio::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id().expect("freshly spawned child has a pid");
+        let _ = dead_child.wait().await;
+        std::fs::write(missing_socket_dir.join("ch.pid"), format!("{dead_pid}")).unwrap();
+        std::fs::write(missing_socket_dir.join("vm-config.json"), "{}").unwrap();
+
+        // Variant 2: dead pid and a stale non-listening socket leaf, which
+        // produces ConnectionRefused on connect rather than NotFound.
+        let stale_socket_dir = vms_base.join("vm-stale-refused-socket");
+        std::fs::create_dir_all(&stale_socket_dir).unwrap();
+        let mut dead_child_2 = tokio::process::Command::new("true").spawn().unwrap();
+        let dead_pid_2 = dead_child_2.id().expect("freshly spawned child has a pid");
+        let _ = dead_child_2.wait().await;
+        std::fs::write(stale_socket_dir.join("ch.pid"), format!("{dead_pid_2}")).unwrap();
+        std::fs::write(stale_socket_dir.join("vm-config.json"), "{}").unwrap();
+        let stale_socket = stale_socket_dir.join("vm.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&stale_socket).unwrap();
+        drop(listener);
+        assert!(stale_socket.exists(), "stale socket leaf must remain");
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        for (vm_id, vm_dir, dead_pid) in [
+            ("vm-stale-missing-socket", &missing_socket_dir, dead_pid),
+            ("vm-stale-refused-socket", &stale_socket_dir, dead_pid_2),
+        ] {
+            {
+                let vms = adapter.vms.read().await;
+                let adopted = vms.get(vm_id).expect("stale runtime dir must be adopted");
+                assert!(
+                    matches!(adopted.child, VmmChild::Adopted(pid) if pid == dead_pid),
+                    "dead VMM must be tracked as Adopted({dead_pid})"
+                );
+                assert_eq!(adopted.api_socket, vm_dir.join("vm.sock"));
+            }
+            assert_eq!(
+                super::probe_vm_runtime_liveness(vm_dir),
+                super::VmRuntimeLiveness::None,
+                "no live VMM may own the stale runtime dir"
+            );
+            let error = adapter
+                .vm_info(vm_id)
+                .await
+                .expect_err("dead stale runtime must be reported absent");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::NotFound { ref resource, ref id }
+                        if resource == "vm" && id == vm_id
+                ),
+                "expected NotFound for {vm_id}, got {error:?}"
+            );
+        }
+    }
+
+    /// Fail closed: a live process matching the `/proc` VMM identity for the
+    /// tracked socket keeps `vm_info`'s original connect error even when the
+    /// socket is missing or a stale non-listening leaf. Only proven-dead
+    /// runtime dirs may be reclassified as NotFound.
+    #[tokio::test]
+    async fn vm_info_preserves_io_error_when_live_vmm_owns_missing_or_stale_socket() {
+        // Keep the runtime socket paths under SUN_LEN.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_id = "vm-live-no-answer";
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let fake_bin = write_vmm_standin_binary(dir.path());
+        let api_socket = vm_dir.join("vm.sock");
+        let live = StandinVmm(spawn_vmm_standin(&fake_bin, &api_socket));
+        wait_for_standin_argv(live.pid());
+        std::fs::write(vm_dir.join("ch.pid"), live.pid().to_string()).unwrap();
+        std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(&fake_bin);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        {
+            let vms = adapter.vms.read().await;
+            let adopted = vms.get(vm_id).expect("live VMM must be adopted");
+            assert!(
+                matches!(adopted.child, VmmChild::Adopted(pid) if pid == live.pid()),
+                "live stand-in must be tracked as Adopted"
+            );
+        }
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::Found(live.pid())
+        );
+
+        // Missing vm.sock: original NotFound-kind Io error must survive.
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("missing socket with live VMM must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+
+        // Stale non-listening socket leaf: ConnectionRefused must survive too.
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        drop(listener);
+        assert!(api_socket.exists(), "stale socket leaf must remain");
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("stale socket with live VMM must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+        drop(live);
     }
 
     /// #1070 residual: a dead `Adopted(pid)` must be distinguishable from a
