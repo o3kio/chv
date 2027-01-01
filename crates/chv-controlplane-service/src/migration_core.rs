@@ -1931,16 +1931,17 @@ pub(crate) fn validate_migration_operation_response(
                 fence.role
             ))
         })?;
-        let expected_operation = match fence_role {
-            proto::MigrationRole::Source => &ids.source,
-            proto::MigrationRole::Destination => &ids.destination,
-            proto::MigrationRole::Unspecified => {
-                return Err(observation_invalid(
-                    "Core migration start-fence observation has UNSPECIFIED role",
-                ))
-            }
-        };
-        if fence.operation_id != *expected_operation {
+        if fence_role == proto::MigrationRole::Unspecified {
+            return Err(observation_invalid(
+                "Core migration start-fence observation has UNSPECIFIED role",
+            ));
+        }
+        if fence_role != expected.role {
+            return Err(observation_invalid(
+                "Core migration start-fence observation role does not match the inspected record",
+            ));
+        }
+        if fence.operation_id != expected.migration_core_operation_id {
             return Err(observation_invalid(
                 "Core migration start-fence observation operation id is not deterministic",
             ));
@@ -2983,6 +2984,70 @@ pub(crate) mod tests {
         validate_migration_operation_response(&response, &expected)
             .expect("valid cancel observation");
 
+        // An exact destination start fence (for example a return migration
+        // staging over a completed historical source) validates under its own
+        // destination operation identity; a fence naming a different
+        // historical source migration is refused.
+        let destination_row = core_migration_test_row("vm-observe-destination");
+        let destination_ids = core_operation_ids(&destination_row.migration_id).unwrap();
+        let destination_expected = observation_expectation(
+            &destination_row,
+            proto::MigrationRole::Destination,
+            "op-observe-destination",
+            &destination_ids.destination,
+            proto::CoreOperationKind::MigrateVmDestination,
+        );
+        let mut destination_response = observation_response(
+            &destination_row,
+            proto::MigrationRole::Destination,
+            "op-observe-destination",
+            &destination_ids.destination,
+            proto::CoreOperationKind::MigrateVmDestination,
+        );
+        destination_response.migration.as_mut().unwrap().start_fence =
+            Some(proto::MigrationStartFenceObservation {
+                migration_id: destination_row.migration_id.clone(),
+                role: proto::MigrationRole::Destination as i32,
+                operation_id: destination_ids.destination.clone(),
+                phase: "prepared".to_string(),
+                restart_class: "precutover".to_string(),
+                reason: "destination standby is not CP-activated".to_string(),
+            });
+        validate_migration_operation_response(&destination_response, &destination_expected)
+            .expect("exact destination start fence observation");
+        let mut historical_destination_fence = destination_response.clone();
+        historical_destination_fence
+            .migration
+            .as_mut()
+            .unwrap()
+            .start_fence
+            .as_mut()
+            .unwrap()
+            .migration_id = "mig-historical-source".to_string();
+        expect_core_code(
+            validate_migration_operation_response(
+                &historical_destination_fence,
+                &destination_expected,
+            )
+            .unwrap_err(),
+            "MIGRATION_OBSERVATION_INVALID",
+        );
+        let mut role_mismatched_fence = destination_response.clone();
+        let mismatched_fence = role_mismatched_fence
+            .migration
+            .as_mut()
+            .unwrap()
+            .start_fence
+            .as_mut()
+            .unwrap();
+        mismatched_fence.role = proto::MigrationRole::Source as i32;
+        mismatched_fence.operation_id = destination_ids.source.clone();
+        expect_core_code(
+            validate_migration_operation_response(&role_mismatched_fence, &destination_expected)
+                .unwrap_err(),
+            "MIGRATION_OBSERVATION_INVALID",
+        );
+
         let mut bad_outcome = response.clone();
         bad_outcome.migration.as_mut().unwrap().cancellations[0].outcome =
             "unknown_outcome".to_string();
@@ -3019,6 +3084,48 @@ pub(crate) mod tests {
             .restart_class = "made_up".to_string();
         expect_core_code(
             validate_migration_operation_response(&bad_fence, &expected).unwrap_err(),
+            "MIGRATION_OBSERVATION_INVALID",
+        );
+        // A start fence that names a different (for example historical source)
+        // migration is refused even when every other observation field matches
+        // the inspected migration exactly.
+        let mut historical_source_fence = response.clone();
+        historical_source_fence
+            .migration
+            .as_mut()
+            .unwrap()
+            .start_fence
+            .as_mut()
+            .unwrap()
+            .migration_id = "mig-historical-source".to_string();
+        expect_core_code(
+            validate_migration_operation_response(&historical_source_fence, &expected).unwrap_err(),
+            "MIGRATION_OBSERVATION_INVALID",
+        );
+        let mut forged_fence_operation = response.clone();
+        forged_fence_operation
+            .migration
+            .as_mut()
+            .unwrap()
+            .start_fence
+            .as_mut()
+            .unwrap()
+            .operation_id = "migration:forged:destination".to_string();
+        expect_core_code(
+            validate_migration_operation_response(&forged_fence_operation, &expected).unwrap_err(),
+            "MIGRATION_OBSERVATION_INVALID",
+        );
+        let mut empty_fence_reason = response.clone();
+        empty_fence_reason
+            .migration
+            .as_mut()
+            .unwrap()
+            .start_fence
+            .as_mut()
+            .unwrap()
+            .reason = "  ".to_string();
+        expect_core_code(
+            validate_migration_operation_response(&empty_fence_reason, &expected).unwrap_err(),
             "MIGRATION_OBSERVATION_INVALID",
         );
     }

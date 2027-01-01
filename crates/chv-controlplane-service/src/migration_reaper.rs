@@ -6593,8 +6593,12 @@ mod tests {
         );
         assert_eq!(lease.handoff_released_unix_ms, None);
         // The cleanup fails after the cancel RPCs but before observations.
-        assert_eq!(core_cancel_requests(&source_state).len(), 1);
-        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        let source_cancels = core_cancel_requests(&source_state);
+        let dest_cancels = core_cancel_requests(&dest_state);
+        assert_eq!(source_cancels.len(), 1);
+        assert_eq!(dest_cancels.len(), 1);
+        assert_eq!(source_cancels[0].expected_vm_version, 11);
+        assert_eq!(dest_cancels[0].expected_vm_version, 1);
         assert!(core_observe_requests(&source_state).is_empty());
         assert!(core_observe_requests(&dest_state).is_empty());
         assert!(core_resume_requests(&source_state).is_empty());
@@ -6809,6 +6813,88 @@ mod tests {
                 .expect("read operation");
         assert_eq!(status, "Failed");
         assert_eq!(error_code.as_deref(), Some("MIGRATION_STALLED"));
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_pre_send_reap_cancel_refusal_parks_without_confirmation() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-cancel-refusal";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let vm_id = format!("vm-{id}");
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-core-cancel-refusal",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = Arc::new(FakeCoreNodeState {
+            node_id: "dest-node".to_string(),
+            observe_status: proto::ObserveVmCoreStateStatus::Absent as i32,
+            observe_version: 0,
+            observe_power: String::new(),
+            observed_at_ms: observed_ms,
+            cancel_cancelled: false,
+            cancel_outcome: "failed".to_string(),
+            cancel_requests: Mutex::new(Vec::new()),
+            observe_requests: Mutex::new(Vec::new()),
+            resume_requests: Mutex::new(Vec::new()),
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("cancel refusal parks without a false cleanup convergence error");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cancel_observed_at, None);
+        assert!(record
+            .core_cleanup_error
+            .as_deref()
+            .is_some_and(|error| error.contains("inconsistent/unknown outcome")));
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("pre-send cleanup failed")));
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        let source_cancels = core_cancel_requests(&source_state);
+        let dest_cancels = core_cancel_requests(&dest_state);
+        assert_eq!(source_cancels.len(), 1);
+        assert_eq!(dest_cancels.len(), 1);
+        assert_eq!(source_cancels[0].expected_vm_version, 11);
+        assert_eq!(dest_cancels[0].expected_vm_version, 1);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
         source_server.abort();
         dest_server.abort();
     }

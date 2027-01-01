@@ -11304,6 +11304,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_executor_pre_send_cancel_refusal_parks_without_confirming_cancellation() {
+        let harness = new_core_exec_harness("vm-core-cancel-refusal", "Prepared").await;
+        harness.prepare_ticket().await;
+        harness.dest_state.set_cancel_outcome(false, "failed");
+        harness.request_cancel().await;
+        let row = harness.row().await;
+        let err = execute_core_migration(&harness.orchestrator, &row, &harness.config(2))
+            .await
+            .expect_err("destination cancel refusal must fail pre-send cleanup closed");
+        expect_precondition_code(err, "MIGRATION_CLEANUP_PENDING");
+        let row = harness.row().await;
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.core_cleanup_pending, 1);
+        assert_eq!(row.core_cancel_state, "blocked");
+        assert_eq!(row.core_cancel_observed_at, None);
+        let cleanup_error = row
+            .core_cleanup_error
+            .as_deref()
+            .expect("cleanup refusal detail");
+        assert!(
+            cleanup_error.contains("inconsistent outcome") && cleanup_error.contains("Destination"),
+            "{cleanup_error}"
+        );
+        assert!(row
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("without confirming cancellation")));
+        let lease = harness.lease().await;
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared
+        );
+        assert_eq!(lease.handoff_released_unix_ms, None);
+        let source_cancels = harness.source_state.cancel_requests();
+        let dest_cancels = harness.dest_state.cancel_requests();
+        assert_eq!(source_cancels.len(), 1);
+        assert_eq!(dest_cancels.len(), 1);
+        assert_eq!(source_cancels[0].expected_vm_version, 11);
+        assert_eq!(dest_cancels[0].expected_vm_version, 1);
+        assert!(harness.source_state.observe_requests().is_empty());
+        assert!(harness.dest_state.observe_requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn core_executor_cleanup_detects_pre_fix_cp_owned_ticket_and_parks_manual_disposition() {
         let harness = new_core_exec_harness("vm-core-pre-fix-cleanup", "Prepared").await;
         // Simulate a row prepared before the ownership fix: the ticket names
@@ -11352,8 +11396,12 @@ mod tests {
             Some(harness.operation_id.as_str())
         );
         assert_eq!(lease.handoff_released_unix_ms, None);
-        assert_eq!(harness.source_state.cancel_requests().len(), 1);
-        assert_eq!(harness.dest_state.cancel_requests().len(), 1);
+        let source_cancels = harness.source_state.cancel_requests();
+        let dest_cancels = harness.dest_state.cancel_requests();
+        assert_eq!(source_cancels.len(), 1);
+        assert_eq!(dest_cancels.len(), 1);
+        assert_eq!(source_cancels[0].expected_vm_version, 11);
+        assert_eq!(dest_cancels[0].expected_vm_version, 1);
         assert!(harness.source_state.observe_requests().is_empty());
         assert!(harness.dest_state.observe_requests().is_empty());
     }
