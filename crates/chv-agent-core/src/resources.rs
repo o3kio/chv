@@ -508,6 +508,35 @@ impl HostResourceController for AgentResourceController {
         }
     }
 
+    async fn promote_standby_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        let operation_id = operation_id
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "standby activation observation for volume {volume_id} requires an operation id"
+                ),
+            })?;
+        let manager = self.volume_leases.as_ref().ok_or_else(|| ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason: format!(
+                "standby activation observation for volume {volume_id} requires a configured volume lease authority"
+            ),
+        })?;
+        match manager
+            .promote_or_verify_prepared_with_attachment(volume_id, operation_id, attachment_id)
+            .await?
+        {
+            Promotion::Promoted => Ok(true),
+            Promotion::StillPrepared => Ok(false),
+        }
+    }
+
     async fn mark_migration_source_volume_leases_handed_off(
         &self,
         vm_id: &str,
@@ -3038,6 +3067,73 @@ mod tests {
                 "op-activate:Write".to_string(),
             )],
             "the caller operation id and write purpose reach the CP acquire request"
+        );
+    }
+
+    /// #1396: the production resource adapter must forward the destination
+    /// definition's explicit attachment id through the lease manager into
+    /// stord's lease-confirmed witness promotion `OpenVolume` request.
+    #[tokio::test]
+    async fn promote_standby_volume_with_attachment_forwards_explicit_id_to_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-1".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 7,
+                    operation_id: "op-prepare".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                    options: HashMap::new(),
+                    purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
+                    handed_off: false,
+                },
+            );
+        }
+        let sink = RecordingStord::default();
+        let open_requests = sink.open_requests.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache,
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        assert!(controller
+            .promote_standby_volume_with_attachment(
+                "vol-1",
+                Some("op-activate"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("explicit-id promotion succeeds"));
+        let requests = open_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.volume_id, "vol-1");
+        assert_eq!(request.attachment_id, "disk-shared-7");
+        assert!(
+            !request.standby,
+            "witness promotion must remain a committed-epoch open"
+        );
+        let grant = request.lease.as_ref().expect("promotion carries grant");
+        assert_eq!(grant.lease_epoch, 7);
+        assert_eq!(grant.lease_holder_node_id, "node-1");
+        assert_eq!(grant.lease_operation_id, "op-activate");
+        assert_eq!(grant.lease_expires_unix_ms, 1_700_000_030_000);
+        assert_eq!(
+            request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some("op-activate")
         );
     }
 

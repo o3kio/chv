@@ -1758,6 +1758,20 @@ async fn destination_standby_activation_success_proves_serial_off_standby_and_pr
         .iter()
         .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(op_id.as_str())));
     assert!(!promotes.is_empty());
+    let promote_attachments = h
+        .controller
+        .standby_promote_attachment_ids
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        !promote_attachments.is_empty()
+            && promote_attachments
+                .iter()
+                .all(|(vol, attachment)| vol == "vol-0"
+                    && attachment.as_deref() == Some("attach-dst")),
+        "activation promotion must carry the destination definition's explicit attachment id: {promote_attachments:?}"
+    );
 
     // Serial off + no boot on the standby VMM config; receive happened once.
     {
@@ -1846,6 +1860,20 @@ async fn destination_standby_open_forwards_definition_attachment_id_and_attaches
             "standby-returned-disk-handle".to_owned(),
         )],
         "destination attach must use the handle returned by standby open"
+    );
+    let promote_attachments = h
+        .controller
+        .standby_promote_attachment_ids
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        !promote_attachments.is_empty()
+            && promote_attachments
+                .iter()
+                .all(|(vol, attachment)| vol == "vol-0"
+                    && attachment.as_deref() == Some("disk-shared-7")),
+        "activation promotion must carry the destination definition's explicit attachment id: {promote_attachments:?}"
     );
     {
         let vms = h.adapter.vms.lock().unwrap();
@@ -5669,7 +5697,9 @@ async fn source_cutover_marker_write_failure_keeps_fence_and_never_resumes_or_re
 #[tokio::test]
 async fn destination_forward_completion_replay_from_durable_activation_proof_is_idempotent() {
     let h = MigrationHarness::new().await;
-    let vm_id = h.create_destination_vm("vm-dst-forward").await;
+    let mut definition = migration_definition("vm-dst-forward");
+    definition.storage[0].attachment_id = "disk-forward-7".to_owned();
+    let vm_id = h.create_destination_vm_with(definition).await;
     let destination_entry = h
         .submit_and_claim(migrate_submission(
             "m-dst-forward",
@@ -5748,6 +5778,20 @@ async fn destination_forward_completion_replay_from_durable_activation_proof_is_
                 .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(op_id.as_str())),
             "forward-completion re-verification must forward the operation id: {promotes:?}"
         );
+        let promote_attachments = h
+            .controller
+            .standby_promote_attachment_ids
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            !promote_attachments.is_empty()
+                && promote_attachments
+                    .iter()
+                    .all(|(vol, attachment)| vol == "vol-0"
+                        && attachment.as_deref() == Some("disk-forward-7")),
+            "forward-completion re-verification must carry the explicit attachment id: {promote_attachments:?}"
+        );
         promotes.len()
     };
 
@@ -5812,6 +5856,19 @@ async fn destination_forward_completion_replay_from_durable_activation_proof_is_
                 .iter()
                 .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(op_id.as_str())),
             "every promotion observation must carry the operation id: {promotes:?}"
+        );
+        let promote_attachments = h
+            .controller
+            .standby_promote_attachment_ids
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            promote_attachments
+                .iter()
+                .all(|(vol, attachment)| vol == "vol-0"
+                    && attachment.as_deref() == Some("disk-forward-7")),
+            "every promotion observation must carry the explicit attachment id: {promote_attachments:?}"
         );
         promotes.len()
     };

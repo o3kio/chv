@@ -954,6 +954,31 @@ pub trait HostResourceController: Send + Sync + 'static {
         })
     }
 
+    /// Observe control-plane activation for a prepared standby volume while
+    /// preserving an optional explicit protocol session identity (the
+    /// destination definition's durable `attachment_id`).
+    ///
+    /// Implementations MUST preserve every [`Self::promote_standby_volume`]
+    /// guarantee while replaying the witness promotion under the same
+    /// explicit session identity used by the destination standby open. The
+    /// default fails closed for an explicit identity so legacy controllers
+    /// can never silently drop it; `None` delegates to the historical
+    /// promotion unchanged.
+    async fn promote_standby_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        if attachment_id.is_some() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: "standby migration activation with an explicit attachment identity is not supported by this host resource controller".to_string(),
+            });
+        }
+        self.promote_standby_volume(volume_id, operation_id).await
+    }
+
     /// Retire the source node's cached volume lease hints for `vm_id` after a
     /// completed shared-storage migration has durably handed the VM to the
     /// destination (E09, `live-migration-cluster-spec` §5.6).
@@ -1312,6 +1337,7 @@ mod tests {
     #[derive(Default)]
     struct StandbyDefaultProbe {
         standby_calls: std::sync::Mutex<Vec<StandbyDefaultCall>>,
+        promote_calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
     }
 
     fn unsupported_stub<T>() -> Result<T, ChvError> {
@@ -1511,6 +1537,58 @@ mod tests {
                 format!("/exports/{volume_id}"),
             ))
         }
+
+        async fn promote_standby_volume(
+            &self,
+            volume_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<bool, ChvError> {
+            self.promote_calls
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), operation_id.map(str::to_string)));
+            Ok(true)
+        }
+    }
+
+    /// #1396: legacy controllers that only implement the historical standby
+    /// promotion must fail closed for an explicit attachment identity and must
+    /// not silently drop it, while `None` delegates unchanged.
+    #[tokio::test]
+    async fn promote_standby_volume_with_attachment_default_refuses_explicit_id_and_delegates_none()
+    {
+        let controller = StandbyDefaultProbe::default();
+        let error = controller
+            .promote_standby_volume_with_attachment(
+                "vol-1",
+                Some("op-activate-explicit"),
+                Some("disk-explicit-1"),
+            )
+            .await
+            .expect_err("default explicit-id standby promotion must fail closed");
+        match error {
+            ChvError::Precondition { code, reason } => {
+                assert_eq!(code, "MIGRATION_ACTIVATION_FAILED");
+                assert!(
+                    reason.contains("explicit attachment identity"),
+                    "refusal must name the unsupported explicit identity: {reason}"
+                );
+            }
+            other => panic!("expected typed Precondition refusal, got {other:?}"),
+        }
+        assert!(
+            controller.promote_calls.lock().unwrap().is_empty(),
+            "explicit refusal must happen before delegating to the legacy promotion"
+        );
+
+        assert!(controller
+            .promote_standby_volume_with_attachment("vol-1", Some("op-activate-none"), None)
+            .await
+            .expect("None attachment identity must delegate to the legacy standby promotion"));
+        assert_eq!(
+            controller.promote_calls.lock().unwrap().as_slice(),
+            &[("vol-1".to_string(), Some("op-activate-none".to_string()))]
+        );
     }
 
     /// #1396: legacy controllers that only implement the historical standby

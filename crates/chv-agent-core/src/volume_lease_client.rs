@@ -231,6 +231,46 @@ pub trait LeaseWitnessReleaser: Send + Sync {
         epoch: u64,
         expires_unix_ms: i64,
     ) -> Result<(), ChvError>;
+
+    /// [`Self::promote`] preserving an optional explicit protocol session
+    /// identity (the destination definition's durable `attachment_id`) so a
+    /// lease-confirmed replay addresses the same stord session as the
+    /// destination standby open.
+    ///
+    /// The default fails closed for an explicit identity so legacy witness
+    /// releasers can never silently drop it; `None` delegates to the
+    /// historical promotion unchanged.
+    #[allow(clippy::too_many_arguments)]
+    async fn promote_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        holder_node_id: &str,
+        operation_id: &str,
+        epoch: u64,
+        expires_unix_ms: i64,
+        attachment_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if attachment_id.is_some() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: "lease witness promotion with an explicit attachment identity is not supported by this witness releaser".to_string(),
+            });
+        }
+        self.promote(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            holder_node_id,
+            operation_id,
+            epoch,
+            expires_unix_ms,
+        )
+        .await
+    }
 }
 
 /// Real CP authority built on the agent's existing mTLS `ControlPlaneClient`.
@@ -560,6 +600,32 @@ impl LeaseWitnessReleaser for StordLeaseWitness {
         epoch: u64,
         expires_unix_ms: i64,
     ) -> Result<(), ChvError> {
+        self.promote_with_attachment(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            holder_node_id,
+            operation_id,
+            epoch,
+            expires_unix_ms,
+            None,
+        )
+        .await
+    }
+
+    async fn promote_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        holder_node_id: &str,
+        operation_id: &str,
+        epoch: u64,
+        expires_unix_ms: i64,
+        attachment_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         if backend_class != "nfs" {
             return Ok(());
         }
@@ -571,13 +637,14 @@ impl LeaseWitnessReleaser for StordLeaseWitness {
         };
         let mut client = StordClient::connect(&self.socket).await?;
         client
-            .promote_volume_lease_witness(
+            .promote_volume_lease_witness_with_attachment(
                 volume_id,
                 backend_class,
                 locator,
                 options.clone(),
                 grant,
                 Some(operation_id),
+                attachment_id,
             )
             .await
     }
@@ -1517,10 +1584,23 @@ impl VolumeLeaseManager {
         volume_id: &str,
         operation_id: &str,
     ) -> Result<Promotion, ChvError> {
+        self.promote_or_verify_prepared_with_attachment(volume_id, operation_id, None)
+            .await
+    }
+
+    /// [`Self::promote_or_verify_prepared`] preserving the destination
+    /// definition's explicit durable attachment identity so witness promotion
+    /// replays the same stord session as the destination standby open.
+    pub async fn promote_or_verify_prepared_with_attachment(
+        &self,
+        volume_id: &str,
+        operation_id: &str,
+        attachment_id: Option<&str>,
+    ) -> Result<Promotion, ChvError> {
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
             let _transition = transition_lock.clone().lock_owned().await;
-            self.promote_prepared_under_lock(volume_id, operation_id)
+            self.promote_prepared_under_lock(volume_id, operation_id, attachment_id)
                 .await
         };
         drop(transition_lock);
@@ -1532,6 +1612,7 @@ impl VolumeLeaseManager {
         &self,
         volume_id: &str,
         operation_id: &str,
+        attachment_id: Option<&str>,
     ) -> Result<Promotion, ChvError> {
         let hint = {
             let cache = self.cache.lock().await;
@@ -1556,7 +1637,9 @@ impl VolumeLeaseManager {
                     ),
                 ));
             }
-            return self.verify_promoted_under_lock(volume_id, &hint).await;
+            return self
+                .verify_promoted_under_lock(volume_id, &hint, attachment_id)
+                .await;
         }
         if hint.node_id != self.node_id {
             return Err(promoted_authority_refusal(
@@ -1614,6 +1697,7 @@ impl VolumeLeaseManager {
                         witness_operation_id,
                         lease.epoch,
                         lease.expires_unix_ms,
+                        attachment_id,
                     )
                     .await
                 {
@@ -1748,6 +1832,7 @@ impl VolumeLeaseManager {
         &self,
         volume_id: &str,
         hint: &LeaseRecordHint,
+        attachment_id: Option<&str>,
     ) -> Result<Promotion, ChvError> {
         let row = match self.authority.get(volume_id).await {
             Ok(row) => row,
@@ -1814,6 +1899,7 @@ impl VolumeLeaseManager {
                 witness_operation_id,
                 hint.epoch,
                 row.expires_unix_ms,
+                attachment_id,
             )
             .await
         {
@@ -1842,12 +1928,13 @@ impl VolumeLeaseManager {
         operation_id: &str,
         epoch: u64,
         expires_unix_ms: i64,
+        attachment_id: Option<&str>,
     ) -> Result<(), ChvError> {
         if hint.backend_class != "nfs" || hint.locator.is_empty() {
             return Ok(());
         }
         self.witness
-            .promote(
+            .promote_with_attachment(
                 volume_id,
                 &hint.backend_class,
                 &hint.locator,
@@ -1856,6 +1943,7 @@ impl VolumeLeaseManager {
                 operation_id,
                 epoch,
                 expires_unix_ms,
+                attachment_id,
             )
             .await
     }
@@ -3892,6 +3980,9 @@ mod tests {
     struct MockWitness {
         releases: StdMutex<Vec<WitnessRelease>>,
         promotes: StdMutex<Vec<WitnessPromote>>,
+        /// Explicit attachment identity carried by each witness promotion, in
+        /// the same order as `promotes`.
+        promote_attachment_ids: StdMutex<Vec<Option<String>>>,
         options: StdMutex<Vec<HashMap<String, String>>>,
         fail: StdMutex<Option<ChvError>>,
         promote_fail: StdMutex<Option<ChvError>>,
@@ -3937,6 +4028,32 @@ mod tests {
             epoch: u64,
             expires_unix_ms: i64,
         ) -> Result<(), ChvError> {
+            self.promote_with_attachment(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                holder_node_id,
+                operation_id,
+                epoch,
+                expires_unix_ms,
+                None,
+            )
+            .await
+        }
+
+        async fn promote_with_attachment(
+            &self,
+            volume_id: &str,
+            backend_class: &str,
+            locator: &str,
+            options: &HashMap<String, String>,
+            holder_node_id: &str,
+            operation_id: &str,
+            epoch: u64,
+            expires_unix_ms: i64,
+            attachment_id: Option<&str>,
+        ) -> Result<(), ChvError> {
             self.promotes.lock().unwrap().push((
                 volume_id.to_string(),
                 holder_node_id.to_string(),
@@ -3945,6 +4062,10 @@ mod tests {
                 expires_unix_ms,
                 locator.to_string(),
             ));
+            self.promote_attachment_ids
+                .lock()
+                .unwrap()
+                .push(attachment_id.map(str::to_string));
             self.options.lock().unwrap().push(options.clone());
             let _ = backend_class;
             match self.promote_fail.lock().unwrap().take() {
@@ -6292,6 +6413,87 @@ mod tests {
             "verification must reconfirm the same committed operation and epoch"
         );
         assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+    }
+
+    /// #1396: activation promotion with an explicit attachment id must pass
+    /// that exact id to witness promotion on both the first promotion and
+    /// idempotent re-verification, while the legacy wrapper keeps `None`.
+    #[tokio::test]
+    async fn promotion_with_explicit_attachment_id_propagates_exact_id_to_witness() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .acquire_handoff_prepare_with_options(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+            )
+            .await
+            .expect("prepared ticket");
+        manager.note_prepared_open("vol-1");
+        let explicit_attachment_id = "disk-shared-7";
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared_with_attachment(
+                    "vol-1",
+                    "op-activate",
+                    Some(explicit_attachment_id),
+                )
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[Some(explicit_attachment_id.to_string())],
+            "first witness promotion must carry the exact explicit attachment id"
+        );
+
+        let row = current_lease("vol-1", "node-1", 8);
+        *authority.get_row.lock().unwrap() = Some(row);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared_with_attachment(
+                    "vol-1",
+                    "op-activate",
+                    Some(explicit_attachment_id),
+                )
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[
+                Some(explicit_attachment_id.to_string()),
+                Some(explicit_attachment_id.to_string()),
+            ],
+            "re-verification must replay the same explicit attachment id"
+        );
+        assert_eq!(witness.promotes.lock().unwrap().len(), 2);
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[
+                Some(explicit_attachment_id.to_string()),
+                Some(explicit_attachment_id.to_string()),
+                None,
+            ],
+            "legacy wrapper must keep sending no explicit attachment id"
+        );
     }
 
     /// Issue #1395: a witness refusal after the CP has activated the

@@ -10530,6 +10530,167 @@ mod tests {
         assert_eq!(sessions[0].open_options, stored_options);
     }
 
+    /// #1396: a lease-bearing witness-promotion `OpenVolume` replay carrying
+    /// the destination's explicit attachment id must reuse the attached
+    /// explicit-id session (returning its explicit handle) and must never
+    /// insert a second legacy backend-handle session.
+    #[tokio::test]
+    async fn lease_bearing_promote_replay_with_explicit_id_reuses_attached_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stord.db");
+        let mount = dir.path().to_string_lossy().to_string();
+        let locator = dir.path().join("vol-1.img").to_string_lossy().to_string();
+        let carrier = dir.path().join("vol-1.img");
+        let seed = dir.path().join("lab-guest.qcow2");
+        std::fs::write(&seed, b"seed-image").unwrap();
+        let seed = seed.to_string_lossy().to_string();
+        let base_options = || {
+            std::collections::HashMap::from([
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "true".to_string()),
+                ("nfs_fsid".to_string(), WITNESS_FSID.to_string()),
+                ("nfs_mount_path".to_string(), mount.clone()),
+                ("seed_from".to_string(), seed.clone()),
+                ("size_bytes".to_string(), "6442450944".to_string()),
+                ("volume_id".to_string(), "vol-1".to_string()),
+            ])
+        };
+        let attachment_id = "disk-shared-7";
+        let request = |options: std::collections::HashMap<String, String>,
+                       lease: Option<proto::VolumeLeaseGrant>,
+                       attachment_id: &str,
+                       op: &str| proto::OpenVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: op.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: "vol-1".to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: "nfs".to_string(),
+                locator: locator.clone(),
+                options,
+            }),
+            policy: None,
+            lease,
+            standby: false,
+            attachment_id: attachment_id.to_string(),
+        };
+
+        let (mut creator, creator_backend) = make_witness_service(dir.path());
+        creator.set_store(crate::store::SessionStore::new(&db).unwrap());
+        let created = proto::storage_service_server::StorageService::open_volume(
+            &creator,
+            Request::new(request(
+                base_options(),
+                Some(lease_grant(1, "node-a", "op-create")),
+                attachment_id,
+                "op-create",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            created.result.as_ref().unwrap().status,
+            "OK",
+            "{:?}",
+            created.result
+        );
+        assert_eq!(created.attachment_handle, attachment_id);
+        assert_eq!(creator_backend.opens(), 1);
+        std::fs::write(&carrier, b"payload").unwrap();
+        let export_path = created.export_path.clone();
+
+        let attached = proto::storage_service_server::StorageService::attach_volume_to_vm(
+            &creator,
+            Request::new(proto::AttachVolumeToVmRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-attach-destination".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-1".to_string(),
+                vm_id: "vm-destination".to_string(),
+                attachment_handle: attachment_id.to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            attached.result.as_ref().unwrap().status,
+            "OK",
+            "{:?}",
+            attached.result
+        );
+
+        let stored = crate::store::SessionStore::new(&db)
+            .unwrap()
+            .list()
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].attachment_handle, attachment_id);
+        assert_eq!(stored[0].runtime_status, "attached");
+        assert_eq!(stored[0].vm_id.as_deref(), Some("vm-destination"));
+        assert!(
+            !stored[0].backend_handle.is_empty() && stored[0].backend_handle != attachment_id,
+            "explicit-id session must retain a distinct backend handle: {}",
+            stored[0].backend_handle
+        );
+        let stored_backend_handle = stored[0].backend_handle.clone();
+
+        let (rehydrated, rehydrated_backend) = make_witness_service(dir.path());
+        for session in stored {
+            rehydrated.sessions().upsert(session);
+        }
+        std::fs::remove_file(&seed).unwrap();
+        let mut promote_options = base_options();
+        promote_options.remove("seed_from");
+
+        let promoted = proto::storage_service_server::StorageService::open_volume(
+            &rehydrated,
+            Request::new(request(
+                promote_options,
+                Some(lease_grant(2, "node-b", "op-promote")),
+                attachment_id,
+                "op-promote",
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            promoted.result.as_ref().unwrap().status,
+            "OK",
+            "lease-bearing explicit-id promote replay must succeed: {:?}",
+            promoted.result
+        );
+        assert_eq!(
+            promoted.attachment_handle, attachment_id,
+            "replay must return the explicit protocol handle"
+        );
+        assert_eq!(promoted.export_path, export_path);
+        assert_eq!(
+            rehydrated_backend.opens(),
+            0,
+            "explicit-id replay must reuse the attached session without reopening the backend"
+        );
+        let sessions = rehydrated.sessions().list();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "replay must not insert a second legacy-handle session: {sessions:?}"
+        );
+        assert_eq!(sessions[0].attachment_handle, attachment_id);
+        assert_eq!(sessions[0].backend_handle, stored_backend_handle);
+        assert_eq!(sessions[0].runtime_status, "attached");
+        assert_eq!(sessions[0].vm_id.as_deref(), Some("vm-destination"));
+        let record = read_witness(dir.path());
+        assert_eq!(record.owner_node, "node-b");
+        assert_eq!(record.epoch, 2);
+        assert_eq!(record.state, crate::lease_witness::WitnessState::Held);
+    }
+
     /// #1396: the ordinary local replay path also accepts a request that
     /// omits the stored initial `seed_from` only while the carrier exists: it
     /// must not re-seed, depend on the original seed source, or recreate a
