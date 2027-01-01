@@ -6,7 +6,33 @@ production code, proto/generated Rust, migration, capability token, advertisemen
 approval, enablement, issue closure, VMM pin, release status, or release tag. No live lab/KVM/host-mutating qualification command was run to
 produce it.
 
-**Baseline:** `origin/main@f4ada4ae` (current post-merge baseline; the original 2026-12-31 inventory was drafted against `origin/main@edd5bb6a`, `Merge pull request #1391 from o3kio/fix/1246-migration-projection-state`, and that historical baseline is preserved here). Current baseline includes merged PRs `#1380` (W1.1/W1.2), `#1404`/`#1405`/`#1406` (fixes for `#1396`–`#1398`), and `#1412`/`#1415` follow-ups; open issue/PR state was checked on 2026-12-31; open PRs are not merged work. Committed migration heads: Core
+**Status reconciliation (2027-01-01):** Current baseline is
+`origin/main@859136fc` (merge of PR `#1429`), which includes PR `#1428`
+[Q1/W1.3 live qualification evidence](../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+on tested product baseline `1efaf7d0` and PR `#1427` clean-install
+control-plane firmware fix. The `#1428` evidence records live PASS for the
+exercised narrowed Core-managed shared-storage Q1 scope, but W1.3/Q1 is **NOT
+QUALIFIED / D1 STOP/PENDING** because G1 approver dispositions for
+unexecuted/residual items, G2 independent high-risk review plus
+security/data-protection approver acceptance, G3 maintainer approval, and the
+D1 pin/advisory decision (including advisory-discharge plan §5 exit criteria)
+are pending; see the
+[D1 decision request](2027-01-01-1246-d1-approval-decision-request.md).
+`#1396` closed 2027-01-01 within its own scope (`#1426` fresh `1efaf7d0`
+evidence; `#1427` QFB firmware fix). The next step for Lane 1/Q1 is the
+G1/G2/G3/D1 decision path, not a default full-stack rerun. Dated 2026-12-31
+statements below are preserved as historical context; this 2027-01-01 state
+and the [issue closure ledger](../governance/ISSUE_CLOSURE_LEDGER.md) control.
+
+**Baseline:** `origin/main@f4ada4ae` (historical post-merge baseline when this
+plan was written; the original 2026-12-31 inventory was drafted against
+`origin/main@edd5bb6a`, `Merge pull request #1391 from o3kio/fix/1246-migration-projection-state`,
+and that historical baseline is preserved here). That baseline includes merged
+PRs `#1380` (W1.1/W1.2), `#1404`/`#1405`/`#1406` (fixes for `#1396`–`#1398`),
+and `#1412`/`#1415` follow-ups; open issue/PR state was checked on 2026-12-31.
+Current baseline `859136fc` adds `#1425` (product fixes through `1efaf7d0`),
+`#1426` (`#1396` closure), `#1427`, and `#1428`. Open PRs are not merged work.
+Committed migration heads: Core
 `0020_iso_media_boot_order_operations.sql`, Control plane `0120_volume_attachment_identity.sql` (`0117` #1350, `0118` #974, `0119` #1256, `0120`
 attachment identity), Monitoring `0002_checks.sql`, nwd-core `0003_add_peer_vteps_column.sql`. Any future migration takes the then-next free
 slot after re-reading heads; no slot is reserved here and no historical migration may be edited.
@@ -51,19 +77,30 @@ limited disposition. It qualifies, approves, enables, and closes nothing.
 7. **Truthful closure and wording.** Keep issues open while evidence, review, enablement decisions, or limitation records are missing. Use
    `Refs #<issue>`/`Part of #<issue>` unless closure is explicitly approved.
 
-## 2. Open-issue inventory by qualification status (checked 2026-12-31)
+## 2. Open-issue inventory by qualification status (checked 2027-01-01)
 
-Current GitHub state (checked 2026-12-31): `#1395`, `#1397`, `#1398`, and `#1399` are **CLOSED**; `#1396` is **OPEN** with its product fixes merged and fresh fixed-baseline live rerun/qualification evidence still required. Unless a row states otherwise, listed issues remain **OPEN**. The historical inventory below was originally drafted against baseline `edd5bb6a` before `#1404`/`#1405`/`#1406` merged; rows `#1395`–`#1398` are reconciled to baseline `f4ada4ae`. "Code-supported" means production code is merged and wired (possibly gated off); it does **not** mean qualified,
+Current GitHub state (checked 2027-01-01): `#1395`, `#1396`, `#1397`, `#1398`,
+and `#1399` are **CLOSED**; `#1396` closed 2027-01-01 on fresh `1efaf7d0`
+evidence (`#1426`) with `#1427` fixing the clean-install CP-role firmware
+defect found by the QFB campaign. PR `#1428` merged the Q1/W1.3 evidence on
+`1efaf7d0`: exercised narrowed Core-managed shared-storage scope PASS, but
+W1.3/Q1 is **NOT QUALIFIED** pending G1 approver dispositions, G2
+review/security acceptance, G3 maintainer approval, and D1. Unless a row
+states otherwise, listed issues remain **OPEN**. The historical inventory
+below was originally drafted against baseline `edd5bb6a` before
+`#1404`/`#1405`/`#1406` merged; rows `#1395`–`#1399` are reconciled to the
+2027-01-01 state. "Code-supported" means production code is merged and wired
+(possibly gated off); it does **not** mean qualified,
 approved, enabled, or released.
 
 | Issue | Current code-supported truth | Qualification status / remaining gap |
 |---|---|---|
-| [#1395](https://github.com/o3kio/chv/issues/1395) | P0 bug: shared-storage migration completes but NFS lease witness stays at source generation/epoch while CP/cache show destination epoch (spec §5.6 literal invariant mismatch). | **Closed 2026-12-31**; fix merged in [PR #1405](https://github.com/o3kio/chv/pull/1405) on baseline `f4ada4ae`; partial live verification [#1411](https://github.com/o3kio/chv/pull/1411) passed shared-storage witness-promotion/source-hint-retirement checks within executed scope, not qualification. W1.3 fixed-baseline rerun/qualification still required. |
-| [#1396](https://github.com/o3kio/chv/issues/1396) | P0 bug: destination retry returns `MIGRATION_DEST_CONFLICT` after completed source or foreign cleaned pre-send staging tombstone. | **Open**; product fixes merged in [PR #1404](https://github.com/o3kio/chv/pull/1404) plus follow-ups [#1412](https://github.com/o3kio/chv/pull/1412)/[#1415](https://github.com/o3kio/chv/pull/1415) on baseline `f4ada4ae`; live reruns [#1411](https://github.com/o3kio/chv/pull/1411)/[#1414](https://github.com/o3kio/chv/pull/1414) are partial/failed, not qualification; fresh fixed-baseline live rerun/qualification evidence still required and blocks W1.3 retry/failure qualification. |
-| [#1397](https://github.com/o3kio/chv/issues/1397) | P0 data-protection bug: cleaned staging soft-deletes VM but removes attachment index rows, causing `chv-agent` startup integrity crash loop. | **Closed 2026-12-31**; fix merged in [PR #1404](https://github.com/o3kio/chv/pull/1404) on baseline `f4ada4ae` (supersedes closed unmerged [PR #1402](https://github.com/o3kio/chv/pull/1402)); partial live verification [#1411](https://github.com/o3kio/chv/pull/1411) passed pre-send cleanup/agent-restart integrity within executed scope, not qualification. W1.3 fixed-baseline rerun/qualification still required. |
+| [#1395](https://github.com/o3kio/chv/issues/1395) | P0 bug: shared-storage migration completes but NFS lease witness stays at source generation/epoch while CP/cache show destination epoch (spec §5.6 literal invariant mismatch). | **Closed 2026-12-31**; fix merged in [PR #1405](https://github.com/o3kio/chv/pull/1405) on baseline `f4ada4ae`; partial live verification [#1411](https://github.com/o3kio/chv/pull/1411) passed shared-storage witness-promotion/source-hint-retirement checks within executed scope, not qualification. Superseded in part by `#1428` Q1/W1.3 evidence on `1efaf7d0` (exercised narrowed scope PASS; W1.3/Q1 NOT QUALIFIED pending G1/G2/G3/D1). |
+| [#1396](https://github.com/o3kio/chv/issues/1396) | P0 bug: destination retry returns `MIGRATION_DEST_CONFLICT` after completed source or foreign cleaned pre-send staging tombstone. | **Closed 2027-01-01** within its own scope; product fixes merged in [PR #1404](https://github.com/o3kio/chv/pull/1404) plus follow-ups [#1412](https://github.com/o3kio/chv/pull/1412)/[#1415](https://github.com/o3kio/chv/pull/1415); fresh `1efaf7d0` live verification merged in [#1426](https://github.com/o3kio/chv/pull/1426) ([evidence](../evidence/migration-1396-retry-live-1efaf7d0.md)); [#1427](https://github.com/o3kio/chv/pull/1427) fixed clean-install CP-role firmware provisioning found by the QFB campaign. W1.3/Q1 retry/failure paths were exercised in `#1428` (narrowed scope; not qualified pending G1/G2/G3/D1). |
+| [#1397](https://github.com/o3kio/chv/issues/1397) | P0 data-protection bug: cleaned staging soft-deletes VM but removes attachment index rows, causing `chv-agent` startup integrity crash loop. | **Closed 2026-12-31**; fix merged in [PR #1404](https://github.com/o3kio/chv/pull/1404) on baseline `f4ada4ae` (supersedes closed unmerged [PR #1402](https://github.com/o3kio/chv/pull/1402)); partial live verification [#1411](https://github.com/o3kio/chv/pull/1411) passed pre-send cleanup/agent-restart integrity within executed scope, not qualification. Superseded in part by `#1428` Q1/W1.3 evidence on `1efaf7d0` (exercised narrowed scope PASS; W1.3/Q1 NOT QUALIFIED pending G1/G2/G3/D1). |
 | [#1398](https://github.com/o3kio/chv/issues/1398) | P1 bug: host without `8021q` fails nwd VLAN creation while inventory still advertises VLAN capabilities and remains schedulable; pre-send migration fails. | **Closed 2026-12-31**; product fix merged in [PR #1406](https://github.com/o3kio/chv/pull/1406) (gates VLAN advertisement and preflight on `8021q` support) on baseline `f4ada4ae`; partial live verification [#1411](https://github.com/o3kio/chv/pull/1411) passed node3 capability withholding/synchronous refusal within executed scope, not qualification. Node3 `8021q` module remains a lab-environment prerequisite for any W1.3 rerun. |
 | [#1399](https://github.com/o3kio/chv/issues/1399) | P0 decision-resolved: Core-managed nodes refuse pause-first `local_precopy` (`tcp:`/`unix:`), legacy authority is fenced for multi-host, no supported `receiver_url` CLI/BFF carrier. | **Closed 2026-12-31** with the maintainer-approved limitation/scope disposition ([decision comment](https://github.com/o3kio/chv/issues/1399#issuecomment-8266932078), approver `senolcolak`): Core-managed pause-first `local_precopy` is out of current Core-managed qualification scope, `local_precopy` `tcp:` TLS remains separately unqualified/blocked with no encrypted-migration claim, and it is not a prerequisite for shared-storage qualification/#1246 closure/pin. PR #1401 merged; authoritative ADR-056 §11 / cluster spec §14 item 6 / contract §3.5/§11 item 6 amendments are recorded in the 2026-12-31 docs PR. Open follow-up [#1416](https://github.com/o3kio/chv/issues/1416) tracks the `receiver_url` CLI/BFF carrier; no capability qualified. |
-| [#1246](https://github.com/o3kio/chv/issues/1246) | Migration mTLS implementation merged; pinned v53.0 advisory exposure; patched v54.2 candidate custom. | `[CODE-SUPPORTED, UNQUALIFIED]`; full-stack/D-CL7/advisory/security/independent-review gates and conditional pin decision open. P0 first lane. |
+| [#1246](https://github.com/o3kio/chv/issues/1246) | Migration mTLS implementation merged; pinned v53.0 advisory exposure; patched v54.2 candidate custom. | `[CODE-SUPPORTED, UNQUALIFIED]`; `#1428` merged Q1/W1.3 evidence on `1efaf7d0` (exercised narrowed Core-managed shared-storage scope PASS) but G1 approver dispositions, G2 review/security acceptance, advisory-discharge exit criteria, G3 maintainer approval, and D1 conditional pin decision remain open. P0 first decision lane. |
 | [#1350](https://github.com/o3kio/chv/issues/1350) | Enrollment implementation merged (#1371, CP `0117`); joined nodes keep console disabled and no `jwt.secret`. | No real-host two-node qualification; Phase 4 per-node console trust, WebUI CSR migration, legacy retirement pending. `[CODE-SUPPORTED, UNQUALIFIED]`. |
 | [#1348](https://github.com/o3kio/chv/issues/1348) | Managed console/boot-log relay merged (#1372), default-off, manual key provisioning, fail-closed without keys. | `[CODE-SUPPORTED, UNQUALIFIED]`; live single/multi-host matrix, authz/rotation/exposure proof, independent review pending. |
 | [#1345](https://github.com/o3kio/chv/issues/1345) | CSP/nginx-scope fixes merged (#1356/#1361); binary `[http_tls]` basic UI/API capable. | Open; nginx-free serial-console proof not captured. Limitation proposal exists, not accepted. |
@@ -78,7 +115,7 @@ approved, enabled, or released.
 | [#866](https://github.com/o3kio/chv/issues/866) | Core-managed stopped-volume snapshot/clone and running-VM hardening merged; E04 evidence partial. | Running-VM nested-KVM, agent-kill/restart, cross-node/3-/5-node lanes, paused-marker disposition pending. |
 | [#869](https://github.com/o3kio/chv/issues/869) | Interim NFS class implementation and partial three-host evidence merged. | `[CODE-SUPPORTED, UNQUALIFIED]`; nonzero-fsid/portable identity, multi-node lease race, cross-host attach, real-VMM `write_unfenced` pending. |
 | [#870](https://github.com/o3kio/chv/issues/870) | Offline local→NFS migration implementation and hermetic tests merged. | Runtime 3-node copy/re-attach/start, 5-node capacity, kill/restart chaos pending; depends on #869 and lab. |
-| [#871](https://github.com/o3kio/chv/issues/871) | Core migration substrate/legacy shared-storage lab evidence partial; P7-5/P7-6 CP orchestration/re-home open; #1246 blocker in force. | Not fully qualified; matrix after #1246, #869/#870, lab, P7-5/P7-6; no encrypted-migration claim covers unqualified paths. |
+| [#871](https://github.com/o3kio/chv/issues/871) | Core migration substrate/legacy shared-storage lab evidence partial; P7-5/P7-6 CP orchestration/re-home open; #1246 qualification pending G1/G2/G3/D1. | Not fully qualified; `#1428` exercised narrowed Core-managed shared-storage scope PASS but `#1246` remains unqualified; matrix after #1246, #869/#870, lab, P7-5/P7-6; no encrypted-migration claim covers unqualified paths. |
 
 Related open tracking/context issues: [#1262](https://github.com/o3kio/chv/issues/1262) (no row adopted),
 [#1050](https://github.com/o3kio/chv/issues/1050) (OPEN/NO-GO), [#1244](https://github.com/o3kio/chv/issues/1244),
@@ -88,14 +125,15 @@ Related open tracking/context issues: [#1262](https://github.com/o3kio/chv/issue
 
 Ordered lanes use the claim plan's Q-lane names for consistency:
 
-1. **Lane 0 — post-W1.3 fix reconciliation and live qualification (P0): `#1395`–`#1398`.** W1.1/W1.2 are resolved on baseline `f4ada4ae` by merged PR `#1380`;
-   product fixes for `#1395`–`#1398` are merged in `#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups. `#1395`, `#1397`, and `#1398` are closed;
-   `#1396` remains open with product fixes merged and requires fresh fixed-baseline live rerun/qualification evidence (`#1411`/`#1414` are partial/failed,
-   not qualification). Node3 `8021q` availability remains lab-environment setup for the W1.3 rerun; no product advertisement/preflight fix remains
-   pending for `#1398`.
-2. **Lane 1 — W1.3/Q1 (`#1246`/`#1262`, with `#1399` decision resolved).** P0 first live lane; prerequisite for cross-host claims (`#1253`, `#1256`,
-   `#871`, `#1050` rows 5/6). #1399 is resolved/closed by the approved 2026-12-31 limitation/scope disposition; the executable target is
-   Core-managed shared-storage full-stack migration, with `local_precopy` `tcp:` separately unqualified/blocked and not a prerequisite.
+1. **Lane 0 — post-W1.3 fix reconciliation and live qualification (P0): `#1395`–`#1398`.** Resolved and closed: W1.1/W1.2 fixes merged in `#1380`;
+   product fixes for `#1395`–`#1398` merged in `#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed 2026-12-31;
+   `#1396` closed 2027-01-01 on fresh `1efaf7d0` evidence (`#1426`) with QFB firmware fix `#1427`. Lane 0's former live rerun prerequisite on W1.3
+   was exercised in the `#1428` Q1 campaign; remaining unexecuted Lane 0/S21 items are listed in the D1 decision request for approver disposition.
+2. **Lane 1 — W1.3/Q1 (`#1246`/`#1262`, with `#1399` decision resolved).** P0 first decision lane; prerequisite for cross-host claims (`#1253`, `#1256`,
+   `#871`, `#1050` rows 5/6). The `#1428` Q1/W1.3 evidence on `1efaf7d0` records exercised narrowed Core-managed shared-storage scope PASS, but W1.3/Q1
+   is **NOT QUALIFIED** pending G1 approver dispositions, G2 review/security acceptance, advisory-discharge plan §5 exit criteria disposition, G3
+   maintainer approval, and D1; see the [D1 decision request](2027-01-01-1246-d1-approval-decision-request.md). #1399 is resolved/closed by the
+   approved 2026-12-31 limitation/scope disposition; `local_precopy` `tcp:` remains separately unqualified/blocked and not a prerequisite.
 3. **Lane 2 — W2/Q2 (`#1350`).** Two-node online enrollment live qualification; depends on clean candidate/packages and exclusive lab. Phase 4
    per-node console trust/CSR/legacy retirement coordinates with Lane 3; joined-node console remains unavailable until Phase 4 is accepted.
 4. **Lane 3 — W3/Q3 (`#1348`/`#1345`).** Managed console/boot-log live matrix and nginx-free serial-console proof or explicit limitation
@@ -133,23 +171,27 @@ live leg without lab-slot reservation and before/after host guard; no evidence t
 
 ### 5.1 Lane 0 — post-W1.3 fixes and live qualification: #1395–#1398
 
-**Prerequisites:** W1.1/W1.2 are resolved on baseline `f4ada4ae` by merged PR `#1380`; clean fixed baseline `f4ada4ae` or later containing
-merged fixes `#1404`/`#1405`/`#1406` (with `#1412`/`#1415` follow-ups) for `#1395`–`#1398`; `#1395`/`#1397`/`#1398` closed and `#1396` open
-pending fresh fixed-baseline live rerun/qualification evidence; node3 `8021q` available for W1.3 rerun; inventory must not lie. Historical note:
-PR `#1402` was closed unmerged and superseded by `#1404`; future fix PRs are not merged evidence until reviewed and merged.
+**Prerequisites and 2027-01-01 state:** W1.1/W1.2 are resolved by merged PR `#1380`; product fixes for `#1395`–`#1398` are merged in
+`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed 2026-12-31; `#1396` closed 2027-01-01 on fresh
+`1efaf7d0` live verification (`#1426`) with `#1427` fixing the clean-install CP-role firmware defect found by the QFB campaign. The `#1428`
+Q1/W1.3 evidence on `1efaf7d0` exercised destination failure/cleanup/retry within the narrowed scope (PASS for exercised scope, NOT
+QUALIFIED pending G1/G2/G3/D1); remaining unexecuted Lane 0/S21 items need approver disposition. Node3 `8021q` remains lab-environment setup
+for any bounded rerun; inventory must not lie. Historical note: PR `#1402` was closed unmerged and superseded by `#1404`; future fix PRs are
+not merged evidence until reviewed and merged.
 
 **Procedure:** the original 2026-12-31 plan called for reproducing each defect on a clean dedicated lab/regression harness, merging reviewed
 fixes/dispositions (#1395 witness/cache agreement; #1396 reviewed completed-source/foreign-cleaned-tombstone disposition; #1397 consistent
 cleaned-staging tombstone/attachment projections; #1398 capability probe/preflight), and running regression/upgrade/immutability tests. That
-product-fix stage is complete on baseline `f4ada4ae` (`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed;
-`#1396` open). Remaining procedure: run fresh fixed-baseline live rerun/qualification for `#1396` destination retry/failure-cleanup paths and
-affected W1.3 success, cancellation, failure-cleanup, and retry paths on an exclusive lab, preserving `#1411`/`#1414` as partial/failed
-evidence rather than qualification. Record node3 module remediation separately from product behavior.
+product-fix stage is complete (`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed 2026-12-31; `#1396`
+closed 2027-01-01 via `#1426`). The former remaining rerun was executed by the `#1428` Q1/W1.3 campaign for the exercised narrowed scope;
+remaining unexecuted Lane 0/S21 items are listed in the
+[D1 decision request](2027-01-01-1246-d1-approval-decision-request.md) for disposition, and no default additional rerun is scheduled. Record
+node3 module remediation separately from product behavior.
 
 **Evidence:** merged fix PRs/commits (`#1404`/`#1405`/`#1406` and follow-ups `#1412`/`#1415`), disclosures, independent reviews, tests,
-clean fixed-baseline candidate/host guard, preserved defect reproductions, and fresh post-fix CP lease row/cache/witness/staging/attachment/
-agent-restart/migration outputs, no DB/evidence patching. `#1411`/`#1414` are partial/failed rerun evidence, not qualification; fresh
-fixed-baseline live rerun/qualification evidence for `#1396` and W1.3 remains required.
+clean fixed-baseline candidate/host guard, preserved defect reproductions, `#1426` `#1396` evidence, and the `#1428` Q1/W1.3 evidence
+package with fresh post-fix CP lease row/cache/witness/staging/attachment/agent-restart/migration outputs and no DB/evidence patching.
+`#1411`/`#1414` remain partial/failed rerun evidence, not qualification; Q1 qualification awaits G1/G2/G3/D1.
 
 **Stop:** fix weakens single-writer/authority/provenance, deletes evidence/provenance rows, hides missing attachments only in tests, advertises
 VLAN capability without runtime support, or leaves stale-tombstone reuse unsafe; test failure or missing review.
@@ -159,17 +201,23 @@ tests.
 
 ### 5.2 Lane 1 — W1.3/Q1: #1246/#1262
 
-**Prerequisites:** Lane 0 product fixes merged on clean fixed baseline `f4ada4ae` (`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed; `#1396` open pending fresh fixed-baseline live rerun/qualification; `#1411`/`#1414` partial/failed, not qualification); clean fixed baseline containing #1355/#1362/#1368/#1380/#1391 and current stack; v54.2 candidate
-provenance/build/review accepted or qualified upstream tuple chosen; v53.0 and advisory-discharge plan remain until conditional approval; #1399
-limitation/scope disposition approved/effective 2026-12-31 with authoritative amendments; exclusive lab.
+**Prerequisites and 2027-01-01 state:** Lane 0 product fixes merged (`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups;
+`#1395`/`#1397`/`#1398` closed 2026-12-31; `#1396` closed 2027-01-01 via `#1426`; `#1427` clean-install CP-role firmware fix); clean fixed
+baseline `1efaf7d0` contained `#1355`/`#1362`/`#1368`/`#1380`/`#1391` and current stack. PR `#1428` merged the Q1/W1.3 campaign on
+`1efaf7d0`: exercised narrowed Core-managed shared-storage scope PASS, NOT QUALIFIED pending G1 approver dispositions, G2 review/security
+acceptance, advisory-discharge plan §5 exit criteria disposition, G3 maintainer approval, and D1. v54.2 candidate provenance/build/review
+acceptance or alternative upstream tuple remains a maintainer decision; v53.0 and advisory-discharge plan remain until conditional approval;
+#1399 limitation/scope disposition approved/effective 2026-12-31 with authoritative amendments; exclusive lab for any bounded rerun.
 
-**Procedure:** follow [claim plan](2026-12-30-claim-approval-and-qualification-plan.md) Q1 and 2026-12-30 lab gaps. Run production-default
-`chvctl → BFF → CP → agent → stord/nwd` full-stack Core-managed `shared_storage_memory` migration on clean fixed baseline: CP preflight before
-journaling, successful cutover, cancel, destination pre-send failure/cleanup/retry, lease/witness/CP/cache agreement, cleanup/reaper,
-stale-source/wrong-CA refusal, rotation/CSR/advertise ordering, no plaintext/seccomp weakening, no side effects on refusal. Run dedicated real
-cross-host D-CL7 TLS leg (not loopback) with packet/plaintext-canary checks and isolation-absent refusal. Complete archive/host-guard provenance
-or record residual dispositions; refresh advisory/CVE snapshot and security-regression evidence on exact candidate; obtain independent review;
-only then request conditional atomic pin decision.
+**Procedure:** follow [claim plan](2026-12-30-claim-approval-and-qualification-plan.md) Q1 and 2026-12-30 lab gaps. The required production-default
+`chvctl → BFF → CP → agent → stord/nwd` full-stack Core-managed `shared_storage_memory` matrix (CP preflight before journaling, successful
+cutover, cancel, destination pre-send failure/cleanup/retry, lease/witness/CP/cache agreement, cleanup/reaper, stale-source/wrong-CA refusal,
+rotation/CSR/advertise ordering, no plaintext/seccomp weakening, no side effects on refusal; dedicated real cross-host D-CL7 TLS leg with
+packet/plaintext-canary checks and isolation-absent refusal; archive/host-guard provenance or residual dispositions; fresh advisory/CVE
+snapshot and exact-candidate security-regression evidence; independent review) was executed in `#1428` except explicitly listed unexecuted/
+residual items. Complete the [D1 decision request](2027-01-01-1246-d1-approval-decision-request.md) (G1/G2/G3/D1 and advisory-discharge exit
+criteria); request a bounded rerun only if review rejects the evidence or requires a post-`#1427` candidate; only then request conditional
+atomic pin decision.
 
 Per the approved 2026-12-31 #1399 limitation/scope disposition, `local_precopy` `tcp:` TLS remains separately unqualified/blocked per amended
 ADR-056 §11, cluster spec §14 item 6, and contract §3.5/§11 item 6 with no encrypted-migration claim; shared-storage evidence does not substitute,
@@ -423,32 +471,37 @@ change v53.0, advisory statuses, default-off gates, or release status.
   artifact, not pinned/qualified; no partial pin move/evidence transfer.
 - **Release truth:** stable v0.3.0, candidate v0.4.0-rc.23, Stage C open since 2026-12-18 (earliest close 2027-01-08), `qualified: false`; no
   stable promotion or `qualified: true` until gates/window complete.
-- **Lab evidence roots:** preserved 2026-12-31 W1.3 rerun root `/tmp/opencode/qual-w13-rerun-20261231/` and 2026-12-30
-  `/tmp/opencode/qual-1246-*` roots are raw observations only, not merged evidence, qualification, or approval; they need archive/host-guard
-  provenance, independent review, and G0–G4 before any claim. Merged evidence PRs `#1411` (`6fc44948`) and `#1414` (`61704a86`) are
-  partial/failed post-W1.3 fix verification, not qualification; fresh fixed-baseline live rerun/qualification evidence is still required.
+- **Lab evidence roots:** the merged 2027-01-01 Q1/W1.3 evidence is
+  [migration-tls-q1-qualification-1efaf7d0.md](../evidence/migration-tls-q1-qualification-1efaf7d0.md) (tested `1efaf7d0`; raw root
+  `/tmp/opencode/qual-w13-q1-1efaf7d0-20270101/`, 990-entry manifest hash `73c47e280a47252143f5ac530387969ada86d44d61c077954d2172f65134302f`).
+  Preserved 2026-12-31 W1.3 rerun root `/tmp/opencode/qual-w13-rerun-20261231/` and 2026-12-30 `/tmp/opencode/qual-1246-*` roots are raw
+  observations only, not merged evidence, qualification, or approval. Merged evidence PRs `#1411` (`6fc44948`) and `#1414` (`61704a86`) are
+  partial/failed post-W1.3 fix verification; `#1426` records `#1396` live verification on `1efaf7d0` and `#1396` closed 2027-01-01. Q1 remains
+  NOT QUALIFIED pending G1/G2/G3/D1.
 
 ## 7. Reconciliation with G0–G4 and Q0–Q11
 
 This plan preserves the [claim plan](2026-12-30-claim-approval-and-qualification-plan.md) G0–G4, approval record template, closure checklist, and
 Q0–Q11 content. Mapping: Lane 0 → W1.3 post-fix live qualification/Q1 prerequisites; Lane 1 → Q1; Lane 2 → Q2; Lane 3 → Q3; Lane 4 → Q4; Lane 5 → Q5–Q11; `#1399` resolved
 decision lane → Q0/governance with Q1 scope (approved/effective 2026-12-31; authoritative amendments in the 2026-12-31 docs PR). The 2026-12-30
-lab record and #1395–#1399 observations update current truth without granting qualification approval; on baseline `f4ada4ae`, `#1395`/`#1397`/`#1398` are closed with merged fixes, while `#1396` remains open pending fresh fixed-baseline live rerun/qualification (`#1411`/`#1414` partial/failed, not qualification). Where older issue blocks state
-candidate/field/migration facts, this baseline plus re-reading heads at implementation controls. No lane bypasses G1/G2/G3; no qualification,
+lab record, #1395–#1399 observations, `#1426` `#1396` evidence/closure, `#1427` QFB firmware fix, and `#1428` Q1/W1.3 evidence update current
+truth without granting qualification approval; on baseline `859136fc`, `#1395`–`#1399` are closed, `#1396` closed 2027-01-01, and Q1/W1.3
+remains NOT QUALIFIED pending G1/G2/G3/D1. Where older issue blocks state candidate/field/migration facts, this baseline (and re-reading heads at implementation) controls. No lane bypasses G1/G2/G3; no qualification,
 enablement, pin move, status change, or closure is authorized for any other issue. `#1399` has its dated G3 limitation/scope decision and
 authoritative doc amendments; Phase 4 needs separate ADR/implementation/evidence beyond this plan.
 
 ## 8. Recommended sequence, PR/merge policy, and closure discipline
 
-1. **Immediate non-lab:** `#1395`/`#1397`/`#1398` are closed with merged fixes (baseline `f4ada4ae`); `#1396` is open with product fixes
-   merged and fresh fixed-baseline live rerun/qualification evidence still required; `#1399` is closed with the approved 2026-12-31
-   limitation/scope disposition and #1416 is the open `receiver_url` follow-up; no `#1402`/prerequisite fix remains pending. Prepare lane
-   artifacts/runbooks/Claim Approval Records; reserve exclusive lab slots; keep default-off gates off.
-2. **Live-evidence gate:** W1.1/W1.2 (`#1380`) and post-W1.3 product fixes (`#1404`/`#1405`/`#1406`, with `#1412`/`#1415` follow-ups) are
-   merged on baseline `f4ada4ae`; fix node3 `8021q` as lab setup and run fresh fixed-baseline live rerun/qualification for `#1396` and W1.3
-   before claiming W1.3/#1246 qualification. Do not treat `#1411`/`#1414` partial/failed reruns as qualification or close `#1396` without
-   its own fresh fixed-baseline rerun evidence.
-3. **Live order:** Lane 1/Q1 first (highest-risk security/VMM blocker and cross-host prerequisite); then Lane 2/Q2 and Lane 3/Q3 on same two-node
+1. **Immediate non-lab:** `#1395`/`#1397`/`#1398` closed 2026-12-31 and `#1396` closed 2027-01-01 on fresh `1efaf7d0` evidence (`#1426`);
+   `#1427` fixed clean-install CP-role firmware provisioning; `#1399` is closed with the approved 2026-12-31 limitation/scope disposition and
+   `#1416` is the open `receiver_url` follow-up; `#1428` merged Q1/W1.3 evidence on `1efaf7d0` (exercised narrowed scope PASS; NOT QUALIFIED).
+   Next is the [D1 decision request](2027-01-01-1246-d1-approval-decision-request.md): G1/G2/G3/D1 and advisory-discharge exit criteria
+   dispositions. Prepare lane artifacts/runbooks/Claim Approval Records; reserve exclusive lab slots; keep default-off gates off.
+2. **Live-evidence gate:** W1.1/W1.2 (`#1380`), post-W1.3 product fixes (`#1404`/`#1405`/`#1406` with `#1412`/`#1415` follow-ups), and
+   `#1425` are merged; Q1/W1.3 evidence is merged in `#1428` on `1efaf7d0` (exercised narrowed scope PASS) and `#1396` closed 2027-01-01.
+   Do not claim W1.3/#1246 qualification until G1/G2/G3/D1 and advisory-discharge exit criteria pass; do not treat `#1411`/`#1414`
+   partial/failed reruns as qualification. Request a bounded rerun only if review rejects `#1428` or requires a post-`#1427` candidate.
+3. **Live order:** Lane 1/Q1 decision path completes first (highest-risk security/VMM blocker and cross-host prerequisite); then Lane 2/Q2 and Lane 3/Q3 on same two-node
    lab boundary where possible; then Lane 4/Q4; interleave Lane 5 P1/P2 non-lab prep without displacing P0/P1 live slots. Q11 lab/matrix before
    E07/E08/E09/E04 runtime; E09 last after E07/E08, #1246, P7-5/P7-6, and lab.
 4. **PR/branch policy:** implementation/fix branches are separate from evidence/planning branches; never bundle fix, evidence, enablement, and
@@ -458,14 +511,15 @@ authoritative doc amendments; Phase 4 needs separate ADR/implementation/evidence
    upgrade/rollback tested.
 5. **Enablement/closure:** no qualification from unit tests/code/partial runs/unmerged PRs; no default-off enablement without separate approval;
    no migration-history edits; no authority/TLS/seccomp/port/key weakening; no closure without approved disposition and merged evidence. Keep
-   #1246/#1262/#1350/#1348/#1345/#974/#1256/#1204/#1203/#1208/#1213/#1253/#480/#866/#869/#870/#871/#1396 open until their own
-   gates/dispositions are recorded; #1395/#1397/#1398 are closed with merged fixes, with their W1.3 fixed-baseline live qualification
-   evidence still required for W1.3/#1246; #1399 is closed with its approved limitation/scope disposition and #1416 remains open for the
+   #1246/#1262/#1350/#1348/#1345/#974/#1256/#1204/#1203/#1208/#1213/#1253/#480/#866/#869/#870/#871 open until their own
+   gates/dispositions are recorded; #1395/#1396/#1397/#1398 are closed with merged fixes/evidence and the `#1428` Q1/W1.3 evidence remains
+   unqualified pending G1/G2/G3/D1; #1399 is closed with its approved limitation/scope disposition and #1416 remains open for the
    `receiver_url` carrier. Release/status/support-matrix updates only after all release gates and release-manager review.
 
 ## 9. Validation and explicit non-claims
 
 Checked with applicable repository guards (documentation link checker on this file, `scripts/check-release-status.py --check`,
 `git diff --check`) and contains no production, default, gate, migration, pin, claim, approval, enablement, qualification, or issue-state
-change. It authorizes no live lab run or command. Current-state statements are bounded to baseline `f4ada4ae` and checked 2026-12-31 issue/PR
-state; the original inventory was drafted against `edd5bb6a` and historical baseline notes are preserved; future merged PRs must be re-verified.
+change. It authorizes no live lab run or command. Current-state statements are bounded to baseline `origin/main@859136fc` and checked
+2027-01-01 issue/PR state (see the status reconciliation block at the top); the original inventory was drafted against `edd5bb6a` and
+historical baseline notes are preserved; future merged PRs must be re-verified.

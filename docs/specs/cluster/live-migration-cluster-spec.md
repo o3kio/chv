@@ -646,6 +646,13 @@ is unchanged and owned by
    migration CA, fail-closed `MIGRATION_TLS_*` preflight, confined
    per-migration snapshots, rotation isolation, attributable handshake logs,
    and D-CL7 still mandatory; `unix:` and stord unchanged. The implementation
-   remains **unqualified**: nested-KVM packet-capture evidence covering the
-   pinned CH v53 runtime assumptions (ADR-056 §11/§12) has not been recorded;
-   see `docs/evidence/migration-memory-stream-tls-1246.md`.
+   remains **unqualified**: the 2027-01-01
+   [Q1/W1.3 evidence](../../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+   (`1efaf7d0`, merged in PR `#1428`) records exercised narrowed Core-managed
+   shared-storage scope PASS including D-CL7 direct-CH TLS/plaintext-capture
+   checks, but Q1 is NOT QUALIFIED pending G1 approver dispositions, G2
+   review/security acceptance, advisory-discharge plan §5 exit criteria
+   disposition, G3 maintainer approval, and D1; see also
+   `docs/evidence/migration-memory-stream-tls-1246.md` for the earlier evidence
+   lineage and `docs/plans/2027-01-01-1246-d1-approval-decision-request.md` for
+   the pending decisions.
