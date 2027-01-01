@@ -57,14 +57,20 @@ exists.
 | Single-host release profile | Existing single-host `[QUALIFIED — KVM-VERIFIED]` lineage on nested KVM; stable `v0.3.0`; candidate `v0.4.0-rc.23` published with exact-tag lanes passed, Stage C open (day 1 recorded, not complete) | **Single-host remains the only qualified/supported deployment profile.** No new E13 qualification claim; rc.23 is unqualified. |
 | Multi-host / cluster-1.0 | Code-supported; existing nested-KVM lab/partial records: E01 (3/5-node transport), E04 (partial 3-node snapshot/clone), E07 (two-/three-host NFS), E09 (two-node legacy NFS shared-storage live-migration lab), E12 nested-lab infrastructure, and dated lab smokes; E02/E05/E06/E08 are local/unit/contract only. No declared repeatable 3/5-node matrix, soak, chaos, security, or field pack. | **`[CODE-SUPPORTED, UNQUALIFIED]`.** No `[MULTI-HOST-VERIFIED]`, field, HA, scale, or production-capability claim. |
 | E13 terminal gate | Not started; no evidence pack or independent sign-off | No `[FIELD-QUALIFIED]` or cluster-1.0 terminal qualification claim. |
-| `#1246` VMM migration TLS / pin | Pinned Cloud Hypervisor remains **v53.0** with two high-severity advisories visible (`GHSA-3r3x-6hgg-2m38`; `GHSA-v7p5-939x-236r` / `CVE-2026-149223`). Fixed-baseline r4 six-leg campaign passed at leg/harness tier; production-default TLS passed at root/non-root adapter/runtime tier only. The 2026-12-30 lab run is **partial lab evidence only** ([PR #1374](https://github.com/o3kio/chv/pull/1374), merged to `main` as `2a24e669`): unmanaged direct-CH D-CL7 cross-host TLS migration PASS (47,136 parsed TLS records, zero plaintext/canary hits, guest continuity/346 heartbeats), wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals captured, and restart-triggered rotation/advertise-inventory ordering observed; the full-stack Core-managed shared-storage attempt failed pre-send on two baseline `93c7afe9` defects. | **Not qualified at full L1.** No pin move, advisory closure, full-stack production-default TLS qualification, or `#1262` row adoption; v53.0 advisory exposure remains visible. |
+| `#1246` VMM migration TLS / pin | Pinned Cloud Hypervisor remains **v53.0** with two high-severity advisories visible (`GHSA-3r3x-6hgg-2m38`; `GHSA-v7p5-939x-236r` / `CVE-2026-149223`). Fixed-baseline r4 six-leg campaign passed at leg/harness tier; production-default TLS passed at root/non-root adapter/runtime tier only. The 2026-12-30 lab run is **historical partial lab evidence only** ([PR #1374](https://github.com/o3kio/chv/pull/1374), merged to `main` as `2a24e669`): unmanaged direct-CH D-CL7 cross-host TLS migration PASS (47,136 parsed TLS records, zero plaintext/canary hits, guest continuity/346 heartbeats), wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals captured, and restart-triggered rotation/advertise-inventory ordering observed; the full-stack Core-managed shared-storage attempt failed pre-send on two baseline `93c7afe9` defects (fixed later by `#1380`). On 2027-01-01, PR `#1428` merged the [Q1/W1.3 evidence](../../../evidence/migration-tls-q1-qualification-1efaf7d0.md) on `1efaf7d0`: exercised narrowed Core-managed shared-storage scope PASS, `#1396` closed 2027-01-01, `#1427` fixed clean-install CP-role firmware provisioning. | **Not qualified at full L1.** W1.3/Q1 pending G1 approver dispositions, G2 review/security acceptance, advisory-discharge plan §5 exit criteria disposition, G3 maintainer approval, and D1; no pin move, advisory closure, or `#1262` row adoption; v53.0 advisory exposure remains visible. |
 
-**2026-12-30 lab evidence traceability:** The partial lab observations above
-and below are recorded in the claim-approval-and-qualification/lab plan
-merged via [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
+**2026-12-30 lab evidence traceability:** The historical partial lab
+observations above and below are recorded in the
+claim-approval-and-qualification/lab plan merged via
+[PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
 `evidence/1246-live-lab-20261230`, commit `4ce01b58`; merged to `main` as
 `2a24e669`). They are partial supporting evidence only, not qualification
-evidence.
+evidence. **2027-01-01 update:** [PR #1428](https://github.com/o3kio/chv/pull/1428)
+merged the [Q1/W1.3 evidence](../../../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+on tested baseline `1efaf7d0`: exercised narrowed Core-managed shared-storage
+scope PASS, but **NOT QUALIFIED** pending G1/G2/G3/D1 and advisory-discharge
+exit criteria; `#1396` closed 2027-01-01 and `#1427` fixed clean-install
+CP-role firmware provisioning.
 
 The existing [E09 live-migration lab record](../../../evidence/cluster-1.0/E09-live-migration.md)
 is a two-node nested-KVM NFS shared-storage legacy-authority lane; it is not
@@ -109,8 +115,8 @@ scope decision closes no issue and makes no capability claim.
 - Current committed migration heads: Core
   `0020_iso_media_boot_order_operations.sql`
   (`crates/cellhv-core-store/migrations`) and CP
-  `0119_vm_cpu_allocation_carrier.sql` (`cmd/chv-controlplane/migrations`).
-  Next free slots are Core `0021` and CP `0120`. **No E13 migration is
+  `0120_volume_attachment_identity.sql` (`cmd/chv-controlplane/migrations`).
+  Next free slots are Core `0021` and CP `0121`. **No E13 migration is
   expected**, and no migration slot is reserved by this scope.
 
 ## 3. Scope
@@ -157,11 +163,18 @@ above; excluded capabilities are not active claim candidates.
 - **Current `#1246` truth:** pinned v53.0 advisory exposure remains visible; the
   r4 fixed-baseline six-leg campaign passed at leg/harness tier and
   root/non-root adapter/runtime TLS tier only; 2026-12-30 lab evidence is
-  partial only and recorded in the plan merged via
-  [PR #1374](https://github.com/o3kio/chv/pull/1374) (`2a24e669`); no full L1
-  qualification, pin move, advisory closure, or `#1262` adoption is claimed.
-- Current committed migration heads are Core `0020` and CP `0119`; next free
-  slots are Core `0021` and CP `0120`. No E13 migration is expected or
+  historical partial evidence recorded in the plan merged via
+  [PR #1374](https://github.com/o3kio/chv/pull/1374) (`2a24e669`). On 2027-01-01,
+  [PR #1428](https://github.com/o3kio/chv/pull/1428) merged the
+  [Q1/W1.3 evidence](../../../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+  on `1efaf7d0` (exercised narrowed Core-managed shared-storage scope PASS;
+  `#1396` closed 2027-01-01; `#1427` fixed clean-install CP-role firmware
+  provisioning). W1.3/Q1 remains NOT QUALIFIED pending G1/G2/G3/D1 and
+  advisory-discharge exit criteria; no full L1 qualification, pin move,
+  advisory closure, or `#1262` adoption is claimed.
+- Current committed migration heads (2027-01-01) are Core `0020` and CP
+  `0120_volume_attachment_identity.sql`; next free slots are Core `0021` and CP
+  `0121`. No E13 migration is expected or
   reserved. The support matrix and evidence pack must record these exclusions
   and the tier actually reached; E13 cannot pass while a required epic remains
   unqualified unless its capability is explicitly excluded from the claim.

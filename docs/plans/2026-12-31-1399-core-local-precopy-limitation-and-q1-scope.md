@@ -18,6 +18,21 @@ default-off gate, capability advertisement/enablement, release status, support
 matrix, VMM pin, or advisory plan. No live lab/KVM/host-mutating command was
 run to produce it.
 
+**Status reconciliation (2027-01-01):** this approved 2026-12-31 decision is
+unchanged and still effective. Current baseline is `origin/main@859136fc`
+(merge of PR `#1429`), which includes PR `#1428`
+[Q1/W1.3 live qualification evidence](../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+on tested baseline `1efaf7d0` and PR `#1427` clean-install CP-role firmware
+fix. The `#1428` evidence records exercised narrowed Core-managed shared-storage
+scope PASS, but W1.3/Q1 remains **NOT QUALIFIED / D1 STOP/PENDING** pending G1
+approver dispositions, G2 review/security acceptance, G3 maintainer approval,
+and D1; see the
+[D1 decision request](2027-01-01-1246-d1-approval-decision-request.md). `#1396`
+closed 2027-01-01 within its own scope (`#1426` fresh `1efaf7d0` evidence).
+Statements below that describe `#1396` as open or the Q1 run as pending reflect
+the 2026-12-31 drafting state and are superseded by this 2027-01-01 state and
+the [issue closure ledger](../governance/ISSUE_CLOSURE_LEDGER.md).
+
 **Baseline:** `origin/main@f4ada4ae` (branch
 `docs/1399-decision-and-spec-amendment`; the original disposition was drafted
 against `origin/main@edd5bb6a` on
@@ -174,12 +189,17 @@ The constraint is recorded in the authoritative design/spec/code as follows:
    requirements. This target remains gated on a clean fixed baseline:
    `f4ada4ae` already includes the W1.1/W1.2 fixes (`#1380`) and the
    `#1395`–`#1398` product fixes (`#1404`/`#1405`/`#1406`, with `#1412`/`#1415`
-   follow-ups); `#1395`/`#1397`/`#1398` are closed, while `#1396` remains open
+   follow-ups); `#1395`/`#1397`/`#1398` were closed, while `#1396` was then open
    pending fresh fixed-baseline live rerun/qualification evidence (`#1411`/
-   `#1414` are partial/failed, not qualification). It also remains gated on
-   complete archive/host-guard provenance (or recorded approver dispositions),
-   fresh advisory/CVE and security-regression checks, independent review, and
-   G0–G3/D1 approval; it is **not** qualified by this document.
+   `#1414` were partial/failed, not qualification). **2027-01-01 state update:**
+   that run was executed on tested baseline `1efaf7d0` and merged in `#1428`
+   with exercised narrowed Core-managed shared-storage scope PASS; `#1396`
+   closed 2027-01-01 via `#1426`, and `#1427` fixed clean-install CP-role
+   firmware provisioning. The target remains gated on complete
+   archive/host-guard provenance (or recorded approver dispositions), fresh
+   advisory/CVE and security-regression checks, G1/G2/G3/D1 approval (plus
+   advisory-discharge plan §5 exit criteria), and it is **not** qualified by
+   this document or `#1428`.
 3. **`local_precopy` `tcp:` TLS remains explicitly separate,
    unqualified/blocked per ADR-056 §11** (as amended, and cluster spec §14
    item 6 / contract §3.5/§11 item 6). It is not satisfied by shared-storage
@@ -273,10 +293,12 @@ Issue closure decision and follow-up issues: #1399 is closed on the accepted lim
 - **W1.1/W1.2 and post-W1.3 fixes:** resolved on baseline `f4ada4ae` by merged
   PR `#1380` (W1.1/W1.2 fixes, regression coverage, and independent review) and
   merged fixes `#1404`/`#1405`/`#1406` for `#1395`–`#1398` with `#1412`/`#1415`
-  follow-ups. `#1395`/`#1397`/`#1398` are closed; `#1396` remains open pending
-  fresh fixed-baseline live rerun/qualification evidence (`#1411`/`#1414` are
-  partial/failed, not qualification). W1.3/Q1 qualification itself remains
-  unqualified until the fresh fixed-baseline live legs and other gates pass.
+  follow-ups. `#1395`/`#1397`/`#1398` are closed; `#1396` closed 2027-01-01 on
+  fresh `1efaf7d0` evidence (`#1426`), and `#1427` fixed clean-install CP-role
+  firmware provisioning. Stable-state update: the `#1428` Q1/W1.3 evidence on
+  `1efaf7d0` records exercised narrowed Core-managed shared-storage scope PASS;
+  W1.3/Q1 remains **NOT QUALIFIED** until G1/G2/G3/D1 and advisory-discharge
+  exit criteria pass.
 - **W1.3:** under the approved disposition, the rerun target is Core-managed
   shared-storage memory only (production-default TLS full stack with stord/CP
   lease handling and cutover/failure/cleanup evidence). The pause-first
@@ -343,13 +365,16 @@ Issue closure decision and follow-up issues: #1399 is closed on the accepted lim
    path remains unqualified/blocked with no encrypted-migration claim.
 2. On fixed baseline `f4ada4ae`—which includes merged W1.1/W1.2 fixes
    (`#1380`) and merged `#1395`–`#1398` product fixes (`#1404`/`#1405`/`#1406`,
-   with `#1412`/`#1415` follow-ups; `#1395`/`#1397`/`#1398` closed; `#1396`
-   open pending fresh fixed-baseline live rerun/qualification evidence, since
-   `#1411`/`#1414` are partial/failed, not qualification)—execute the narrowed
-   W1.3/Q1 Core-managed shared-storage full-stack and D-CL7/security evidence
-   package with preserved failures, provenance, and fresh advisory/CVE checks,
-   and close `#1396` only if its own fresh fixed-baseline live rerun evidence
-   passes.
+   with `#1412`/`#1415` follow-ups)—execute the narrowed W1.3/Q1 Core-managed
+   shared-storage full-stack and D-CL7/security evidence package with preserved
+   failures, provenance, and fresh advisory/CVE checks, and close `#1396` only
+   if its own fresh fixed-baseline live rerun evidence passes. **2027-01-01
+   update:** the `#1428` evidence merged the exercised narrowed scope on
+   `1efaf7d0` (PASS for exercised scope, NOT QUALIFIED pending G1/G2/G3/D1);
+   `#1396` closed 2027-01-01 via `#1426`; `#1427` fixed the clean-install
+   CP-role firmware defect. Remaining steps are the
+   [D1 decision request](2027-01-01-1246-d1-approval-decision-request.md) gates
+   and any bounded rerun review requires.
 3. Track issue #1399 item 2 (no supported `receiver_url` CLI/BFF carrier;
    `chvctl migrate start --receiver-url` rejected) in open follow-up issue
    [#1416](https://github.com/o3kio/chv/issues/1416), including the `unix:`/

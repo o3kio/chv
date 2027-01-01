@@ -27,13 +27,22 @@ Related offline contracts:
 
 ### Exclusive lab coordination with W1.3
 
-- **W1.3 has exclusive live lab priority.** Do not start any E07/E08/E09 live
-  leg while W1.3 (or any other live `/dev/kvm` or deployment-root leg) is
-  running or holding the slot. Obtain the explicit exclusive lab slot/lane
-  owner and Claim Approval Record first; no concurrent live legs.
+- **Status update (2027-01-01):** the W1.3/Q1 live evidence on `1efaf7d0`
+  merged in PR `#1428`; exercised narrowed Core-managed shared-storage scope
+  PASS, but W1.3/Q1 remains **NOT QUALIFIED** pending G1 approver dispositions,
+  G2 review/security acceptance, advisory-discharge plan §5 exit criteria,
+  G3 maintainer approval, and D1 (see the
+  [D1 decision request](../plans/2027-01-01-1246-d1-approval-decision-request.md)).
+  No default W1.3 rerun is scheduled; if review requires a bounded W1.3
+  rerun, it retains exclusive live lab priority.
+- **Exclusive live lab rule:** do not start any E07/E08/E09 live leg while any
+  other live `/dev/kvm` or deployment-root leg is running or holding the slot.
+  Obtain the explicit exclusive lab slot/lane owner and Claim Approval Record
+  first; no concurrent live legs.
 - Ordering is fixed: `#480` live lab first, then E07 (`#869`), then E08
-  (`#870`), then E09 (`#871`). E09 additionally requires `#1246` fixed and
-  qualified (W1.3), E07/E08 lab evidence, and P7-5/P7-6 lab evidence.
+  (`#870`), then E09 (`#871`). E09 additionally requires `#1246` qualified
+  (W1.3; currently pending G1/G2/G3/D1), E07/E08 lab evidence, and P7-5/P7-6
+  lab evidence.
 - Use one disposable lab root per leg; never share a lab root, ownership
   token, node image, NFS export mutation, or deployment root across legs.
 - Build qualification binaries with `cargo build --release --workspace --locked`
@@ -161,16 +170,18 @@ seccomp; release binaries from the recorded commit; exclusive slot.
 
 ## 5. E09 (#871) shared-storage live-migration prep
 
-Prerequisites: **all** of W1 (`#1246` fixed and W1.3 qualified), `#480` lab,
-E07 and E08 lab evidence, P7-5/P7-6 lab evidence, release binaries from the
-recorded commit, dedicated migration signing secret, isolated migration
-network, and explicit exclusive lab slot. No E09 live leg runs before those
-gates; the 2026-12-30 full-stack failure is re-run only after W1 fixes.
+Prerequisites: **all** of W1 (`#1246` qualified; W1.3/Q1 evidence merged in
+`#1428` but pending G1/G2/G3/D1 as of 2027-01-01), `#480` lab, E07 and E08 lab
+evidence, P7-5/P7-6 lab evidence, release binaries from the recorded commit,
+dedicated migration signing secret, isolated migration network, and explicit
+exclusive lab slot. No E09 live leg runs before those gates; the historical
+2026-12-30 full-stack failure was fixed by `#1380` and superseded by the
+`#1428` Q1 evidence for the exercised narrowed scope.
 
 | Leg | Declared row(s) | Exact assertion / capture | Stop if |
 |---|---|---|---|
 | E09-1 | NL-M2, NL-M7 | Typed preflight refusals before journaling/`migration_intent` (missing signing secret, non-isolated network, pause-first/mode, capacity/CPU baseline, buffered-IO disk); unverified clocks set `blackout_unknown=true`; capture CLI/API refusals and operation-table delta | VM mutated; operation journaled on refusal; unregistered code; invented blackout value |
-| E09-2 | NL-M1, NL-M6 | Shared-storage memory migration loop (100 consecutive runs when capacity exists) with actual stord/CP leases, data integrity, cutover, and measured host-timeline blackout; pause-first contract (`pause_first=true` with `shared_storage_memory` refused; absent mode matches contract; pause-first `local_precopy` over `tcp:` with stord transfer covered per W1.3 scope); capture per-run metrics/checksums/boot-id canary | data loss/corruption; split-VM; source resumed after cutover; concurrent-write/live migration claimed; fabricated blackout |
+| E09-2 | NL-M1, NL-M6 | Shared-storage memory migration loop (100 consecutive runs when capacity exists) with actual stord/CP leases, data integrity, cutover, and measured host-timeline blackout; pause-first contract (`pause_first=true` with `shared_storage_memory` refused; absent mode matches contract; Core-managed pause-first `local_precopy` `tcp:` is out of current scope/unqualified per approved `#1399` and not a required E09 leg); capture per-run metrics/checksums/boot-id canary | data loss/corruption; split-VM; source resumed after cutover; concurrent-write/live migration claimed; fabricated blackout |
 | E09-3 | NL-M5, NL-M6 | Non-isolated migration network refused unconditionally; pause-first/mode refusal behavior matches contract; no plaintext migration fallback; capture refusal/transport proof (packet capture/TLS) | toggle bypass; plaintext traffic; silent legacy fallback |
 | E09-4 | NL-M3, NL-M4, NL-F5 | Pre-cutover failure rolls back with source Running; post-`send_migration`/activation failure enters `NeedsAttention`/blocked reaper and never auto-resumes source, including across CP restart; cancel before/after cutover terminalizes and cleans up; capture both-node VM lists, operations, leases | duplicate VM/writer; source auto-resumed; stuck non-terminal operation; leaked partial |
 | E09-5 | NL-F2, NL-N1, NL-N2 | CP process kill/restart during migration reconciles without duplicate effects; scoped CP↔node/node↔node partition preserves running VMs and denies creates; network/tap mapping preserved; capture logs/state timelines | duplicate side effects; lost operation; VM restarted by partition; guest connectivity loss |
@@ -182,7 +193,8 @@ Stop the leg immediately, preserve logs/state/console captures, and record a
 `fail` or `blocker` row (with `failure_reason` or `linked_issue`) if any of the
 following occurs:
 
-- exclusive slot/coordination is absent or overlaps W1.3/another live leg;
+- exclusive slot/coordination is absent or overlaps W1.3 (if a bounded rerun
+  is requested) or another live leg;
 - preflight fails, a planned link collides with a foreign/protected link,
   `ip_forward != 1`, or a required prerequisite/gate is missing;
 - any forbidden outcome in the row or matrix is observed (data loss/corruption,

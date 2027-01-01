@@ -112,8 +112,8 @@ approved scope and support-matrix/status update can create a claim. See the
   with two high-severity advisories visible (`GHSA-3r3x-6hgg-2m38`;
   `GHSA-v7p5-939x-236r` / `CVE-2026-149223`). The fixed-baseline r4 six-leg
   campaign passed at leg/harness tier and root/non-root adapter/runtime TLS
-  tier only. The 2026-12-30 lab evidence is partial lab evidence only, recorded
-  in the claim-approval-and-qualification/lab plan merged via
+  tier only. The 2026-12-30 lab evidence is historical partial lab evidence
+  only, recorded in the claim-approval-and-qualification/lab plan merged via
   [PR #1374](https://github.com/o3kio/chv/pull/1374) (branch
   `evidence/1246-live-lab-20261230`, commit `4ce01b58`; merged to `main` as
   `2a24e669`): an unmanaged direct-CH D-CL7 cross-host TLS migration passed
@@ -121,9 +121,20 @@ approved scope and support-matrix/status update can create a claim. See the
   heartbeats), wrong-CA and live CP `MIGRATION_NETWORK_UNISOLATED` refusals
   were captured, and restart-triggered rotation/advertise-inventory ordering
   was observed; a full-stack Core-managed shared-storage attempt failed
-  pre-send on two baseline `93c7afe9` defects. No pin move, advisory closure,
-  full-stack production-default TLS qualification, or `#1262` adoption is
-  claimed.
+  pre-send on two baseline `93c7afe9` defects (fixed later by `#1380`).
+  On 2027-01-01, PR `#1428` merged the
+  [Q1/W1.3 evidence](../../evidence/migration-tls-q1-qualification-1efaf7d0.md)
+  on tested baseline `1efaf7d0`: the exercised narrowed Core-managed
+  shared-storage scope passed (including shared-storage migration, cancel,
+  failure/cleanup/retry, refusals, rotation/advertise ordering, orphan
+  sweep/reaper convergence, D-CL7, exact-candidate host security regression,
+  and fresh advisory snapshot), `#1396` closed 2027-01-01, and `#1427` fixed
+  clean-install CP-role firmware provisioning. W1.3/Q1 remains **NOT
+  QUALIFIED** pending G1 approver dispositions for unexecuted/residual items,
+  G2 independent high-risk review plus security/data-protection approver
+  acceptance, advisory-discharge plan §5 exit criteria disposition, G3
+  maintainer approval, and D1. No pin move, advisory closure, full
+  qualification, or `#1262` adoption is claimed.
 - **Explicit E13 exclusions:** E12 HA-lite is superseded by ADR-051/E14
   (historical only; do not qualify or advertise); E03 (`#865`) is deferred
   pending the 3/5-node uplink lab; E11 (`#873`) is hard-fenced; E10 (`#872`)
@@ -134,8 +145,8 @@ approved scope and support-matrix/status update can create a claim. See the
   (E03) is explicitly deferred. E13 cannot pass while a required epic remains
   unqualified unless its capability is explicitly excluded from the claim.
 - **Migration heads:** Core `0020_iso_media_boot_order_operations.sql` and CP
-  `0119_vm_cpu_allocation_carrier.sql`; next free slots are Core `0021` and CP
-  `0120`. No E13 migration is expected or reserved by this scope.
+  `0120_volume_attachment_identity.sql`; next free slots are Core `0021` and CP
+  `0121`. No E13 migration is expected or reserved by this scope.
 
 ## 6. Lanes
 
