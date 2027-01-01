@@ -7154,6 +7154,7 @@ mod tests {
                 options: std::collections::HashMap::new(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
         saved.record_lease_fence(
