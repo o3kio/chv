@@ -1498,9 +1498,10 @@ fn persisted_serial_transport(vm_dir: &Path) -> SerialTransport {
 /// the next start boots that VM in place. An explicit operator `StopVm` is
 /// different: it terminates the VMM and removes the entry, so the next start
 /// re-derives and re-spawns from the persisted payload. `Dead`
-/// marks a re-derived entry whose VMM is provably gone and whose pid was
-/// never known (no pidfile — e.g. a force-stop residual): there is
-/// nothing to signal, wait for, or prove.
+/// marks an entry whose VMM is provably gone: either a re-derived entry with
+/// no pidfile (e.g. a force-stop residual) or an `Owned` source VMM whose
+/// send-migration completed successfully and exited 0. There is nothing to
+/// signal, wait for, or prove.
 enum VmmChild {
     Owned(Child),
     Adopted(u32),
@@ -5138,9 +5139,19 @@ impl ProcessCloudHypervisorAdapter {
         let Some(proc) = vms.get_mut(vm_id) else {
             return VmmExit::ExitedUnknown;
         };
-        match &mut proc.child {
+        let mut mark_dead = false;
+        let exit = match &mut proc.child {
             VmmChild::Owned(child) => match child.try_wait() {
-                Ok(Some(status)) => VmmExit::Exited(status),
+                Ok(Some(status)) => {
+                    // A successful Owned exit is Cloud Hypervisor's proof
+                    // that a source send-migration completed. Transition the
+                    // still-current entry to `Dead` under this same write-lock
+                    // observation so a later same-lifetime `vm_info` probe can
+                    // recognize the stale runtime dir (only with `/proc`
+                    // proof). Non-zero exits keep their `Owned` handle.
+                    mark_dead = status.success();
+                    VmmExit::Exited(status)
+                }
                 Ok(None) => VmmExit::Running,
                 // A probe error is not proof of exit; keep waiting.
                 Err(_) => VmmExit::Running,
@@ -5153,7 +5164,11 @@ impl ProcessCloudHypervisorAdapter {
                 }
             }
             VmmChild::Dead => VmmExit::ExitedUnknown,
+        };
+        if mark_dead {
+            proc.child = VmmChild::Dead;
         }
+        exit
     }
 
     /// Wait for the asynchronous `vm.send-migration` worker to reach a
@@ -20621,21 +20636,22 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 Ok(response) => response,
                 Err(error) => {
                     // A stopped/tombstoned VM's stale runtime dir adopted at
-                    // agent restart keeps a dead `Adopted(pid)` entry and
-                    // `vm.sock` path even though no process owns the socket.
-                    // Only for such an adopted entry, and only after the same
-                    // `/proc` socket-owner proof used for restore markers
-                    // proves no live VMM owns the socket, may this become
-                    // NotFound; a live VMM, unreadable `/proc`, and non-adopted
-                    // tracked entries (e.g. owned lifecycle probes) preserve
-                    // the original error fail-closed.
-                    let adopted = self
-                        .vms
-                        .read()
-                        .await
-                        .get(vm_id)
-                        .is_some_and(|proc| matches!(proc.child, VmmChild::Adopted(_)));
-                    if adopted
+                    // agent restart keeps a dead `Adopted(pid)` entry, and a
+                    // completed source migration keeps a `Dead` entry left
+                    // behind by the source VMM's successful exit; either way
+                    // the tracked `vm.sock` path remains even though no
+                    // process owns the socket. Only for such entries, and only
+                    // after the same `/proc` socket-owner proof used for
+                    // restore markers proves no live VMM owns the socket, may
+                    // this become NotFound; a live VMM, unreadable `/proc`,
+                    // and other tracked entries (e.g. live `Owned` lifecycle
+                    // probes or live `Adopted` VMMs) preserve the original
+                    // error fail-closed.
+                    let completed_or_adopted =
+                        self.vms.read().await.get(vm_id).is_some_and(|proc| {
+                            matches!(proc.child, VmmChild::Adopted(_) | VmmChild::Dead)
+                        });
+                    if completed_or_adopted
                         && ch_api_socket_missing_or_refused(&error, &api_socket)
                         && probe_api_socket_liveness(&api_socket) == VmRuntimeLiveness::None
                     {
@@ -33617,8 +33633,29 @@ done
         drop(listener);
         assert!(stale_socket.exists(), "stale socket leaf must remain");
 
+        // Variant 3: same-lifetime completed-source `Dead` entry with a
+        // missing vm.sock (#1396).
+        let dead_entry_vm_id = "vm-dead-entry-missing-socket";
+        let dead_entry_dir = vms_base.join(dead_entry_vm_id);
+        std::fs::create_dir_all(&dead_entry_dir).unwrap();
+        let mut dead_child_3 = tokio::process::Command::new("true").spawn().unwrap();
+        let dead_pid_3 = dead_child_3.id().expect("freshly spawned child has a pid");
+        let _ = dead_child_3.wait().await;
+        std::fs::write(dead_entry_dir.join("ch.pid"), format!("{dead_pid_3}")).unwrap();
+        std::fs::write(dead_entry_dir.join("vm-config.json"), "{}").unwrap();
+
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
         adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        // Adoption leaves every dead pidfile entry as `Adopted(pid)`;
+        // transition this one to `Dead` as a successful source
+        // send-migration now does in the same agent lifetime.
+        adapter
+            .vms
+            .write()
+            .await
+            .get_mut(dead_entry_vm_id)
+            .unwrap()
+            .child = VmmChild::Dead;
 
         for (vm_id, vm_dir, dead_pid) in [
             ("vm-stale-missing-socket", &missing_socket_dir, dead_pid),
@@ -33651,6 +33688,35 @@ done
                 "expected NotFound for {vm_id}, got {error:?}"
             );
         }
+
+        {
+            let vms = adapter.vms.read().await;
+            let tracked = vms
+                .get(dead_entry_vm_id)
+                .expect("dead-entry runtime dir must be adopted");
+            assert!(
+                matches!(tracked.child, VmmChild::Dead),
+                "completed-source entry must be tracked as Dead"
+            );
+            assert_eq!(tracked.api_socket, dead_entry_dir.join("vm.sock"));
+        }
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&dead_entry_dir),
+            super::VmRuntimeLiveness::None,
+            "no live VMM may own the dead-entry runtime dir"
+        );
+        let error = adapter
+            .vm_info(dead_entry_vm_id)
+            .await
+            .expect_err("dead-entry stale runtime must be reported absent");
+        assert!(
+            matches!(
+                error,
+                ChvError::NotFound { ref resource, ref id }
+                    if resource == "vm" && id == dead_entry_vm_id
+            ),
+            "expected NotFound for {dead_entry_vm_id}, got {error:?}"
+        );
     }
 
     /// Fail closed: a live process matching the `/proc` VMM identity for the
@@ -33717,6 +33783,131 @@ done
             other => panic!("expected preserved Io error, got {other:?}"),
         }
         drop(live);
+    }
+
+    /// Fail closed for a live/unreaped `Owned` entry: even when no live VMM
+    /// owns the exact tracked socket, `vm_info` must preserve the original
+    /// connect error. This proves the completed-source `Dead` allowance did
+    /// not broaden to ordinary `Owned` lifecycle probes.
+    #[tokio::test]
+    async fn vm_info_preserves_io_error_for_live_owned_entry_without_live_vmm_owner() {
+        // Keep the runtime socket paths under SUN_LEN.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-live-owned";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        insert_vm_process(&adapter, vm_id, api_socket.clone(), VmmChild::Owned(child)).await;
+        {
+            let vms = adapter.vms.read().await;
+            assert!(
+                matches!(
+                    vms.get(vm_id).map(|proc| &proc.child),
+                    Some(VmmChild::Owned(_))
+                ),
+                "test entry must remain a live Owned handle"
+            );
+        }
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::None
+        );
+
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("missing socket on a live Owned entry must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        drop(listener);
+        assert!(api_socket.exists(), "stale socket leaf must remain");
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("stale refused socket on a live Owned entry must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+
+        let removed = adapter.vms.write().await.remove(vm_id);
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
+    }
+
+    /// Fail closed: a `Dead` entry does not by itself authorize NotFound.
+    /// When a live VMM still owns the exact tracked socket, the `/proc`
+    /// socket-owner proof returns `Found` and `vm_info` preserves the
+    /// original missing/refused Io error.
+    #[tokio::test]
+    async fn vm_info_preserves_io_error_for_dead_entry_when_live_vmm_owns_socket() {
+        // Keep the runtime socket paths under SUN_LEN.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-dead-live-socket";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+
+        let mut live = spawn_shell_standin("sleep 300; true", &api_socket);
+        let live_pid = live.id().expect("stand-in pid");
+        wait_for_cmdline_containing(live_pid, &api_socket.to_string_lossy()).await;
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::Found(live_pid)
+        );
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        insert_vm_process(&adapter, vm_id, api_socket.clone(), VmmChild::Dead).await;
+
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("missing socket owned by a live VMM must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        drop(listener);
+        assert!(api_socket.exists(), "stale socket leaf must remain");
+        let error = adapter
+            .vm_info(vm_id)
+            .await
+            .expect_err("stale refused socket owned by a live VMM must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &api_socket.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+
+        reap_shell_standin(&mut live, live_pid).await;
     }
 
     /// #1070 residual: a dead `Adopted(pid)` must be distinguishable from a
@@ -37008,6 +37199,107 @@ done
             )
             .await
             .expect("an exited-0 VMM proves the transfer completed");
+        {
+            let vms = adapter.vms.read().await;
+            assert!(
+                matches!(
+                    vms.get("vm-1").map(|proc| &proc.child),
+                    Some(VmmChild::Dead)
+                ),
+                "successful send-migration must transition the Owned entry to Dead"
+            );
+        }
+        let removed = adapter.vms.write().await.remove("vm-1");
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
+    }
+
+    /// #1396: a source VMM that exits 0 after a completed send-migration is
+    /// marked `Dead` in the same agent lifetime. A following return migration
+    /// whose destination conflict probe calls `vm_info` on the source agent
+    /// must see the stale runtime dir as absent when the exact socket is
+    /// missing or a stale refused leaf and no live VMM owns it.
+    #[tokio::test]
+    async fn send_migration_success_marks_owned_vmm_dead_and_stale_socket_is_not_found() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let tls_dir = create_source_migration_tls_dir(dir.path());
+        let sock = dir.path().join("vm.sock");
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+        let _requests = serve_send_migration(&sock, vec![migrating.clone(), migrating]);
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 0.35; exit 0"])
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        adapter
+            .send_migration(
+                "vm-1",
+                "tcp://127.0.0.1:49152",
+                &chv_common::migration_tuning::MigrationSendOptions::default(),
+                Some(tls_dir.as_str()),
+                Some("op-1"),
+                Some("mig-test"),
+            )
+            .await
+            .expect("an exited-0 VMM proves the transfer completed");
+        {
+            let vms = adapter.vms.read().await;
+            assert!(
+                matches!(
+                    vms.get("vm-1").map(|proc| &proc.child),
+                    Some(VmmChild::Dead)
+                ),
+                "successful send-migration must transition the Owned entry to Dead"
+            );
+        }
+
+        // Variant 1: missing vm.sock after the VMM exited 0.
+        std::fs::remove_file(&sock).unwrap();
+        assert_eq!(
+            super::probe_vm_runtime_liveness(dir.path()),
+            super::VmRuntimeLiveness::None
+        );
+        let error = adapter
+            .vm_info("vm-1")
+            .await
+            .expect_err("completed-source stale runtime must be reported absent");
+        assert!(
+            matches!(
+                error,
+                ChvError::NotFound { ref resource, ref id }
+                    if resource == "vm" && id == "vm-1"
+            ),
+            "expected NotFound for missing completed-source socket, got {error:?}"
+        );
+
+        // Variant 2: stale non-listening socket leaf (ConnectionRefused).
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        assert!(sock.exists(), "stale socket leaf must remain");
+        assert_eq!(
+            super::probe_vm_runtime_liveness(dir.path()),
+            super::VmRuntimeLiveness::None
+        );
+        let error = adapter
+            .vm_info("vm-1")
+            .await
+            .expect_err("completed-source stale refused socket must be reported absent");
+        assert!(
+            matches!(
+                error,
+                ChvError::NotFound { ref resource, ref id }
+                    if resource == "vm" && id == "vm-1"
+            ),
+            "expected NotFound for stale refused completed-source socket, got {error:?}"
+        );
+
         let removed = adapter.vms.write().await.remove("vm-1");
         if let Some(mut proc) = removed {
             proc.child.kill(&proc.api_socket, None);
@@ -37050,6 +37342,48 @@ done
             matches!(err, ChvError::Internal { .. }),
             "a VMM exit is not the typed source-resumed signal, got {err:?}"
         );
+        {
+            let vms = adapter.vms.read().await;
+            assert!(
+                matches!(
+                    vms.get("vm-1").map(|proc| &proc.child),
+                    Some(VmmChild::Owned(_))
+                ),
+                "a non-zero VMM exit must not transition the entry to Dead"
+            );
+        }
+        // The reaped Owned handle must stay fail-closed: a missing or stale
+        // refused tracked socket is never reclassified as NotFound.
+        std::fs::remove_file(&sock).unwrap();
+        assert_eq!(
+            super::probe_vm_runtime_liveness(dir.path()),
+            super::VmRuntimeLiveness::None
+        );
+        let error = adapter
+            .vm_info("vm-1")
+            .await
+            .expect_err("non-zero-exit Owned entry must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &sock.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        assert!(sock.exists(), "stale socket leaf must remain");
+        let error = adapter
+            .vm_info("vm-1")
+            .await
+            .expect_err("non-zero-exit Owned entry stale socket must fail closed");
+        match &error {
+            ChvError::Io { path, source } => {
+                assert_eq!(path, &sock.to_string_lossy());
+                assert_eq!(source.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+            other => panic!("expected preserved Io error, got {other:?}"),
+        }
         let removed = adapter.vms.write().await.remove("vm-1");
         if let Some(mut proc) = removed {
             proc.child.kill(&proc.api_socket, None);
