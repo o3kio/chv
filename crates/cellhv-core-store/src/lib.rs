@@ -268,6 +268,38 @@ impl MigrationRecord {
             )
             && self.activated_at.is_none()
     }
+
+    /// Record-scoped start fence identity. Each durable migration record
+    /// reports only its own fence identity; the VM-level oracle
+    /// [`CoreStore::migration_start_fence_for_vm`] keeps its historical
+    /// source-intent precedence for start-family refusal decisions.
+    pub fn start_fence(&self) -> Option<MigrationStartFence> {
+        if self.role == MigrationRole::Source && self.has_unresolved_source_intent() {
+            return Some(MigrationStartFence {
+                migration_id: self.migration_id.clone(),
+                role: self.role,
+                operation_id: self.operation_id.clone(),
+                phase: self.local_phase,
+                restart_class: self.restart_class(),
+                reason: if self.send_invoked_at.is_some() {
+                    "source migration send invoked; source must never resume"
+                } else {
+                    "source migration intent is unresolved"
+                },
+            });
+        }
+        if self.role == MigrationRole::Destination && self.holds_start_fence() {
+            return Some(MigrationStartFence {
+                migration_id: self.migration_id.clone(),
+                role: self.role,
+                operation_id: self.operation_id.clone(),
+                phase: self.local_phase,
+                restart_class: self.restart_class(),
+                reason: "destination standby/prepared hint is not CP-activated",
+            });
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2077,12 +2109,26 @@ impl CoreStore {
                     Some((version_raw, None)) => {
                         let current = resource_version(version_raw)?;
                         if current != expected {
-                            return Err(StoreError::StaleVersion {
-                                kind: "vm",
-                                id: vm_id.to_string(),
-                                expected: expected.get(),
-                                actual: current.get(),
-                            });
+                            let exact_live_staging = target_role == MigrationRole::Destination
+                                && matches!(
+                                    live_destination_staging_accepts_stale_expected(
+                                        &tx,
+                                        migration_id,
+                                        target_operation_id,
+                                        vm_id,
+                                        expected,
+                                        current,
+                                    ),
+                                    Ok(true)
+                                );
+                            if !exact_live_staging {
+                                return Err(StoreError::StaleVersion {
+                                    kind: "vm",
+                                    id: vm_id.to_string(),
+                                    expected: expected.get(),
+                                    actual: current.get(),
+                                });
+                            }
                         }
                     }
                     Some((version_raw, Some(_))) => {
@@ -2316,6 +2362,30 @@ impl CoreStore {
             parse_observed_power_state(&observed_raw)?,
             deleted_at.is_some(),
         )))
+    }
+
+    /// Read-only fail-closed pre-check used by cancellation acceptance: true
+    /// only when `expected` is the immediate pre-staging version of the exact
+    /// live staging-owned destination row at `current` for
+    /// `(migration_id, target_operation_id, vm_id)`. Any missing, cleaned,
+    /// activated, tampered, or unrelated provenance is false (or an error that
+    /// callers treat as a refusal).
+    pub fn destination_cancel_expected_version_is_exact_live_staging(
+        &self,
+        migration_id: &MigrationId,
+        target_operation_id: &OperationId,
+        vm_id: &VmId,
+        expected: ResourceVersion,
+        current: ResourceVersion,
+    ) -> Result<bool> {
+        live_destination_staging_accepts_stale_expected(
+            &self.conn,
+            migration_id,
+            target_operation_id,
+            vm_id,
+            expected,
+            current,
+        )
     }
 
     pub fn migration_destination_staging(
@@ -2553,32 +2623,12 @@ impl CoreStore {
         // can ever become startable after a send.
         if let Some(record) = self.source_migration_intent_for_vm(vm_id)? {
             if record.has_unresolved_source_intent() {
-                let restart_class = record.restart_class();
-                return Ok(Some(MigrationStartFence {
-                    migration_id: record.migration_id,
-                    role: record.role,
-                    operation_id: record.operation_id,
-                    phase: record.local_phase,
-                    restart_class,
-                    reason: if record.send_invoked_at.is_some() {
-                        "source migration send invoked; source must never resume"
-                    } else {
-                        "source migration intent is unresolved"
-                    },
-                }));
+                return Ok(record.start_fence());
             }
         }
         if let Some(record) = self.active_migration_for_vm(vm_id)? {
             if record.role == MigrationRole::Destination && record.holds_start_fence() {
-                let restart_class = record.restart_class();
-                return Ok(Some(MigrationStartFence {
-                    migration_id: record.migration_id,
-                    role: record.role,
-                    operation_id: record.operation_id,
-                    phase: record.local_phase,
-                    restart_class,
-                    reason: "destination standby/prepared hint is not CP-activated",
-                }));
+                return Ok(record.start_fence());
             }
         }
         Ok(None)
@@ -9881,6 +9931,71 @@ fn verify_live_vm_matches_staged_definition(
         ));
     }
     Ok(version)
+}
+
+/// Prove that a live `vms` row at `current` is exactly the live staging-owned
+/// destination row for `(migration_id, target_operation_id, vm_id)` and that
+/// `expected` is the immediate pre-staging version staging acceptance advanced
+/// from. Read-only and fail-closed: missing, cleaned, activated, tampered, or
+/// unrelated provenance returns `false`/error so cancellation keeps its
+/// existing `StaleVersion` refusal.
+fn live_destination_staging_accepts_stale_expected(
+    conn: &Connection,
+    migration_id: &MigrationId,
+    target_operation_id: &OperationId,
+    vm_id: &VmId,
+    expected: ResourceVersion,
+    current: ResourceVersion,
+) -> Result<bool> {
+    if expected.next().ok() != Some(current) {
+        return Ok(false);
+    }
+    let Some(record) =
+        read_migration_record_by_key(conn, migration_id, MigrationRole::Destination)?
+    else {
+        return Ok(false);
+    };
+    if !record.active
+        || record.terminal_at.is_some()
+        || record.operation_id != *target_operation_id
+        || record.vm_id != *vm_id
+    {
+        return Ok(false);
+    }
+    let Some(staging) = read_destination_staging_row(conn, migration_id, vm_id)? else {
+        return Ok(false);
+    };
+    if staging.state != "staged"
+        || staging.operation_id != *target_operation_id
+        || staging.staged_vm_version != current
+        || staging.cleaned_vm_version.is_some()
+        || staging.cleaned_at.is_some()
+        || staging.activated_vm_version.is_some()
+        || staging.activated_at.is_some()
+    {
+        return Ok(false);
+    }
+    let Ok(expected_operation) = migration_operation_id(migration_id, MigrationRole::Destination)
+    else {
+        return Ok(false);
+    };
+    if staging.operation_id != expected_operation {
+        return Ok(false);
+    }
+    let Some(expected_request) =
+        destination_staging_request_definition(conn, &staging.operation_id)?
+    else {
+        return Ok(false);
+    };
+    let staged = verify_destination_staging_definition(
+        conn,
+        migration_id,
+        &staging,
+        Some(&expected_request),
+    )?;
+    let live_version =
+        verify_live_vm_matches_staged_definition(conn, migration_id, &staging, &staged)?;
+    Ok(live_version == current)
 }
 
 fn verify_cleaned_destination_staging_tombstone(
@@ -28026,6 +28141,68 @@ mod tests {
         })
     }
 
+    fn stage_destination_over_completed_source(
+        store: &mut CoreStore,
+        source_migration: &str,
+        destination_migration: &str,
+        vm_id_text: &str,
+        definition: &VmDefinition,
+        metadata: &OperationRequestMetadata,
+    ) {
+        use cellhv_core_types::ObservedPowerState;
+
+        store.create_vm(definition).unwrap();
+        let source_request = serde_json::json!({
+            "command": "migrate_vm",
+            "migration_id": source_migration,
+            "vm_id": vm_id_text,
+            "role": "source",
+            "expected_vm_version": 1,
+        });
+        accept_source_migration(
+            store,
+            source_migration,
+            vm_id_text,
+            &format!("migration:{source_migration}:source"),
+            &format!("key-{source_migration}"),
+            &source_request,
+            1,
+            metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let source_id = MigrationId::new(source_migration).unwrap();
+        let source_op = OperationId::new(format!("migration:{source_migration}:source")).unwrap();
+        store
+            .claim_operation(&source_op, "attempt-staged-cancel-source")
+            .unwrap();
+        store
+            .record_migration_source_intent(&source_id, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&source_id, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&source_id, &source_op, None)
+            .unwrap();
+        store
+            .record_migration_source_completed(&source_id, &source_op, None)
+            .unwrap();
+        store
+            .persist_observed_vm_state(&VmId::new(vm_id_text).unwrap(), ObservedPowerState::Stopped)
+            .unwrap();
+        accept_staged_destination_migration(
+            store,
+            destination_migration,
+            vm_id_text,
+            definition,
+            1,
+            metadata,
+        )
+        .unwrap();
+    }
+
     fn accept_staged_destination_migration(
         store: &mut CoreStore,
         migration_id: &str,
@@ -28754,6 +28931,31 @@ mod tests {
             .expect("historical source no-resume fence preserved");
         assert_eq!(fence.migration_id, source_migration);
         assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
+
+        // The VM-level oracle keeps historical source-intent precedence, while
+        // each durable record reports only its own start-fence identity so an
+        // active return destination observation is not misattributed to the
+        // completed source.
+        let source_fence = completed_after
+            .start_fence()
+            .expect("completed source retains its own fence");
+        assert_eq!(source_fence.migration_id, source_migration);
+        assert_eq!(source_fence.role, MigrationRole::Source);
+        assert_eq!(source_fence.operation_id, source_op);
+        let return_record = store
+            .migration_record(&return_migration, MigrationRole::Destination)
+            .unwrap()
+            .expect("return destination record");
+        let return_fence = return_record
+            .start_fence()
+            .expect("active destination reports its own fence");
+        assert_eq!(return_fence.migration_id, return_migration);
+        assert_eq!(return_fence.role, MigrationRole::Destination);
+        assert_eq!(return_fence.operation_id, return_op);
+        assert_eq!(
+            return_fence.restart_class,
+            MigrationRestartClass::PreCutover
+        );
         let records = store.list_migration_records().unwrap();
         assert!(records.iter().any(|record| {
             record.migration_id == source_migration && record.role == MigrationRole::Source
@@ -28845,6 +29047,8 @@ mod tests {
             Some(SOURCE_INTENT_SUPERSEDED_BY_DESTINATION_ACTIVATION_REASON)
         );
         assert!(!source_after_activation.has_unresolved_source_intent());
+        assert!(source_after_activation.start_fence().is_none());
+        assert!(completed_return.start_fence().is_none());
         assert!(!store.unresolved_source_migration_intent(&vm_id).unwrap());
         assert!(store
             .migration_start_fence_for_vm(&vm_id)
@@ -28912,6 +29116,255 @@ mod tests {
             matches!(refused_live, StoreError::InvalidDomain(ref message) if message.contains("MIGRATION_DEST_CONFLICT") && message.contains("live definition")),
             "{refused_live:?}"
         );
+    }
+
+    #[test]
+    fn migration_destination_staged_cancellation_accepts_only_exact_live_staging_version() {
+        let metadata = migration_metadata(None);
+        let vm_id_text = "vm-cancel-staged";
+        let vm_id = VmId::new(vm_id_text).unwrap();
+        let definition = migration_vm(vm_id_text);
+        let migration_id_text = "m-cancel-staged";
+        let migration_id = MigrationId::new(migration_id_text).unwrap();
+        let target_op =
+            OperationId::new(format!("migration:{migration_id_text}:destination")).unwrap();
+
+        let counts = |store: &CoreStore| -> (i64, i64, i64, i64, i64, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM vms), (SELECT count(*) FROM operations), (SELECT count(*) FROM idempotency_keys), (SELECT count(*) FROM events), (SELECT count(*) FROM migration_records), (SELECT count(*) FROM migration_cancellations)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+
+        // Destination staging advanced the replayed completed-source VM row
+        // from version 1 to version 2. CP still holds the persisted pre-staging
+        // expected version 1; cancellation must accept that only as the exact
+        // live staging-owned row at version 2.
+        let (_directory, _path, mut store) = new_store();
+        stage_destination_over_completed_source(
+            &mut store,
+            "m-cancel-staged-source",
+            migration_id_text,
+            vm_id_text,
+            &definition,
+            &metadata,
+        );
+        assert_eq!(store.get_vm(&vm_id).unwrap().resource_version, version(2));
+        let staging = store
+            .migration_destination_staging(&migration_id, &vm_id)
+            .unwrap()
+            .expect("staged destination provenance");
+        assert_eq!(staging.state, "staged");
+        assert_eq!(staging.staged_vm_version, version(2));
+        let request = serde_json::json!({"cancel": migration_id_text});
+        let accepted = accept_cancel_migration_outcome(
+            &mut store,
+            migration_id_text,
+            vm_id_text,
+            MigrationRole::Destination,
+            "key-cancel-staged",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        let accepted = match accepted {
+            MigrationAcceptance::Accepted(accepted) => accepted,
+            MigrationAcceptance::NotTracked => panic!("staged destination must be tracked"),
+        };
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let cancel_id =
+            OperationId::new(format!("migration:{migration_id_text}:cancel:destination")).unwrap();
+        let marker = store
+            .migration_cancellation(&cancel_id)
+            .unwrap()
+            .expect("durable cancellation marker");
+        assert_eq!(marker.target_operation_id, target_op);
+        assert!(marker.consumed_at.is_none());
+        // Cancellation journals only the marker: the exact staged VM row,
+        // definition, attachments, and staging provenance remain untouched
+        // for the role runtime/reaper to clean or confirm.
+        assert_eq!(store.get_vm(&vm_id).unwrap().resource_version, version(2));
+        let still_staged = store
+            .migration_destination_staging(&migration_id, &vm_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_staged, staging);
+        let attachments: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM attachments WHERE vm_id=?1",
+                [vm_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(attachments > 0);
+        let replay = accept_cancel_migration_outcome(
+            &mut store,
+            migration_id_text,
+            vm_id_text,
+            MigrationRole::Destination,
+            "key-cancel-staged",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        match replay {
+            MigrationAcceptance::Accepted(replay) => {
+                assert_eq!(replay.disposition, Acceptance::Replay);
+                assert_eq!(replay.operation.id, cancel_id);
+            }
+            MigrationAcceptance::NotTracked => panic!("replay must remain tracked"),
+        }
+
+        // Any other expected version is still refused as StaleVersion, with
+        // no operation, idempotency, event, or marker side effects.
+        let (_directory, _path, mut store) = new_store();
+        stage_destination_over_completed_source(
+            &mut store,
+            "m-cancel-staged-wrong-source",
+            "m-cancel-staged-wrong",
+            vm_id_text,
+            &definition,
+            &metadata,
+        );
+        let before = counts(&store);
+        let wrong_version = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-staged-wrong",
+            vm_id_text,
+            MigrationRole::Destination,
+            "key-cancel-staged-wrong",
+            &request,
+            3,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                wrong_version,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 3,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{wrong_version:?}"
+        );
+        assert_eq!(counts(&store), before);
+        assert!(store
+            .migration_cancellation(
+                &OperationId::new("migration:m-cancel-staged-wrong:cancel:destination").unwrap()
+            )
+            .unwrap()
+            .is_none());
+
+        // A tampered live row that no longer matches the exact staged
+        // definition is refused even at expected=1 (the immediate pre-staging
+        // version), still with no marker/journal side effects.
+        store
+            .conn
+            .execute(
+                "UPDATE vms SET definition_json=json_set(definition_json,'$.name','tampered') WHERE vm_id=?1",
+                [vm_id_text],
+            )
+            .unwrap();
+        let before = counts(&store);
+        let tampered_live = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-staged-wrong",
+            vm_id_text,
+            MigrationRole::Destination,
+            "key-cancel-staged-tampered-live",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                tampered_live,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{tampered_live:?}"
+        );
+        assert_eq!(counts(&store), before);
+
+        // A staging row that is no longer in exact `staged` state (for
+        // example an activated/cleaned marker) is likewise never accepted as
+        // live staging provenance for stale-expected cancellation.
+        let (_directory, _path, mut store) = new_store();
+        stage_destination_over_completed_source(
+            &mut store,
+            "m-cancel-staged-tamper-source",
+            "m-cancel-staged-tamper",
+            vm_id_text,
+            &definition,
+            &metadata,
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE migration_destination_staging SET state='activated', activated_vm_version=2, activated_at='2027-01-01T00:00:00Z' WHERE migration_id=?1 AND vm_id=?2",
+                params!["m-cancel-staged-tamper", vm_id_text],
+            )
+            .unwrap();
+        let before = counts(&store);
+        let tampered_staging = accept_cancel_migration_outcome(
+            &mut store,
+            "m-cancel-staged-tamper",
+            vm_id_text,
+            MigrationRole::Destination,
+            "key-cancel-staged-tampered-staging",
+            &request,
+            1,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                tampered_staging,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{tampered_staging:?}"
+        );
+        assert_eq!(counts(&store), before);
+        assert!(store
+            .migration_cancellation(
+                &OperationId::new("migration:m-cancel-staged-tamper:cancel:destination").unwrap()
+            )
+            .unwrap()
+            .is_none());
     }
 
     #[test]

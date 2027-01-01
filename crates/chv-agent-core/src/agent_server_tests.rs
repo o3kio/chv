@@ -23064,6 +23064,158 @@ fn core_cancel_request(
     }
 }
 
+/// Seed a running VM, complete a foreign source migration at its current
+/// version, and accept a destination migration that reuses that completed
+/// source row as its staging base. Returns `(pre_staging_version,
+/// staged_version, destination_operation_id)`.
+async fn seed_completed_source_staged_destination(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    vm_id_text: &str,
+    source_migration_id_text: &str,
+    destination_migration_id_text: &str,
+) -> (
+    cellhv_core_types::ResourceVersion,
+    cellhv_core_types::ResourceVersion,
+    cellhv_core_types::OperationId,
+) {
+    use cellhv_core_types::{
+        HostId, IdempotencyKey, MigrationId, MigrationMode, MigrationRole, ObservedPowerState,
+        OperationRequestMetadata, ResourceVersion, VmId,
+    };
+
+    let vm_id = VmId::new(vm_id_text).unwrap();
+    let pre_staging_version = ensure_status_vm(authority, vm_id_text, true).await;
+    let placement = ResourceVersion::new(3).unwrap();
+    let epoch = ResourceVersion::new(4).unwrap();
+    let metadata = |external_operation_id: &str| OperationRequestMetadata {
+        requested_by: "test-requester".to_owned(),
+        external_operation_id: external_operation_id.to_owned(),
+        request_unix_ms: 1,
+        legacy_generation: Some(3),
+    };
+
+    let source_migration_id = MigrationId::new(source_migration_id_text).unwrap();
+    let source_operation_id =
+        cellhv_core_types::migration_operation_id(&source_migration_id, MigrationRole::Source)
+            .unwrap();
+    authority
+        .submit(cellhv_core_operations::SubmitMutation {
+            operation_id: source_operation_id.clone(),
+            idempotency_scope: format!("cancel-staged/{source_migration_id_text}"),
+            idempotency_key: IdempotencyKey::new(format!(
+                "cancel-staged-{source_migration_id_text}"
+            ))
+            .unwrap(),
+            expected_vm_version: Some(pre_staging_version),
+            metadata: metadata("op-orig-cancel-staged-source"),
+            command: cellhv_core_operations::MutationCommand::MigrateVm {
+                migration_id: source_migration_id.clone(),
+                vm_id: vm_id.clone(),
+                role: MigrationRole::Source,
+                peer_node_id: HostId::new("node-2").unwrap(),
+                mode: MigrationMode::SharedStorageMemory,
+                expected_placement_generation: placement,
+                handoff_epoch: epoch,
+                receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+                destination_vm_definition: None,
+                downtime_ms: None,
+                timeout_s: None,
+                timeout_strategy: None,
+                connections: None,
+                stream_security: 0,
+                migration_tls_ca_sha256: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let source_token = claim_status_row(
+        authority,
+        &source_operation_id,
+        "attempt-cancel-staged-source",
+    )
+    .await;
+    authority
+        .record_migration_source_intent(
+            source_migration_id.clone(),
+            source_operation_id.clone(),
+            Some(source_token.clone()),
+        )
+        .await
+        .unwrap();
+    authority
+        .record_migration_send_invoked(
+            source_migration_id.clone(),
+            source_operation_id.clone(),
+            Some(source_token.clone()),
+        )
+        .await
+        .unwrap();
+    authority
+        .record_migration_cutover_observed(source_migration_id.clone(), source_operation_id, None)
+        .await
+        .unwrap();
+    authority
+        .record_migration_source_completed(
+            source_migration_id,
+            cellhv_core_types::migration_operation_id(
+                &MigrationId::new(source_migration_id_text).unwrap(),
+                MigrationRole::Source,
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    authority
+        .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Stopped)
+        .await
+        .unwrap();
+
+    let destination_migration_id = MigrationId::new(destination_migration_id_text).unwrap();
+    let destination_operation_id = cellhv_core_types::migration_operation_id(
+        &destination_migration_id,
+        MigrationRole::Destination,
+    )
+    .unwrap();
+    authority
+        .submit(cellhv_core_operations::SubmitMutation {
+            operation_id: destination_operation_id.clone(),
+            idempotency_scope: format!("cancel-staged/{destination_migration_id_text}"),
+            idempotency_key: IdempotencyKey::new(format!(
+                "cancel-staged-{destination_migration_id_text}"
+            ))
+            .unwrap(),
+            expected_vm_version: Some(pre_staging_version),
+            metadata: metadata("op-orig-cancel-staged"),
+            command: cellhv_core_operations::MutationCommand::MigrateVm {
+                migration_id: destination_migration_id,
+                vm_id: vm_id.clone(),
+                role: MigrationRole::Destination,
+                peer_node_id: HostId::new("node-2").unwrap(),
+                mode: MigrationMode::SharedStorageMemory,
+                expected_placement_generation: placement,
+                handoff_epoch: epoch,
+                receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+                destination_vm_definition: Some(staged_destination_definition(vm_id_text)),
+                downtime_ms: None,
+                timeout_s: None,
+                timeout_strategy: None,
+                connections: None,
+                stream_security: 0,
+                migration_tls_ca_sha256: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let staged_version = authority.vm(vm_id).await.unwrap().resource_version;
+    assert_eq!(staged_version, pre_staging_version.next().unwrap());
+    (
+        pre_staging_version,
+        staged_version,
+        destination_operation_id,
+    )
+}
+
 fn install_core_destination_binder(
     server: &mut AgentServer,
 ) -> (
@@ -24494,6 +24646,181 @@ async fn core_managed_cancel_migration_confirms_tracked_pre_send_rollback() {
             .unwrap()
             .len(),
         1
+    );
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn core_managed_cancel_migration_accepts_staged_destination_pre_staging_version() {
+    let (server, authority, _dir, join) = shim_server().await;
+    let vm_id_text = "vm-cancel-staged";
+    let destination_mid = "mig-cancel-staged";
+    let (pre_staging_version, staged_version, target_op) =
+        seed_completed_source_staged_destination(
+            &authority,
+            vm_id_text,
+            "mig-cancel-staged-source",
+            destination_mid,
+        )
+        .await;
+    let destination_migration_id = cellhv_core_types::MigrationId::new(destination_mid).unwrap();
+    let vm_id = cellhv_core_types::VmId::new(vm_id_text).unwrap();
+    let staging = authority
+        .migration_destination_staging(destination_migration_id.clone(), vm_id.clone())
+        .await
+        .unwrap()
+        .expect("staged destination provenance");
+    assert_eq!(staging.state, "staged");
+    assert_eq!(staging.staged_vm_version, staged_version);
+
+    let server = Arc::new(server);
+    let token = claim_status_row(&authority, &target_op, "attempt-cancel-staged").await;
+    let cancel = core_cancel_request(
+        "op-cancel-staged",
+        "op-orig-cancel-staged",
+        destination_mid,
+        vm_id_text,
+        proto::MigrationRole::Destination,
+        pre_staging_version.get(),
+    );
+    let mut task = spawn_core_cancel_migration(&server, cancel);
+    let cancel_operation_id = format!("migration:{destination_mid}:cancel:destination");
+    let marker = tokio::select! {
+        marker = wait_for_core_migration_cancellation(&authority, &cancel_operation_id) => marker,
+        result = &mut task => panic!("cancel task ended before journaling marker: {result:?}"),
+    };
+    assert!(marker.consumed_at.is_none());
+    assert_eq!(marker.target_operation_id, target_op);
+    authority
+        .record_migration_rolled_back(
+            destination_migration_id.clone(),
+            cellhv_core_types::MigrationRole::Destination,
+            target_op.clone(),
+            "cancelled_pre_send".to_string(),
+        )
+        .await
+        .unwrap();
+    let response = task
+        .await
+        .unwrap()
+        .expect("staged destination pre-send cancel confirms after durable rollback")
+        .into_inner();
+    assert!(response.cancelled);
+    assert_eq!(response.outcome, "cancelled");
+    finish_status_row(
+        &authority,
+        &target_op,
+        token,
+        cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+            "code": "MIGRATION_CANCELLED",
+        })),
+    )
+    .await;
+    // The cancellation marker alone performs no cleanup or version change:
+    // the exact staged row remains for runtime/reaper cleanup/confirmation.
+    assert_eq!(
+        authority
+            .migration_destination_staging(destination_migration_id, vm_id.clone())
+            .await
+            .unwrap()
+            .unwrap(),
+        staging
+    );
+    assert_eq!(
+        authority.vm(vm_id).await.unwrap().resource_version,
+        staged_version
+    );
+    authority.shutdown().await.unwrap();
+    join.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn core_managed_cancel_migration_refuses_staged_destination_wrong_version_without_marker() {
+    let (server, authority, _dir, join) = shim_server().await;
+    let vm_id_text = "vm-cancel-staged-refused";
+    let destination_mid = "mig-cancel-staged-refused";
+    let (_pre_staging_version, staged_version, _target_op) =
+        seed_completed_source_staged_destination(
+            &authority,
+            vm_id_text,
+            "mig-cancel-staged-refused-source",
+            destination_mid,
+        )
+        .await;
+    let destination_migration_id = cellhv_core_types::MigrationId::new(destination_mid).unwrap();
+    let vm_id = cellhv_core_types::VmId::new(vm_id_text).unwrap();
+    let staging = authority
+        .migration_destination_staging(destination_migration_id.clone(), vm_id.clone())
+        .await
+        .unwrap()
+        .expect("staged destination provenance");
+    let record = authority
+        .migration_record(
+            destination_migration_id.clone(),
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await
+        .unwrap()
+        .expect("destination record");
+    assert!(record.active);
+
+    let wrong_expected = staged_version.next().unwrap().get();
+    let cancel = core_cancel_request(
+        "op-cancel-staged-refused",
+        "op-orig-cancel-staged",
+        destination_mid,
+        vm_id_text,
+        proto::MigrationRole::Destination,
+        wrong_expected,
+    );
+    let err = proto::migration_control_service_server::MigrationControlService::cancel_migration(
+        &server,
+        Request::new(cancel),
+    )
+    .await
+    .expect_err("non-immediate expected version must be refused for live staging");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        err.message().contains("stale resource version"),
+        "unexpected refusal: {}",
+        err.message()
+    );
+    let cancel_operation_id = cellhv_core_types::OperationId::new(format!(
+        "migration:{destination_mid}:cancel:destination"
+    ))
+    .unwrap();
+    assert!(authority
+        .migration_cancellation(cancel_operation_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(authority.operation(cancel_operation_id).await.is_err());
+    assert_eq!(
+        authority
+            .migration_record(
+                destination_migration_id,
+                cellhv_core_types::MigrationRole::Destination
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        record
+    );
+    assert_eq!(
+        authority
+            .migration_destination_staging(
+                cellhv_core_types::MigrationId::new(destination_mid).unwrap(),
+                vm_id.clone()
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        staging
+    );
+    assert_eq!(
+        authority.vm(vm_id).await.unwrap().resource_version,
+        staged_version
     );
     authority.shutdown().await.unwrap();
     join.join().await.unwrap();
