@@ -1799,6 +1799,74 @@ async fn destination_standby_activation_success_proves_serial_off_standby_and_pr
 }
 
 #[tokio::test]
+async fn destination_standby_open_forwards_definition_attachment_id_and_attaches_returned_handle() {
+    let h = MigrationHarness::new().await;
+    let mut definition = migration_definition("vm-dst-explicit-attach");
+    definition.storage[0].attachment_id = "disk-shared-7".to_owned();
+    let vm_id = h.create_destination_vm_with(definition).await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.controller.activate_migration();
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-explicit-attach",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.to_string();
+    h.controller
+        .return_next_open_attachment_handle("standby-returned-disk-handle");
+    assert_eq!(h.runtime.execute(destination_entry).await.unwrap(), None);
+
+    assert_eq!(
+        h.controller.standby_open_calls.lock().unwrap().clone(),
+        vec![(
+            "vol-0".to_owned(),
+            "nfs".to_owned(),
+            "/mnt/chv-shared/vol-0.img".to_owned(),
+            Some(op_id)
+        )]
+    );
+    let expected_explicit_open = vec![("vol-0".to_owned(), Some("disk-shared-7".to_owned()))];
+    assert_eq!(
+        h.controller
+            .standby_open_attachment_ids
+            .lock()
+            .unwrap()
+            .clone(),
+        expected_explicit_open,
+        "standby open must forward the definition's non-volume-id attachment_id"
+    );
+    assert_eq!(
+        h.controller.attach_volume_handles.lock().unwrap().clone(),
+        vec![(
+            "vol-0".to_owned(),
+            "standby-returned-disk-handle".to_owned(),
+        )],
+        "destination attach must use the handle returned by standby open"
+    );
+    {
+        let vms = h.adapter.vms.lock().unwrap();
+        let config = vms
+            .get("vm-dst-explicit-attach")
+            .expect("destination VMM present");
+        assert_eq!(config.disks[0].id.as_deref(), Some("disk-shared-7"));
+    }
+    let log = h.controller_calls();
+    assert!(
+        !log.iter().any(|line| line.starts_with("open:")),
+        "destination must only use the standby open seam: {log:?}"
+    );
+    let record = h
+        .record("m-dst-explicit-attach", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn destination_activation_not_observable_before_cp_commit_parks_needs_attention() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_destination_vm("vm-dst").await;

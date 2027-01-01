@@ -76,6 +76,9 @@ pub struct MockVolumeSession {
 /// Recorded destination standby open call:
 /// `(volume_id, backend_class, locator, operation_id)`.
 pub type StandbyOpenCall = (String, String, String, Option<String>);
+/// Recorded destination standby open attachment identity:
+/// `(volume_id, attachment_id)`.
+pub type StandbyOpenAttachment = (String, Option<String>);
 /// Recorded destination standby promotion call: `(volume_id, operation_id)`.
 pub type StandbyPromoteCall = (String, Option<String>);
 
@@ -135,8 +138,10 @@ pub struct MockHostResourceController {
     /// Additional one-shot `step:ordinal` failures (consumed from the set), so
     /// a test can inject a primary failure and a cleanup failure together.
     pub fail_steps: Arc<Mutex<HashSet<String>>>,
-    /// One-shot handle override returned by `open_volume_with_attachment` so
-    /// tests can model stord returning a different handle than requested.
+    /// One-shot handle override returned by an explicit-attachment open
+    /// (`open_volume_with_attachment` or
+    /// `open_volume_standby_with_attachment`) so tests can model stord
+    /// returning a different handle than requested.
     pub next_open_attachment_handle: Arc<Mutex<Option<String>>>,
     /// Options passed to each `open_volume` call, in call order, so tests
     /// can assert provisioning hints (size/seed) and the threaded backend
@@ -187,8 +192,17 @@ pub struct MockHostResourceController {
     /// stord reply after the storage step may have reached the backend.
     pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
     /// `(volume_id, backend_class, locator, operation_id)` passed to
-    /// `open_volume_standby`, in call order.
+    /// `open_volume_standby` / `open_volume_standby_with_attachment`, in call
+    /// order.
     pub standby_open_calls: Arc<Mutex<Vec<StandbyOpenCall>>>,
+    /// `(volume_id, attachment_id)` passed to standby opens (including
+    /// explicit identities from `open_volume_standby_with_attachment` and
+    /// `None` from legacy `open_volume_standby`), in call order.
+    pub standby_open_attachment_ids: Arc<Mutex<Vec<StandbyOpenAttachment>>>,
+    /// `(volume_id, attachment_handle)` passed to `attach_volume_to_vm`, in
+    /// call order, so tests can pin that attach uses the handle returned by
+    /// the open (including explicit standby attachment ids).
+    pub attach_volume_handles: Arc<Mutex<Vec<(String, String)>>>,
     /// `(volume_id, operation_id)` passed to `promote_standby_volume`, in
     /// call order.
     pub standby_promote_calls: Arc<Mutex<Vec<StandbyPromoteCall>>>,
@@ -279,6 +293,8 @@ impl Default for MockHostResourceController {
             resize_calls: Arc::new(Mutex::new(Vec::new())),
             next_resize_error: Arc::new(Mutex::new(None)),
             standby_open_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_open_attachment_ids: Arc::new(Mutex::new(Vec::new())),
+            attach_volume_handles: Arc::new(Mutex::new(Vec::new())),
             standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
             migration_activation: Arc::new(Mutex::new(false)),
             next_standby_open_error: Arc::new(Mutex::new(None)),
@@ -356,8 +372,8 @@ impl MockHostResourceController {
         self.pause_steps.lock().unwrap().insert(step.to_string());
     }
 
-    /// Make the next `open_volume_with_attachment` return this handle instead
-    /// of the requested attachment id (models a stord handle mismatch).
+    /// Make the next explicit-attachment open return this handle instead of
+    /// the requested attachment id (models a stord handle mismatch).
     pub fn return_next_open_attachment_handle(&self, handle: &str) {
         *self.next_open_attachment_handle.lock().unwrap() = Some(handle.to_string());
     }
@@ -510,6 +526,107 @@ impl MockHostResourceController {
                 "volume {volume_id} promoted write grant is not valid for this node: {reason}"
             ),
         }
+    }
+
+    async fn open_volume_standby_inner(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        _options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        if backend_class != "nfs" {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
+                ),
+            });
+        }
+        if !*self.volume_lease_authority_configured.lock().unwrap() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a configured volume lease authority"
+                ),
+            });
+        }
+        if let Some(error) = self
+            .next_standby_open_authority_error
+            .lock()
+            .unwrap()
+            .take()
+        {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: {error}"
+                ),
+            });
+        }
+        let existing = self.standby_hints.lock().unwrap().get(volume_id).copied();
+        if matches!(
+            existing,
+            Some(
+                MockStandbyHintState::ForeignPrepared
+                    | MockStandbyHintState::ForeignActive
+                    | MockStandbyHintState::PreparedRefusalMismatch
+                    | MockStandbyHintState::PreparedGrantMismatch
+            )
+        ) {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: cached handoff ticket is not valid for this node"
+                ),
+            });
+        }
+        if let Some(error) = self.next_standby_open_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.begin_step("standby_open")?;
+        let pause_key = self.next_step_key("standby_open");
+        self.record("standby_open", volume_id);
+        self.standby_open_calls.lock().unwrap().push((
+            volume_id.to_string(),
+            backend_class.to_string(),
+            locator.to_string(),
+            Some(operation_id.to_string()),
+        ));
+        self.standby_open_attachment_ids
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), attachment_id.map(str::to_string)));
+        self.standby_hints
+            .lock()
+            .unwrap()
+            .insert(volume_id.to_string(), MockStandbyHintState::Prepared);
+        self.pause_if_step(&pause_key).await;
+        let handle = match attachment_id {
+            Some(id) => self
+                .next_open_attachment_handle
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| id.to_string()),
+            None => format!("standby-handle-{volume_id}"),
+        };
+        Ok((
+            volume_id.to_string(),
+            handle,
+            format!("/dev/mock/{volume_id}"),
+        ))
     }
 }
 
@@ -683,86 +800,38 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         backend_class: &str,
         locator: &str,
-        _options: HashMap<String, String>,
+        options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
-        let operation_id = operation_id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| ChvError::Precondition {
-                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                reason: format!(
-                    "standby open for volume {volume_id} requires a non-empty operation id"
-                ),
-            })?;
-        if backend_class != "nfs" {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
-                reason: format!(
-                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
-                ),
-            });
-        }
-        if !*self.volume_lease_authority_configured.lock().unwrap() {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                reason: format!(
-                    "standby open for volume {volume_id} requires a configured volume lease authority"
-                ),
-            });
-        }
-        if let Some(error) = self
-            .next_standby_open_authority_error
-            .lock()
-            .unwrap()
-            .take()
-        {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                reason: format!(
-                    "standby ticket verification failed for volume {volume_id}: {error}"
-                ),
-            });
-        }
-        let existing = self.standby_hints.lock().unwrap().get(volume_id).copied();
-        if matches!(
-            existing,
-            Some(
-                MockStandbyHintState::ForeignPrepared
-                    | MockStandbyHintState::ForeignActive
-                    | MockStandbyHintState::PreparedRefusalMismatch
-                    | MockStandbyHintState::PreparedGrantMismatch
-            )
-        ) {
-            return Err(ChvError::Precondition {
-                code: "MIGRATION_LEASE_CONFLICT".to_string(),
-                reason: format!(
-                    "standby ticket verification failed for volume {volume_id}: cached handoff ticket is not valid for this node"
-                ),
-            });
-        }
-        if let Some(error) = self.next_standby_open_error.lock().unwrap().take() {
-            return Err(error);
-        }
-        self.begin_step("standby_open")?;
-        let pause_key = self.next_step_key("standby_open");
-        self.record("standby_open", volume_id);
-        self.standby_open_calls.lock().unwrap().push((
-            volume_id.to_string(),
-            backend_class.to_string(),
-            locator.to_string(),
-            Some(operation_id.to_string()),
-        ));
-        self.standby_hints
-            .lock()
-            .unwrap()
-            .insert(volume_id.to_string(), MockStandbyHintState::Prepared);
-        self.pause_if_step(&pause_key).await;
-        Ok((
-            volume_id.to_string(),
-            format!("standby-handle-{volume_id}"),
-            format!("/dev/mock/{volume_id}"),
-        ))
+        self.open_volume_standby_inner(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    async fn open_volume_standby_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        self.open_volume_standby_inner(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            attachment_id,
+        )
+        .await
     }
 
     async fn promote_standby_volume(
@@ -887,11 +956,15 @@ impl HostResourceController for MockHostResourceController {
         &self,
         volume_id: &str,
         _vm_id: &str,
-        _attachment_handle: &str,
+        attachment_handle: &str,
         _operation_id: Option<&str>,
     ) -> Result<(String, String), ChvError> {
         self.begin_step("attach")?;
         self.record("attach", volume_id);
+        self.attach_volume_handles
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), attachment_handle.to_string()));
         Ok(("block".to_string(), format!("/dev/mock/{volume_id}")))
     }
 
@@ -3927,6 +4000,79 @@ mod tests {
                 .get("vol-0")
                 .unwrap(),
             MockStandbyHintState::Prepared
+        );
+        assert_eq!(
+            controller
+                .standby_open_attachment_ids
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![("vol-0".to_string(), None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_open_with_attachment_records_explicit_identity_and_returns_it() {
+        let controller = MockHostResourceController::new();
+        let options = HashMap::new();
+
+        let (_, handle, _) = controller
+            .open_volume_standby_with_attachment(
+                "vol-0",
+                "nfs",
+                "/mnt/chv-shared/vol-0.img",
+                options.clone(),
+                Some("op-open"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("explicit-id standby open succeeds");
+        assert_eq!(
+            handle, "disk-shared-7",
+            "explicit standby open must return the explicit protocol handle"
+        );
+        assert_eq!(
+            controller
+                .standby_open_attachment_ids
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![("vol-0".to_string(), Some("disk-shared-7".to_string()))]
+        );
+        assert_eq!(
+            controller.standby_open_calls.lock().unwrap().clone(),
+            vec![(
+                "vol-0".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-0.img".to_string(),
+                Some("op-open".to_string()),
+            )]
+        );
+
+        controller.set_standby_hint("vol-0", MockStandbyHintState::Missing);
+        controller.return_next_open_attachment_handle("standby-returned-handle");
+        let (_, returned, _) = controller
+            .open_volume_standby_with_attachment(
+                "vol-0",
+                "nfs",
+                "/mnt/chv-shared/vol-0.img",
+                options,
+                Some("op-open-2"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("explicit-id standby open with handle override succeeds");
+        assert_eq!(returned, "standby-returned-handle");
+        assert_eq!(
+            controller
+                .standby_open_attachment_ids
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![
+                ("vol-0".to_string(), Some("disk-shared-7".to_string())),
+                ("vol-0".to_string(), Some("disk-shared-7".to_string())),
+            ]
         );
     }
 

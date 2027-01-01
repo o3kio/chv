@@ -906,6 +906,37 @@ pub trait HostResourceController: Send + Sync + 'static {
         })
     }
 
+    /// Open one migration-destination standby volume under a verified
+    /// `handoff_prepare` ticket with an optional explicit protocol session
+    /// identity (the destination definition's durable `attachment_id`).
+    ///
+    /// Implementations MUST preserve every [`Self::open_volume_standby`]
+    /// guarantee (`standby=true`, no write lease grant, prepared-ticket
+    /// verification and release-on-failure) while using `attachment_id` as
+    /// the explicit stord session identity so replay matches the source's
+    /// create/attach session. The default fails closed for an explicit
+    /// identity so legacy controllers can never silently drop it; `None`
+    /// delegates to the historical standby open unchanged.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_volume_standby_with_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        if attachment_id.is_some() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: "standby migration volume opens with an explicit attachment identity are not supported by this host resource controller".to_string(),
+            });
+        }
+        self.open_volume_standby(volume_id, backend_class, locator, options, operation_id)
+            .await
+    }
+
     /// Observe control-plane activation by retrying a write acquire for a
     /// prepared standby volume and promoting it once to the handed-off epoch.
     /// Returns `Ok(true)` only when CP activation was observed/promoted and
@@ -1268,5 +1299,281 @@ mod tests {
         // never fail on evidence retention).
         rotate_console_log(dir.path()).await.unwrap();
         assert!(!vm_console_log_last(dir.path()).exists());
+    }
+
+    type StandbyDefaultCall = (
+        String,
+        String,
+        String,
+        HashMap<String, String>,
+        Option<String>,
+    );
+
+    #[derive(Default)]
+    struct StandbyDefaultProbe {
+        standby_calls: std::sync::Mutex<Vec<StandbyDefaultCall>>,
+    }
+
+    fn unsupported_stub<T>() -> Result<T, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "unused HostResourceController stub in standby default test".to_string(),
+        })
+    }
+
+    #[async_trait]
+    impl HostResourceController for StandbyDefaultProbe {
+        async fn provision_volume(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: HashMap<String, String>,
+            _size_bytes: u64,
+            _operation_id: Option<&str>,
+        ) -> Result<ProvisionedVolume, ChvError> {
+            unsupported_stub()
+        }
+
+        async fn resize_volume(&self, _request: VolumeResizeRequest) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn open_volume(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _read_only: bool,
+            _options: HashMap<String, String>,
+            _operation_id: Option<&str>,
+        ) -> Result<(String, String, String), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn attach_volume_to_vm(
+            &self,
+            _volume_id: &str,
+            _vm_id: &str,
+            _attachment_handle: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(String, String), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn detach_volume_from_vm(
+            &self,
+            _volume_id: &str,
+            _vm_id: &str,
+            _force: bool,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn close_volume(
+            &self,
+            _volume_id: &str,
+            _attachment_handle: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn close_detached_volume_sessions(
+            &self,
+            _volume_id: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<usize, ChvError> {
+            unsupported_stub()
+        }
+
+        async fn prepare_volume_snapshot(
+            &self,
+            _volume_id: &str,
+            _snapshot_name: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn delete_volume_snapshot(
+            &self,
+            _volume_id: &str,
+            _snapshot_name: &str,
+            _operation_id: Option<&str>,
+            _expected_generation: Option<u64>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn restore_volume_snapshot(
+            &self,
+            _volume_id: &str,
+            _snapshot_name: &str,
+            _operation_id: Option<&str>,
+            _expected_generation: Option<u64>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn prepare_volume_clone(
+            &self,
+            _source_volume_id: &str,
+            _clone_name: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn destroy_volume(
+            &self,
+            _volume_id: &str,
+            _backend_class: &str,
+            _locator: &str,
+            _options: HashMap<String, String>,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn ensure_network_topology(
+            &self,
+            _network_id: &str,
+            _bridge_name: &str,
+            _subnet_cidr: &str,
+            _gateway_ip: &str,
+            _l2: Option<&NetworkL2Spec>,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn set_firewall_policy(
+            &self,
+            _network_id: &str,
+            _policy_version: &str,
+            _policy_json: &[u8],
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn delete_network_topology(
+            &self,
+            _network_id: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn attach_vm_nic(
+            &self,
+            _nic_id: &str,
+            _vm_id: &str,
+            _network_id: &str,
+            _mac_address: &str,
+            _ip_address: &str,
+            _multi_queue: bool,
+            _operation_id: Option<&str>,
+        ) -> Result<VmNicAttachResult, ChvError> {
+            unsupported_stub()
+        }
+
+        async fn detach_vm_nic(
+            &self,
+            _nic_id: &str,
+            _vm_id: &str,
+            _network_id: &str,
+            _mac_address: &str,
+            _operation_id: Option<&str>,
+        ) -> Result<(), ChvError> {
+            unsupported_stub()
+        }
+
+        async fn open_volume_standby(
+            &self,
+            volume_id: &str,
+            backend_class: &str,
+            locator: &str,
+            options: HashMap<String, String>,
+            operation_id: Option<&str>,
+        ) -> Result<(String, String, String), ChvError> {
+            self.standby_calls.lock().unwrap().push((
+                volume_id.to_string(),
+                backend_class.to_string(),
+                locator.to_string(),
+                options,
+                operation_id.map(str::to_string),
+            ));
+            Ok((
+                volume_id.to_string(),
+                format!("handle-{volume_id}"),
+                format!("/exports/{volume_id}"),
+            ))
+        }
+    }
+
+    /// #1396: legacy controllers that only implement the historical standby
+    /// open must fail closed for an explicit attachment identity and must not
+    /// silently drop it, while `None` delegates unchanged.
+    #[tokio::test]
+    async fn open_volume_standby_with_attachment_default_refuses_explicit_id_and_delegates_none() {
+        let controller = StandbyDefaultProbe::default();
+        let options = HashMap::from([("image_type".to_string(), "raw".to_string())]);
+        let error = controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options.clone(),
+                Some("op-standby-explicit"),
+                Some("disk-explicit-1"),
+            )
+            .await
+            .expect_err("default explicit-id standby open must fail closed");
+        match error {
+            ChvError::Precondition { code, reason } => {
+                assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+                assert!(
+                    reason.contains("explicit attachment identity"),
+                    "refusal must name the unsupported explicit identity: {reason}"
+                );
+            }
+            other => panic!("expected typed Precondition refusal, got {other:?}"),
+        }
+        assert!(
+            controller.standby_calls.lock().unwrap().is_empty(),
+            "explicit refusal must happen before delegating to the legacy standby open"
+        );
+
+        let opened = controller
+            .open_volume_standby_with_attachment(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options.clone(),
+                Some("op-standby-none"),
+                None,
+            )
+            .await
+            .expect("None attachment identity must delegate to the legacy standby open");
+        assert_eq!(
+            opened,
+            (
+                "vol-1".to_string(),
+                "handle-vol-1".to_string(),
+                "/exports/vol-1".to_string()
+            )
+        );
+        assert_eq!(
+            controller.standby_calls.lock().unwrap().as_slice(),
+            &[(
+                "vol-1".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-1.img".to_string(),
+                options,
+                Some("op-standby-none".to_string()),
+            )]
+        );
     }
 }
