@@ -551,6 +551,71 @@ else
     echo "SKIP: openssl is not installed; node cert/token/JWT ordering cases need a bootstrap cert." >&2
 fi
 
+# A control-plane-only role install must provision the pinned firmware before
+# starting the control plane: chv-controlplane registers that artifact's
+# content identity for v1 boot admission. Without it, a clean role install
+# leaves boot_firmware_artifacts empty, logs a startup warning, and fails every
+# firmware VM create closed with BOOT_ARTIFACT_UNAVAILABLE (found by the #1396
+# clean-baseline campaign). Exercise main() with network/service/destructive
+# steps stubbed and assert the exact provisioning order.
+cp_fw_case="${guard_tmp}/cp-firmware-provisioning"
+mkdir -p "${cp_fw_case}"
+cp_fw_marker="${cp_fw_case}/calls"
+set +e
+cp_fw_out="$(
+    id() { if [ "$1" = "-u" ]; then printf '0\n'; else command id "$@"; fi; }
+    # shellcheck source=/dev/null
+    source "${INSTALL}" --role=control-plane --control-plane-address 192.0.2.12 >/dev/null 2>&1
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    preflight_control_plane_role() { printf 'preflight_control_plane_role\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    prepare_control_plane_role() { printf 'prepare_control_plane_role\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    install_dependencies() { printf 'install_dependencies\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    setup_user_and_dirs() { printf 'setup_user_and_dirs\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    resolve_version() { printf 'resolve_version\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    download_release() { printf 'download_release\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    prepare_role_reinstall() { printf 'prepare_role_reinstall\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    install_role_binaries() { printf 'install_role_binaries\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    copy_firmware() { printf 'copy_firmware\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    download_firmware() { printf 'download_firmware\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    install_control_plane_role() { printf 'install_control_plane_role\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    install_cloud_hypervisor() { printf 'install_cloud_hypervisor\n' >> "${cp_fw_marker}"; }
+    # shellcheck disable=SC2317  # invoked indirectly by main.
+    is_node_join_mode() { return 1; }
+    main
+)" 2>&1
+cp_fw_status=$?
+set -e
+if [ "${cp_fw_status}" -ne 0 ]; then
+    FAIL "control-plane role provisioning harness failed with ${cp_fw_status}; output: ${cp_fw_out}"
+fi
+cp_fw_prev=0
+for cp_fw_step in setup_user_and_dirs copy_firmware download_firmware install_control_plane_role; do
+    cp_fw_count="$(grep -cxF -- "${cp_fw_step}" "${cp_fw_marker}" 2>/dev/null || true)"
+    if [ "${cp_fw_count}" -ne 1 ]; then
+        FAIL "control-plane role flow did not invoke ${cp_fw_step} exactly once (count=${cp_fw_count}); calls: $(tr '\n' ' ' < "${cp_fw_marker}")"
+        continue
+    fi
+    cp_fw_line="$(grep -nxF -- "${cp_fw_step}" "${cp_fw_marker}" | cut -d: -f1)"
+    if [ "${cp_fw_line}" -le "${cp_fw_prev}" ]; then
+        FAIL "control-plane role flow invoked ${cp_fw_step} out of order; calls: $(tr '\n' ' ' < "${cp_fw_marker}")"
+    fi
+    cp_fw_prev="${cp_fw_line}"
+done
+if grep -qxF 'install_cloud_hypervisor' "${cp_fw_marker}" 2>/dev/null; then
+    FAIL "control-plane role unexpectedly invoked install_cloud_hypervisor"
+fi
+
 # ---------------------------------------------------------------------------
 # Online join input contracts (#1350). Parse-only validation must never open a
 # bundle or token path; join is a fresh-host-only mode mutually exclusive with

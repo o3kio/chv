@@ -5973,6 +5973,13 @@ if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
 
     case "$INSTALL_CHV_ROLE" in
         control-plane)
+            # The control plane registers the configured firmware artifact's
+            # content identity for v1 boot admission; provision the same pinned
+            # firmware as node roles so a clean control-plane-only install does
+            # not start without boot_firmware_artifacts and fail VM creates
+            # closed with BOOT_ARTIFACT_UNAVAILABLE.
+            copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
+            download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
             install_control_plane_role
             ;;
         node)

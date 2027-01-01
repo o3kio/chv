@@ -154,6 +154,12 @@ differs from the all-in-one path:
   reuses `${CHV_CONFIG_DIR}/jwt.secret` from the deployment being destroyed and
   prints a warning. Pass the current control plane's secret explicitly when
   rebuilding.
+- `--role=control-plane` provisions the pinned firmware at
+  `/var/lib/chv/hypervisor-fw` (honouring `INSTALL_CHV_FIRMWARE_OVERRIDE` and
+  writing `/etc/chv/firmware-provenance.json`) before starting the control
+  plane, because `chv-controlplane` registers its content identity for v1
+  firmware boot admission. A clean control-plane-only install without it fails
+  firmware VM creates closed with `BOOT_ARTIFACT_UNAVAILABLE`.
 - `--role=control-plane` installs the nginx edge and proxies
   `/ws/vms/{node_id}/{vm_id}/console` unchanged to the BFF on
   `127.0.0.1:8080`; no per-node `$ws_backend` `IP:8444` entries are required

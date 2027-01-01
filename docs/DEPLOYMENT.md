@@ -166,8 +166,12 @@ shared keys (such as `console_jwt` and the legacy single-host compatibility
 configured in this file: the control plane mints them automatically at
 enrollment/rotation, stores them encrypted in `node_agent_credentials`, and the
 agent persists its own in the mode-0600 identity-generation file
-`node-credential.json`. It does not install Cloud Hypervisor, base images, or a
-default network.
+`node-credential.json`. It provisions the pinned Cloud Hypervisor edk2 UEFI
+firmware at `/var/lib/chv/hypervisor-fw` (with root-owned
+`/etc/chv/firmware-provenance.json`), because `chv-controlplane` registers that
+artifact's content identity for v1 firmware boot admission; without it, VM
+creates fail closed with `BOOT_ARTIFACT_UNAVAILABLE`. It does not install
+Cloud Hypervisor, base images, or a default network.
 
 The role host also gets the default D7 TLS edge: nginx on `:443` (`:80`
 redirects to HTTPS, HSTS is emitted, and `CHV_COOKIE_SECURE=1` is written to
