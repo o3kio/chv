@@ -751,11 +751,12 @@ fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 }
 
 /// Normalize an optional explicit attachment identity: blank/whitespace-only
-/// values are absent, matching the legacy no-identity path.
+/// values are absent, matching the legacy no-identity path; any nonblank
+/// identity is preserved verbatim because stord addresses the session by its
+/// exact attachment id.
 fn normalize_attachment_id(attachment_id: Option<&str>) -> Option<String> {
     attachment_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
 }
 
@@ -6594,9 +6595,9 @@ mod tests {
     }
 
     /// #1396: reserving a prepared ticket with an explicit attachment identity
-    /// persists the normalized id on the hint, preserves it on a same-ticket
-    /// replay, and legacy promotion/verification resolves it without a caller
-    /// argument (the renewal-worker path).
+    /// persists the exact id on the hint, preserves it on a same-ticket replay,
+    /// and legacy promotion/verification resolves it without a caller argument
+    /// (the renewal-worker path).
     #[tokio::test]
     async fn prepared_hint_explicit_attachment_id_drives_promotion_and_reverification() {
         let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
@@ -6604,7 +6605,7 @@ mod tests {
         *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
         let witness = Arc::new(MockWitness::default());
         let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
-        let explicit_attachment_id = "disk-shared-7";
+        let explicit_attachment_id = " disk-shared-7 ";
 
         let reserved = manager
             .reserve_handoff_prepare_with_options_and_attachment(
@@ -6613,14 +6614,14 @@ mod tests {
                 nfs_locator(),
                 &HashMap::new(),
                 "op-prepare",
-                Some("  disk-shared-7  "),
+                Some(explicit_attachment_id),
             )
             .await
             .expect("reserved prepared ticket");
         assert_eq!(
             reserved.attachment_id.as_deref(),
             Some(explicit_attachment_id),
-            "the prepared hint stores the normalized explicit id"
+            "a nonblank explicit id must be stored verbatim and not trimmed"
         );
         assert_eq!(
             cache
