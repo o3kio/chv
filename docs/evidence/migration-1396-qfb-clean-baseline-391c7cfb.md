@@ -36,8 +36,9 @@ change the closure ledger, or claim a new issue closure.
 `/tmp/opencode/qual-clean-1396-20270101/` (root mode `700`). Clean lab root:
 `/tmp/opencode/lab-qfb-fixed2-20270101/` (root mode `700`). Both roots contain
 secret material and must not be distributed. This Markdown document contains no
-secret values. Failed-attempt directories and old roots are preserved
-unmodified; evidence was never transferred between roots.
+secret values. Failed-attempt directories and prior lab roots are preserved;
+this campaign did not edit their files, and evidence was never transferred
+between roots.
 
 ## 1. Truth, safety, and stop conditions
 
@@ -68,10 +69,18 @@ unmodified; evidence was never transferred between roots.
   stopped and its links removed before attempt 03 launched
   (`attempts/03-fixed-candidate-migration-ready/00-context/`), with its root
   preserved. An unrelated external `q1` lab on disjoint subnets/MACs was also
-  present on the host during the attempt-03 window and is recorded unchanged
-  in the host guard; this campaign never used or modified it. Attempt 03 used
-  only its own fresh root, role installs, DBs, and networks; no host-wide
-  single-lab exclusivity claim is made.
+  present during the attempt-03 window. At 19:40:32Z, during attempt 03's live
+  run (before the first migration completed at 19:40:49Z), this campaign's
+  stop operation terminated the `q1` node processes/tunnel and deleted its
+  bridges/taps, interrupting the concurrent external `q1` qualification
+  session; per that session's preserved incident record, three nested `q1`
+  qualification VMs did not survive and `q1` was externally recovered. This
+  campaign did not modify `q1` files/DB/config/evidence root, but it did cause
+  cross-lab runtime disruption; no `q1` isolation/unchanged/continuity claim
+  is made. The stop record is preserved at `qfb/unused-q1-lab-stop.txt`.
+  Attempt-03 QFB VMs/links were not targeted and the run continued to
+  completion. Attempt 03 used only its own fresh root, role installs, DBs, and
+  networks; no host-wide single-lab exclusivity claim is made.
 
 ## 2. Environment, baseline, artifacts, and host guards
 
@@ -90,7 +99,7 @@ unmodified; evidence was never transferred between roots.
 | Firmware provisioning | CP-only install on node2 produced `pin_match: true` provenance and `/var/lib/chv/hypervisor-fw` 4,194,304 bytes sha256 `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`; node1/node3 role installs produced the same pinned firmware; CP startup logged registered firmware boot artifact and boot create used firmware mode |
 | Migration TLS | Fresh migration PKI; CP and node1/node3 migration TLS state `READY`; CA fingerprint `18:83:5C:36:01:CC:FB:51:4E:C5:CB:52:CE:02:CB:B7:68:20:51:A7:8A:1F:A3:0B:7F:B4:16:2C:C7:0D:F9:9D`; dedicated migration signing secret loaded (`migration authorization minting enabled`); stord receiver mTLS required on `10.79.0.11:50052` and `10.79.0.13:50052` |
 | Network / storage | Fresh network `aacf5fb46ac3f6811272476c37692905` (`qfb-mig-120`, VLAN 120, uplink `bond0`, CIDR `10.79.120.0/24`, bridge `br-aacf5fb4e4f0`); NFS export `192.168.128.13:/srv/chv-export` mounted on node1/node3 with `fsid=0000000000000000`, probe/freshness checks passed; VLAN teardown/readd checks passed during provisioning |
-| Prestate / host guard | `live/01-prestate/prestate.txt` (19:36:25Z) and `live/01-prestate/host-guard-prestate.txt` (19:36:28Z) record verified worktree `391c7cfb`/tree `606275a3...`, CP empty VM/volume/migration state, node DBs empty/absent, no attempt-03 VM/staging/process state, and NFS/VLAN ready; host guard records pre-existing legacy host services and separate `q1` lab processes; legacy host services remained unchanged at the final guard; prestate source hashes in section 8 |
+| Prestate / host guard | `live/01-prestate/prestate.txt` (19:36:25Z) and `live/01-prestate/host-guard-prestate.txt` (19:36:28Z) record verified worktree `391c7cfb`/tree `606275a3...`, CP empty VM/volume/migration state, node DBs empty/absent, no attempt-03 VM/staging/process state, and NFS/VLAN ready; host guard prestate records pre-existing legacy host services and separate `q1` lab processes; final guard records `q1` processes/links absent after this campaign's 19:40:32Z stop and legacy host services unchanged; prestate source hashes in section 8 |
 | Final host guard / security capture | `live/10-host-guard-final/host-guard-final.txt` (19:42:47Z); `live/08-final-security-capture/capture.txt` (19:42:31Z); `live/07-post-stability/post-stability.txt` (19:42:24Z); config comparison `live/09-config-prepost-check/config-prepost-comparison.txt` (19:42:40Z, 7 config hashes checked, 0 mismatches, PASS) |
 | Secret scans | Pre-live prescan PASS: 60 required sources loaded, 47 secret values checked, 362 files / 2,262,532 bytes, 0 hits. Final raw scan PASS: 60/60 sources loaded, 47 values checked, 533 files / 3,030,617 bytes, 0 exact hits, 0 PEM marker files, 0 `jwt_secret` assignment files. Archive-aware scan PASS: same raw counts, 0 archives inspected, 0 archive secret-bearing files (values/contents never printed). |
 
@@ -130,7 +139,12 @@ unmodified; evidence was never transferred between roots.
 - `docs/DEPLOYMENT.md` and `docs/install/installer-reference.md` document the
   control-plane firmware provisioning and fail-closed consequence.
 - Targeted verification: `bash tests/scripts/install-role-negative.sh`
-  exited `0` with `install role negative test passed.`
+  exited `0` with `install role negative test passed.` The actual preserved
+  run log (`qfb/post-review-verification/install-role-negative/`, captured
+  20:28:47Z..20:28:49Z at evidence commit `5843b228`, code commit `391c7cfb`
+  / tree `606275a3...`, clean worktree, `exit_code=0`) is recorded
+  post-review after an earlier independent review noted that the pre-review
+  targeted invocation had not been saved as a log.
 
 ### 3.3 Attempt 02 — fixed candidate, preserved provisioning/config failure
 
@@ -138,19 +152,24 @@ unmodified; evidence was never transferred between roots.
   `/tmp/opencode/lab-qfb-fixed-20270101`. The fixed CP-only install verified
   `/var/lib/chv/hypervisor-fw`, provenance `pin_match: true`, and one
   `boot_firmware_artifacts` row; worker role installs exited `0`.
-- Attempt 02's live migration start failed with HTTP 409
-  `MIGRATION_TLS_MATERIAL_MISSING` before VM creation/migration sequence
-  completion. Diagnosis was campaign provisioning/config ordering and
-  incomplete migration material setup, not a product defect; no product code
-  change was made between attempts 02 and 03. Evidence is preserved under
-  `attempts/02-fixed-candidate/` (including
+- VM creation in attempt 02 succeeded first: HTTP `200`, VM
+  `584f39b862753d424a145cecd36d44f9`, volume
+  `03d3819852fa68ea04a7166e444865a1`, lease id `1`, Running on node1. Then
+  migration start failed with HTTP 409 `MIGRATION_TLS_MATERIAL_MISSING`
+  before any migration was created. Diagnosis was campaign
+  provisioning/config ordering and incomplete migration material setup, not a
+  product defect; no product code change was made between attempts 02 and 03.
+  Evidence is preserved under `attempts/02-fixed-candidate/` (including
+  `live/01a-create-vm-node1/` and
   `live/02-migrate-node1-to-node3/10-start.stderr`).
 - The attempt 02 lab was stopped gracefully after evidence preservation and
   its root preserved; old `tap-qfb-*`/`br-qfb-*` links were removed
   (`attempts/03-fixed-candidate-migration-ready/00-context/`). `q1` lab
-  links/VM/tunnel were left untouched by that cleanup; a later 19:40:32Z stop
-  record exists, but an external session restarted and continued using that
-  root (section 6).
+  links/VM/tunnel were left untouched by that attempt-02 cleanup. At
+  19:40:32Z, during attempt 03's live window, this campaign's stop record at
+  `qfb/unused-q1-lab-stop.txt` terminated the `q1` VMs/tunnel and deleted
+  `q1` links, interrupting the concurrent external `q1` session; that session
+  later externally recovered/restarted it (section 6).
 
 ### 3.4 Attempt 03 — fresh clean lab, corrected provisioning, passing live run
 
@@ -299,7 +318,10 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
 ## 5. Gates and build verification
 
 - Targeted test: `bash tests/scripts/install-role-negative.sh` exited `0`
-  (`install role negative test passed.`).
+  (`install role negative test passed.`); post-review preserved log at
+  `qfb/post-review-verification/install-role-negative/output.log` and
+  `meta.txt` (code commit `391c7cfb`, evidence commit `5843b228`, clean
+  worktree, 20:28:47Z..20:28:49Z).
 - Full repository gates on `391c7cfb` in
   `/tmp/opencode/qual-clean-1396-20270101/qfb/gates-391c7cfb/`:
   - `cargo fmt --all --check` exit `0` (19:51:32Z..19:51:40Z)
@@ -311,18 +333,29 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
   trusted worktree path `/root/git/q1396` at the same commit/tree: exit `0`,
   `8334` tests passed, `34` skipped, recorded 2027-01-01T20:08:47Z..20:14:09Z
   in `qfb/gates-391c7cfb-short-path/nextest-workspace.log` and `.meta`.
-- Long-path worktree nextest attempts failed only on the environment
-  `AF_UNIX` `SUN_LEN` path limit (`"path must be shorter than SUN_LEN"`), not
-  on product tests; their logs are preserved under
-  `qfb/gates-391c7cfb/` and `qfb/gates-391c7cfb-trusted-path/`. The passing
-  short-path run used the identical commit/tree and workspace lockfile.
+- Long-path `/tmp` worktree nextest attempt failed `15` of `8334` tests
+  (`8319` passed, `34` skipped): `12` `UnsafePath` panics in
+  `linux_observation::tests`, `1` assertion failure in
+  `process::tests::adopted_vm_handle_revalidates_successfully`, and `2`
+  `AF_UNIX` `SUN_LEN` failures (`"path must be shorter than SUN_LEN"`). The
+  13 path-trust failures come from tests creating `TempDir` under the worktree
+  `/tmp/opencode/chv-qfb-1396-batch` (an ancestor under mode `1777` `/tmp`
+  rejected by `require_trusted_directory`), not product regressions. A longer
+  trusted-path worktree `/root/git/chv-qfb-gates-391c7cfb` still failed the
+  same `2` `SUN_LEN` tests (`8332` passed, `2` failed, `34` skipped); the
+  shortest worktree `/root/git/q1396` (path length `15`) passed all `8334`
+  tests. Logs are preserved under `qfb/gates-391c7cfb/`,
+  `qfb/gates-391c7cfb-trusted-path/`, and
+  `qfb/gates-391c7cfb-short-path/`; all runs used the identical
+  commit/tree and workspace lockfile.
 - UI build: Node `v22.17.0` / npm `10.9.2` build passed exit `0`
-  (`qfb/gates-391c7cfb-short-path/ui-build.log` and `.meta`, 20:14:13Z..20:14:28Z);
-  host default Node `v18.19.1` attempt failed and is preserved under
-  `qfb/build-attempt1-node18/` and `qfb/gates-391c7cfb-short-path/ui-build.meta`
-  notes.
-- Documentation checks on the finished batch head: `make docs-check` and
-  `git diff --check` exited `0` after adding this evidence document.
+  (`qfb/gates-391c7cfb-short-path/ui-build.log`, `ui-build.meta`, and
+  `ui-build.context.txt`, 20:14:13Z..20:14:28Z); host default Node `v18.19.1`
+  attempt failed (`ui_exit=1`) and is preserved under
+  `qfb/build-attempt1-node18/` and recorded in `qfb/00-build-metadata.txt`.
+- Documentation checks on the finished batch head: post-review `make docs-check`
+  and staged `git diff --cached --check` exited `0` after correcting this
+  evidence document (`qfb/post-review-verification/docs-check/check.log`).
 
 ## 6. Security, seccomp, TLS, host guard, and secret posture
 
@@ -360,22 +393,37 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
 - **Secret scans and quarantine:** pre-live prescan, final raw scan, and
   archive-aware scan all passed with 60 required secret sources loaded, 47
   secret values checked (values never printed), 0 secret hits, and 0
-  archive warnings/flags. Raw evidence and lab roots are mode `700`,
-  secret-bearing, quarantined, and never distributed; this Markdown contains
+  archive warnings/flags. The current evidence root
+  `/tmp/opencode/qual-clean-1396-20270101`, attempt-03 lab root
+  `/tmp/opencode/lab-qfb-fixed2-20270101`, and `/tmp/opencode/lab-q1-20270101`
+  are mode `700`; preserved earlier lab roots
+  `/tmp/opencode/lab-qfb-fixed-20270101` (attempt 02) and
+  `/tmp/opencode/lab-clean-1396-20270101` (attempt 01) are mode `755` with
+  `secrets/` subdirectories mode `700`. Secret-bearing material is kept in
+  restricted `secrets/` paths and never distributed; this Markdown contains
   no secret values.
-- **Prior/parallel lab isolation and stop:** the old failed fixed-candidate
+- **Prior/parallel lab handling and stop:** the old failed fixed-candidate
   attempt-02 lab was stopped at 19:12:55Z..19:13:28Z before attempt 03 and its
   links removed; its root is preserved untouched
   (`attempts/03-fixed-candidate-migration-ready/00-context/`). An unrelated
-  external `q1` lab on disjoint subnets/MACs was present during the attempt-03
-  window and recorded unchanged in the host guard; this campaign did not use
-  or modify its root, evidence, or links. A `q1` stop record at 19:40:32Z is
-  preserved at `qfb/unused-q1-lab-stop.txt`, but an external session later
-  restarted and continued using that root; no host-wide single-lab exclusivity
-  or `q1`-stopped claim is made. After all attempt-03 live evidence,
+  concurrent external `q1` lab on disjoint subnets/MACs was live during the
+  attempt-03 window. At 19:40:32Z this campaign's stop operation at
+  `qfb/unused-q1-lab-stop.txt` terminated all three `q1` node processes
+  (`3013025`, `3013028`, `3013033`) and tunnel (`3052002`), deleted all three
+  `br-q1-*` bridges and nine `tap-q1-*` links, and recorded
+  `remaining_q1_links=0` while preserving all `12` `qfb` links. The record's
+  `unused`/`idle` label was inaccurate: it interrupted an active external
+  `q1` qualification session. That session's preserved incident
+  record (`/tmp/opencode/qual-w13-q1-1efaf7d0-20270101/attempts/07-live-q1-matrix/incident-20270101T1940Z-external-lab-stop/README.md`)
+  states that three nested `q1` qualification VMs did not survive the stop,
+  `q1` qcow2 files passed `qemu-img check`, and the external owner recovered
+  the lab. This campaign did not edit `q1` files/DB/config/evidence root and
+  no evidence was transferred, but the cross-lab runtime disruption is
+  explicitly disclosed; no host-wide single-lab exclusivity or `q1`
+  continuity/unchanged claim is made. After all attempt-03 live evidence,
   deterministic tests, and gates were captured, the attempt-03 lab VMs and
   tunnel were stopped at 20:20:13Z..20:20:38Z and only `qfb` links were removed,
-  leaving `q1` links intact; its root is preserved
+  leaving externally recreated `q1` links (`12`) intact; its root is preserved
   (`qfb/attempt-03-lab-stop.txt`, a non-secret operational record added after
   the 19:43Z scans). Host legacy services remained unchanged.
 
@@ -392,7 +440,9 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
   - `attempts/14-negative-refusal-deterministic-tests-391c7cfb/`: preserved
     failed r1 harness run; sibling `...-r2/` is the passing run.
   - `qfb/gates-391c7cfb/`, `qfb/gates-391c7cfb-trusted-path/`: preserved
-    long-path SUN_LEN nextest environment failures; short-path run passed.
+    long-path `/tmp` nextest environment/path failures (`13` path-trust plus
+    `2` SUN_LEN) and trusted-path SUN_LEN failures; shortest-path run passed
+    all `8334` tests.
   - `qfb/build-attempt1-node18/` and Node22 build logs: preserved UI build
     environment failure and passing run.
   - Script/config snapshots and diffs under
@@ -411,11 +461,14 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
     product stability claim beyond the recorded clean attempt.
   - Attempt 03 lab was fresh and healthy; no old-lab poisoned state repair or
     node exclusion claim is made for this root.
-  - An unrelated external `q1` lab existed on disjoint subnets/MACs during the
-    attempt-03 window and later restarted externally; no host-wide single-lab
-    exclusivity is claimed. Cross-lab isolation rests on disjoint roots,
-    disks, subnets, MACs, and DBs, and no evidence was transferred between
-    roots.
+  - This campaign's `q1` stop at 19:40:32Z interrupted an unrelated concurrent
+    external `q1` qualification session on disjoint subnets/MACs; the `q1`
+    session's preserved incident record states its three nested qualification
+    VMs did not survive and `q1` was externally recovered. This campaign did
+    not edit `q1` files/DB/config/evidence root and no evidence was transferred
+    between roots, but no host-wide single-lab exclusivity, `q1` isolation, or
+    `q1` continuity claim is made. Attempt-03 QFB VMs/links/evidence were not
+    targeted and the run continued to completion.
 - **Explicit non-claims:** this evidence does not qualify W1.3/Q1, `#1246`,
   E07/E08/E09, or any capability; it makes no pin move/advisory closure, no
   `#1262` row adoption, no enablement or release-status change, and no claim
@@ -458,3 +511,5 @@ Key files under `/tmp/opencode/qual-clean-1396-20270101/` (per-directory
 - `qfb/gates-391c7cfb-short-path/ui-build.meta` `50969d5b7388b94e3403bfd8896d1f8b141cd169f9c041a8350ba72dcb104826`
 - `qfb/unused-q1-lab-stop.txt` `5c84aec54182ee73103c43d5866229d1c04da7aeafb51547d2627700e777f2d6`
 - `qfb/attempt-03-lab-stop.txt` `93381ba80922ad8fd6df1cd0d30793f7b3d6e84cfac4f1ae3de8fce9e4ff55e1`
+- `qfb/post-review-verification/install-role-negative/output.log` `3f2260963aa424148d705be11d4e8c79a88de0107b5797fc426114896e227405`
+- `qfb/post-review-verification/install-role-negative/meta.txt` `793f8cfc3120a33660fd0c25ccd38eff145d7e5da0eef1078af02953f1e47c2a`
