@@ -1508,28 +1508,43 @@ impl MigrationRepository {
         send_invoked_at: Option<&str>,
         destination_receiver_ready_at: Option<&str>,
     ) -> Result<bool, StoreError> {
-        if error_message.trim().is_empty() {
+        let canonical_reason = error_message
+            .trim()
+            .strip_prefix("MIGRATION_CUTOVER_UNKNOWN:")
+            .is_some_and(|detail| !detail.trim().is_empty());
+        if !canonical_reason {
             return Err(StoreError::InvalidConfiguration {
-                reason: "Core observed post-boundary park requires an error message".to_string(),
+                reason: "Core observed post-boundary park requires a canonical \
+                         MIGRATION_CUTOVER_UNKNOWN error message"
+                    .to_string(),
             });
         }
-        for (field, value) in [
-            ("send_invoked_at", send_invoked_at),
-            (
-                "destination_receiver_ready_at",
-                destination_receiver_ready_at,
-            ),
-        ] {
-            if let Some(value) = value {
-                if value.trim().is_empty() || chv_common::datetime::parse_rfc3339(value).is_err() {
+        let normalize_timestamp =
+            |field: &str, value: Option<&str>| -> Result<Option<String>, StoreError> {
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                if value.trim().is_empty() {
                     return Err(StoreError::InvalidConfiguration {
                         reason: format!(
                             "Core observed post-boundary {field} must be a valid RFC3339 timestamp"
                         ),
                     });
                 }
-            }
-        }
+                let parsed = chv_common::datetime::parse_rfc3339(value).map_err(|_| {
+                    StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "Core observed post-boundary {field} must be a valid RFC3339 timestamp"
+                        ),
+                    }
+                })?;
+                Ok(Some(chv_common::datetime::format_rfc3339(parsed)))
+            };
+        let send_invoked_at = normalize_timestamp("send_invoked_at", send_invoked_at)?;
+        let destination_receiver_ready_at = normalize_timestamp(
+            "destination_receiver_ready_at",
+            destination_receiver_ready_at,
+        )?;
         let result = sqlx::query(
             r#"UPDATE migrations
                   SET phase = 'NeedsAttention',
@@ -1554,8 +1569,8 @@ impl MigrationRepository {
                   AND phase != 'Completed'"#,
         )
         .bind(error_message)
-        .bind(send_invoked_at)
-        .bind(destination_receiver_ready_at)
+        .bind(send_invoked_at.as_deref())
+        .bind(destination_receiver_ready_at.as_deref())
         .bind(migration_id)
         .execute(&self.pool)
         .await?;
@@ -2887,15 +2902,52 @@ mod tests {
         );
 
         // Supplied timestamps are validated rather than recorded blindly.
+        for bad in ["not-a-timestamp", "2026-01-01T00:00:00"] {
+            assert!(repo
+                .record_core_observed_post_boundary(
+                    "core-observed-needs-attention",
+                    reason,
+                    Some(bad),
+                    None,
+                )
+                .await
+                .is_err());
+        }
+        // Empty or non-canonical error messages are refused.
+        for bad_reason in [
+            "",
+            "observed post-boundary",
+            "MIGRATION_CUTOVER_UNKNOWN",
+            "MIGRATION_CUTOVER_UNKNOWN:",
+        ] {
+            assert!(repo
+                .record_core_observed_post_boundary(
+                    "core-observed-needs-attention",
+                    bad_reason,
+                    None,
+                    None,
+                )
+                .await
+                .is_err());
+        }
+        // Non-UTC RFC3339 timestamps are normalized to the schema's UTC Z
+        // form instead of being stored lexicographically misordered.
+        seed_core_migration(&test_db.pool, "core-observed-offset", "NeedsAttention").await;
         assert!(repo
             .record_core_observed_post_boundary(
-                "core-observed-needs-attention",
+                "core-observed-offset",
                 reason,
-                Some("not-a-timestamp"),
-                None,
+                Some("2026-01-01T02:00:07+02:00"),
+                Some("2026-01-01T05:00:05-05:00"),
             )
             .await
-            .is_err());
+            .unwrap());
+        let row = repo.get("core-observed-offset").await.unwrap().unwrap();
+        assert_eq!(row.send_invoked_at.as_deref(), Some("2026-01-01T00:00:07Z"));
+        assert_eq!(
+            row.destination_receiver_ready_at.as_deref(),
+            Some("2026-01-01T10:00:05Z")
+        );
     }
 
     /// E09 migration `0085` applies to a fresh database (every `TestDb`

@@ -2577,9 +2577,23 @@ impl MigrationReaper {
                 record: fresh,
                 proof,
             }) => {
-                self.park_core_observed_post_boundary(&fresh, &proof)
+                let updated = self
+                    .park_core_observed_post_boundary(&fresh, &proof)
                     .await?;
-                Ok(true)
+                if !updated {
+                    if let Err(release_error) = self
+                        .release_core_pre_send_cleanup_claim(&record.migration_id)
+                        .await
+                    {
+                        warn!(
+                            migration_id = %record.migration_id,
+                            error = %release_error,
+                            "migration reaper: failed to release Core cleanup claim after \
+                             observed post-boundary park lost"
+                        );
+                    }
+                }
+                Ok(updated)
             }
             Ok(CoreCleanupAttempt::Completed { observed_at }) => {
                 let error_message = format!(
@@ -2679,9 +2693,23 @@ impl MigrationReaper {
                             .observe_core_migration_post_boundary_for_fresh(&fresh)
                             .await
                         {
-                            self.park_core_observed_post_boundary(&fresh, &proof)
+                            let updated = self
+                                .park_core_observed_post_boundary(&fresh, &proof)
                                 .await?;
-                            return Ok(true);
+                            if !updated {
+                                if let Err(release_error) = self
+                                    .release_core_pre_send_cleanup_claim(&record.migration_id)
+                                    .await
+                                {
+                                    warn!(
+                                        migration_id = %record.migration_id,
+                                        error = %release_error,
+                                        "migration reaper: failed to release Core cleanup claim \
+                                         after post-failure observed boundary park lost"
+                                    );
+                                }
+                            }
+                            return Ok(updated);
                         }
                     }
                     Ok(None) => {}
@@ -3846,20 +3874,13 @@ fn validated_observation_proves_post_boundary(
             "destination"
         }
         node_proto::MigrationRole::Source => {
+            // Source records carry only source-role markers. Destination
+            // receiver/activation markers on a source observation are not
+            // proof; source proof is its send marker, cutover observation, or
+            // a progressed local phase.
             for (name, value) in [
                 ("send_invoked_at", observed.send_invoked_at.as_str()),
-                ("receiver_ready_at", observed.receiver_ready_at.as_str()),
-                ("receive_started_at", observed.receive_started_at.as_str()),
-                (
-                    "receive_completed_at",
-                    observed.receive_completed_at.as_str(),
-                ),
                 ("cutover_observed_at", observed.cutover_observed_at.as_str()),
-                (
-                    "activation_observed_at",
-                    observed.activation_observed_at.as_str(),
-                ),
-                ("activated_at", observed.activated_at.as_str()),
             ] {
                 if !value.is_empty() {
                     markers.push(name);
@@ -8688,6 +8709,136 @@ mod tests {
             source_server.abort();
             dest_server.abort();
         }
+    }
+
+    #[test]
+    fn post_boundary_classification_is_role_scoped_and_marker_limited() {
+        fn observation(
+            role: proto::MigrationRole,
+            local_phase: cellhv_core_types::MigrationPhase,
+            mutate: impl FnOnce(&mut proto::MigrationObservation),
+        ) -> ValidatedMigrationObservation {
+            let mut observation = proto::MigrationObservation {
+                role: role as i32,
+                local_phase: local_phase.as_str().to_string(),
+                ..Default::default()
+            };
+            mutate(&mut observation);
+            ValidatedMigrationObservation {
+                operation_state: proto::CoreOperationState::Running,
+                operation_error_code: String::new(),
+                operation_error_message: String::new(),
+                observation,
+                local_phase,
+            }
+        }
+
+        // Destination-only markers on a source role are not source proof.
+        let source_with_destination_markers = observation(
+            proto::MigrationRole::Source,
+            cellhv_core_types::MigrationPhase::Prepared,
+            |observation| {
+                observation.receiver_ready_at = "2026-01-01T00:00:01Z".to_string();
+                observation.receive_started_at = "2026-01-01T00:00:02Z".to_string();
+                observation.receive_completed_at = "2026-01-01T00:00:03Z".to_string();
+                observation.activation_observed_at = "2026-01-01T00:00:04Z".to_string();
+                observation.activated_at = "2026-01-01T00:00:05Z".to_string();
+            },
+        );
+        assert_eq!(
+            validated_observation_proves_post_boundary(
+                proto::MigrationRole::Source,
+                &source_with_destination_markers
+            ),
+            None
+        );
+
+        let source_sent = observation(
+            proto::MigrationRole::Source,
+            cellhv_core_types::MigrationPhase::Prepared,
+            |observation| {
+                observation.send_invoked_at = "2026-01-01T00:00:01Z".to_string();
+            },
+        );
+        let proof =
+            validated_observation_proves_post_boundary(proto::MigrationRole::Source, &source_sent)
+                .expect("source send marker is post-boundary proof");
+        assert_eq!(
+            proof.send_invoked_at.as_deref(),
+            Some("2026-01-01T00:00:01Z")
+        );
+        assert_eq!(proof.destination_receiver_ready_at, None);
+
+        let source_cutover = observation(
+            proto::MigrationRole::Source,
+            cellhv_core_types::MigrationPhase::Prepared,
+            |observation| {
+                observation.cutover_observed_at = "2026-01-01T00:00:02Z".to_string();
+            },
+        );
+        assert!(validated_observation_proves_post_boundary(
+            proto::MigrationRole::Source,
+            &source_cutover
+        )
+        .is_some());
+
+        let source_phase = observation(
+            proto::MigrationRole::Source,
+            cellhv_core_types::MigrationPhase::Transferring,
+            |_| {},
+        );
+        assert!(validated_observation_proves_post_boundary(
+            proto::MigrationRole::Source,
+            &source_phase
+        )
+        .is_some());
+
+        // Source-only markers on a destination role are not destination proof.
+        let dest_with_source_marker = observation(
+            proto::MigrationRole::Destination,
+            cellhv_core_types::MigrationPhase::Accepted,
+            |observation| {
+                observation.send_invoked_at = "2026-01-01T00:00:01Z".to_string();
+            },
+        );
+        assert_eq!(
+            validated_observation_proves_post_boundary(
+                proto::MigrationRole::Destination,
+                &dest_with_source_marker
+            ),
+            None
+        );
+
+        let dest_ready = observation(
+            proto::MigrationRole::Destination,
+            cellhv_core_types::MigrationPhase::Accepted,
+            |observation| {
+                observation.receiver_ready_at = "2026-01-01T00:00:03Z".to_string();
+            },
+        );
+        let proof = validated_observation_proves_post_boundary(
+            proto::MigrationRole::Destination,
+            &dest_ready,
+        )
+        .expect("destination receiver-ready marker is post-boundary proof");
+        assert_eq!(
+            proof.destination_receiver_ready_at.as_deref(),
+            Some("2026-01-01T00:00:03Z")
+        );
+        assert_eq!(proof.send_invoked_at, None);
+
+        let unspecified = observation(
+            proto::MigrationRole::Unspecified,
+            cellhv_core_types::MigrationPhase::Transferring,
+            |_| {},
+        );
+        assert_eq!(
+            validated_observation_proves_post_boundary(
+                proto::MigrationRole::Unspecified,
+                &unspecified
+            ),
+            None
+        );
     }
 
     #[tokio::test]
