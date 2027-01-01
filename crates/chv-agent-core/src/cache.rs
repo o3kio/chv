@@ -532,6 +532,14 @@ pub struct LeaseRecordHint {
     /// It grants nothing and is removed without a CP or witness release.
     #[serde(default)]
     pub handed_off: bool,
+    /// #1396: explicit durable protocol attachment identity recorded by a
+    /// destination standby open. The renewal worker and activation
+    /// observation must replay the same stord session during witness
+    /// promotion and later verification. Additive optional field: legacy
+    /// cache JSON without it loads as `None`, and `None` keeps the historical
+    /// serialized shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 /// E09 (ADR-033 §5 step 3, contract §4 rule 7): a source agent's durable
@@ -3666,6 +3674,7 @@ mod tests {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
         cache.save(&path).await.unwrap();
@@ -3695,6 +3704,7 @@ mod tests {
                 options: Default::default(),
                 purpose: LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
         cache.volume_leases.insert(
@@ -3709,6 +3719,7 @@ mod tests {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: true,
+                attachment_id: None,
             },
         );
         cache.save(&path).await.unwrap();
@@ -3731,6 +3742,72 @@ mod tests {
         let legacy: LeaseRecordHint = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.is_prepared());
         assert!(!legacy.handed_off);
+        assert_eq!(legacy.attachment_id, None);
+    }
+
+    /// #1396: the explicit attachment identity persisted on a destination
+    /// prepared hint survives a cache round-trip. Legacy JSON without the
+    /// additive field loads as `None`, and a `None` hint keeps the old
+    /// serialized shape (the key is omitted).
+    #[tokio::test]
+    async fn prepared_lease_hint_explicit_attachment_id_round_trips_additively() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let explicit = LeaseRecordHint {
+            node_id: "node-dest".to_string(),
+            epoch: 8,
+            operation_id: "op-prepare".to_string(),
+            expires_unix_ms: 1_700_000_030_000,
+            backend_class: "nfs".to_string(),
+            locator: "/mnt/chv-shared/vol-explicit.img".to_string(),
+            options: Default::default(),
+            purpose: LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
+            handed_off: false,
+            attachment_id: Some("disk-shared-7".to_string()),
+        };
+        let mut cache = NodeCache::new("node-1");
+        cache
+            .volume_leases
+            .insert("vol-explicit".to_string(), explicit.clone());
+        let mut legacy_shape = explicit.clone();
+        legacy_shape.attachment_id = None;
+        cache
+            .volume_leases
+            .insert("vol-legacy".to_string(), legacy_shape.clone());
+        cache.save(&path).await.unwrap();
+
+        let reloaded = NodeCache::load(&path).await.unwrap();
+        let loaded_explicit = reloaded.volume_leases.get("vol-explicit").unwrap();
+        assert_eq!(
+            loaded_explicit.attachment_id.as_deref(),
+            Some("disk-shared-7")
+        );
+        assert_eq!(
+            reloaded.volume_leases.get("vol-legacy").unwrap(),
+            &legacy_shape
+        );
+
+        let explicit_json = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(
+            explicit_json
+                .get("attachment_id")
+                .and_then(|value| value.as_str()),
+            Some("disk-shared-7")
+        );
+        let none_json = serde_json::to_value(&legacy_shape).unwrap();
+        assert!(
+            !none_json.as_object().unwrap().contains_key("attachment_id"),
+            "a None attachment_id must preserve the historical serialized shape"
+        );
+        let mut legacy_json = explicit_json;
+        assert!(legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("attachment_id")
+            .is_some());
+        let legacy_loaded: LeaseRecordHint = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_loaded.attachment_id, None);
+        assert_eq!(loaded_explicit, &explicit);
     }
 
     /// E07 D-CL1: the per-VM lease fence must survive a save/load cycle so a

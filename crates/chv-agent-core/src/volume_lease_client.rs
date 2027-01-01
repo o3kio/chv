@@ -750,6 +750,15 @@ fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Normalize an optional explicit attachment identity: blank/whitespace-only
+/// values are absent, matching the legacy no-identity path.
+fn normalize_attachment_id(attachment_id: Option<&str>) -> Option<String> {
+    attachment_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 impl std::fmt::Debug for VolumeLeaseManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VolumeLeaseManager")
@@ -921,6 +930,7 @@ impl VolumeLeaseManager {
             options: options.clone(),
             purpose: String::new(),
             handed_off: false,
+            attachment_id: None,
         };
 
         let previous_open = {
@@ -1222,6 +1232,29 @@ impl VolumeLeaseManager {
         options: &HashMap<String, String>,
         operation_id: &str,
     ) -> Result<LeaseRecordHint, ChvError> {
+        self.acquire_handoff_prepare_with_options_and_attachment(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::acquire_handoff_prepare_with_options`] preserving an optional
+    /// explicit durable attachment identity on the prepared hint so every
+    /// later promotion/verification path replays the same stord session.
+    pub async fn acquire_handoff_prepare_with_options_and_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        operation_id: &str,
+        attachment_id: Option<&str>,
+    ) -> Result<LeaseRecordHint, ChvError> {
         self.validate_handoff_prepare_target(volume_id, backend_class)?;
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
@@ -1232,6 +1265,7 @@ impl VolumeLeaseManager {
                 locator,
                 options,
                 operation_id,
+                attachment_id,
             )
             .await
         };
@@ -1260,6 +1294,28 @@ impl VolumeLeaseManager {
         options: &HashMap<String, String>,
         operation_id: &str,
     ) -> Result<LeaseRecordHint, ChvError> {
+        self.reserve_handoff_prepare_with_options_and_attachment(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::reserve_handoff_prepare_with_options`] preserving an optional
+    /// explicit durable attachment identity on the prepared hint.
+    pub async fn reserve_handoff_prepare_with_options_and_attachment(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        operation_id: &str,
+        attachment_id: Option<&str>,
+    ) -> Result<LeaseRecordHint, ChvError> {
         self.validate_handoff_prepare_target(volume_id, backend_class)?;
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
@@ -1271,6 +1327,7 @@ impl VolumeLeaseManager {
                     locator,
                     options,
                     operation_id,
+                    attachment_id,
                 )
                 .await
             {
@@ -1294,6 +1351,7 @@ impl VolumeLeaseManager {
         locator: &str,
         options: &HashMap<String, String>,
         operation_id: &str,
+        attachment_id: Option<&str>,
     ) -> Result<LeaseRecordHint, ChvError> {
         let lease = self
             .authority
@@ -1305,6 +1363,29 @@ impl VolumeLeaseManager {
             )
             .await?;
         let handoff_epoch = self.validate_prepared_lease(&lease, volume_id)?;
+        let previous_hint = {
+            let cache = self.cache.lock().await;
+            cache.volume_leases.get(volume_id).cloned()
+        };
+        let requested_attachment_id = normalize_attachment_id(attachment_id);
+        let replay_attachment_id = previous_hint
+            .as_ref()
+            .filter(|previous| previous.is_prepared() && previous.epoch == handoff_epoch)
+            .and_then(|previous| normalize_attachment_id(previous.attachment_id.as_deref()));
+        if let (Some(requested), Some(existing)) = (&requested_attachment_id, &replay_attachment_id)
+        {
+            if requested != existing {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                    reason: format!(
+                        "prepared handoff ticket for volume {volume_id} at epoch {handoff_epoch} \
+                         is bound to explicit attachment_id '{existing}', refusing duplicate \
+                         standby open with explicit attachment_id '{requested}'"
+                    ),
+                });
+            }
+        }
+        let attachment_id = requested_attachment_id.or(replay_attachment_id);
         let hint = LeaseRecordHint {
             node_id: self.node_id.clone(),
             // The ticket epoch (E+1), not the source's E: this is what the
@@ -1321,10 +1402,7 @@ impl VolumeLeaseManager {
             options: options.clone(),
             purpose: LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
             handed_off: false,
-        };
-        let previous_hint = {
-            let cache = self.cache.lock().await;
-            cache.volume_leases.get(volume_id).cloned()
+            attachment_id,
         };
         let previous_pending_release = lock_unpoisoned(&self.pending_prepared_releases)
             .get(volume_id)
@@ -1626,6 +1704,22 @@ impl VolumeLeaseManager {
         if hint.handed_off {
             return Ok(Promotion::StillPrepared);
         }
+        let requested_attachment_id = normalize_attachment_id(attachment_id);
+        let hint_attachment_id = normalize_attachment_id(hint.attachment_id.as_deref());
+        if let (Some(requested), Some(existing)) = (&requested_attachment_id, &hint_attachment_id) {
+            if requested != existing {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                    reason: format!(
+                        "standby promotion for volume {volume_id} refuses mismatched explicit \
+                         attachment_id: caller requested '{requested}', prepared hint is bound \
+                         to '{existing}'"
+                    ),
+                });
+            }
+        }
+        let effective_attachment_id = requested_attachment_id.or(hint_attachment_id);
+        let attachment_id = effective_attachment_id.as_deref();
         if !hint.is_prepared() {
             if hint.node_id != self.node_id {
                 return Err(promoted_authority_refusal(
@@ -4186,6 +4280,7 @@ mod tests {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             })
         );
         let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
@@ -5796,6 +5891,7 @@ mod tests {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
     }
@@ -6099,6 +6195,7 @@ mod tests {
             options: Default::default(),
             purpose: String::new(),
             handed_off: false,
+            attachment_id: None,
         }
     }
 
@@ -6493,6 +6590,280 @@ mod tests {
                 None,
             ],
             "legacy wrapper must keep sending no explicit attachment id"
+        );
+    }
+
+    /// #1396: reserving a prepared ticket with an explicit attachment identity
+    /// persists the normalized id on the hint, preserves it on a same-ticket
+    /// replay, and legacy promotion/verification resolves it without a caller
+    /// argument (the renewal-worker path).
+    #[tokio::test]
+    async fn prepared_hint_explicit_attachment_id_drives_promotion_and_reverification() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        let explicit_attachment_id = "disk-shared-7";
+
+        let reserved = manager
+            .reserve_handoff_prepare_with_options_and_attachment(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+                Some("  disk-shared-7  "),
+            )
+            .await
+            .expect("reserved prepared ticket");
+        assert_eq!(
+            reserved.attachment_id.as_deref(),
+            Some(explicit_attachment_id),
+            "the prepared hint stores the normalized explicit id"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .and_then(|hint| hint.attachment_id.as_deref()),
+            Some(explicit_attachment_id)
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+
+        // Replaying the same ticket without a caller identity preserves the
+        // durable identity already bound to the live standby open.
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let replayed = manager
+            .reserve_handoff_prepare_with_options_and_attachment(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+                None,
+            )
+            .await
+            .expect("replayed prepared ticket");
+        assert_eq!(
+            replayed.attachment_id.as_deref(),
+            Some(explicit_attachment_id)
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .and_then(|hint| hint.attachment_id.as_deref()),
+            Some(explicit_attachment_id)
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 2);
+
+        let before_mismatch = cache.lock().await.volume_leases.get("vol-1").cloned();
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let mismatch = manager
+            .reserve_handoff_prepare_with_options_and_attachment(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+                Some("disk-shared-8"),
+            )
+            .await
+            .expect_err("a duplicate standby open with a different explicit id must fail closed");
+        assert!(
+            matches!(mismatch, ChvError::Precondition { ref code, .. } if code == "MIGRATION_LEASE_CONFLICT"),
+            "expected typed lease conflict, got {mismatch:?}"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            before_mismatch,
+            "identity mismatch must leave the prepared hint untouched"
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 2);
+
+        // Legacy promotion with no caller identity resolves the hint's id and
+        // keeps it on the promoted write hint for later verification.
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[Some(explicit_attachment_id.to_string())]
+        );
+        let promoted = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint");
+        assert!(!promoted.is_prepared());
+        assert_eq!(
+            promoted.attachment_id.as_deref(),
+            Some(explicit_attachment_id)
+        );
+
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared_with_attachment(
+                    "vol-1",
+                    "op-activate",
+                    Some(explicit_attachment_id),
+                )
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[
+                Some(explicit_attachment_id.to_string()),
+                Some(explicit_attachment_id.to_string()),
+                Some(explicit_attachment_id.to_string()),
+            ],
+            "verification resolves the hint id and accepts a matching caller id"
+        );
+
+        // Acquiring with a whitespace-only identity normalizes it to None.
+        let whitespace_cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let whitespace_authority = Arc::new(MockAuthority::granting(8));
+        *whitespace_authority.acquire_result.lock().unwrap() =
+            Some(Ok(prepared_lease("vol-whitespace", "node-1", 8)));
+        let whitespace_manager = manager_with(
+            whitespace_authority,
+            Arc::new(MockWitness::default()),
+            whitespace_cache.clone(),
+            None,
+        );
+        let whitespace_hint = whitespace_manager
+            .acquire_handoff_prepare_with_options_and_attachment(
+                "vol-whitespace",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+                Some(" \t "),
+            )
+            .await
+            .expect("prepared ticket with blank identity");
+        assert_eq!(whitespace_hint.attachment_id, None);
+        assert_eq!(
+            whitespace_cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-whitespace")
+                .and_then(|hint| hint.attachment_id.clone()),
+            None
+        );
+    }
+
+    /// #1396: caller and hint explicit attachment identities must agree. A
+    /// mismatch fails closed before any witness promotion and leaves the
+    /// prepared hint, open accounting, and authorities untouched.
+    #[tokio::test]
+    async fn promotion_rejects_caller_hint_attachment_mismatch_without_mutation() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        let prepared = manager
+            .acquire_handoff_prepare_with_options_and_attachment(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("prepared ticket");
+        manager.note_prepared_open("vol-1");
+
+        let error = manager
+            .promote_or_verify_prepared_with_attachment(
+                "vol-1",
+                "op-activate",
+                Some("disk-shared-8"),
+            )
+            .await
+            .expect_err("mismatched explicit attachment identity must fail closed");
+        match error {
+            ChvError::Precondition { code, reason } => {
+                assert_eq!(code, "MIGRATION_ACTIVATION_FAILED");
+                assert!(reason.contains("disk-shared-7") && reason.contains("disk-shared-8"));
+            }
+            other => panic!("expected MIGRATION_ACTIVATION_FAILED precondition, got {other:?}"),
+        }
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(prepared.clone()),
+            "a mismatch must not mutate the prepared hint"
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            1,
+            "a mismatch must fail before the promotion acquire"
+        );
+        assert!(witness.promotes.lock().unwrap().is_empty());
+        assert!(witness.promote_attachment_ids.lock().unwrap().is_empty());
+        assert!(witness.releases.lock().unwrap().is_empty());
+        assert!(authority.releases.lock().unwrap().is_empty());
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared_with_attachment(
+                    "vol-1",
+                    "op-activate",
+                    Some("disk-shared-7"),
+                )
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        let promoted = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint");
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        let verify_error = manager
+            .promote_or_verify_prepared_with_attachment(
+                "vol-1",
+                "op-activate",
+                Some("disk-shared-8"),
+            )
+            .await
+            .expect_err("mismatch during re-verification must fail closed");
+        assert!(matches!(
+            verify_error,
+            ChvError::Precondition { ref code, .. } if code == "MIGRATION_ACTIVATION_FAILED"
+        ));
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[Some("disk-shared-7".to_string())],
+            "neither mismatch attempt may invoke witness promotion"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(promoted),
+            "a verification mismatch must not mutate the promoted hint"
         );
     }
 

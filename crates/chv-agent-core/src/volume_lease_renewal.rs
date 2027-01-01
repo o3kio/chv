@@ -1634,6 +1634,7 @@ mod tests {
     #[derive(Default)]
     struct MockWitness {
         releases: StdMutex<Vec<(String, u64, String)>>,
+        promote_attachment_ids: StdMutex<Vec<Option<String>>>,
     }
 
     #[async_trait]
@@ -1657,6 +1658,31 @@ mod tests {
 
         async fn promote(
             &self,
+            volume_id: &str,
+            backend_class: &str,
+            locator: &str,
+            options: &HashMap<String, String>,
+            holder_node_id: &str,
+            operation_id: &str,
+            epoch: u64,
+            expires_unix_ms: i64,
+        ) -> Result<(), ChvError> {
+            self.promote_with_attachment(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                holder_node_id,
+                operation_id,
+                epoch,
+                expires_unix_ms,
+                None,
+            )
+            .await
+        }
+
+        async fn promote_with_attachment(
+            &self,
             _volume_id: &str,
             _backend_class: &str,
             _locator: &str,
@@ -1665,7 +1691,12 @@ mod tests {
             _operation_id: &str,
             _epoch: u64,
             _expires_unix_ms: i64,
+            attachment_id: Option<&str>,
         ) -> Result<(), ChvError> {
+            self.promote_attachment_ids
+                .lock()
+                .unwrap()
+                .push(attachment_id.map(str::to_string));
             Ok(())
         }
     }
@@ -1916,6 +1947,7 @@ mod tests {
             options: Default::default(),
             purpose: String::new(),
             handed_off: false,
+            attachment_id: None,
         }
     }
 
@@ -3715,6 +3747,91 @@ mod tests {
         assert_eq!(next.renewed, 1);
         assert!(authority.releases.lock().unwrap().is_empty());
         assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// #1396: the renewal worker is a second promotion path. A prepared hint
+    /// carrying the destination definition's explicit attachment id must drive
+    /// witness promotion with that exact id even though the tick calls
+    /// `promote_prepared` without a caller identity, and the promoted hint
+    /// must retain it for later verification.
+    #[tokio::test]
+    async fn renewal_promotes_prepared_ticket_with_explicit_attachment_id() {
+        let authority = Arc::new(MockAuthority::new());
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let witness = Arc::new(MockWitness::default());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            witness.clone(),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let explicit_attachment_id = "disk-shared-7";
+        let prepared = manager
+            .reserve_handoff_prepare_with_options_and_attachment(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                &HashMap::new(),
+                "op-prepare",
+                Some(explicit_attachment_id),
+            )
+            .await
+            .expect("prepared ticket");
+        assert_eq!(
+            prepared.attachment_id.as_deref(),
+            Some(explicit_attachment_id)
+        );
+        assert!(prepared.is_prepared());
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .and_then(|hint| hint.attachment_id.as_deref()),
+            Some(explicit_attachment_id)
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+
+        let mut renewer = VolumeLeaseRenewer::new(manager.clone(), Arc::new(MockPauser::new()));
+        let report = renewer.tick(1_000).await;
+        assert_eq!(report.promoted, 1);
+        assert_eq!(report.promotion_deferred, 0);
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[Some(explicit_attachment_id.to_string())],
+            "the renewal promotion path must replay the hint's explicit attachment id"
+        );
+        assert!(witness.releases.lock().unwrap().is_empty());
+        let promoted = cache
+            .lock()
+            .await
+            .volume_leases
+            .get("vol-1")
+            .cloned()
+            .expect("promoted hint");
+        assert!(!promoted.is_prepared());
+        assert_eq!(
+            promoted.attachment_id.as_deref(),
+            Some(explicit_attachment_id)
+        );
+        assert_eq!(promoted.epoch, 8);
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            witness.promote_attachment_ids.lock().unwrap().as_slice(),
+            &[
+                Some(explicit_attachment_id.to_string()),
+                Some(explicit_attachment_id.to_string()),
+            ],
+            "verification after renewal promotion must keep the same explicit attachment id"
+        );
     }
 
     /// E09: once the source has handed the volume off its cached E row is

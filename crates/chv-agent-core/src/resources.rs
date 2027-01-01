@@ -119,12 +119,13 @@ impl AgentResourceController {
         // release its own reference and can never decrement/release another
         // live standby open's prepared ticket.
         if let Err(error) = manager
-            .reserve_handoff_prepare_with_options(
+            .reserve_handoff_prepare_with_options_and_attachment(
                 volume_id,
                 backend_class,
                 locator,
                 &options,
                 operation_id,
+                attachment_id,
             )
             .await
         {
@@ -2988,6 +2989,7 @@ mod tests {
                     options: HashMap::new(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
             let mut prepared = crate::cache::LeaseRecordHint {
@@ -3001,6 +3003,7 @@ mod tests {
                 options: HashMap::new(),
                 purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
                 handed_off: false,
+                attachment_id: None,
             };
             prepared.node_id = "node-1".to_string();
             cache
@@ -3091,6 +3094,7 @@ mod tests {
                     options: HashMap::new(),
                     purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
         }
@@ -3162,6 +3166,7 @@ mod tests {
                     options: HashMap::new(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
             guard.forget_vm_projection("vm-migrated");
@@ -3365,12 +3370,19 @@ mod tests {
                 hint.epoch,
                 hint.is_prepared(),
                 hint.locator.clone(),
+                hint.attachment_id.clone(),
             )
         });
         assert_eq!(
             live_hint_identity,
-            Some(("node-1".to_string(), 8, true, locator.to_string())),
-            "the explicit-id standby open persisted the prepared ticket"
+            Some((
+                "node-1".to_string(),
+                8,
+                true,
+                locator.to_string(),
+                Some(attachment_id.to_string()),
+            )),
+            "the explicit-id standby open persisted the prepared ticket and its attachment identity"
         );
         assert!(authority.releases.lock().unwrap().is_empty());
 
@@ -3413,6 +3425,7 @@ mod tests {
                 hint.epoch,
                 hint.is_prepared(),
                 hint.locator.clone(),
+                hint.attachment_id.clone(),
             )),
             live_hint_identity,
             "a failed duplicate explicit-id open must not clear the live prepared hint"
@@ -3969,6 +3982,7 @@ mod tests {
                 options,
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
     }
@@ -4299,6 +4313,7 @@ mod tests {
                     options: options.clone(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
         }
