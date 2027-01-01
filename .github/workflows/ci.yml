@@ -478,6 +478,12 @@ jobs:
       - name: Check release/capability status source
         run: python3 -B scripts/check-release-status.py --check
 
+      - name: Test the issue closure ledger checker
+        run: python3 -B -m unittest tests/test_check_issue_closure_ledger.py
+
+      - name: Check the open issue closure ledger
+        run: python3 -B scripts/check-issue-closure-ledger.py
+
       - name: Test the ADR identifier checker
         run: python3 -B -m unittest tests/test_check_adr_identifiers.py
 
@@ -495,6 +501,9 @@ jobs:
 
       - name: Check ADR and decision links
         run: python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
+
+      - name: Check issue closure ledger links
+        run: python3 -B scripts/check-docs-links.py docs/governance/ISSUE_CLOSURE_LEDGER.md
   coverage:
     name: Rust coverage (ratchet, lines >= 76%)
     runs-on: ubuntu-latest

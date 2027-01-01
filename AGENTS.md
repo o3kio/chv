@@ -75,6 +75,58 @@ The workspace `build.rs` files use `tonic-prost-build` (the tonic 0.14 codegen c
   linked verification evidence — see the "High-risk changes" rule in
   [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+## Qualification fix batching and issue closure discipline
+
+Use a Qualification Fix Batch (QFB) when live qualification finds product
+defects. Do not merge one fix pull request and rerun the full campaign per
+defect.
+
+### Qualification fix batching
+
+1. Start one batch branch from the campaign baseline. Record the baseline
+   commit in the campaign evidence root.
+2. Build the lab candidate from the batch branch head. Do not qualify every
+   merged `main` commit separately.
+3. Fix each discovered defect on the batch branch. Add the focused regression
+   test in the same branch. Keep protocol, migration, security, and authority
+   boundaries intact; do not weaken gates to make a run pass.
+4. Reset the lab to clean state for each attempt. Preserve failed attempts
+   under one campaign evidence root with host, image, candidate SHA, cleanup
+   evidence, and failure output.
+5. Run the full repository gates and one independent high-risk review on the
+   finished batch. Run review earlier at a mandatory risk boundary or before a
+   long lab run when the diff is high risk.
+6. Run live qualification against the reviewed candidate. Record the candidate
+   SHA and the final merge SHA in the evidence. If a new defect appears, fix
+   and test it on the same batch branch, review the delta, and repeat the
+   affected lane.
+7. Open one pull request with all fixes, tests, one consolidated evidence
+   document, and one high-risk disclosure. Use `Closes #<issue>` only when the
+   ledger closure condition is met. Use `Refs #<issue>` or `Part of #<issue>`
+   for partial work.
+
+Split a change from the batch only for an independent issue or owner, a
+separate security, authority, or migration boundary, or a diff too large to
+review safely. Record the split reason in the pull request.
+
+### Issue closure ledger
+
+[`docs/governance/ISSUE_CLOSURE_LEDGER.md`](docs/governance/ISSUE_CLOSURE_LEDGER.md)
+is the living list of open issues. It records one disposition, next action,
+and closure condition per open issue.
+
+- Update the ledger in the same pull request that closes or re-scopes an issue.
+  Remove closed issue rows and update the snapshot date, count, and baseline.
+- Keep issues open while evidence, review, enablement decisions, or limitation
+  records are missing. Follow the truth rules in the
+  [claim approval and qualification plan](docs/plans/2026-12-30-claim-approval-and-qualification-plan.md)
+  §1.2 and §5.3.
+- Do not qualify, approve, enable, or close a capability on unit tests, an
+  unmerged pull request, or a partial live run.
+- Run `make docs-check` after any ledger edit. The check validates the
+  snapshot line, disposition vocabulary, issue links, required columns, and
+  row count.
+
 ## Key Files for Context
 
 | File | Why it matters |
@@ -86,6 +138,7 @@ The workspace `build.rs` files use `tonic-prost-build` (the tonic 0.14 codegen c
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | Day-2 operations, monitoring, and troubleshooting |
 | [`DESIGN.md`](DESIGN.md) | Design system tokens (colors, typography, spacing) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Dev setup, code style, PR workflow |
+| [`docs/governance/ISSUE_CLOSURE_LEDGER.md`](docs/governance/ISSUE_CLOSURE_LEDGER.md) | Open issue dispositions, next actions, and closure conditions |
 | [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md) | **Release engineering: read this first for any packaging/CI/CD/versioning work** |
 | [`VERSION`](VERSION) | Single source of truth for release version |
 | [`Makefile`](Makefile) | Packaging, testing, signing, and integration targets |

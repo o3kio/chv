@@ -6,7 +6,11 @@ scope of the change.
 ## Related issue
 
 Use `Part of #<issue>` for work that advances an issue, or `Closes #<issue>`
-when this pull request completes it.
+when this pull request completes it. For `Closes #<issue>`, confirm that the
+closure condition in
+[`docs/governance/ISSUE_CLOSURE_LEDGER.md`](https://github.com/o3kio/chv/blob/main/docs/governance/ISSUE_CLOSURE_LEDGER.md)
+is met, then remove the issue row and update the ledger snapshot in this pull
+request.
 
 Part of #
 
@@ -39,6 +43,8 @@ State the production risk and how to roll the change back if it fails. Write
 - [ ] The branch contains no secrets, tokens, customer data, or personal data.
 - [ ] Commits are signed. `protect-main` requires signed commits.
 - [ ] The related issue uses `Part of #<issue>` or `Closes #<issue>` wording.
+      Closed issue rows and the ledger snapshot are updated in this pull
+      request.
 
 ## Screenshots or UI evidence
 

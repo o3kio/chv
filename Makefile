@@ -80,16 +80,19 @@ check-no-println:
 adr-check:
 	python3 -B scripts/check-adr-identifiers.py
 
-# Documentation link/anchor and ADR identifier guards. The same invocations
-# run in CI's Documentation links job.
+# Documentation link/anchor, ADR identifier, and issue closure ledger guards.
+# The same invocations run in CI's Documentation links job.
 docs-check:
 	python3 -B -m unittest tests/test_check_release_status.py
 	python3 -B scripts/check-release-status.py --check
+	python3 -B -m unittest tests/test_check_issue_closure_ledger.py
+	python3 -B scripts/check-issue-closure-ledger.py
 	python3 -B scripts/check-adr-identifiers.py
 	python3 -B scripts/check-docs-links.py
 	python3 -B scripts/check-docs-links.py docs/labs
 	python3 -B scripts/check-docs-links.py docs/DEPLOYMENT-ARCHITECTURE.md docs/release docs/evidence/production-readiness/v0.4.0-rc23
 	python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
+	python3 -B scripts/check-docs-links.py docs/governance/ISSUE_CLOSURE_LEDGER.md
 
 # Frozen release-branch gate: RCs and stable tags are cut from
 # release/<major>.<minor> (v0.4.0 -> release/0.4), never from main. Verify the
