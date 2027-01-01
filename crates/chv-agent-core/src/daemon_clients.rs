@@ -934,6 +934,32 @@ impl StordClient {
         grant: VolumeLeaseGrant,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.promote_volume_lease_witness_with_attachment(
+            volume_id,
+            backend_class,
+            locator,
+            options,
+            grant,
+            operation_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::promote_volume_lease_witness`] preserving the destination
+    /// definition's explicit durable attachment identity so stord replays the
+    /// exact explicit-id session instead of creating a duplicate legacy one.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_volume_lease_witness_with_attachment(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: std::collections::HashMap<String, String>,
+        grant: VolumeLeaseGrant,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         if grant.lease_epoch == 0
             || grant.lease_holder_node_id.trim().is_empty()
             || grant.lease_operation_id.trim().is_empty()
@@ -954,7 +980,7 @@ impl StordClient {
             Some(grant),
             false,
             operation_id,
-            None,
+            attachment_id,
         );
         let span = tracing::info_span!(
             "promote_volume_lease_witness",
@@ -5410,6 +5436,91 @@ mod tests {
             matches!(error, ChvError::BackendUnavailable { .. }),
             "expected BackendUnavailable, got {error:?}"
         );
+    }
+
+    /// #1396: witness promotion with an explicit attachment identity sends it
+    /// in the lease-confirmed `OpenVolume` request while keeping the committed
+    /// grant and `standby=false`; the legacy method still sends it empty.
+    #[tokio::test]
+    async fn promote_volume_lease_witness_with_attachment_sends_explicit_attachment_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service = MockStord {
+                capture_open: Some(captured.clone()),
+                ..MockStord::default()
+            };
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            service,
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let mut client = StordClient::connect(&socket).await.unwrap();
+        let grant = VolumeLeaseGrant {
+            lease_epoch: 3,
+            lease_holder_node_id: "node2".to_string(),
+            lease_operation_id: "op-destination".to_string(),
+            lease_expires_unix_ms: 1_700_000_030_000,
+        };
+        let options = std::collections::HashMap::from([
+            ("image_type".to_string(), "raw".to_string()),
+            ("nfs_fsid".to_string(), "0x5f3a1c2b0000000a".to_string()),
+        ]);
+
+        client
+            .promote_volume_lease_witness_with_attachment(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options.clone(),
+                grant.clone(),
+                Some("op-destination"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("witness promotion open succeeds");
+        let request = captured.lock().unwrap().clone().expect("open captured");
+        assert_eq!(request.attachment_id, "disk-shared-7");
+        let sent_grant = request.lease.expect("promotion must carry the grant");
+        assert_eq!(sent_grant.lease_epoch, 3);
+        assert_eq!(sent_grant.lease_holder_node_id, "node2");
+        assert_eq!(sent_grant.lease_operation_id, "op-destination");
+        assert_eq!(sent_grant.lease_expires_unix_ms, 1_700_000_030_000);
+        assert!(
+            !request.standby,
+            "witness promotion is a committed-epoch open, not a standby open"
+        );
+        assert_eq!(
+            request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some("op-destination")
+        );
+
+        client
+            .promote_volume_lease_witness(
+                "vol-1",
+                "nfs",
+                "/mnt/chv-shared/vol-1.img",
+                options,
+                grant,
+                Some("op-destination"),
+            )
+            .await
+            .expect("legacy witness promotion open succeeds");
+        let legacy = captured.lock().unwrap().clone().expect("open captured");
+        assert_eq!(
+            legacy.attachment_id, "",
+            "legacy witness promotion must keep the empty attachment id"
+        );
+        assert!(!legacy.standby);
     }
 
     #[test]

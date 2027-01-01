@@ -119,12 +119,13 @@ impl AgentResourceController {
         // release its own reference and can never decrement/release another
         // live standby open's prepared ticket.
         if let Err(error) = manager
-            .reserve_handoff_prepare_with_options(
+            .reserve_handoff_prepare_with_options_and_attachment(
                 volume_id,
                 backend_class,
                 locator,
                 &options,
                 operation_id,
+                attachment_id,
             )
             .await
         {
@@ -501,6 +502,35 @@ impl HostResourceController for AgentResourceController {
         })?;
         match manager
             .promote_or_verify_prepared(volume_id, operation_id)
+            .await?
+        {
+            Promotion::Promoted => Ok(true),
+            Promotion::StillPrepared => Ok(false),
+        }
+    }
+
+    async fn promote_standby_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        let operation_id = operation_id
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "standby activation observation for volume {volume_id} requires an operation id"
+                ),
+            })?;
+        let manager = self.volume_leases.as_ref().ok_or_else(|| ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason: format!(
+                "standby activation observation for volume {volume_id} requires a configured volume lease authority"
+            ),
+        })?;
+        match manager
+            .promote_or_verify_prepared_with_attachment(volume_id, operation_id, attachment_id)
             .await?
         {
             Promotion::Promoted => Ok(true),
@@ -2959,6 +2989,7 @@ mod tests {
                     options: HashMap::new(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
             let mut prepared = crate::cache::LeaseRecordHint {
@@ -2972,6 +3003,7 @@ mod tests {
                 options: HashMap::new(),
                 purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
                 handed_off: false,
+                attachment_id: None,
             };
             prepared.node_id = "node-1".to_string();
             cache
@@ -3041,6 +3073,74 @@ mod tests {
         );
     }
 
+    /// #1396: the production resource adapter must forward the destination
+    /// definition's explicit attachment id through the lease manager into
+    /// stord's lease-confirmed witness promotion `OpenVolume` request.
+    #[tokio::test]
+    async fn promote_standby_volume_with_attachment_forwards_explicit_id_to_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-1".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 7,
+                    operation_id: "op-prepare".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-1.img".to_string(),
+                    options: HashMap::new(),
+                    purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
+                    handed_off: false,
+                    attachment_id: None,
+                },
+            );
+        }
+        let sink = RecordingStord::default();
+        let open_requests = sink.open_requests.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                socket.clone(),
+            )),
+            "node-1",
+            cache,
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        assert!(controller
+            .promote_standby_volume_with_attachment(
+                "vol-1",
+                Some("op-activate"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .expect("explicit-id promotion succeeds"));
+        let requests = open_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.volume_id, "vol-1");
+        assert_eq!(request.attachment_id, "disk-shared-7");
+        assert!(
+            !request.standby,
+            "witness promotion must remain a committed-epoch open"
+        );
+        let grant = request.lease.as_ref().expect("promotion carries grant");
+        assert_eq!(grant.lease_epoch, 7);
+        assert_eq!(grant.lease_holder_node_id, "node-1");
+        assert_eq!(grant.lease_operation_id, "op-activate");
+        assert_eq!(grant.lease_expires_unix_ms, 1_700_000_030_000);
+        assert_eq!(
+            request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some("op-activate")
+        );
+    }
+
     /// Issue #1395 review: the real production controller seam must retire
     /// source lease hints through the durable VM->volume association after
     /// `forget_vm_projection` has removed `vm_attachments`. Previously
@@ -3066,6 +3166,7 @@ mod tests {
                     options: HashMap::new(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
             guard.forget_vm_projection("vm-migrated");
@@ -3269,12 +3370,19 @@ mod tests {
                 hint.epoch,
                 hint.is_prepared(),
                 hint.locator.clone(),
+                hint.attachment_id.clone(),
             )
         });
         assert_eq!(
             live_hint_identity,
-            Some(("node-1".to_string(), 8, true, locator.to_string())),
-            "the explicit-id standby open persisted the prepared ticket"
+            Some((
+                "node-1".to_string(),
+                8,
+                true,
+                locator.to_string(),
+                Some(attachment_id.to_string()),
+            )),
+            "the explicit-id standby open persisted the prepared ticket and its attachment identity"
         );
         assert!(authority.releases.lock().unwrap().is_empty());
 
@@ -3317,6 +3425,7 @@ mod tests {
                 hint.epoch,
                 hint.is_prepared(),
                 hint.locator.clone(),
+                hint.attachment_id.clone(),
             )),
             live_hint_identity,
             "a failed duplicate explicit-id open must not clear the live prepared hint"
@@ -3873,6 +3982,7 @@ mod tests {
                 options,
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
     }
@@ -4203,6 +4313,7 @@ mod tests {
                     options: options.clone(),
                     purpose: String::new(),
                     handed_off: false,
+                    attachment_id: None,
                 },
             );
         }

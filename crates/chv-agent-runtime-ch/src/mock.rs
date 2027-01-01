@@ -81,6 +81,9 @@ pub type StandbyOpenCall = (String, String, String, Option<String>);
 pub type StandbyOpenAttachment = (String, Option<String>);
 /// Recorded destination standby promotion call: `(volume_id, operation_id)`.
 pub type StandbyPromoteCall = (String, Option<String>);
+/// Recorded destination standby promotion attachment identity:
+/// `(volume_id, attachment_id)`.
+pub type StandbyPromoteAttachment = (String, Option<String>);
 
 /// Cached standby lease-hint state modeled by the mock controller.
 ///
@@ -206,6 +209,10 @@ pub struct MockHostResourceController {
     /// `(volume_id, operation_id)` passed to `promote_standby_volume`, in
     /// call order.
     pub standby_promote_calls: Arc<Mutex<Vec<StandbyPromoteCall>>>,
+    /// `(volume_id, attachment_id)` passed to promotion calls (including
+    /// explicit identities from `promote_standby_volume_with_attachment` and
+    /// `None` from legacy `promote_standby_volume`), in call order.
+    pub standby_promote_attachment_ids: Arc<Mutex<Vec<StandbyPromoteAttachment>>>,
     /// Whether the CP has "activated" the destination; `promote_standby_volume`
     /// returns `Ok(true)` only once this is set. Defaults false so activation
     /// is never observable before a test models the CP commit.
@@ -296,6 +303,7 @@ impl Default for MockHostResourceController {
             standby_open_attachment_ids: Arc::new(Mutex::new(Vec::new())),
             attach_volume_handles: Arc::new(Mutex::new(Vec::new())),
             standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_promote_attachment_ids: Arc::new(Mutex::new(Vec::new())),
             migration_activation: Arc::new(Mutex::new(false)),
             next_standby_open_error: Arc::new(Mutex::new(None)),
             volume_lease_authority_configured: Arc::new(Mutex::new(true)),
@@ -839,6 +847,16 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         operation_id: Option<&str>,
     ) -> Result<bool, ChvError> {
+        self.promote_standby_volume_with_attachment(volume_id, operation_id, None)
+            .await
+    }
+
+    async fn promote_standby_volume_with_attachment(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
         let operation_id = operation_id
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| ChvError::Precondition {
@@ -861,6 +879,10 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .push((volume_id.to_string(), Some(operation_id.to_string())));
+        self.standby_promote_attachment_ids
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), attachment_id.map(str::to_string)));
         let hint = self
             .standby_hints
             .lock()
@@ -4154,6 +4176,34 @@ mod tests {
         assert!(promotes
             .iter()
             .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some("op-promote")));
+        assert_eq!(
+            controller
+                .standby_promote_attachment_ids
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![("vol-0".to_string(), None); 5],
+            "legacy promotion must record no explicit attachment identity"
+        );
+
+        assert!(controller
+            .promote_standby_volume_with_attachment(
+                "vol-0",
+                Some("op-promote"),
+                Some("disk-shared-7"),
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            controller
+                .standby_promote_attachment_ids
+                .lock()
+                .unwrap()
+                .last()
+                .cloned(),
+            Some(("vol-0".to_string(), Some("disk-shared-7".to_string()))),
+            "explicit-id promotion must record the forwarded attachment identity"
+        );
     }
 
     #[tokio::test]

@@ -9362,6 +9362,7 @@ async fn delete_volume_refuses_destroy_when_the_lease_release_is_unconfirmed() {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
     }
@@ -9426,6 +9427,7 @@ async fn delete_volume_destroys_after_a_confirmed_lease_release() {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: false,
+                attachment_id: None,
             },
         );
     }
@@ -10332,6 +10334,7 @@ fn insert_start_hint(cache: &mut NodeCache, volume_id: &str, epoch: u64) {
             options: Default::default(),
             purpose: String::new(),
             handed_off: false,
+            attachment_id: None,
         },
     );
 }

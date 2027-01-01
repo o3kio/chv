@@ -12408,26 +12408,30 @@ impl CloudHypervisorCoreRuntime {
         vm_id: &str,
         op_id: &str,
     ) -> Result<(), String> {
-        let volume_ids: Vec<String> = definition
+        let standby_volumes: Vec<(String, String)> = definition
             .storage
             .iter()
-            .map(|storage| storage.storage_ref.clone())
+            .map(|storage| (storage.storage_ref.clone(), storage.attachment_id.clone()))
             .collect();
-        if volume_ids.is_empty() {
+        if standby_volumes.is_empty() {
             return Err("destination has no standby volume to verify activation".to_string());
         }
         let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
-        let mut promoted = vec![false; volume_ids.len()];
+        let mut promoted = vec![false; standby_volumes.len()];
         let mut last_promotion_error: Option<String> = None;
         loop {
             let mut all_promoted = true;
-            for (index, volume_id) in volume_ids.iter().enumerate() {
+            for (index, (volume_id, attachment_id)) in standby_volumes.iter().enumerate() {
                 if promoted[index] {
                     continue;
                 }
                 match self
                     .resources
-                    .promote_standby_volume(volume_id, Some(op_id))
+                    .promote_standby_volume_with_attachment(
+                        volume_id,
+                        Some(op_id),
+                        Some(attachment_id.as_str()),
+                    )
                     .await
                 {
                     Ok(true) => {
@@ -14113,12 +14117,12 @@ impl CloudHypervisorCoreRuntime {
         }
 
         // Observe CP activation by retrying promotion of every standby volume.
-        let volume_ids: Vec<String> = definition
+        let standby_volumes: Vec<(String, String)> = definition
             .storage
             .iter()
-            .map(|storage| storage.storage_ref.clone())
+            .map(|storage| (storage.storage_ref.clone(), storage.attachment_id.clone()))
             .collect();
-        if volume_ids.is_empty() {
+        if standby_volumes.is_empty() {
             let reason = "destination has no standby volume to observe CP activation".to_string();
             warn!(
                 vm_id = vm_id.as_str(),
@@ -14141,7 +14145,7 @@ impl CloudHypervisorCoreRuntime {
         }
         {
             let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
-            let mut promoted = vec![false; volume_ids.len()];
+            let mut promoted = vec![false; standby_volumes.len()];
             let mut last_promotion_error: Option<String> = None;
             loop {
                 if let Some(failure) = self
@@ -14157,13 +14161,17 @@ impl CloudHypervisorCoreRuntime {
                     return Err(failure);
                 }
                 let mut all_promoted = true;
-                for (index, volume_id) in volume_ids.iter().enumerate() {
+                for (index, (volume_id, attachment_id)) in standby_volumes.iter().enumerate() {
                     if promoted[index] {
                         continue;
                     }
                     match self
                         .resources
-                        .promote_standby_volume(volume_id, Some(op_id))
+                        .promote_standby_volume_with_attachment(
+                            volume_id,
+                            Some(op_id),
+                            Some(attachment_id.as_str()),
+                        )
                         .await
                     {
                         Ok(true) => {

@@ -9139,6 +9139,7 @@ mod tests {
                 options: Default::default(),
                 purpose: String::new(),
                 handed_off: true,
+                attachment_id: None,
             },
         );
 
