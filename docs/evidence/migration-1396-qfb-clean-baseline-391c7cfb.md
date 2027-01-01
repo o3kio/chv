@@ -355,7 +355,7 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
   `qfb/build-attempt1-node18/` and recorded in `qfb/00-build-metadata.txt`.
 - Documentation checks on the finished batch head: post-review `make docs-check`
   and staged `git diff --cached --check` exited `0` after correcting this
-  evidence document (`qfb/post-review-verification/docs-check/check.log`).
+  evidence document (`qfb/post-review-verification/docs-check/check-final.log`).
 
 ## 6. Security, seccomp, TLS, host guard, and secret posture
 
@@ -482,7 +482,8 @@ value never recorded). Fresh VM name `qfb1396-fixed2-391c7cfb`, canary
 ## 8. Key raw artifact hashes
 
 Key files under `/tmp/opencode/qual-clean-1396-20270101/` (per-directory
-`SHA256SUMS` also exist for attempt 03 live stages):
+`SHA256SUMS` also exist for 13 of the 14 attempt 03 live stages; all except
+`07-post-stability`):
 
 - `qfb/baseline.txt` `254a097db64c26c38bea413e17469d1215024b09e82b139b64d81b3a7801c689`
 - `qfb/00-build-metadata.txt` `c44443879a117f2a904de3223e149b38f97f00506898f4357839220297dfa890`
