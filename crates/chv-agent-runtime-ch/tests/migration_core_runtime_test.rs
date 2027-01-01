@@ -3478,6 +3478,41 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     )
     .await;
 
+    // Cloud Hypervisor synthesizes `_disk0` for the runtime seed ISO when a
+    // migrated destination adopts its live `vm.info` config. The exact
+    // synthesized id remains recognized; any other unexpected auto id still
+    // fails closed.
+    let vm = h
+        .create_running_source("vm-disk-seed-auto-id-rejected")
+        .await;
+    let bad_auto_seed_path = h
+        .vm_dir("vm-disk-seed-auto-id-rejected")
+        .join("seed.iso")
+        .to_string_lossy()
+        .into_owned();
+    h.write_source_disk_config(
+        "vm-disk-seed-auto-id-rejected",
+        &serde_json::json!({
+            "disks": [
+                declared_disk.clone(),
+                {
+                    "path": bad_auto_seed_path,
+                    "id": "_disk1",
+                    "readonly": true,
+                    "image_type": "Raw"
+                }
+            ]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-seed-auto-id-rejected",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
     // #1251: a seed-shaped entry carrying a serial is not the runtime seed
     // ISO (seed entries never receive a serial) and fails closed.
     let vm = h.create_running_source("vm-disk-seed-with-serial").await;
@@ -3607,6 +3642,48 @@ async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
     assert_eq!(h.runtime.execute(seed_entry).await.unwrap(), None);
     assert_eq!(
         h.record("m-disk-seed-ok", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+
+    // A completed destination persists its adopted `vm.info` config, where
+    // Cloud Hypervisor has synthesized `_disk0` for the id-less runtime seed
+    // ISO. That exact received shape must remain migratable as a source.
+    let vm = h.create_running_source("vm-disk-seed-auto-id-ok").await;
+    let auto_seed_path = h
+        .vm_dir("vm-disk-seed-auto-id-ok")
+        .join("seed.iso")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(&auto_seed_path, b"seed").unwrap();
+    h.write_source_disk_config(
+        "vm-disk-seed-auto-id-ok",
+        &serde_json::json!({
+            "disks": [
+                declared_disk.clone(),
+                {
+                    "path": auto_seed_path,
+                    "id": "_disk0",
+                    "readonly": true,
+                    "image_type": "Raw",
+                    "direct": false
+                }
+            ]
+        }),
+    );
+    let auto_seed_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-disk-seed-auto-id-ok",
+            &vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(auto_seed_entry).await.unwrap(), None);
+    assert_eq!(
+        h.record("m-disk-seed-auto-id-ok", MigrationRole::Source)
             .await
             .local_phase,
         MigrationPhase::Completed

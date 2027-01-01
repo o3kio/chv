@@ -9796,7 +9796,13 @@ impl CloudHypervisorCoreRuntime {
                     ),
                 )
             };
-            let is_recognized_seed_iso = disk.id.is_none()
+            // Cloud Hypervisor synthesizes `_diskN` ids for persisted disks
+            // without an explicit id (e.g. when a migrated destination adopts
+            // its live `vm.info` config). A source runtime seed ISO is the
+            // only declared disk without an explicit id, so accept either no
+            // id or Cloud Hypervisor's exact synthesized id for it; every
+            // other seed field still has to match the runtime shape exactly.
+            let is_recognized_seed_iso = matches!(disk.id, None | Some("_disk0"))
                 && disk.path == Some(expected_seed_path.as_str())
                 && disk.serial.is_none()
                 && disk.read_only
