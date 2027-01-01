@@ -23,8 +23,9 @@
 
 use crate::migration::{SOURCE_NODE_HEARTBEAT_MAX_AGE_SECS, STALE_ROW_SECS};
 use crate::migration_core::{
-    core_operation_ids, validate_destination_core_observation, validate_source_core_observation,
-    MigrationLane,
+    core_operation_ids, validate_destination_core_observation,
+    validate_migration_operation_response, validate_source_core_observation, MigrationLane,
+    MigrationObservationExpectation, ValidatedMigrationObservation,
 };
 use crate::node_client::NodeClient;
 use crate::node_client_pool::NodeClientPool;
@@ -37,7 +38,7 @@ use chv_controlplane_store::{
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as node_proto;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Default stall timeout: how long a migration may go without any progress
 /// update before it is considered stalled. This is deliberately generous
@@ -820,6 +821,14 @@ impl MigrationReaper {
     /// that was parked `blocked` is confirmed only from the fresh observation.
     /// Any failure keeps `core_cleanup_pending`/`NeedsAttention` and never
     /// confirms cancellation or falls back to legacy cleanup/resume.
+    ///
+    /// Before any cancel/cleanup, both Core role records are strictly observed
+    /// through `GetOperationStatus`. Validated proof of the durable
+    /// send/receiver-ready boundary parks the row `NeedsAttention` without
+    /// cancel, ticket release, VM/staging cleanup, rollback, or source resume;
+    /// unavailable/invalid observations keep the existing fail-closed pre-send
+    /// path. After a cancel/cleanup failure the roles are re-observed before
+    /// parking a cleanup failure.
     async fn drain_pending_core_cleanup(&self) -> Result<(), ChvError> {
         let repo = MigrationRepository::new(self.pool.clone());
         let rows = repo
@@ -845,22 +854,47 @@ impl MigrationReaper {
                     continue;
                 }
             };
-            if record.migration_lane != MigrationLane::Core.as_str() {
+            if record.migration_lane != MigrationLane::Core.as_str() || record.phase == "Completed"
+            {
                 continue;
             }
-            if let Err(error) = load_core_reaper_fences(&self.pool, &record).await {
-                self.park_core_cancel_fence_failure(&record, &error.to_string())
-                    .await?;
-                continue;
-            }
+            let fences = match load_core_reaper_fences(&self.pool, &record).await {
+                Ok(fences) => fences,
+                Err(error) => {
+                    self.park_core_cancel_fence_failure(&record, &error.to_string())
+                        .await?;
+                    continue;
+                }
+            };
             if core_cancel_boundary_reached(&record) {
                 self.park_core_cancel_post_boundary(&record).await?;
+                continue;
+            }
+            // Strictly observe both Core role records before any cancel or
+            // cleanup. A validated at/past-send or receiver-ready observation
+            // parks immediately without any agent cancel, ticket release, or
+            // VM/staging cleanup. Unavailable/invalid observations are not
+            // proof and keep the existing fail-closed pre-send path.
+            if let Some(proof) = self
+                .observe_core_migration_post_boundary(&record, &fences)
+                .await
+            {
+                self.park_core_observed_post_boundary(&record, &proof)
+                    .await?;
                 continue;
             }
             let cancel_requested = record.cancel_requested_at.is_some()
                 || matches!(record.core_cancel_state.as_str(), "requested" | "blocked");
             match self.request_core_cancel_cleanup(&record).await {
-                Ok(observed_at) => {
+                Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                    record: fresh,
+                    proof,
+                }) => {
+                    self.park_core_observed_post_boundary(&fresh, &proof)
+                        .await?;
+                    continue;
+                }
+                Ok(CoreCleanupAttempt::Completed { observed_at }) => {
                     let fresh = match repo.get(&record.migration_id).await {
                         Ok(Some(fresh)) => fresh,
                         Ok(None) => continue,
@@ -1029,6 +1063,18 @@ impl MigrationReaper {
                         self.park_core_cancel_post_boundary(&fresh).await?;
                         continue;
                     }
+                    // The role may have crossed the boundary after the
+                    // pre-check but during/after the cancel RPC. Re-observe
+                    // strictly before parking a cleanup failure; only a
+                    // validated proof parks post-boundary.
+                    if let Some(proof) = self
+                        .observe_core_migration_post_boundary_for_fresh(&fresh)
+                        .await
+                    {
+                        self.park_core_observed_post_boundary(&fresh, &proof)
+                            .await?;
+                        continue;
+                    }
                     self.park_core_cancel_cleanup_failure(&fresh, &cleanup_error)
                         .await?;
                 }
@@ -1044,8 +1090,13 @@ impl MigrationReaper {
     /// false confirmation. A provably pre-send cancellation is cancelled on
     /// both roles, owner-scoped tickets are released and verified absent, and
     /// both VMs are observed before the row rolls back and cancellation is
-    /// confirmed from that durable observation. Rows already carrying
-    /// `core_cleanup_pending` are owned by [`Self::drain_pending_core_cleanup`].
+    /// confirmed from that durable observation. Before any cancel/cleanup, both
+    /// Core role records are strictly observed through `GetOperationStatus`;
+    /// validated post-boundary proof parks the row without destructive action,
+    /// and unavailable/invalid observations keep the fail-closed pre-send path.
+    /// After a cancel/cleanup failure the roles are re-observed before parking
+    /// a cleanup failure. Rows already carrying `core_cleanup_pending` are
+    /// owned by [`Self::drain_pending_core_cleanup`].
     async fn drain_pending_core_cancels(&self) -> Result<(), ChvError> {
         let repo = MigrationRepository::new(self.pool.clone());
         let rows = repo
@@ -1080,17 +1131,41 @@ impl MigrationReaper {
                 // from the same fresh pre-send observation when proof lands.
                 continue;
             }
-            if let Err(error) = load_core_reaper_fences(&self.pool, &record).await {
-                self.park_core_cancel_fence_failure(&record, &error.to_string())
-                    .await?;
-                continue;
-            }
+            let fences = match load_core_reaper_fences(&self.pool, &record).await {
+                Ok(fences) => fences,
+                Err(error) => {
+                    self.park_core_cancel_fence_failure(&record, &error.to_string())
+                        .await?;
+                    continue;
+                }
+            };
             if core_cancel_boundary_reached(&record) {
                 self.park_core_cancel_post_boundary(&record).await?;
                 continue;
             }
+            // Strictly observe both Core role records before any cancel or
+            // cleanup. A validated at/past-send or receiver-ready observation
+            // parks immediately without any agent cancel, ticket release, or
+            // VM/staging cleanup. Unavailable/invalid observations are not
+            // proof and keep the existing fail-closed pre-send path.
+            if let Some(proof) = self
+                .observe_core_migration_post_boundary(&record, &fences)
+                .await
+            {
+                self.park_core_observed_post_boundary(&record, &proof)
+                    .await?;
+                continue;
+            }
             match self.request_core_cancel_cleanup(&record).await {
-                Ok(observed_at) => {
+                Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                    record: fresh,
+                    proof,
+                }) => {
+                    self.park_core_observed_post_boundary(&fresh, &proof)
+                        .await?;
+                    continue;
+                }
+                Ok(CoreCleanupAttempt::Completed { observed_at }) => {
                     let fresh = match repo.get(&record.migration_id).await {
                         Ok(Some(fresh)) => fresh,
                         Ok(None) => continue,
@@ -1213,6 +1288,18 @@ impl MigrationReaper {
                         self.park_core_cancel_post_boundary(&fresh).await?;
                         continue;
                     }
+                    // The role may have crossed the boundary after the
+                    // pre-check but during/after the cancel RPC. Re-observe
+                    // strictly before parking a cleanup failure; only a
+                    // validated proof parks post-boundary.
+                    if let Some(proof) = self
+                        .observe_core_migration_post_boundary_for_fresh(&fresh)
+                        .await
+                    {
+                        self.park_core_observed_post_boundary(&fresh, &proof)
+                            .await?;
+                        continue;
+                    }
                     self.park_core_cancel_cleanup_failure(&fresh, &cleanup_error)
                         .await?;
                 }
@@ -1268,7 +1355,7 @@ impl MigrationReaper {
     async fn request_core_cancel_cleanup(
         &self,
         record: &MigrationRecord,
-    ) -> Result<String, String> {
+    ) -> Result<CoreCleanupAttempt, String> {
         let (fresh, _fences) = self.revalidate_core_cancel_pre_send(record).await?;
 
         let mut source_client = self
@@ -1281,6 +1368,18 @@ impl MigrationReaper {
             .map_err(|e| format!("destination node connect failed: {e}"))?;
 
         let (fresh, fences) = self.revalidate_core_cancel_pre_send(record).await?;
+        // Re-observe both Core role records after connecting and immediately
+        // before any destructive RPC. A validated at/past-boundary proof wins
+        // without cancel or cleanup.
+        if let Some(proof) = self
+            .observe_core_migration_post_boundary(&fresh, &fences)
+            .await
+        {
+            return Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                record: Box::new(fresh),
+                proof,
+            });
+        }
         self.cancel_core_role(
             &mut source_client,
             &fresh,
@@ -1299,8 +1398,19 @@ impl MigrationReaper {
         .map_err(|e| format!("destination Core cancel request failed: {e}"))?;
 
         // Re-check the durable pre-send boundary before the CP-local ticket
-        // release: a concurrent send/receiver marker always wins.
+        // release: a concurrent send/receiver marker always wins. Also
+        // re-observe both role records so a boundary crossing while the
+        // cancellation RPCs were in flight is never mistaken for pre-send.
         let (fresh, fences) = self.revalidate_core_cancel_pre_send(record).await?;
+        if let Some(proof) = self
+            .observe_core_migration_post_boundary(&fresh, &fences)
+            .await
+        {
+            return Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                record: Box::new(fresh),
+                proof,
+            });
+        }
         let handoff_owner = &fences.destination_handoff_owner;
 
         let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(self.pool.clone());
@@ -1360,8 +1470,9 @@ impl MigrationReaper {
         )
         .map_err(|e| format!("source Core VM observation rejected: {e}"))?;
 
-        observed_ms_to_rfc3339(dest_version.observed_at_ms)
-            .map_err(|e| format!("destination Core observation timestamp rejected: {e}"))
+        let observed_at = observed_ms_to_rfc3339(dest_version.observed_at_ms)
+            .map_err(|e| format!("destination Core observation timestamp rejected: {e}"))?;
+        Ok(CoreCleanupAttempt::Completed { observed_at })
     }
 
     /// Guarded terminal transition after a successful pre-send cleanup proof
@@ -1625,6 +1736,228 @@ impl MigrationReaper {
              cleanup or confirmation"
         );
         Ok(())
+    }
+
+    /// Strictly observe both destination and source Core migration role
+    /// records through the migration-aware `GetOperationStatus` path before a
+    /// reaper cancel/cleanup. Returns a proof only when at least one validated
+    /// observation proves the send/receiver-ready boundary was reached, and
+    /// carries only timestamps that the validated observation actually
+    /// supplied. Any unavailable/unimplemented/not-found/transport/invalid
+    /// observation is logged and never treated as proof.
+    async fn observe_core_migration_post_boundary(
+        &self,
+        record: &MigrationRecord,
+        fences: &CoreReaperFences,
+    ) -> Option<CoreObservedPostBoundary> {
+        let mut combined: Option<CoreObservedPostBoundary> = None;
+        for role in [
+            node_proto::MigrationRole::Destination,
+            node_proto::MigrationRole::Source,
+        ] {
+            match self.observe_core_migration_role(record, fences, role).await {
+                Ok(observation) => {
+                    if let Some(proof) =
+                        validated_observation_proves_post_boundary(role, &observation)
+                    {
+                        match combined.as_mut() {
+                            Some(existing) => {
+                                if existing.send_invoked_at.is_none() {
+                                    existing.send_invoked_at = proof.send_invoked_at;
+                                }
+                                if existing.destination_receiver_ready_at.is_none() {
+                                    existing.destination_receiver_ready_at =
+                                        proof.destination_receiver_ready_at;
+                                }
+                                existing.evidence.push_str("; ");
+                                existing.evidence.push_str(&proof.evidence);
+                            }
+                            None => combined = Some(proof),
+                        }
+                    }
+                }
+                Err(ChvError::Unimplemented { .. }) => {
+                    debug!(
+                        migration_id = %record.migration_id,
+                        role = ?role,
+                        "migration reaper: Core agent does not implement migration-aware role \
+                         observation; keeping fail-closed pre-send path"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        migration_id = %record.migration_id,
+                        role = ?role,
+                        error = %error,
+                        "migration reaper: Core migration role observation unavailable or invalid; \
+                         not treating it as boundary proof"
+                    );
+                }
+            }
+        }
+        combined
+    }
+
+    /// Re-read the immutable Core fences/global operation generation before
+    /// the post-failure race observation. Failure to revalidate is not proof.
+    async fn observe_core_migration_post_boundary_for_fresh(
+        &self,
+        record: &MigrationRecord,
+    ) -> Option<CoreObservedPostBoundary> {
+        if record.migration_lane != MigrationLane::Core.as_str() || record.phase == "Completed" {
+            return None;
+        }
+        let fences = match load_core_reaper_fences(&self.pool, record).await {
+            Ok(fences) => fences,
+            Err(error) => {
+                warn!(
+                    migration_id = %record.migration_id,
+                    error = %error,
+                    "migration reaper: failed to revalidate Core fences before post-failure role \
+                     observation; not treating it as boundary proof"
+                );
+                return None;
+            }
+        };
+        self.observe_core_migration_post_boundary(record, &fences)
+            .await
+    }
+
+    /// Observe one persisted Core migration role with a full expectation
+    /// bound to the persisted row identity, immutable fences, and global
+    /// operation `desired_generation`.
+    async fn observe_core_migration_role(
+        &self,
+        record: &MigrationRecord,
+        fences: &CoreReaperFences,
+        role: node_proto::MigrationRole,
+    ) -> Result<ValidatedMigrationObservation, ChvError> {
+        let ids = core_operation_ids(&record.migration_id)?;
+        let (node_id, peer_node_id, kind, role_op_id) = match role {
+            node_proto::MigrationRole::Source => (
+                record.source_node_id.as_str(),
+                record.destination_node_id.as_str(),
+                node_proto::CoreOperationKind::MigrateVmSource,
+                ids.source.as_str(),
+            ),
+            node_proto::MigrationRole::Destination => (
+                record.destination_node_id.as_str(),
+                record.source_node_id.as_str(),
+                node_proto::CoreOperationKind::MigrateVmDestination,
+                ids.destination.as_str(),
+            ),
+            node_proto::MigrationRole::Unspecified => {
+                return Err(ChvError::Precondition {
+                    code: "MIGRATION_OBSERVATION_INVALID".to_string(),
+                    reason: "Core migration role observation requested with UNSPECIFIED role"
+                        .to_string(),
+                })
+            }
+        };
+        let mut client = self.connect_core_node(node_id).await.map_err(|reason| {
+            ChvError::BackendUnavailable {
+                backend: format!("node {node_id}"),
+                reason,
+            }
+        })?;
+        let migration_generation = fences.migration_generation;
+        let response = tokio::time::timeout(
+            self.pending_cancel_timeout,
+            client.get_migration_operation_status(
+                node_id,
+                &record.operation_id,
+                kind,
+                &record.vm_id,
+                migration_generation,
+                &record.migration_id,
+                role,
+                Some("control-plane"),
+            ),
+        )
+        .await
+        .map_err(|_| ChvError::BackendUnavailable {
+            backend: format!("node {node_id}"),
+            reason: format!(
+                "Core migration role observation timed out after {}ms",
+                self.pending_cancel_timeout.as_millis()
+            ),
+        })??;
+        let expectation = MigrationObservationExpectation {
+            node_id,
+            operation_id: &record.operation_id,
+            kind,
+            subject_id: &record.vm_id,
+            generation: migration_generation,
+            migration_id: &record.migration_id,
+            role,
+            peer_node_id,
+            migration_core_operation_id: role_op_id,
+            journal_core_operation_id: role_op_id,
+            placement_generation: fences.placement_generation,
+            handoff_epoch: fences.handoff_epoch,
+        };
+        validate_migration_operation_response(&response, &expectation)
+    }
+
+    /// Park a Core row after a strictly validated role observation proved it
+    /// is at/past the send/receiver-ready boundary. No agent cancel, cleanup,
+    /// ticket release, rollback, or source resume is performed. Existing
+    /// terminal non-Completed rows are updated; `Completed` is never touched.
+    async fn park_core_observed_post_boundary(
+        &self,
+        record: &MigrationRecord,
+        proof: &CoreObservedPostBoundary,
+    ) -> Result<bool, ChvError> {
+        let error_message = format!(
+            "MIGRATION_CUTOVER_UNKNOWN: Core migration {} observed at/past the durable \
+             send/receiver boundary through validated Core role observation ({}); no cleanup, \
+             rollback, or source resume is permitted",
+            record.migration_id, proof.evidence
+        );
+        let repo = MigrationRepository::new(self.pool.clone());
+        let updated = repo
+            .record_core_observed_post_boundary(
+                &record.migration_id,
+                &error_message,
+                proof.send_invoked_at.as_deref(),
+                proof.destination_receiver_ready_at.as_deref(),
+            )
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "migration reaper: failed to record observed post-boundary Core park for {}: {e}",
+                    record.migration_id
+                ),
+            })?;
+        if !updated {
+            info!(
+                migration_id = %record.migration_id,
+                "migration reaper: Core observed post-boundary row was Completed or missing; \
+                 leaving it untouched"
+            );
+            return Ok(false);
+        }
+        if let Err(e) = self
+            .fail_core_operation(
+                &record.operation_id,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                &error_message,
+            )
+            .await
+        {
+            warn!(
+                operation_id = %record.operation_id,
+                error = %e,
+                "migration reaper: failed to update Core operation after observed post-boundary park"
+            );
+        }
+        warn!(
+            migration_id = %record.migration_id,
+            phase = %record.phase,
+            "migration reaper: parked Core migration NeedsAttention from validated role \
+             observation at/past the send/receiver boundary without cleanup or confirmation"
+        );
+        Ok(true)
     }
 
     /// Fail closed on a malformed Core fence during cancel/cleanup draining:
@@ -2177,6 +2510,16 @@ impl MigrationReaper {
     ///   timestamp. Any cleanup/observation failure parks
     ///   `core_cleanup_pending=1` + `NeedsAttention`, never claims cancel
     ///   confirmation, and never resumes the source.
+    /// * Before any pre-send cancel/cleanup, both Core role records are
+    ///   strictly observed through `GetOperationStatus` with the persisted
+    ///   identity/fences/global generation. A validated at/past-send or
+    ///   receiver-ready observation parks `MIGRATION_CUTOVER_UNKNOWN` with no
+    ///   cancel, cleanup, ticket release, rollback, or source resume.
+    /// * Unavailable, unimplemented, invalid, or identity-mismatched
+    ///   observations are never boundary proof; they keep the fail-closed
+    ///   pre-send path. After a cancel/cleanup failure the roles are
+    ///   re-observed before parking a cleanup failure so a boundary crossing
+    ///   during/after the RPC is parked post-boundary instead.
     /// * Post-send / receiver-ready / ambiguous rows are parked
     ///   `NeedsAttention` with `MIGRATION_CUTOVER_UNKNOWN`; no cleanup, ticket
     ///   release, rollback, retry, or source resume is performed.
@@ -2187,14 +2530,29 @@ impl MigrationReaper {
         row: &StuckMigrationRow,
         record: &MigrationRecord,
     ) -> Result<bool, ChvError> {
-        if let Err(error) = load_core_reaper_fences(&self.pool, record).await {
-            return self
-                .park_core_fence_failure(row, record, &error.to_string())
-                .await;
-        }
+        let fences = match load_core_reaper_fences(&self.pool, record).await {
+            Ok(fences) => fences,
+            Err(error) => {
+                return self
+                    .park_core_fence_failure(row, record, &error.to_string())
+                    .await;
+            }
+        };
 
         if core_post_send_boundary_reached(record) {
             return self.park_core_post_send_needs_attention(row, record).await;
+        }
+
+        // Before claiming/attempting any pre-send cleanup, strictly observe
+        // both Core role records. A validated at/past-boundary proof parks
+        // `MIGRATION_CUTOVER_UNKNOWN` without cancel, ticket release, rollback,
+        // or source resume. Unavailable/invalid observations are not proof and
+        // keep the existing fail-closed pre-send path.
+        if let Some(proof) = self
+            .observe_core_migration_post_boundary(record, &fences)
+            .await
+        {
+            return self.park_core_observed_post_boundary(record, &proof).await;
         }
 
         // Claim the pre-send cleanup with a guarded write before any
@@ -2215,7 +2573,15 @@ impl MigrationReaper {
         }
 
         match self.request_core_pre_send_cleanup(record).await {
-            Ok(observed_at) => {
+            Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                record: fresh,
+                proof,
+            }) => {
+                self.park_core_observed_post_boundary(&fresh, &proof)
+                    .await?;
+                Ok(true)
+            }
+            Ok(CoreCleanupAttempt::Completed { observed_at }) => {
                 let error_message = format!(
                     "MIGRATION_STALLED: Core migration stalled before send and was \
                      rolled back after durable pre-send cleanup proof (started {}s ago, \
@@ -2302,6 +2668,29 @@ impl MigrationReaper {
                 Ok(true)
             }
             Err(cleanup_error) => {
+                // The role may have crossed the boundary during/after the
+                // failed cleanup RPCs. Re-read and strictly re-observe before
+                // parking a cleanup failure; only validated proof parks
+                // post-boundary.
+                let repo = MigrationRepository::new(self.pool.clone());
+                match repo.get(&record.migration_id).await {
+                    Ok(Some(fresh)) => {
+                        if let Some(proof) = self
+                            .observe_core_migration_post_boundary_for_fresh(&fresh)
+                            .await
+                        {
+                            self.park_core_observed_post_boundary(&fresh, &proof)
+                                .await?;
+                            return Ok(true);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(
+                        migration_id = %record.migration_id,
+                        error = %e,
+                        "migration reaper: failed to re-read Core cleanup row before post-failure observation"
+                    ),
+                }
                 let error_message = format!(
                     "MIGRATION_STALLED: Core migration stalled before send and pre-send \
                      cleanup failed: {cleanup_error}; parked for operator attention \
@@ -2663,7 +3052,7 @@ impl MigrationReaper {
     async fn request_core_pre_send_cleanup(
         &self,
         record: &MigrationRecord,
-    ) -> Result<String, String> {
+    ) -> Result<CoreCleanupAttempt, String> {
         // Re-check the fresh durable boundary immediately before connecting and
         // again after both connections are established but before any
         // destructive cancel/ticket release.
@@ -2680,6 +3069,18 @@ impl MigrationReaper {
 
         let (fresh, fences) = self.revalidate_claimed_core_pre_send(record).await?;
 
+        // Re-observe both Core role records after connecting and immediately
+        // before any destructive RPC. A validated at/past-boundary proof wins
+        // without cancel or cleanup.
+        if let Some(proof) = self
+            .observe_core_migration_post_boundary(&fresh, &fences)
+            .await
+        {
+            return Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                record: Box::new(fresh),
+                proof,
+            });
+        }
         self.cancel_core_role(
             &mut source_client,
             &fresh,
@@ -2701,7 +3102,18 @@ impl MigrationReaper {
         // the fresh durable pre-send proof immediately before the CP-local
         // destructive ticket release: fresh progress or a send/receiver marker
         // written while the RPCs were in flight wins with no ticket mutation.
+        // Role observations are re-validated here as well for boundary proof
+        // that has not yet reached the CP row.
         let (fresh, fences) = self.revalidate_claimed_core_pre_send(record).await?;
+        if let Some(proof) = self
+            .observe_core_migration_post_boundary(&fresh, &fences)
+            .await
+        {
+            return Ok(CoreCleanupAttempt::ObservedPostBoundary {
+                record: Box::new(fresh),
+                proof,
+            });
+        }
         let handoff_owner = &fences.destination_handoff_owner;
 
         let lease_repo = chv_controlplane_store::VolumeLeaseRepository::new(self.pool.clone());
@@ -2761,8 +3173,9 @@ impl MigrationReaper {
         )
         .map_err(|e| format!("source Core VM observation rejected: {e}"))?;
 
-        observed_ms_to_rfc3339(dest_version.observed_at_ms)
-            .map_err(|e| format!("destination Core observation timestamp rejected: {e}"))
+        let observed_at = observed_ms_to_rfc3339(dest_version.observed_at_ms)
+            .map_err(|e| format!("destination Core observation timestamp rejected: {e}"))?;
+        Ok(CoreCleanupAttempt::Completed { observed_at })
     }
 
     /// Bounded connect to a Core node. The outer timeout covers both resolve
@@ -3366,6 +3779,116 @@ impl MigrationReaper {
 /// Deterministic in-progress marker owned by one reaper cleanup pass. A
 /// claimed row must still carry it for the success/failure transition to land.
 const CORE_CLEANUP_IN_PROGRESS_ERROR: &str = "core pre-send cleanup in progress";
+
+/// Validated Core-role observation evidence proving the migration is at or
+/// past the durable send/receiver-ready boundary. Timestamps are carried only
+/// when the validated observation actually supplied them; missing markers are
+/// never fabricated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreObservedPostBoundary {
+    send_invoked_at: Option<String>,
+    destination_receiver_ready_at: Option<String>,
+    evidence: String,
+}
+
+/// Outcome of an attempted pre-send Core cancel/cleanup. A validated role
+/// observation may prove the boundary was crossed before any destructive RPC
+/// (or after the cancel RPCs but before ticket release); that outcome must
+/// park post-boundary rather than be mistaken for a cleanup failure.
+enum CoreCleanupAttempt {
+    Completed {
+        observed_at: String,
+    },
+    ObservedPostBoundary {
+        record: Box<MigrationRecord>,
+        proof: CoreObservedPostBoundary,
+    },
+}
+
+/// Classify one strictly validated Core migration observation as boundary
+/// proof. Mirrors the agent/store pre-send boundary classification, extended
+/// with the durable destination receiver-ready markers from the protocol.
+fn validated_observation_proves_post_boundary(
+    role: node_proto::MigrationRole,
+    observation: &ValidatedMigrationObservation,
+) -> Option<CoreObservedPostBoundary> {
+    use cellhv_core_types::MigrationPhase;
+
+    let observed = &observation.observation;
+    let progressed_phase = matches!(
+        observation.local_phase,
+        MigrationPhase::Transferring
+            | MigrationPhase::CutoverObserved
+            | MigrationPhase::Activated
+            | MigrationPhase::Completed
+    );
+    let mut markers: Vec<&'static str> = Vec::new();
+    let role_name = match role {
+        node_proto::MigrationRole::Destination => {
+            for (name, value) in [
+                ("receiver_ready_at", observed.receiver_ready_at.as_str()),
+                ("receive_started_at", observed.receive_started_at.as_str()),
+                (
+                    "receive_completed_at",
+                    observed.receive_completed_at.as_str(),
+                ),
+                ("cutover_observed_at", observed.cutover_observed_at.as_str()),
+                (
+                    "activation_observed_at",
+                    observed.activation_observed_at.as_str(),
+                ),
+                ("activated_at", observed.activated_at.as_str()),
+            ] {
+                if !value.is_empty() {
+                    markers.push(name);
+                }
+            }
+            "destination"
+        }
+        node_proto::MigrationRole::Source => {
+            for (name, value) in [
+                ("send_invoked_at", observed.send_invoked_at.as_str()),
+                ("receiver_ready_at", observed.receiver_ready_at.as_str()),
+                ("receive_started_at", observed.receive_started_at.as_str()),
+                (
+                    "receive_completed_at",
+                    observed.receive_completed_at.as_str(),
+                ),
+                ("cutover_observed_at", observed.cutover_observed_at.as_str()),
+                (
+                    "activation_observed_at",
+                    observed.activation_observed_at.as_str(),
+                ),
+                ("activated_at", observed.activated_at.as_str()),
+            ] {
+                if !value.is_empty() {
+                    markers.push(name);
+                }
+            }
+            "source"
+        }
+        node_proto::MigrationRole::Unspecified => return None,
+    };
+    if progressed_phase {
+        markers.push("progressed_local_phase");
+    }
+    if markers.is_empty() {
+        return None;
+    }
+    Some(CoreObservedPostBoundary {
+        send_invoked_at: (role == node_proto::MigrationRole::Source
+            && !observed.send_invoked_at.is_empty())
+        .then(|| observed.send_invoked_at.clone()),
+        destination_receiver_ready_at: (role == node_proto::MigrationRole::Destination
+            && !observed.receiver_ready_at.is_empty())
+        .then(|| observed.receiver_ready_at.clone()),
+        evidence: format!(
+            "{role_name} observation markers=[{}] local_phase={}",
+            markers.join(","),
+            observed.local_phase
+        ),
+    })
+}
 
 /// Persisted Core fences validated before any reaper action.
 struct CoreReaperFences {
@@ -5703,6 +6226,18 @@ mod tests {
     // P7-5: Core-lane migration reaper retirement tests
     // ---------------------------------------------------------------------
 
+    #[derive(Clone)]
+    enum FakeOperationStatus {
+        Unimplemented,
+        Response(Box<proto::GetOperationStatusResponse>),
+    }
+
+    impl FakeOperationStatus {
+        fn response(response: proto::GetOperationStatusResponse) -> Self {
+            Self::Response(Box::new(response))
+        }
+    }
+
     struct FakeCoreNodeState {
         node_id: String,
         observe_status: i32,
@@ -5711,7 +6246,11 @@ mod tests {
         observed_at_ms: i64,
         cancel_cancelled: bool,
         cancel_outcome: String,
+        cancel_grpc_code: Mutex<Option<tonic::Code>>,
+        operation_status: Mutex<FakeOperationStatus>,
+        operation_status_on_cancel: Mutex<Option<FakeOperationStatus>>,
         cancel_requests: Mutex<Vec<proto::CancelMigrationRequest>>,
+        status_requests: Mutex<Vec<proto::GetOperationStatusRequest>>,
         observe_requests: Mutex<Vec<proto::ObserveVmCoreStateRequest>>,
         resume_requests: Mutex<Vec<proto::ResumeVmRequest>>,
     }
@@ -5726,7 +6265,11 @@ mod tests {
                 observed_at_ms,
                 cancel_cancelled: true,
                 cancel_outcome: "cancelled".to_string(),
+                cancel_grpc_code: Mutex::new(None),
+                operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+                operation_status_on_cancel: Mutex::new(None),
                 cancel_requests: Mutex::new(Vec::new()),
+                status_requests: Mutex::new(Vec::new()),
                 observe_requests: Mutex::new(Vec::new()),
                 resume_requests: Mutex::new(Vec::new()),
             })
@@ -5741,10 +6284,127 @@ mod tests {
                 observed_at_ms,
                 cancel_cancelled: true,
                 cancel_outcome: "cancelled".to_string(),
+                cancel_grpc_code: Mutex::new(None),
+                operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+                operation_status_on_cancel: Mutex::new(None),
                 cancel_requests: Mutex::new(Vec::new()),
+                status_requests: Mutex::new(Vec::new()),
                 observe_requests: Mutex::new(Vec::new()),
                 resume_requests: Mutex::new(Vec::new()),
             })
+        }
+    }
+
+    fn set_fake_operation_status(state: &FakeCoreNodeState, status: FakeOperationStatus) {
+        *state
+            .operation_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    fn set_fake_cancel_grpc_code(state: &FakeCoreNodeState, code: Option<tonic::Code>) {
+        *state
+            .cancel_grpc_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = code;
+    }
+
+    fn set_fake_operation_status_on_cancel(state: &FakeCoreNodeState, status: FakeOperationStatus) {
+        *state
+            .operation_status_on_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(status);
+    }
+
+    fn core_status_requests(state: &FakeCoreNodeState) -> Vec<proto::GetOperationStatusRequest> {
+        state
+            .status_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Build a schema-valid Core migration observation response bound to a
+    /// seeded Core row (`seed_core_migration`): generation 9000, placement 7,
+    /// handoff epoch 8, VM `vm-{id}`, external operation `op-{id}`.
+    fn fake_core_migration_response(
+        migration_id: &str,
+        role: proto::MigrationRole,
+        local_phase: &str,
+        send_invoked_at: &str,
+        receiver_ready_at: &str,
+    ) -> proto::GetOperationStatusResponse {
+        let ids = core_operation_ids(migration_id).expect("derive deterministic operation ids");
+        let operation_id = format!("op-{migration_id}");
+        let vm_id = format!("vm-{migration_id}");
+        let (node_id, peer_node_id, kind, core_operation_id) = match role {
+            proto::MigrationRole::Source => (
+                "source-node",
+                "dest-node",
+                proto::CoreOperationKind::MigrateVmSource,
+                ids.source.as_str(),
+            ),
+            proto::MigrationRole::Destination => (
+                "dest-node",
+                "source-node",
+                proto::CoreOperationKind::MigrateVmDestination,
+                ids.destination.as_str(),
+            ),
+            proto::MigrationRole::Unspecified => panic!("unspecified role is not a valid seed"),
+        };
+        proto::GetOperationStatusResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: operation_id.clone(),
+                status: chv_common::ACK_STATUS_OK.to_string(),
+                node_observed_generation: String::new(),
+                error_code: String::new(),
+                human_summary: "observed".to_string(),
+                receiver_url: String::new(),
+            }),
+            node_id: node_id.to_string(),
+            operation: Some(proto::CoreOperationObservation {
+                state: proto::CoreOperationState::Running as i32,
+                core_operation_id: core_operation_id.to_string(),
+                external_operation_id: operation_id,
+                kind: kind as i32,
+                subject_id: vm_id.clone(),
+                generation: 9000,
+                error_code: String::new(),
+                error_message: String::new(),
+                recovery_assessment: String::new(),
+            }),
+            migration: Some(proto::MigrationObservation {
+                state: proto::MigrationObservationState::Available as i32,
+                migration_id: migration_id.to_string(),
+                role: role as i32,
+                core_operation_id: core_operation_id.to_string(),
+                vm_id,
+                peer_node_id: peer_node_id.to_string(),
+                placement_generation: 7,
+                handoff_epoch: 8,
+                local_phase: local_phase.to_string(),
+                active: true,
+                terminal: false,
+                intent_recorded_at: String::new(),
+                intent_cleared_at: String::new(),
+                intent_clear_reason: String::new(),
+                send_invoked_at: send_invoked_at.to_string(),
+                receiver_ready_at: receiver_ready_at.to_string(),
+                receive_started_at: String::new(),
+                receive_completed_at: String::new(),
+                cutover_observed_at: String::new(),
+                activation_observed_at: String::new(),
+                activated_at: String::new(),
+                refusal_code: String::new(),
+                refusal_reason: String::new(),
+                resolution_note: String::new(),
+                resolution_completed: false,
+                resolution_recorded_at: String::new(),
+                terminal_at: String::new(),
+                unresolved_source_intent: false,
+                cancellations: Vec::new(),
+                start_fence: None,
+            }),
         }
     }
 
@@ -5764,6 +6424,23 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(inner);
+            if let Some(next) = self
+                .state
+                .operation_status_on_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                set_fake_operation_status(&self.state, next);
+            }
+            let cancel_grpc_code = *self
+                .state
+                .cancel_grpc_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = cancel_grpc_code {
+                return Err(tonic::Status::new(code, "configured cancel failure"));
+            }
             Ok(tonic::Response::new(proto::CancelMigrationResponse {
                 cancelled: self.state.cancel_cancelled,
                 outcome: self.state.cancel_outcome.clone(),
@@ -5805,10 +6482,29 @@ mod tests {
 
                 async fn get_operation_status(
                     &self,
-                    _request: tonic::Request<proto::GetOperationStatusRequest>,
+                    request: tonic::Request<proto::GetOperationStatusRequest>,
                 ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
                 {
-                    Err(tonic::Status::unimplemented("not exercised by this test"))
+                    let inner = request.into_inner();
+                    self.state
+                        .status_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(inner);
+                    let status = self
+                        .state
+                        .operation_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    match status {
+                        FakeOperationStatus::Unimplemented => {
+                            Err(tonic::Status::unimplemented("not exercised by this test"))
+                        }
+                        FakeOperationStatus::Response(response) => {
+                            Ok(tonic::Response::new(*response))
+                        }
+                    }
                 }
 
                 async fn observe_vm_core_state(
@@ -6364,6 +7060,10 @@ mod tests {
             observed_at_ms: observed_ms,
             cancel_cancelled: false,
             cancel_outcome: "not_tracked".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            status_requests: Mutex::new(Vec::new()),
             cancel_requests: Mutex::new(Vec::new()),
             observe_requests: Mutex::new(Vec::new()),
             resume_requests: Mutex::new(Vec::new()),
@@ -6376,6 +7076,10 @@ mod tests {
             observed_at_ms: observed_ms,
             cancel_cancelled: false,
             cancel_outcome: "not_tracked".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            status_requests: Mutex::new(Vec::new()),
             cancel_requests: Mutex::new(Vec::new()),
             observe_requests: Mutex::new(Vec::new()),
             resume_requests: Mutex::new(Vec::new()),
@@ -6759,6 +7463,10 @@ mod tests {
             observed_at_ms: observed_ms,
             cancel_cancelled: true,
             cancel_outcome: "cancelled".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            status_requests: Mutex::new(Vec::new()),
             cancel_requests: Mutex::new(Vec::new()),
             observe_requests: Mutex::new(Vec::new()),
             resume_requests: Mutex::new(Vec::new()),
@@ -6842,6 +7550,10 @@ mod tests {
             observed_at_ms: observed_ms,
             cancel_cancelled: false,
             cancel_outcome: "failed".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            status_requests: Mutex::new(Vec::new()),
             cancel_requests: Mutex::new(Vec::new()),
             observe_requests: Mutex::new(Vec::new()),
             resume_requests: Mutex::new(Vec::new()),
@@ -7580,6 +8292,10 @@ mod tests {
             observed_at_ms: observed_ms,
             cancel_cancelled: true,
             cancel_outcome: "cancelled".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            status_requests: Mutex::new(Vec::new()),
             cancel_requests: Mutex::new(Vec::new()),
             observe_requests: Mutex::new(Vec::new()),
             resume_requests: Mutex::new(Vec::new()),
@@ -7972,6 +8688,629 @@ mod tests {
             source_server.abort();
             dest_server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn core_terminal_cleanup_pending_observed_receiver_ready_parks_without_cleanup() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-observed-terminal-cleanup";
+        seed_core_migration(&pool, id, "NeedsAttention", -10_800, -3_600).await;
+        let vm_id = format!("vm-{id}");
+        let operation_id = format!("op-{id}");
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-obs-terminal",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+        let existing_completed_at = "2026-01-01T00:00:00Z";
+        sqlx::query(
+            r#"UPDATE migrations
+                  SET core_cleanup_pending = 1,
+                      core_cleanup_error = 'prior cleanup failure',
+                      core_cancel_state = 'blocked',
+                      agent_cancel_pending = 1,
+                      reaper_resume_state = 'pending',
+                      completed_at = ?
+                WHERE migration_id = ?"#,
+        )
+        .bind(existing_completed_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("seed terminal cleanup-pending row");
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = FakeCoreNodeState::destination(observed_ms);
+        set_fake_operation_status(
+            &source_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Source,
+                "prepared",
+                "",
+                "",
+            )),
+        );
+        let receiver_ready_at = "2026-01-01T00:00:05Z";
+        set_fake_operation_status(
+            &dest_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Destination,
+                "prepared",
+                "",
+                receiver_ready_at,
+            )),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .drain_pending_core_cleanup()
+            .await
+            .expect("observed post-boundary park succeeds");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("MIGRATION_CUTOVER_UNKNOWN")));
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cleanup_pending, 0);
+        assert_eq!(record.core_cleanup_error, None);
+        assert_eq!(record.agent_cancel_pending, 0);
+        assert_eq!(record.reaper_resume_state.as_deref(), Some("blocked"));
+        assert_eq!(record.send_invoked_at, None);
+        assert_eq!(
+            record.destination_receiver_ready_at.as_deref(),
+            Some(receiver_ready_at)
+        );
+        assert_eq!(
+            record.completed_at.as_deref(),
+            Some(existing_completed_at),
+            "existing completed_at must be preserved"
+        );
+
+        let (status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "observed post-boundary proof must not release prepared tickets"
+        );
+        assert!(core_cancel_requests(&source_state).is_empty());
+        assert!(core_cancel_requests(&dest_state).is_empty());
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        let source_requests = core_status_requests(&source_state);
+        let dest_requests = core_status_requests(&dest_state);
+        assert!(!source_requests.is_empty());
+        assert!(!dest_requests.is_empty());
+        assert_eq!(source_requests[0].generation, 9000);
+        assert_eq!(source_requests[0].role, proto::MigrationRole::Source as i32);
+        assert_eq!(
+            dest_requests[0].role,
+            proto::MigrationRole::Destination as i32
+        );
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_cancel_drain_parks_on_validated_source_or_destination_observation_without_cleanup(
+    ) {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for (case, source_proof) in [("source", true), ("destination", false)] {
+            let id = format!("core-observed-cancel-{case}");
+            seed_core_migration(&pool, &id, "Prepared", -10_800, -3_600).await;
+            let vm_id = format!("vm-{id}");
+            let volume = seed_prepared_ticket(
+                &pool,
+                &format!("vol-obs-{case}"),
+                &vm_id,
+                &core_destination_handoff_owner(&id),
+            )
+            .await;
+            let outcome = crate::migration::request_migration_cancel(&pool, &id)
+                .await
+                .expect("request Core cancel");
+            assert_eq!(outcome, crate::migration::CancelMigrationOutcome::Requested);
+
+            let observed_ms = chv_common::now_unix_ms();
+            let source_state = FakeCoreNodeState::source(observed_ms);
+            let dest_state = FakeCoreNodeState::destination(observed_ms);
+            let source_send_at = "2026-01-01T00:00:04Z";
+            let destination_ready_at = "2026-01-01T00:00:06Z";
+            set_fake_operation_status(
+                &source_state,
+                FakeOperationStatus::response(fake_core_migration_response(
+                    &id,
+                    proto::MigrationRole::Source,
+                    "prepared",
+                    if source_proof { source_send_at } else { "" },
+                    "",
+                )),
+            );
+            set_fake_operation_status(
+                &dest_state,
+                FakeOperationStatus::response(fake_core_migration_response(
+                    &id,
+                    proto::MigrationRole::Destination,
+                    "prepared",
+                    "",
+                    if source_proof {
+                        ""
+                    } else {
+                        destination_ready_at
+                    },
+                )),
+            );
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+            let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+            let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+            let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+                .with_timeout_secs(60)
+                .with_pending_cancel_timeout(Duration::from_secs(2));
+
+            reaper
+                .drain_pending_core_cancels()
+                .await
+                .expect("Core cancel drain parks observed post-boundary row");
+
+            let record = MigrationRepository::new(pool.clone())
+                .get(&id)
+                .await
+                .expect("read Core migration")
+                .expect("Core migration exists");
+            assert_eq!(record.phase, "NeedsAttention", "{case}");
+            assert_eq!(record.core_cancel_state, "needs_attention", "{case}");
+            assert_eq!(record.core_cancel_observed_at, None, "{case}");
+            assert_eq!(record.core_cleanup_pending, 0, "{case}");
+            assert_eq!(record.core_cleanup_error, None, "{case}");
+            assert!(
+                record
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with("MIGRATION_CUTOVER_UNKNOWN")),
+                "{case}"
+            );
+            if source_proof {
+                assert_eq!(record.send_invoked_at.as_deref(), Some(source_send_at));
+                assert_eq!(record.destination_receiver_ready_at, None);
+            } else {
+                assert_eq!(record.send_invoked_at, None);
+                assert_eq!(
+                    record.destination_receiver_ready_at.as_deref(),
+                    Some(destination_ready_at)
+                );
+            }
+            let (status, error_code): (String, Option<String>) =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                    .bind(format!("op-{id}"))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read operation");
+            assert_eq!(status, "Failed", "{case}");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "{case}"
+            );
+            let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+                .get(&volume)
+                .await
+                .expect("read lease")
+                .expect("lease exists");
+            assert_eq!(
+                lease.state,
+                chv_controlplane_store::LeaseState::HandoffPrepared,
+                "{case}: observed post-boundary proof must not release prepared tickets"
+            );
+            assert!(core_cancel_requests(&source_state).is_empty(), "{case}");
+            assert!(core_cancel_requests(&dest_state).is_empty(), "{case}");
+            assert!(core_observe_requests(&source_state).is_empty(), "{case}");
+            assert!(core_observe_requests(&dest_state).is_empty(), "{case}");
+            assert!(core_resume_requests(&source_state).is_empty(), "{case}");
+            assert!(core_resume_requests(&dest_state).is_empty(), "{case}");
+            source_server.abort();
+            dest_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn core_invalid_observation_is_not_boundary_proof_and_cleanup_stays_fail_closed() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-observed-invalid";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        let _volume = seed_prepared_ticket(
+            &pool,
+            "vol-obs-invalid",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = Arc::new(FakeCoreNodeState {
+            node_id: "dest-node".to_string(),
+            observe_status: proto::ObserveVmCoreStateStatus::Found as i32,
+            observe_version: 5,
+            observe_power: "running".to_string(),
+            observed_at_ms: observed_ms,
+            cancel_cancelled: true,
+            cancel_outcome: "cancelled".to_string(),
+            cancel_grpc_code: Mutex::new(None),
+            operation_status: Mutex::new(FakeOperationStatus::Unimplemented),
+            operation_status_on_cancel: Mutex::new(None),
+            cancel_requests: Mutex::new(Vec::new()),
+            status_requests: Mutex::new(Vec::new()),
+            observe_requests: Mutex::new(Vec::new()),
+            resume_requests: Mutex::new(Vec::new()),
+        });
+        // Source: otherwise-proof send marker with a generation identity
+        // mismatch (7 instead of the persisted operation generation 9000).
+        let mut source_response = fake_core_migration_response(
+            id,
+            proto::MigrationRole::Source,
+            "prepared",
+            "2026-01-01T00:00:04Z",
+            "",
+        );
+        source_response
+            .operation
+            .as_mut()
+            .expect("operation")
+            .generation = 7;
+        set_fake_operation_status(
+            &source_state,
+            FakeOperationStatus::response(source_response),
+        );
+        // Destination: receiver-ready marker that is not a valid RFC3339
+        // timestamp, so validation must reject it rather than treating it as
+        // receiver-ready proof.
+        let mut dest_response = fake_core_migration_response(
+            id,
+            proto::MigrationRole::Destination,
+            "prepared",
+            "",
+            "not-a-timestamp",
+        );
+        dest_response
+            .migration
+            .as_mut()
+            .expect("migration")
+            .receiver_ready_at = "not-a-timestamp".to_string();
+        set_fake_operation_status(&dest_state, FakeOperationStatus::response(dest_response));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("invalid observations keep fail-closed cleanup path");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert_eq!(record.core_cancel_observed_at, None);
+        assert_eq!(record.core_cleanup_pending, 1);
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.send_invoked_at, None);
+        assert_eq!(record.destination_receiver_ready_at, None);
+        assert!(record.core_cleanup_error.as_deref().is_some_and(
+            |error| error.contains("destination staging/tombstone observation rejected")
+        ));
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("pre-send cleanup failed")));
+        let (status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_STALLED"));
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert_eq!(core_observe_requests(&dest_state).len(), 1);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        assert!(!core_status_requests(&source_state).is_empty());
+        assert!(!core_status_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_cleanup_cancel_race_reobserves_receiver_ready_and_parks_without_cleanup() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-observed-race-drain";
+        seed_core_migration(&pool, id, "NeedsAttention", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-obs-race-drain",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+        let existing_completed_at = "2026-01-01T00:00:00Z";
+        sqlx::query(
+            r#"UPDATE migrations
+                  SET core_cleanup_pending = 1,
+                      core_cleanup_error = 'prior cleanup failure',
+                      core_cancel_state = 'blocked',
+                      cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                      agent_cancel_pending = 1,
+                      reaper_resume_state = 'pending',
+                      completed_at = ?
+                WHERE migration_id = ?"#,
+        )
+        .bind(existing_completed_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("seed terminal cleanup-pending row");
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = FakeCoreNodeState::destination(observed_ms);
+        set_fake_operation_status(
+            &source_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Source,
+                "prepared",
+                "",
+                "",
+            )),
+        );
+        set_fake_operation_status(
+            &dest_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Destination,
+                "prepared",
+                "",
+                "",
+            )),
+        );
+        let receiver_ready_at = "2026-01-01T00:00:07Z";
+        set_fake_cancel_grpc_code(&dest_state, Some(tonic::Code::Unavailable));
+        set_fake_operation_status_on_cancel(
+            &dest_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Destination,
+                "prepared",
+                "",
+                receiver_ready_at,
+            )),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .drain_pending_core_cleanup()
+            .await
+            .expect("post-failure observation parks the raced row");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("MIGRATION_CUTOVER_UNKNOWN")));
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cleanup_pending, 0);
+        assert_eq!(record.core_cleanup_error, None);
+        assert_eq!(record.agent_cancel_pending, 0);
+        assert_eq!(record.reaper_resume_state.as_deref(), Some("blocked"));
+        assert_eq!(record.send_invoked_at, None);
+        assert_eq!(
+            record.destination_receiver_ready_at.as_deref(),
+            Some(receiver_ready_at)
+        );
+        assert_eq!(record.completed_at.as_deref(), Some(existing_completed_at));
+        let (status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "cancel failure before cleanup proof must not release tickets"
+        );
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
+    }
+
+    #[tokio::test]
+    async fn core_reap_cancel_race_reobserves_receiver_ready_and_clears_cleanup_claim() {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let id = "core-observed-race-reap";
+        seed_core_migration(&pool, id, "Prepared", -10_800, -3_600).await;
+        let operation_id = format!("op-{id}");
+        let vm_id = format!("vm-{id}");
+        let volume = seed_prepared_ticket(
+            &pool,
+            "vol-obs-race-reap",
+            &vm_id,
+            &core_destination_handoff_owner(id),
+        )
+        .await;
+
+        let observed_ms = chv_common::now_unix_ms();
+        let source_state = FakeCoreNodeState::source(observed_ms);
+        let dest_state = FakeCoreNodeState::destination(observed_ms);
+        set_fake_operation_status(
+            &source_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Source,
+                "prepared",
+                "",
+                "",
+            )),
+        );
+        set_fake_operation_status(
+            &dest_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Destination,
+                "prepared",
+                "",
+                "",
+            )),
+        );
+        let receiver_ready_at = "2026-01-01T00:00:08Z";
+        set_fake_cancel_grpc_code(&dest_state, Some(tonic::Code::Unavailable));
+        set_fake_operation_status_on_cancel(
+            &dest_state,
+            FakeOperationStatus::response(fake_core_migration_response(
+                id,
+                proto::MigrationRole::Destination,
+                "prepared",
+                "",
+                receiver_ready_at,
+            )),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (pattern, source_socket, dest_socket) = per_node_pattern(dir.path());
+        let source_server = spawn_core_node_agent(&source_socket, source_state.clone());
+        let dest_server = spawn_core_node_agent(&dest_socket, dest_state.clone());
+        let reaper = MigrationReaper::new(pool.clone(), NodeClientPool::new(), pattern)
+            .with_timeout_secs(60)
+            .with_pending_cancel_timeout(Duration::from_secs(2));
+
+        reaper
+            .reap_stuck_migrations()
+            .await
+            .expect("post-failure observation parks the raced row");
+
+        let record = MigrationRepository::new(pool.clone())
+            .get(id)
+            .await
+            .expect("read Core migration")
+            .expect("Core migration exists");
+        assert_eq!(record.phase, "NeedsAttention");
+        assert!(record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("MIGRATION_CUTOVER_UNKNOWN")));
+        assert_eq!(record.core_cancel_state, "needs_attention");
+        assert_eq!(record.core_cleanup_pending, 0);
+        assert_eq!(record.core_cleanup_error, None);
+        assert_eq!(record.agent_cancel_pending, 0);
+        assert_eq!(record.reaper_resume_state.as_deref(), Some("blocked"));
+        assert_eq!(record.send_invoked_at, None);
+        assert_eq!(
+            record.destination_receiver_ready_at.as_deref(),
+            Some(receiver_ready_at)
+        );
+        let (status, error_code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("MIGRATION_CUTOVER_UNKNOWN"));
+        let lease = chv_controlplane_store::VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .expect("read lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.state,
+            chv_controlplane_store::LeaseState::HandoffPrepared,
+            "cancel failure before cleanup proof must not release tickets"
+        );
+        assert_eq!(core_cancel_requests(&source_state).len(), 1);
+        assert_eq!(core_cancel_requests(&dest_state).len(), 1);
+        assert!(core_observe_requests(&source_state).is_empty());
+        assert!(core_observe_requests(&dest_state).is_empty());
+        assert!(core_resume_requests(&source_state).is_empty());
+        assert!(core_resume_requests(&dest_state).is_empty());
+        source_server.abort();
+        dest_server.abort();
     }
 
     // ---------------------------------------------------------------------

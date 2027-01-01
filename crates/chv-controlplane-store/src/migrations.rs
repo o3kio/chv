@@ -1483,6 +1483,85 @@ impl MigrationRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Record that a strictly validated Core role observation proved this
+    /// migration is at or past the durable send/receiver-ready boundary.
+    ///
+    /// This is the observed-proof parking path used by the reaper before it
+    /// would otherwise issue a pre-send Core cancel/cleanup. It parks the row
+    /// `NeedsAttention` with `MIGRATION_CUTOVER_UNKNOWN` (supplied in
+    /// `error_message`), `core_cancel_state='needs_attention'`, clears all
+    /// pre-send cleanup bookkeeping (`core_cleanup_pending`/`error`), clears
+    /// `agent_cancel_pending`, and blocks legacy source resume. It applies to
+    /// already-terminal non-`Completed` rows (`NeedsAttention`/`Failed`/
+    /// `RolledBack`) as well as non-terminal rows, but never touches a
+    /// `Completed` row or a legacy row.
+    ///
+    /// `send_invoked_at` and `destination_receiver_ready_at` are optional
+    /// server-observed marker timestamps. They are recorded with `COALESCE`
+    /// against the existing columns, so an existing marker is preserved and a
+    /// missing observation never fabricates a timestamp. Supplied timestamps
+    /// must be valid RFC3339; `completed_at` is preserved if already set.
+    pub async fn record_core_observed_post_boundary(
+        &self,
+        migration_id: &str,
+        error_message: &str,
+        send_invoked_at: Option<&str>,
+        destination_receiver_ready_at: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if error_message.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "Core observed post-boundary park requires an error message".to_string(),
+            });
+        }
+        for (field, value) in [
+            ("send_invoked_at", send_invoked_at),
+            (
+                "destination_receiver_ready_at",
+                destination_receiver_ready_at,
+            ),
+        ] {
+            if let Some(value) = value {
+                if value.trim().is_empty() || chv_common::datetime::parse_rfc3339(value).is_err() {
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "Core observed post-boundary {field} must be a valid RFC3339 timestamp"
+                        ),
+                    });
+                }
+            }
+        }
+        let result = sqlx::query(
+            r#"UPDATE migrations
+                  SET phase = 'NeedsAttention',
+                      error_message = ?,
+                      completed_at = COALESCE(
+                          completed_at,
+                          strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                      ),
+                      updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                      core_cancel_state = 'needs_attention',
+                      core_cleanup_pending = 0,
+                      core_cleanup_error = NULL,
+                      agent_cancel_pending = 0,
+                      reaper_resume_state = 'blocked',
+                      send_invoked_at = COALESCE(send_invoked_at, ?),
+                      destination_receiver_ready_at = COALESCE(
+                          destination_receiver_ready_at,
+                          ?
+                      )
+                WHERE migration_id = ?
+                  AND migration_lane = 'core'
+                  AND phase != 'Completed'"#,
+        )
+        .bind(error_message)
+        .bind(send_invoked_at)
+        .bind(destination_receiver_ready_at)
+        .bind(migration_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Pending Core cancellation assertions (requested or blocked), bounded
     /// for one reaper tick. This query is lane-gated so legacy rows are never
     /// drained through Core role/fence control. It never mutates `updated_at`:
@@ -2656,6 +2735,167 @@ mod tests {
             .await
             .unwrap());
         assert!(repo.list_core_cleanup_pending(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn record_core_observed_post_boundary_parks_terminal_rows_and_preserves_markers() {
+        let test_db = TestDb::new().await;
+        let repo = MigrationRepository::new(test_db.pool.clone());
+        for (id, phase) in [
+            ("core-observed-needs-attention", "NeedsAttention"),
+            ("core-observed-failed", "Failed"),
+            ("core-observed-rolled-back", "RolledBack"),
+        ] {
+            seed_core_migration(&test_db.pool, id, phase).await;
+            sqlx::query(
+                r#"UPDATE migrations
+                      SET core_cleanup_pending = 1,
+                          core_cleanup_error = 'prior cleanup failure',
+                          core_cancel_state = 'blocked',
+                          agent_cancel_pending = 1,
+                          reaper_resume_state = 'pending',
+                          completed_at = '2026-01-01T00:00:00Z'
+                    WHERE migration_id = ?"#,
+            )
+            .bind(id)
+            .execute(&test_db.pool)
+            .await
+            .expect("seed parked terminal row");
+        }
+        // Pre-existing markers must never be overwritten by COALESCE.
+        sqlx::query(
+            r#"UPDATE migrations
+                  SET send_invoked_at = '2026-01-01T00:00:01Z',
+                      destination_receiver_ready_at = '2026-01-01T00:00:02Z'
+                WHERE migration_id = 'core-observed-failed'"#,
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed existing markers");
+
+        let reason = "MIGRATION_CUTOVER_UNKNOWN: observed post-boundary";
+        assert!(repo
+            .record_core_observed_post_boundary(
+                "core-observed-needs-attention",
+                reason,
+                None,
+                Some("2026-01-01T00:00:05Z"),
+            )
+            .await
+            .unwrap());
+        let row = repo
+            .get("core-observed-needs-attention")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.error_message.as_deref(), Some(reason));
+        assert_eq!(row.completed_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(row.core_cancel_state, "needs_attention");
+        assert_eq!(row.core_cleanup_pending, 0);
+        assert_eq!(row.core_cleanup_error, None);
+        assert_eq!(row.agent_cancel_pending, 0);
+        assert_eq!(row.reaper_resume_state.as_deref(), Some("blocked"));
+        assert_eq!(row.send_invoked_at, None);
+        assert_eq!(
+            row.destination_receiver_ready_at.as_deref(),
+            Some("2026-01-01T00:00:05Z")
+        );
+
+        assert!(repo
+            .record_core_observed_post_boundary(
+                "core-observed-failed",
+                reason,
+                Some("2026-01-01T00:00:09Z"),
+                Some("2026-01-01T00:00:10Z"),
+            )
+            .await
+            .unwrap());
+        let row = repo.get("core-observed-failed").await.unwrap().unwrap();
+        assert_eq!(row.send_invoked_at.as_deref(), Some("2026-01-01T00:00:01Z"));
+        assert_eq!(
+            row.destination_receiver_ready_at.as_deref(),
+            Some("2026-01-01T00:00:02Z")
+        );
+
+        assert!(repo
+            .record_core_observed_post_boundary(
+                "core-observed-rolled-back",
+                reason,
+                Some("2026-01-01T00:00:07Z"),
+                None,
+            )
+            .await
+            .unwrap());
+        let row = repo
+            .get("core-observed-rolled-back")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.phase, "NeedsAttention");
+        assert_eq!(row.send_invoked_at.as_deref(), Some("2026-01-01T00:00:07Z"));
+        assert_eq!(row.destination_receiver_ready_at, None);
+
+        // A Completed row is never touched, even with a stale cleanup marker.
+        seed_core_migration(&test_db.pool, "core-observed-completed", "Completed").await;
+        sqlx::query(
+            r#"UPDATE migrations
+                  SET core_cleanup_pending = 1,
+                      core_cleanup_error = 'stale',
+                      core_cancel_state = 'blocked'
+                WHERE migration_id = 'core-observed-completed'"#,
+        )
+        .execute(&test_db.pool)
+        .await
+        .expect("seed completed row marker");
+        let completed_before = repo.get("core-observed-completed").await.unwrap().unwrap();
+        assert!(!repo
+            .record_core_observed_post_boundary(
+                "core-observed-completed",
+                reason,
+                Some("2026-01-01T00:00:07Z"),
+                Some("2026-01-01T00:00:08Z"),
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get("core-observed-completed").await.unwrap().unwrap(),
+            completed_before
+        );
+
+        // Legacy rows are lane-gated out.
+        seed_migration(
+            &test_db.pool,
+            "legacy-observed",
+            "NeedsAttention",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let legacy_before = repo.get("legacy-observed").await.unwrap().unwrap();
+        assert!(!repo
+            .record_core_observed_post_boundary(
+                "legacy-observed",
+                reason,
+                Some("2026-01-01T00:00:07Z"),
+                None,
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get("legacy-observed").await.unwrap().unwrap(),
+            legacy_before
+        );
+
+        // Supplied timestamps are validated rather than recorded blindly.
+        assert!(repo
+            .record_core_observed_post_boundary(
+                "core-observed-needs-attention",
+                reason,
+                Some("not-a-timestamp"),
+                None,
+            )
+            .await
+            .is_err());
     }
 
     /// E09 migration `0085` applies to a fresh database (every `TestDb`
