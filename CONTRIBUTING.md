@@ -11,6 +11,10 @@ Thank you for contributing to CHV. This document covers development setup, code 
 - [`docs/governance/SECURITY_TRIAGE_ROTA.md`](docs/governance/SECURITY_TRIAGE_ROTA.md)
   — the weekly primary and backup maintainers for private security reports. The
   reporting process and timelines are in [`SECURITY.md`](SECURITY.md).
+- [`docs/governance/ISSUE_CLOSURE_LEDGER.md`](docs/governance/ISSUE_CLOSURE_LEDGER.md)
+  — the living open-issue ledger with one disposition, next action, and closure
+  condition per issue. Qualification fix batches follow the rules in
+  [`AGENTS.md`](AGENTS.md#qualification-fix-batching-and-issue-closure-discipline).
 - [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) — the
   checklist applied to every pull request.
 
@@ -151,7 +155,11 @@ Add quota enforcement to VM create path
 3. Update `CHANGELOG.md` under `[Unreleased]` if the change is user-facing
 4. Update relevant specs or ADRs if the change affects architectural boundaries
 5. Open a PR with a clear description of the problem, solution, and testing performed. The [pull request template](.github/PULL_REQUEST_TEMPLATE.md) prompts for the test evidence, risk and rollback, documentation, security impact, and signed-commit checks
-6. Link the related issue with `Part of #<issue>` or `Closes #<issue>`
+6. Link the related issue with `Part of #<issue>` or `Closes #<issue>`. Use
+   `Closes #<issue>` only when the closure condition in the
+   [issue closure ledger](docs/governance/ISSUE_CLOSURE_LEDGER.md) is met.
+   Remove closed issue rows and update the ledger snapshot in the same pull
+   request.
 
 ### High-risk changes
 
