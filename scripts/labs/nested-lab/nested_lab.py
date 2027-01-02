@@ -43,6 +43,7 @@ OWNERSHIP_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 SCENARIO_MANIFEST_SCHEMA = "chv-nested-lab-scenario-manifest-v1"
 SCENARIO_PLAN_SCHEMA = "chv-nested-lab-scenario-plan-v1"
 RUN_RECORD_SCHEMA = "chv-nested-lab-run-record-v1"
+RUN_BUNDLE_INIT_SCHEMA = "chv-nested-lab-run-bundle-init-v1"
 SCENARIO_ID_RE = re.compile(r"^NL-[A-Z]+[0-9]+$")
 SCENARIO_MANIFEST_KEYS = frozenset({"schema", "profiles", "scenarios"})
 SCENARIO_ROW_KEYS = frozenset(
@@ -591,6 +592,55 @@ def _validate_artifact_reference(value: object, label: str, errors: list[str]) -
     return path
 
 
+def _validate_run_identity(
+    profile: object,
+    run_id: object,
+    commit: object,
+    manifest_profiles: set[str],
+    errors: list[str],
+) -> tuple[str | None, re.Match[str] | None]:
+    if profile not in manifest_profiles:
+        errors.append(
+            f"topology_profile must be one of {sorted(manifest_profiles)} "
+            f"(found {profile!r})"
+        )
+        profile = None
+
+    run_match = None
+    if not _is_nonempty_str(run_id):
+        errors.append("run_id must be a non-empty string")
+    else:
+        run_match = RUN_ID_RE.fullmatch(run_id)
+        if run_match is None:
+            errors.append(
+                "run_id must match YYYY-MM-DDTHHMMSSZ-{3,5}-node-<shortsha> "
+                f"(found {run_id!r})"
+            )
+        else:
+            stamp = run_match.group("date") + run_match.group("time")
+            try:
+                datetime.strptime(stamp, "%Y-%m-%d%H%M%S")
+            except ValueError:
+                errors.append(
+                    f"run_id timestamp must be a valid UTC date/time "
+                    f"(found {run_match.group('date')}T{run_match.group('time')}Z)"
+                )
+            if profile is not None:
+                run_profile = f"{run_match.group('profile')}-node"
+                if run_profile != profile:
+                    errors.append(
+                        f"run_id profile {run_profile} does not match topology_profile {profile}"
+                    )
+
+    if not _is_nonempty_str(commit) or not COMMIT_RE.fullmatch(commit):
+        errors.append("commit must be a 7-40 character lowercase hex SHA")
+    elif run_match is not None and not commit.startswith(run_match.group("sha")):
+        errors.append(
+            f"commit {commit} does not match run_id short sha {run_match.group('sha')}"
+        )
+    return profile, run_match
+
+
 def validate_run_record(
     record: object,
     manifest: dict | None = None,
@@ -627,47 +677,11 @@ def validate_run_record(
         )
 
     profile = record.get("topology_profile")
-    if profile not in manifest_profiles:
-        errors.append(
-            f"topology_profile must be one of {sorted(manifest_profiles)} "
-            f"(found {profile!r})"
-        )
-        profile = None
-
     run_id = record.get("run_id")
-    run_match = None
-    if not _is_nonempty_str(run_id):
-        errors.append("run_id must be a non-empty string")
-    else:
-        run_match = RUN_ID_RE.fullmatch(run_id)
-        if run_match is None:
-            errors.append(
-                "run_id must match YYYY-MM-DDTHHMMSSZ-{3,5}-node-<shortsha> "
-                f"(found {run_id!r})"
-            )
-        else:
-            stamp = run_match.group("date") + run_match.group("time")
-            try:
-                datetime.strptime(stamp, "%Y-%m-%d%H%M%S")
-            except ValueError:
-                errors.append(
-                    f"run_id timestamp must be a valid UTC date/time "
-                    f"(found {run_match.group('date')}T{run_match.group('time')}Z)"
-                )
-            if profile is not None:
-                run_profile = f"{run_match.group('profile')}-node"
-                if run_profile != profile:
-                    errors.append(
-                        f"run_id profile {run_profile} does not match topology_profile {profile}"
-                    )
-
     commit = record.get("commit")
-    if not _is_nonempty_str(commit) or not COMMIT_RE.fullmatch(commit):
-        errors.append("commit must be a 7-40 character lowercase hex SHA")
-    elif run_match is not None and not commit.startswith(run_match.group("sha")):
-        errors.append(
-            f"commit {commit} does not match run_id short sha {run_match.group('sha')}"
-        )
+    profile, run_match = _validate_run_identity(
+        profile, run_id, commit, manifest_profiles, errors
+    )
 
     host_facts = record.get("host_facts")
     if not isinstance(host_facts, dict):
@@ -1387,6 +1401,252 @@ def _write_new_file(path: Path, content: str, mode: int) -> None:
     except OSError as error:
         raise LabError(f"cannot write {path}: {error}") from error
     os.chmod(path, mode)
+
+
+# ---------------------------------------------------------------------------
+# Offline run-bundle skeleton initializer
+# ---------------------------------------------------------------------------
+def _validate_new_run_bundle_dir(bundle_dir: Path | str) -> Path:
+    try:
+        raw = os.fspath(bundle_dir)
+    except (TypeError, ValueError) as error:
+        raise LabError(
+            f"invalid bundle dir path {bundle_dir!r}: {error}"
+        ) from error
+    if not isinstance(raw, str) or not raw:
+        raise LabError(f"bundle dir must be a non-empty filesystem path: {bundle_dir!r}")
+    if "\0" in raw:
+        raise LabError(f"bundle dir contains a NUL byte: {raw!r}")
+    if raw.startswith("//"):
+        raise LabError(f"refusing bundle dir with ambiguous '//' anchor: {raw}")
+    if any(part in (".", "..") for part in raw.split("/")):
+        raise LabError(
+            f"bundle dir must be normalised without '.' or '..': {raw}"
+        )
+    try:
+        path = Path(raw)
+    except (TypeError, ValueError) as error:
+        raise LabError(f"invalid bundle dir path {raw!r}: {error}") from error
+    if not path.is_absolute():
+        raise LabError(f"bundle dir must be absolute: {path}")
+    _ensure_no_symlink_components(path)
+    if path.name in ("", ".", ".."):
+        raise LabError(f"bundle dir must name a directory below '/': {path}")
+    if path.exists() or path.is_symlink():
+        raise LabError(f"refusing to reuse existing bundle dir: {path}")
+    if not path.parent.is_dir():
+        raise LabError(
+            f"bundle dir parent must exist as a directory: {path.parent}"
+        )
+    return path
+
+
+def _write_all_fd(fd: int, data: bytes, path: Path) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except OSError as error:
+            raise LabError(f"cannot write {path}: {error}") from error
+        if written <= 0:
+            raise LabError(f"cannot write {path}: short write")
+        view = view[written:]
+
+
+def init_run_bundle(
+    profile: str,
+    commit: str,
+    run_id: str,
+    bundle_dir: Path | str,
+    manifest: dict | None = None,
+) -> dict:
+    """Initialize an offline run bundle containing a fail-closed record skeleton.
+
+    Reads only the local topology/scenario manifest and writes only the fresh
+    bundle directory through validated parent/bundle directory descriptors. It
+    never constructs HostOps, runs subprocesses, reads host/installed CHV
+    state, or makes a qualification/evidence claim.
+    """
+    manifest = manifest if manifest is not None else load_scenario_manifest()
+    validate_scenario_manifest(manifest)
+    if profile not in manifest["profiles"]:
+        raise LabError(
+            f"unknown scenario profile {profile!r} "
+            f"(declared: {', '.join(manifest['profiles'])})"
+        )
+    build_topology(profile)
+
+    identity_errors: list[str] = []
+    profile, _ = _validate_run_identity(
+        profile, run_id, commit, set(manifest["profiles"]), identity_errors
+    )
+    if identity_errors:
+        raise LabError("; ".join(identity_errors))
+
+    scenario_ids = [
+        scenario["id"]
+        for scenario in manifest["scenarios"]
+        if profile in scenario["profiles"]
+    ]
+    if not scenario_ids:
+        raise LabError(f"no scenarios are declared for topology profile {profile!r}")
+    bundle = _validate_new_run_bundle_dir(bundle_dir)
+
+    record_path = bundle / "run-record.json"
+    artifacts_dir = bundle / "artifacts"
+    record = {
+        "schema": RUN_RECORD_SCHEMA,
+        "run_id": run_id,
+        "topology_profile": profile,
+        "commit": commit,
+        "host_facts": {
+            "nested_kvm": None,
+            "kernel": "",
+            "cloud_hypervisor": "",
+        },
+        "inputs": {
+            key: {"path": "", "sha256": ""}
+            for key in ("base_image", "ch_binary", "kernel", "initramfs")
+        },
+        "package_versions": {},
+        "rows": [],
+        "not_run": [
+            {"id": scenario_id, "reason": ""} for scenario_id in scenario_ids
+        ],
+        "non_claims": [],
+        "overall_status": "PENDING",
+    }
+    serialized = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+
+    parent_fd: int | None = None
+    bundle_fd: int | None = None
+    artifacts_fd: int | None = None
+    record_fd: int | None = None
+    created_bundle = False
+    created_artifacts = False
+    created_record = False
+    try:
+        parent_fd = _open_safe_parent_fd(bundle.parent)
+        try:
+            existing = os.stat(
+                bundle.name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            existing = None
+        except OSError as error:
+            raise LabError(
+                f"cannot inspect bundle dir destination {bundle}: {error}"
+            ) from error
+        if existing is not None:
+            raise LabError(f"refusing to reuse existing bundle dir: {bundle}")
+        try:
+            os.mkdir(bundle.name, 0o700, dir_fd=parent_fd)
+        except FileExistsError as error:
+            raise LabError(
+                f"refusing to reuse existing bundle dir: {bundle}"
+            ) from error
+        except OSError as error:
+            raise LabError(f"cannot create run bundle dir {bundle}: {error}") from error
+        created_bundle = True
+
+        try:
+            bundle_fd = os.open(bundle.name, _dir_open_flags(), dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise LabError(
+                    f"refusing path with symlink component: {bundle}"
+                ) from error
+            raise LabError(f"cannot open run bundle dir {bundle}: {error}") from error
+        bundle_details = os.fstat(bundle_fd)
+        if not stat.S_ISDIR(bundle_details.st_mode):
+            raise LabError(f"run bundle path is not a directory: {bundle}")
+        os.fchmod(bundle_fd, 0o700)
+
+        try:
+            os.mkdir("artifacts", 0o700, dir_fd=bundle_fd)
+        except OSError as error:
+            raise LabError(
+                f"cannot create artifacts dir {artifacts_dir}: {error}"
+            ) from error
+        created_artifacts = True
+        try:
+            artifacts_fd = os.open("artifacts", _dir_open_flags(), dir_fd=bundle_fd)
+        except OSError as error:
+            raise LabError(
+                f"cannot open artifacts dir {artifacts_dir}: {error}"
+            ) from error
+        artifacts_details = os.fstat(artifacts_fd)
+        if not stat.S_ISDIR(artifacts_details.st_mode):
+            raise LabError(f"artifacts path is not a directory: {artifacts_dir}")
+        os.fchmod(artifacts_fd, 0o700)
+        os.close(artifacts_fd)
+        artifacts_fd = None
+
+        record_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            record_fd = os.open(
+                "run-record.json", record_flags, 0o600, dir_fd=bundle_fd
+            )
+        except OSError as error:
+            raise LabError(
+                f"cannot create {record_path} exclusively: {error}"
+            ) from error
+        created_record = True
+        try:
+            os.fchmod(record_fd, 0o600)
+            _write_all_fd(record_fd, serialized, record_path)
+        finally:
+            os.close(record_fd)
+            record_fd = None
+    except (LabError, OSError) as error:
+        if created_record and bundle_fd is not None:
+            try:
+                os.unlink("run-record.json", dir_fd=bundle_fd)
+            except OSError:
+                pass
+        if created_artifacts and bundle_fd is not None:
+            try:
+                os.rmdir("artifacts", dir_fd=bundle_fd)
+            except OSError:
+                pass
+        if created_bundle and parent_fd is not None:
+            try:
+                os.rmdir(bundle.name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        if isinstance(error, LabError):
+            raise
+        raise LabError(f"cannot initialize run bundle {bundle}: {error}") from error
+    finally:
+        if record_fd is not None:
+            os.close(record_fd)
+        if artifacts_fd is not None:
+            os.close(artifacts_fd)
+        if bundle_fd is not None:
+            os.close(bundle_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+    return {
+        "schema": RUN_BUNDLE_INIT_SCHEMA,
+        "mode": "offline-skeleton",
+        "offline": True,
+        "skeleton": True,
+        "is_evidence": False,
+        "bundle_dir": str(bundle),
+        "record_path": str(record_path),
+        "artifacts_path": str(artifacts_dir),
+        "profile": profile,
+        "commit": commit,
+        "run_id": run_id,
+        "not_run_count": len(scenario_ids),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2667,6 +2927,20 @@ def _add_topology_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _print_run_bundle_summary(summary: dict) -> None:
+    print("run-bundle initialized as an offline skeleton only (NOT evidence):")
+    print(f"  bundle_dir={summary['bundle_dir']}")
+    print(f"  record={summary['record_path']}")
+    print(f"  artifacts={summary['artifacts_path']}")
+    print(
+        f"  profile={summary['profile']} commit={summary['commit']} "
+        f"run_id={summary['run_id']} not_run={summary['not_run_count']}"
+    )
+    print(
+        "  validation must fail until filled: validate-run-record rejects this skeleton"
+    )
+
+
 def _print_scenario_plan(plan: dict) -> None:
     profile = plan["profile"]
     totals = profile["totals"]
@@ -2751,6 +3025,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     scenario_plan_parser.add_argument("--manifest", type=Path, default=SCENARIO_MANIFEST_PATH)
     scenario_plan_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    run_bundle_parser = subparsers.add_parser(
+        "init-run-bundle",
+        help="initialize an offline fail-closed run-record skeleton (no host access, not evidence)",
+    )
+    run_bundle_parser.add_argument(
+        "--profile", required=True, help="topology profile (3-node or 5-node)"
+    )
+    run_bundle_parser.add_argument(
+        "--commit", required=True, help="7-40 character lowercase hex commit SHA"
+    )
+    run_bundle_parser.add_argument(
+        "--run-id",
+        required=True,
+        help="run id matching YYYY-MM-DDTHHMMSSZ-{3,5}-node-<shortsha>",
+    )
+    run_bundle_parser.add_argument(
+        "--bundle-dir",
+        required=True,
+        help="fresh absolute directory path for the run bundle",
+    )
+    run_bundle_parser.add_argument(
+        "--manifest", type=Path, default=SCENARIO_MANIFEST_PATH
+    )
+    run_bundle_parser.add_argument("--json", action="store_true", help="emit JSON")
 
     run_record_parser = subparsers.add_parser(
         "validate-run-record",
@@ -2868,6 +3167,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(plan, indent=2, sort_keys=True))
             else:
                 _print_scenario_plan(plan)
+            return 0
+
+        if args.command == "init-run-bundle":
+            manifest = load_scenario_manifest(args.manifest)
+            summary = init_run_bundle(
+                args.profile,
+                args.commit,
+                args.run_id,
+                args.bundle_dir,
+                manifest=manifest,
+            )
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                _print_run_bundle_summary(summary)
             return 0
 
         if args.command == "validate-run-record":
