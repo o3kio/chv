@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import importlib.util
 import io
 import json
@@ -1781,6 +1782,400 @@ class ScenarioPlanTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(NESTED_LAB.LabError, "duplicate object key"):
             NESTED_LAB.load_run_record(duplicate_record)
+
+
+class RunBundleInitTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.temp = Path(self.tempdir.name)
+        self.commit = "53b1fa23"
+        self.run_id = "2026-12-30T120000Z-3-node-53b1fa2"
+
+    def init_offline(self, profile="3-node", commit=None, run_id=None, bundle=None, **kwargs):
+        bundle = bundle if bundle is not None else self.temp / "bundle"
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("must not invoke commands"),
+        ):
+            return NESTED_LAB.init_run_bundle(
+                profile,
+                commit if commit is not None else self.commit,
+                run_id if run_id is not None else self.run_id,
+                bundle,
+                **kwargs,
+            )
+
+    def test_init_run_bundle_creates_fail_closed_offline_skeleton(self):
+        bundle = self.temp / "bundle-3"
+        summary = self.init_offline(bundle=bundle)
+
+        self.assertEqual(summary["mode"], "offline-skeleton")
+        self.assertTrue(summary["offline"])
+        self.assertTrue(summary["skeleton"])
+        self.assertFalse(summary["is_evidence"])
+        self.assertEqual(summary["bundle_dir"], str(bundle))
+        self.assertEqual(summary["record_path"], str(bundle / "run-record.json"))
+        self.assertEqual(summary["artifacts_path"], str(bundle / "artifacts"))
+        self.assertEqual(summary["profile"], "3-node")
+        self.assertEqual(summary["commit"], self.commit)
+        self.assertEqual(summary["run_id"], self.run_id)
+        self.assertEqual(summary["not_run_count"], 23)
+
+        self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((bundle / "artifacts").stat().st_mode), 0o700)
+        self.assertEqual(
+            stat.S_IMODE((bundle / "run-record.json").stat().st_mode), 0o600
+        )
+        self.assertTrue((bundle / "artifacts").is_dir())
+
+        manifest = NESTED_LAB.load_scenario_manifest()
+        expected_ids = [
+            scenario["id"]
+            for scenario in manifest["scenarios"]
+            if "3-node" in scenario["profiles"]
+        ]
+        self.assertEqual(len(expected_ids), 23)
+        record = json.loads((bundle / "run-record.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["schema"], NESTED_LAB.RUN_RECORD_SCHEMA)
+        self.assertEqual(record["run_id"], self.run_id)
+        self.assertEqual(record["topology_profile"], "3-node")
+        self.assertEqual(record["commit"], self.commit)
+        self.assertEqual(
+            record["host_facts"],
+            {"nested_kvm": None, "kernel": "", "cloud_hypervisor": ""},
+        )
+        self.assertEqual(
+            record["inputs"],
+            {
+                key: {"path": "", "sha256": ""}
+                for key in ("base_image", "ch_binary", "kernel", "initramfs")
+            },
+        )
+        self.assertEqual(record["package_versions"], {})
+        self.assertEqual(record["rows"], [])
+        self.assertEqual(
+            [entry["id"] for entry in record["not_run"]], expected_ids
+        )
+        self.assertTrue(all(entry["reason"] == "" for entry in record["not_run"]))
+        self.assertEqual(record["non_claims"], [])
+        self.assertEqual(record["overall_status"], "PENDING")
+
+        with self.assertRaises(NESTED_LAB.LabError) as raised:
+            NESTED_LAB.validate_run_record(record)
+        message = str(raised.exception)
+        self.assertIn("invalid run record", message)
+        self.assertIn("nested_kvm must be a boolean", message)
+        self.assertIn("package_versions must be", message)
+        self.assertIn("rows must be a non-empty list", message)
+        self.assertIn("not_run[0].reason", message)
+        self.assertIn("non_claims must be", message)
+        self.assertIn("overall_status must be", message)
+
+    def test_init_run_bundle_five_node_filters_not_run_and_cli_json(self):
+        bundle = self.temp / "bundle-5"
+        run_id = "2026-12-30T120000Z-5-node-53b1fa2"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("must not invoke commands"),
+        ):
+            with contextlib.redirect_stdout(stdout):
+                rc = NESTED_LAB.main(
+                    [
+                        "init-run-bundle",
+                        "--profile",
+                        "5-node",
+                        "--commit",
+                        self.commit,
+                        "--run-id",
+                        run_id,
+                        "--bundle-dir",
+                        str(bundle),
+                        "--json",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        output = stdout.getvalue()
+        summary = json.loads(output)
+        self.assertEqual(output, json.dumps(summary, indent=2, sort_keys=True) + "\n")
+        self.assertEqual(summary["profile"], "5-node")
+        self.assertEqual(summary["not_run_count"], 19)
+        self.assertEqual(summary["mode"], "offline-skeleton")
+        self.assertFalse(summary["is_evidence"])
+
+        record = json.loads((bundle / "run-record.json").read_text(encoding="utf-8"))
+        not_run_ids = [entry["id"] for entry in record["not_run"]]
+        manifest = NESTED_LAB.load_scenario_manifest()
+        expected = [
+            scenario["id"]
+            for scenario in manifest["scenarios"]
+            if "5-node" in scenario["profiles"]
+        ]
+        self.assertEqual(not_run_ids, expected)
+        self.assertEqual(len(not_run_ids), 19)
+        for excluded in ("NL-M5", "NL-M6", "NL-M7", "NL-S3"):
+            self.assertNotIn(excluded, not_run_ids)
+
+    def test_cli_init_run_bundle_text_output_is_non_evidence_skeleton(self):
+        bundle = self.temp / "bundle-text"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("must not invoke commands"),
+        ):
+            with contextlib.redirect_stdout(stdout):
+                rc = NESTED_LAB.main(
+                    [
+                        "init-run-bundle",
+                        "--profile",
+                        "3-node",
+                        "--commit",
+                        self.commit,
+                        "--run-id",
+                        self.run_id,
+                        "--bundle-dir",
+                        str(bundle),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        text = stdout.getvalue()
+        self.assertIn("offline skeleton only", text)
+        self.assertIn("NOT evidence", text)
+        self.assertIn("validate-run-record", text)
+        self.assertIn("must fail until filled", text)
+        self.assertIn(f"bundle_dir={bundle}", text)
+        self.assertIn(f"record={bundle / 'run-record.json'}", text)
+        self.assertIn(f"artifacts={bundle / 'artifacts'}", text)
+        self.assertIn(f"run_id={self.run_id}", text)
+        self.assertIn("not_run=23", text)
+        self.assertTrue((bundle / "run-record.json").is_file())
+
+    def test_init_run_bundle_refuses_existing_symlink_and_unsafe_paths(self):
+        existing = self.temp / "existing-bundle"
+        existing.mkdir(mode=0o700)
+        sentinel = existing / "run-record.json"
+        sentinel.write_text("do not rewrite\n", encoding="utf-8")
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "refusing to reuse existing bundle dir"
+        ):
+            self.init_offline(bundle=existing)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not rewrite\n")
+        self.assertEqual([entry.name for entry in existing.iterdir()], ["run-record.json"])
+
+        real_target = self.temp / "real-target"
+        real_target.mkdir()
+        symlink_bundle = self.temp / "symlink-bundle"
+        symlink_bundle.symlink_to(real_target)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.init_offline(bundle=symlink_bundle)
+        self.assertEqual(list(real_target.iterdir()), [])
+        self.assertTrue(symlink_bundle.is_symlink())
+
+        real_parent = self.temp / "real-parent"
+        real_parent.mkdir()
+        symlink_parent = self.temp / "symlink-parent"
+        symlink_parent.symlink_to(real_parent)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.init_offline(bundle=symlink_parent / "bundle")
+        self.assertEqual(list(real_parent.iterdir()), [])
+
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must be absolute"):
+            self.init_offline(bundle=Path("relative-bundle"))
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "normalised without"):
+            self.init_offline(bundle=f"{self.temp}/x/../bundle")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "normalised without"):
+            self.init_offline(bundle=f"{self.temp}/./bundle")
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "parent must exist as a directory"
+        ):
+            self.init_offline(bundle=self.temp / "missing-parent" / "bundle")
+        not_a_dir = self.temp / "not-a-dir"
+        not_a_dir.write_text("x", encoding="utf-8")
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "parent must exist as a directory"
+        ):
+            self.init_offline(bundle=not_a_dir / "bundle")
+        self.assertFalse((self.temp / "x").exists())
+        self.assertFalse((self.temp / "bundle").exists())
+
+        existing_file = self.temp / "existing-file-bundle"
+        existing_file.write_text("existing file sentinel\n", encoding="utf-8")
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "refusing to reuse existing bundle dir"
+        ):
+            self.init_offline(bundle=existing_file)
+        self.assertEqual(
+            existing_file.read_text(encoding="utf-8"),
+            "existing file sentinel\n",
+        )
+
+        broken_link = self.temp / "broken-bundle-link"
+        broken_link.symlink_to(self.temp / "missing-target")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.init_offline(bundle=broken_link)
+        self.assertTrue(broken_link.is_symlink())
+
+        ambiguous = "//" + str(self.temp / "bundle").lstrip("/")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "ambiguous '//' anchor"):
+            self.init_offline(bundle=ambiguous)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "NUL byte"):
+            self.init_offline(bundle=f"{self.temp}/bad\0bundle")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "invalid bundle dir path"):
+            self.init_offline(bundle=object())
+
+    def test_init_run_bundle_fails_closed_before_creation_on_invalid_inputs(self):
+        bundle = self.temp / "never-created"
+        cases = [
+            ("short commit", {"commit": "53b1fa"}, "commit must be"),
+            ("uppercase commit", {"commit": "53B1FA23"}, "commit must be"),
+            ("malformed run id", {"run_id": "not-a-run-id"}, "run_id must match"),
+            (
+                "invalid timestamp",
+                {"run_id": "2026-13-40T250000Z-3-node-53b1fa2"},
+                "timestamp must be a valid UTC",
+            ),
+            (
+                "profile mismatch",
+                {"run_id": "2026-12-30T120000Z-5-node-53b1fa2"},
+                "does not match topology_profile",
+            ),
+            (
+                "short sha mismatch",
+                {"run_id": "2026-12-30T120000Z-3-node-deadbee"},
+                "does not match run_id short sha",
+            ),
+            ("unknown profile", {"profile": "4-node"}, "unknown scenario profile"),
+        ]
+        for label, overrides, expected in cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    self.init_offline(bundle=bundle, **overrides)
+                self.assertFalse(bundle.exists())
+                self.assertFalse(bundle.is_symlink())
+
+        manifest = copy.deepcopy(NESTED_LAB.load_scenario_manifest())
+        manifest["profiles"] = ["5-node"]
+        manifest["scenarios"] = [
+            scenario for scenario in manifest["scenarios"] if "5-node" in scenario["profiles"]
+        ]
+        for scenario in manifest["scenarios"]:
+            scenario["profiles"] = ["5-node"]
+        NESTED_LAB.validate_scenario_manifest(manifest)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "unknown scenario profile"):
+            self.init_offline(bundle=bundle, manifest=manifest)
+        self.assertFalse(bundle.exists())
+
+        malformed_manifest = self.temp / "malformed-manifest.json"
+        malformed_manifest.write_text(
+            json.dumps(
+                {
+                    "schema": NESTED_LAB.SCENARIO_MANIFEST_SCHEMA,
+                    "profiles": ["3-node"],
+                    "scenarios": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(
+                [
+                    "init-run-bundle",
+                    "--profile",
+                    "3-node",
+                    "--commit",
+                    self.commit,
+                    "--run-id",
+                    self.run_id,
+                    "--bundle-dir",
+                    str(bundle),
+                    "--manifest",
+                    str(malformed_manifest),
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid scenario manifest", stderr.getvalue())
+        self.assertFalse(bundle.exists())
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(
+                [
+                    "init-run-bundle",
+                    "--profile",
+                    "3-node",
+                    "--commit",
+                    self.commit,
+                    "--run-id",
+                    self.run_id,
+                    "--bundle-dir",
+                    f"{self.temp}/bad\0bundle",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("NUL byte", stderr.getvalue())
+        self.assertFalse((self.temp / "bad").exists())
+
+    def test_init_run_bundle_cleans_up_only_new_dirs_after_failure(self):
+        bundle = self.temp / "partial-bundle"
+        original_write = NESTED_LAB._write_all_fd
+
+        def failing_write(fd, data, path):
+            original_write(fd, data, path)
+            raise NESTED_LAB.LabError("injected failure after record write")
+
+        with mock.patch.object(
+            NESTED_LAB, "_write_all_fd", side_effect=failing_write
+        ):
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "injected failure after record write"
+            ):
+                self.init_offline(bundle=bundle)
+        self.assertFalse(bundle.exists())
+        self.assertFalse(bundle.is_symlink())
+
+        original_mkdir = os.mkdir
+
+        def failing_artifacts_mkdir(path, mode=0o777, *args, **kwargs):
+            if path == "artifacts":
+                raise OSError(errno.ENOSPC, "injected artifacts mkdir failure")
+            return original_mkdir(path, mode, *args, **kwargs)
+
+        with mock.patch.object(
+            NESTED_LAB.os, "mkdir", side_effect=failing_artifacts_mkdir
+        ):
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "cannot create artifacts dir"
+            ):
+                self.init_offline(bundle=bundle)
+        self.assertFalse(bundle.exists())
+
+        sentinel_dir = self.temp / "preexisting"
+        sentinel_dir.mkdir(mode=0o700)
+        sentinel = sentinel_dir / "keep.txt"
+        sentinel.write_text("keep\n", encoding="utf-8")
+        with mock.patch.object(
+            NESTED_LAB,
+            "_write_all_fd",
+            side_effect=NESTED_LAB.LabError("injected write failure"),
+        ):
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "injected write failure"
+            ):
+                self.init_offline(bundle=bundle)
+        self.assertFalse(bundle.exists())
+        self.assertFalse(bundle.is_symlink())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
 
 
 if __name__ == "__main__":

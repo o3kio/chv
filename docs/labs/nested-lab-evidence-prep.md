@@ -98,6 +98,40 @@ placeholder from an actual authorized run; leave rows unrun or list them in
 `not_run` rather than inferring a pass. Validation fails closed until
 placeholders/statuses/artifacts are real and consistent.
 
+Initialize a fresh bundle directly with the offline initializer instead of
+hand-copying the template:
+
+```bash
+python3 -B "$HARNESS" init-run-bundle --profile 3-node \
+  --commit <7-40 lowercase hex commit> \
+  --run-id YYYY-MM-DDTHHMMSSZ-3-node-<shortsha> \
+  --bundle-dir <fresh-absolute-bundle-path>
+```
+
+`init-run-bundle` loads and validates the scenario manifest (default
+`scenarios.json`, or `--manifest`) and requires the selected profile to be
+declared before any filesystem mutation. `--bundle-dir` must be absolute,
+normalized (no `.` or `..`), contain no symlink components, not already exist
+(including as a symlink), and have an existing directory parent. On success it
+creates only that fresh directory (`0700`), an empty `artifacts/` directory
+(`0700`), and `run-record.json` (`0600`, exclusive create), with no host
+access, subprocesses, network, or installed CHV state access. `--json` emits a
+deterministic summary with `is_evidence: false` and `mode: offline-skeleton`.
+
+The generated `run-record.json` is a deliberately fail-closed skeleton, **not
+evidence**, as an initializer convenience only: `host_facts.nested_kvm` is
+`null` with empty kernel/Cloud Hypervisor strings, every `inputs.*` path and
+sha256 is empty, `package_versions` is `{}`, `rows` is `[]`, every scenario ID
+declared for the selected profile is listed in `not_run` with an empty
+`reason`, `non_claims` is `[]`, and `overall_status` is `PENDING`. Because of
+those placeholders, `validate-run-record` **must fail** until an actual
+authorized run fills every placeholder with observed values, records real
+relative artifacts/rows or explicit non-empty `not_run` reasons, adds explicit
+non-claims, and sets a valid overall status consistent with failure
+preservation. Never copy or submit the unfilled skeleton as a result.
+
+The illustrative record shape is:
+
 ```json
 {
   "schema": "chv-nested-lab-run-record-v1",

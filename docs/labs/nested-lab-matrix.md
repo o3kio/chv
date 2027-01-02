@@ -26,7 +26,7 @@ new qualification matrix, change any evidence tier, or close #480.
 | Provision path | requires `--execute` and root; runs preflight, renders into a fresh lab root, then executes disk/network/launch/verify scripts | implemented, **not live-run**; live failures require verification |
 | Deprovision path | state-scoped only: stops recorded PIDs only when both argv[0] and `/proc/<pid>/exe` resolve to the recorded binary (canonical path/inode) and the argv has an exact `--disk path=<lab-root>/<disk-file>,...` argument; revalidates PID start time, executable identity, and exact argv (with pidfd when available) immediately before SIGTERM and SIGKILL, verifies process absence, and propagates signal failures; deletes only recorded taps/bridges/NAT rule; refuses missing/forged/mismatched ownership state, wrong root/token ownership, mode, or hard links, and any unresolved or mismatched live PID | code + offline unit tests with fake host ops |
 | Cleanup path | validates denied roots, `//` anchors, basename, symlinks, safe ancestor hierarchy (non-writable non-sticky ancestors; root-owned for `--execute`), root ownership/mode, and state/token ownership/mode/nonce/hard-link state through opened directory/file descriptors; deprovisions + verifies no owned or unresolved live PID residue + revalidates through opened descriptors and deletes through a held `O_DIRECTORY|O_NOFOLLOW` fd with fd-relative recursion, refusing path/inode swaps and symlink escapes; never removes the root on an unresolved live PID; without `--execute` prints plan only | code + offline unit tests with fake host ops |
-| Scenario executor / live assertions / evidence runner | **not implemented in this slice**; only offline scenario planning/manifest/run-record validation (`scenario-plan`, `validate-scenarios`, `validate-run-record`) exists — `scenario-plan` prints prerequisites/assertions/forbidden outcomes/expected evidence/stop conditions without host access or execution | declared below; live execution requires live #480 work |
+| Scenario executor / live assertions / evidence runner | **not implemented in this slice**; only offline scenario planning/manifest/run-record validation (`scenario-plan`, `validate-scenarios`, `validate-run-record`) and fail-closed run-bundle skeleton initialization (`init-run-bundle`, skeleton only — not evidence) exist — `scenario-plan` prints prerequisites/assertions/forbidden outcomes/expected evidence/stop conditions without host access or execution | declared below; live execution requires live #480 work |
 | 5-node live topology | parameterized and rendered offline only | **never live-tested**; no 5-node capacity/lane claim |
 
 The harness does not modify the host primary NIC, default route, DNS, SSH
@@ -73,6 +73,14 @@ python3 -B "$HARNESS" scenario-plan --profile 3-node --all --json
 python3 -B "$HARNESS" validate-scenarios
 python3 -B "$HARNESS" validate-run-record --record <run-record.json> \
   --artifact-base <artifact-dir>
+
+# Offline fail-closed run-record skeleton initializer (no host access, no
+# scenario execution, skeleton only — not evidence; validate-run-record must
+# fail until filled from a real authorized run).
+python3 -B "$HARNESS" init-run-bundle --profile 3-node \
+  --commit <7-40 lowercase hex commit> \
+  --run-id YYYY-MM-DDTHHMMSSZ-3-node-<shortsha> \
+  --bundle-dir <fresh-bundle-dir>
 
 # Read-only host-safety preflight for a fresh, non-existent lab root.
 python3 -B "$HARNESS" preflight --profile 3-node --lab-root <lab-root> \
@@ -209,8 +217,12 @@ references, explicit `not_run` rows and `non_claims`, and failure preservation
 are declared in [`scenarios.json`](../../scripts/labs/nested-lab/scenarios.json);
 E07/E08/E09 live qualification preparation is in
 [`e07-e08-e09-qualification-prep.md`](e07-e08-e09-qualification-prep.md); the
-offline scenario-plan usage, evidence-directory skeleton, and run-record
-template are in [`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md).
+offline scenario-plan usage, run-bundle skeleton initializer usage,
+evidence-directory skeleton, and run-record template are in
+[`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md). The
+`init-run-bundle` command only creates a fail-closed skeleton that is not
+evidence and must fail `validate-run-record` until filled by an actual
+authorized run.
 
 This slice does **not** add an evidence file, change any release/support
 matrix, modify a capability token, or run any live lab command.

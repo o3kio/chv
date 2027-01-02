@@ -80,6 +80,8 @@ required_source_guards=(
     'unknown scenario profile'
     'duplicate object key'
     'timestamp must be a valid UTC date/time'
+    'refusing to reuse existing bundle dir'
+    'offline-skeleton'
 )
 for guard in "${required_source_guards[@]}"; do
     if grep -Eq -- "$guard" "$HARNESS"; then
@@ -465,6 +467,52 @@ elif grep -q 'failure preservation' "$record_err" && [ ! -s "$host_log" ]; then
     pass "validate-run-record rejects hidden failures without host commands"
 else
     fail "validate-run-record did not fail closed on a hidden failure"
+fi
+
+# Offline run-bundle skeleton initializer: succeeds with zero host commands,
+# produces a skeleton validate-run-record must reject, and refuses to reuse
+# an existing bundle without mutating it or invoking host commands.
+: > "$host_log"
+init_bundle="${tmp}/run-bundle-3-node"
+init_run_id="2026-12-30T120000Z-3-node-53b1fa2"
+init_summary="${tmp}/run-bundle-init.json"
+if run_offline init-run-bundle --profile 3-node --commit 53b1fa23 \
+    --run-id "$init_run_id" --bundle-dir "$init_bundle" --json >"$init_summary" 2>&1 \
+    && [ ! -s "$host_log" ] \
+    && [ -f "${init_bundle}/run-record.json" ] \
+    && [ -d "${init_bundle}/artifacts" ] \
+    && [ "$(stat -c '%a' "$init_bundle")" = 700 ] \
+    && [ "$(stat -c '%a' "${init_bundle}/artifacts")" = 700 ] \
+    && [ "$(stat -c '%a' "${init_bundle}/run-record.json")" = 600 ] \
+    && grep -q '"mode": "offline-skeleton"' "$init_summary" \
+    && grep -q '"is_evidence": false' "$init_summary" \
+    && grep -q '"offline": true' "$init_summary" \
+    && grep -q '"skeleton": true' "$init_summary" \
+    && grep -q '"not_run_count": 23' "$init_summary"; then
+    pass "init-run-bundle creates a fail-closed offline skeleton with zero host commands"
+else
+    fail "init-run-bundle failed or invoked host commands"
+fi
+: > "$host_log"
+if run_offline validate-run-record --record "${init_bundle}/run-record.json" \
+    --artifact-base "${init_bundle}/artifacts" >/dev/null 2>"$plan_err"; then
+    fail "validate-run-record accepted the unfilled run-bundle skeleton"
+elif grep -q 'invalid run record' "$plan_err" && [ ! -s "$host_log" ]; then
+    pass "validate-run-record rejects the unfilled run-bundle skeleton"
+else
+    fail "validate-run-record did not reject the skeleton fail-closed"
+fi
+init_record_hash="$(sha256sum "${init_bundle}/run-record.json" | awk '{print $1}')"
+: > "$host_log"
+if run_offline init-run-bundle --profile 3-node --commit 53b1fa23 \
+    --run-id "$init_run_id" --bundle-dir "$init_bundle" >/dev/null 2>"$plan_err"; then
+    fail "init-run-bundle reused an existing bundle dir"
+elif grep -q 'refusing to reuse existing bundle dir' "$plan_err" \
+    && [ "$(sha256sum "${init_bundle}/run-record.json" | awk '{print $1}')" = "$init_record_hash" ] \
+    && [ ! -s "$host_log" ]; then
+    pass "init-run-bundle refuses an existing bundle without mutation or host commands"
+else
+    fail "failed init-run-bundle mutated the existing bundle or invoked host commands"
 fi
 
 # Deprovision/cleanup dry-runs may only issue read-only probes (ip link show,
