@@ -367,11 +367,14 @@ back to the release tarball; the control plane serves the WebUI itself over
 HTTPS on `0.0.0.0:443` via `[http_tls]` (D7 default, with a CHV-CA-signed edge
 certificate, HSTS, and `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`), with
 **no nginx**. It seeds the admin and bootstrap token but no default network,
-base image, or test VM. The binary serves the same-origin BFF `/ws/vms/...`
-console WebSocket route on its existing listener; the managed relay remains
-gated off until hardened console-ticket signing keys are manually provisioned
-and the owning node advertises `console.rpc-v1` (the quick installer does
-**not** generate or configure those keys), and legacy direct mode is
+base image, or test VM. Direct `[http_tls]` support covers **basic WebUI/API
+only**; the same-origin `/ws/vms/...` route exists on the listener, but browser
+and `chvctl` serial console and boot-log access require the installed
+proxy-only nginx TLS edge (#1345). The managed relay remains default-off and
+unqualified, is not enabled or qualified by the edge, and stays gated off
+until hardened console-ticket signing keys are manually provisioned and the
+owning node advertises `console.rpc-v1` (the quick installer does **not**
+generate or configure those keys); legacy direct mode is
 explicit opt-in/discouraged. Fresh installs can
 explicitly opt out to plaintext
 `:8080` with `INSTALL_CHV_PLAINTEXT_HTTP=1` (logged warning); existing
@@ -452,7 +455,7 @@ uninstall/purge, and the 0.4.0 floor.
 |------|---------|----------|
 | 8443 | gRPC (control plane ↔ agent) / single-host Unix socket; multi-host agent management gRPC is `[agent.grpc]` default `:9443` with mTLS | `127.0.0.1` (single-host) / operator-declared management bind (multi-host) |
 | 8444 | Agent serial-console WebSocket + legacy boot-log HTTP listener (local/legacy only; not part of the managed remote path) | `127.0.0.1` loopback default via `console_bind`; **must not be exposed** |
-| 8080 | HTTP admin API + BFF same-origin `/ws/vms/...` console bridge (+ Web UI when `[webui]` is enabled); loopback behind nginx, or explicit plaintext opt-out on quick-install | `127.0.0.1` (install.sh) / `0.0.0.0` (quick-install plaintext opt-out) |
+| 8080 | HTTP admin API + BFF (+ Web UI when `[webui]` is enabled); the same-origin `/ws/vms/...` route exists, but serial console/boot-log require the installed proxy-only nginx TLS edge (#1345); loopback behind nginx, or explicit plaintext opt-out on quick-install | `127.0.0.1` (install.sh) / `0.0.0.0` (quick-install plaintext opt-out) |
 | 443 | Default HTTPS edge: nginx TLS (install.sh) or binary `[http_tls]` (quick-install/packages) | `0.0.0.0` |
 | 80 | nginx plaintext redirect to `https://` (install.sh TLS default) | `0.0.0.0` |
 | 9103 | Control-plane metrics (`metrics_bind`) | `127.0.0.1` |
@@ -462,17 +465,20 @@ uninstall/purge, and the 0.4.0 floor.
 
 Remote serial console and boot-log ride the **existing** control-plane → agent
 mTLS gRPC transport (`[agent.grpc]`, default `:9443`) on multi-host and the
-existing Unix socket on single-host, bridged by the BFF behind the TLS edge.
-There is **no new node port** for this feature. `console_bind =
+existing Unix socket on single-host, bridged by the BFF behind the installed
+proxy-only nginx TLS edge; direct binary `[http_tls]` supports basic
+WebUI/API only, and the edge alone does not enable or qualify the managed
+relay (#1345). There is **no new node port** for this feature. `console_bind =
 "127.0.0.1:8444"` remains the loopback default for all-in-one and node roles;
 direct `:8444` access is legacy/opt-in and must not be exposed to untrusted
 networks. Only the existing management mTLS port (`:9443`) may be reachable
 from the control plane to nodes, restricted to the control-plane/management
 network; never open `8444` remotely for this feature.
 
-The browser receives same-origin `/ws/vms/{node_id}/{vm_id}/console`; nginx or
-the binary TLS listener forwards it to the BFF on the existing HTTP listener,
-and the BFF authenticates the user session, enforces `require_vm_owner`,
+The browser receives same-origin `/ws/vms/{node_id}/{vm_id}/console`; browser
+and `chvctl` serial console and boot-log access require the installed
+proxy-only nginx TLS edge, which forwards it to the BFF on the existing HTTP
+listener (#1345), and the BFF authenticates the user session, enforces `require_vm_owner`,
 resolves/validates the VM's owning node from `live_vms`, and validates the
 short-lived, single-use, node-scoped ticket carried only in
 `Sec-WebSocket-Protocol`. The agent revalidates the ticket and its
@@ -789,10 +795,13 @@ acquire_timeout_secs = 5
 ca_cert_path = "/etc/chv/certs/ca.crt"
 ca_key_path = "/etc/chv/certs/ca.key"
 
-# The control plane binary serves the built UI itself (#447) and the
-# same-origin BFF /ws/vms/... console WebSocket bridge on its existing HTTP
-# listener. nginx is optional: the example edge is proxy-only and forwards
-# /ws/vms/... unchanged to the BFF on 127.0.0.1:8080 (no new node port).
+# The control plane binary serves the built UI itself (#447); the same-origin
+# BFF /ws/vms/... route exists on its existing HTTP listener. nginx is optional
+# only for basic WebUI/API: browser and chvctl serial console and boot-log
+# access require the installed proxy-only nginx TLS edge (#1345), and the edge
+# alone does not enable or qualify the managed relay. The example edge is
+# proxy-only and forwards /ws/vms/... unchanged to the BFF on 127.0.0.1:8080
+# (no new node port).
 [webui]
 enabled = true
 dir = "/opt/chv/ui"
@@ -1134,12 +1143,16 @@ sudo systemctl start chv-controlplane
 ### 11. Web UI edge (binary TLS or nginx)
 
 The control plane binary serves the built UI because `[webui] enabled = true`
-is set in `/etc/chv/controlplane.toml` above. Basic WebUI/API access and the
-same-origin `/ws/vms/...` console WebSocket bridge are served by the binary on
-its existing HTTP listener (`127.0.0.1:8080` behind nginx, or the
-binary-served `[http_tls]` listener on `0.0.0.0:443`). nginx is optional and
-is a proxy-only TLS edge that forwards `/` and `/ws/vms/...` unchanged to the
-BFF on `127.0.0.1:8080`; it does not route console traffic to agent `:8444`.
+is set in `/etc/chv/controlplane.toml` above. Basic WebUI/API access is
+served by the binary on its existing HTTP listener (`127.0.0.1:8080` behind
+nginx, or the binary-served `[http_tls]` listener on `0.0.0.0:443`). The
+same-origin `/ws/vms/...` route exists on the listener, but browser and
+`chvctl` serial console and boot-log access require the installed proxy-only
+nginx TLS edge (#1345); direct binary `[http_tls]` supports basic WebUI/API
+only. The edge does not enable or qualify the managed relay, which remains
+default-off and unqualified. nginx forwards `/` and `/ws/vms/...` unchanged
+to the BFF on `127.0.0.1:8080`; it does not route console traffic to agent
+`:8444`.
 
 ```bash
 # Provide /etc/chv/certs/edge.crt (0644) and /etc/chv/certs/edge.key (0600)
@@ -1477,9 +1490,11 @@ then serves HTTPS/WSS (including `/v1/*` and `/api/*`) and emits HSTS.
 The package also ships an example proxy-only nginx configuration at
 `/usr/share/chv/examples/chv-example.conf` for operators who want an
 nginx edge (HTTPS `:443` + `:80` 301 redirect + HSTS + gzip + `/ws/vms/...`
-forwarded unchanged to the BFF on `127.0.0.1:8080`). Basic WebUI/API access
-and the same-origin BFF console WebSocket route do **not** require nginx;
-nginx is an optional proxy-only TLS edge. Remote serial console and boot-log
+forwarded unchanged to the BFF on `127.0.0.1:8080`). Basic WebUI/API access does **not** require nginx;
+browser and `chvctl` serial console and boot-log access require the installed
+proxy-only nginx TLS edge (#1345), and the edge does not enable or qualify the
+managed relay, which remains default-off and unqualified. Direct binary
+`[http_tls]` supports basic WebUI/API only. Remote serial console and boot-log
 ride the existing control-plane → agent mTLS gRPC transport (`[agent.grpc]`,
 default `:9443`) on multi-host and the existing Unix socket on single-host,
 bridged by the BFF behind the TLS edge — there is **no new node port**.
@@ -1527,7 +1542,8 @@ shell.
    ```
 
 3. Edge or binary TLS:
-   - **nginx edge (optional proxy-only TLS edge):** provision
+   - **nginx edge (proxy-only TLS edge; optional only for basic WebUI/API,
+     required for browser/`chvctl` serial console and boot-log):** provision
      `/etc/chv/certs/edge.crt` (0644) and `/etc/chv/certs/edge.key` (0600),
      then install the example proxy-only configuration. It terminates HTTPS
      on `:443`, redirects `:80` to HTTPS with 301, emits HSTS, rejects
@@ -1535,7 +1551,9 @@ shell.
      `/ws/vms/{node_id}/{vm_id}/console` **unchanged** to the BFF on
      `127.0.0.1:8080` (preserving `Upgrade`/`Connection` headers and long
      read/send timeouts) — never directly to agent `:8444`. No per-node
-     `$ws_backend` map entries are required. Set `CHV_COOKIE_SECURE=1` in
+     `$ws_backend` map entries are required. The edge alone does not enable or
+     qualify the managed relay, which remains default-off and unqualified
+     (#1345). Set `CHV_COOKIE_SECURE=1` in
      `/etc/chv/webui.env` for the control-plane service.
 
      ```bash
@@ -1550,10 +1568,13 @@ shell.
      `server_cert_path = "/etc/chv/certs/edge.crt"` and
      `server_key_path = "/etc/chv/certs/edge.key"`, set
      `http_bind = "0.0.0.0:443"`, and pin `CHV_COOKIE_SECURE=1` in
-     `/etc/chv/webui.env`. This is the quick-install default shape; the BFF
-     serves `/ws/vms/...` on the same listener, but the managed relay remains
-     gated on hardened console-ticket signing keys plus the owning node's
-     `console.rpc-v1` capability.
+     `/etc/chv/webui.env`. This is the quick-install default shape and
+     supports basic WebUI/API only; the same-origin `/ws/vms/...` route exists
+     on the listener, but browser and `chvctl` serial console and boot-log
+     access require the installed proxy-only nginx TLS edge (#1345). The
+     managed relay remains default-off/unqualified, is not enabled or
+     qualified by the edge, and stays gated on hardened console-ticket signing
+     keys plus the owning node's `console.rpc-v1` capability.
 
 ### What the binary serves (and what it does not)
 
@@ -1588,10 +1609,14 @@ shell.
 ### Serial console and boot-log through the BFF
 
 In managed mode the BFF returns same-origin console URLs of the form
-`/ws/vms/{node_id}/{vm_id}/console` on its existing HTTP listener. The binary
-serves this WebSocket route directly; the packaged example nginx edge proxies
-that path unchanged to the BFF on `127.0.0.1:8080` (never to agent `:8444`),
-preserving `Upgrade`/`Connection` headers and long timeouts. The short-lived,
+`/ws/vms/{node_id}/{vm_id}/console` on its existing HTTP listener. The
+same-origin route exists on the binary listener, but browser and `chvctl`
+serial console and boot-log access require the installed proxy-only nginx TLS
+edge (#1345); direct binary `[http_tls]` supports basic WebUI/API only. The
+edge proxies that path unchanged to the BFF on `127.0.0.1:8080` (never to
+agent `:8444`), preserving `Upgrade`/`Connection` headers and long timeouts,
+and does not enable or qualify the managed relay, which remains default-off
+and unqualified. The short-lived,
 single-use, node-scoped ticket is delivered separately and carried only in the
 `Sec-WebSocket-Protocol` header (#660), not the query string.
 

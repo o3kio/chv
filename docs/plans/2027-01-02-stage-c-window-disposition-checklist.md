@@ -48,7 +48,9 @@ for each possible path without choosing or approving either.
 
 ## Decision required from maintainers
 
-Record one explicit, dated maintainer disposition with rationale and owner:
+Record one explicit, dated maintainer disposition with rationale and owner.
+The fillable [Stage C window path decision record template](2027-01-02-stage-c-window-path-decision-record-template.md)
+is **PENDING**, selects no path, and authorizes no live run or status change.
 
 | Option | Disposition | Consequence |
 |---|---|---|

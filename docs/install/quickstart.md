@@ -300,7 +300,7 @@ persistent data exists, and `--wipe` is the destructive reset.
 | Symptom | Check | Fix |
 |---|---|---|
 | Install exits: `Expected exactly one interface to own the default gateway 10.200.0.1` | `ip -4 addr show \| grep '10.200.0.1/'` | Find the other owner and remove that bridge or address. The installer already removes CHV's own legacy `chvbr0` and NAT state; `--wipe` is the reset for an expendable prior CHV install. See [uninstall](uninstall.md). |
-| `/` returns 404, a blank page, or a TLS warning | `systemctl status chv-controlplane nginx`; `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/`; `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but the HTTPS edge does not, fix the edge/certificate: `sudo nginx -t && sudo systemctl restart nginx` (or use binary `[http_tls]`; nginx is an optional proxy-only TLS edge, and the BFF serves `/ws/vms/...` itself). If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`; after replacing the UI tree restart the control plane so it recomputes the shell's CSP hashes. Trust `/etc/chv/certs/ca.crt` or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. |
+| `/` returns 404, a blank page, or a TLS warning | `systemctl status chv-controlplane nginx`; `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/`; `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but the HTTPS edge does not, fix the edge/certificate: `sudo nginx -t && sudo systemctl restart nginx` (or use binary `[http_tls]` for basic WebUI/API only; browser and `chvctl` serial console and boot-log access require the installed proxy-only nginx TLS edge (#1345), and the edge alone does not enable or qualify the managed relay; nginx is optional only for basic WebUI/API, not for console/boot-log). If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`; after replacing the UI tree restart the control plane so it recomputes the shell's CSP hashes. Trust `/etc/chv/certs/ca.crt` or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. |
 | Login page loads but API calls return 401/403 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"<password>"}'` | Complete the forced password rotation in the UI (step 5). `403 PASSWORD_CHANGE_REQUIRED` means the session predates the rotation. |
 | Node never enrolls / node list is empty | `systemctl status chv-agent`, `ls -l /etc/chv/bootstrap.token`, `journalctl -u chv-agent -n 100` | Check that `:8443` is listening and the token is valid; see [Agent Fails to Enroll](../DEPLOYMENT.md#agent-fails-to-enroll). |
 | A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|443\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then restart in the [documented order](upgrade.md#5-restart-in-order) (control plane, node daemons, agent, then nginx). |
@@ -315,7 +315,7 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 |---|---|---|
 | UI served by | Control plane on loopback `:8080` behind nginx `:443` | Control plane binary directly on `0.0.0.0:443` (`[http_tls]`) |
 | TLS | HTTPS edge on `:443` by default (`:80` 301 redirect, HSTS, `CHV_COOKIE_SECURE=1`); self-signed CHV CA with CHV-CA-signed edge cert or supplied cert/key | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); generated CHV-CA-signed edge cert or supplied cert/key; explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out to plain `:8080` |
-| Console `/ws/` | Yes, nginx proxies unchanged to BFF → existing agent mTLS/UDS; managed relay gated on manually provisioned ticket signing keys + `console.rpc-v1` | Same BFF route on binary listener; no nginx; managed relay gated on manually provisioned ticket signing keys + `console.rpc-v1` (installer does not generate or configure keys) |
+| Console `/ws/` | Yes, nginx proxies unchanged to BFF → existing agent mTLS/UDS; managed relay gated on manually provisioned ticket signing keys + `console.rpc-v1` | Route exists on binary listener, but direct `[http_tls]` supports basic WebUI/API only; browser and `chvctl` serial console and boot-log access require the installed proxy-only nginx TLS edge (#1345). Managed relay stays default-off/unqualified; the edge does not enable or qualify it, and it remains gated on manually provisioned ticket signing keys + `console.rpc-v1` (installer does not generate or configure keys) |
 | Admin seeded | Yes, forced rotation | Yes, forced rotation |
 | Bootstrap token | Yes, one-time | Yes, one-time |
 | Default network + test VM | Yes (`dev-vm-1`) | **No** |
@@ -324,11 +324,14 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 | Re-run | Refuses with data; `--wipe` | Upgrades in place; `--force` for foreign layouts |
 | Tier | `[QUALIFIED — KVM-VERIFIED]` | `[CONTAINER-VERIFIED]` |
 
-**Exposure warning:** the quick path serves the UI/API and same-origin BFF
-`/ws/vms/...` console route over HTTPS on `0.0.0.0:443` by default, with no
-nginx edge proxy; the managed console relay remains gated on manually
-provisioned hardened console-ticket signing keys plus node `console.rpc-v1`
-(the installer does not generate or configure keys). `console_bind =
+**Exposure warning:** the quick path serves basic WebUI/API over HTTPS on
+`0.0.0.0:443` by default, with no nginx edge proxy. The same-origin BFF
+`/ws/vms/...` route exists on the listener, but browser and `chvctl` serial
+console and boot-log access require the installed proxy-only nginx TLS edge
+(#1345); the managed console relay remains default-off and unqualified, is not
+enabled or qualified by the edge, and stays gated on manually provisioned
+hardened console-ticket signing keys plus node `console.rpc-v1` (the installer
+does not generate or configure keys). `console_bind =
 "127.0.0.1:8444"` remains loopback-only and must never be exposed; only the
 existing management mTLS `:9443` may be reachable from the control plane to
 nodes, restricted to the control-plane/management network. Only the explicit

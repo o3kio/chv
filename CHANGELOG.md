@@ -40,9 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **existing** control-plane → agent mTLS gRPC transport (`[agent.grpc]`,
   default `:9443`) on multi-host or the existing Unix socket on single-host
   through the agent `ConsoleService`; there is **no new node port** and no
-  nginx-free gap. `console_bind = "127.0.0.1:8444"` remains loopback-only and
-  **must never be exposed**; nginx forwards `/ws/vms/...` unchanged to the BFF
-  and no longer requires per-node `:8444` map entries. Console/boot-log tickets
+  direct `:8444` exposure. Direct binary `[http_tls]` support is **basic
+  WebUI/API only**; browser and `chvctl` serial-console and boot-log access
+  require the installed proxy-only nginx TLS edge, and the edge alone does not
+  enable or qualify the managed relay. `console_bind = "127.0.0.1:8444"`
+  remains loopback-only and **must never be exposed**; nginx forwards
+  `/ws/vms/...` unchanged to the BFF and no longer requires per-node `:8444`
+  map entries. Console/boot-log tickets
   use a **CP-only Ed25519 signing keypair** with signed node-bound claims
   (`node_id`, `aud`, `jti`); agents hold only the public verification key.
   **Prerequisites/limitations:** default installers/packages do **not**
