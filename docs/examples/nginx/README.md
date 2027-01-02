@@ -3,6 +3,8 @@
 This directory contains a reference **proxy-only** nginx configuration for the
 CHV Web UI/API and the same-origin `/ws/` serial-console bridge.
 
+Direct `[http_tls]` support covers basic WebUI/API only. The same-origin WebSocket route exists, but browser and `chvctl` serial console and boot-log access require the installed proxy-only nginx TLS edge under the current support policy (#1345). The managed relay remains default-off and unqualified.
+
 ## File
 
 - **`chv-ui.conf`** — Single-server proxy-only TLS edge for the CHV Web UI.
