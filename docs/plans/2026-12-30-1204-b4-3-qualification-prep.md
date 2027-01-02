@@ -129,9 +129,15 @@ These are prerequisites, not work performed by this docs-only PR:
    disposition) must be on record. This prep document does not substitute for
    G0–G4 approval or an exclusive lab slot.
 
-### 2.2 Exclusive lab coordination (W1.3 priority)
+### 2.2 Exclusive lab coordination (W1.3 status)
 
-- **W1.3 full-stack migration rerun has lab priority.** Do not schedule a
+- **Status update (2027-01-01):** W1.3/Q1 live evidence on `1efaf7d0` merged
+  in PR `#1428`; exercised narrowed Core-managed shared-storage scope PASS, but
+  W1.3/Q1 remains NOT QUALIFIED pending G1/G2/G3/D1 and advisory-discharge
+  exit criteria (see
+  [`2027-01-01-1246-d1-approval-decision-request.md`](2027-01-01-1246-d1-approval-decision-request.md)).
+  No default W1.3 rerun is scheduled; if review requires a bounded W1.3 rerun,
+  it retains lab priority. **Exclusive live lab rule:** do not schedule a
   concurrent B4.3 live leg, or any other live leg, without explicit exclusive
   `/dev/kvm` and deployment-root coordination. Record the coordinator,
   reservation window, host identity, deployment root, and confirmation that
@@ -992,7 +998,9 @@ enablement; no overcommit/shrink/virtio-mem/migration/snapshot support claim).
 
 **Entry (all required):** QP-1..QP-7 satisfied; B4.2 automated gates and
 independent review accepted; exclusive `/dev/kvm` + deployment-root slot
-reserved with W1.3 priority confirmed; clean fixed candidate and pinned
+reserved with any bounded W1.3 rerun priority/coordination confirmed (W1.3/Q1
+evidence is merged but pending G1/G2/G3/D1 as of 2027-01-01); clean fixed
+candidate and pinned
 CH/firmware/guest/harness hashes; reviewed guest/online policy and fault
 injection; stop-condition/safety plan acknowledged.
 
