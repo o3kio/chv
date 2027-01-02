@@ -192,7 +192,92 @@ python3 -B "$HARNESS" validate-run-record --record <run-record.json> \
   --artifact-base <artifact-dir>
 ```
 
-## 4. Stop and non-claim checklist
+## 4. Offline run-bundle sealing and integrity validation
+
+`seal-run-bundle` and `validate-run-bundle` are strictly offline
+artifact-integrity preparation helpers for an existing initialized/written run
+bundle. They do not execute scenarios, touch host state, invoke subprocesses or
+network, create evidence, or change any qualification, approval, enablement,
+closure, release, or issue status. Because they are strictly offline they remain
+usable while `CHV_WINDOW_HOST_MARKER` is present (unlike host-interacting
+commands). `SHA256SUMS` is local integrity metadata only: it is not evidence,
+not a signature/authorization, and makes no qualification claim.
+
+```bash
+python3 -B "$HARNESS" seal-run-bundle --bundle-dir <existing-bundle-dir>
+python3 -B "$HARNESS" seal-run-bundle --bundle-dir <existing-bundle-dir> --json
+python3 -B "$HARNESS" validate-run-bundle --bundle-dir <existing-bundle-dir>
+python3 -B "$HARNESS" validate-run-bundle --bundle-dir <existing-bundle-dir> --json
+```
+
+Path and bundle-shape rules (all fail closed):
+
+- `--bundle-dir` must be absolute, normalized (no `.` or `..`, no `//`, no
+  trailing `/`), contain no symlink components, and exist as a real directory.
+  The bundle directory itself must be owned by root or the effective user and
+  must not be group/other-writable without the sticky bit, consistent with the
+  ancestor-directory check.
+- The bundle must contain `run-record.json`, the required `artifacts/`
+  directory, and only regular files that are `run-record.json` or unique paths
+  referenced by `rows[].artifacts` (plus `SHA256SUMS` when validating).
+  Symlinks, special files (including FIFOs), unreferenced files, and
+  directories other than the bundle root, `artifacts/`, and referenced
+  subdirectories are rejected. Leaf files are opened non-blocking
+  (`O_NONBLOCK`) and verified as regular with `fstat` before reading, so
+  FIFO/special entries fail closed promptly instead of blocking.
+- `run-record.json` is loaded and validated with the existing run-record
+  validation at `artifact_base=<bundle-dir>`; an unfilled `init-run-bundle`
+  skeleton is still rejected.
+- Artifact paths must be relative normalized POSIX paths without empty, `.`, or
+  `..` segments, must be valid UTF-8 (lone surrogates/non-UTF-8 references are
+  rejected), and must not contain whitespace, control characters, or backslash,
+  so `SHA256SUMS` line parsing is unambiguous. `SHA256SUMS` is reserved and
+  cannot be used as an artifact path.
+
+`seal-run-bundle` behavior:
+
+- Refuses an existing `<bundle-dir>/SHA256SUMS` (regular file, symlink, or
+  directory) without overwriting or mutating it, preserving the bundle files.
+- Writes deterministic GNU-style `SHA256SUMS` at the bundle root with entries
+  sorted lexicographically by relative path, covering `run-record.json` and
+  every unique referenced artifact path. Each line is
+  `<64 lowercase hex sha256>  <relative path>\n` (two spaces) and the file
+  verifies with `sha256sum -c --strict SHA256SUMS` from the bundle root.
+- Creates `SHA256SUMS` exclusively with
+  `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, and removes a partial
+  file on write failure. It does not modify `run-record.json` or artifacts.
+  The `run-record.json` digest is bound to the exact raw bytes read and
+  validated for this operation rather than reopening/re-reading the file.
+- `--json` emits the deterministic schema
+  `chv-nested-lab-run-bundle-seal-v1`, `mode: offline-seal`, `offline: true`,
+  `is_evidence: false`, `executes_scenarios: false`, `host_access: false`,
+  bundle path, run id/profile/commit/overall status, `entry_count`,
+  `sha256sums_path`, and `sha256sums_sha256` (the digest of `SHA256SUMS`
+  itself).
+
+`validate-run-bundle` behavior:
+
+- Enforces the same bundle path and file-shape rules and requires
+  `<bundle-dir>/SHA256SUMS` to be a regular non-symlink file.
+- Strictly parses exactly one line per expected entry (`run-record.json` plus
+  unique referenced artifacts), rejecting blank, malformed, duplicate,
+  absolute, `..`, unknown, missing, or extra lines, non-lowercase digests, and
+  non-two-space separators.
+- Recomputes SHA-256 for every entry and fails closed on any mismatch, missing
+  file, symlink, or unreferenced bundle change, and revalidates the run-record
+  structure. The `run-record.json` digest is bound to the exact raw bytes read
+  and validated for this operation rather than reopening/re-reading the file.
+- `--json` emits the deterministic schema
+  `chv-nested-lab-run-bundle-validate-v1`, `mode: offline-validate`, the same
+  offline/non-evidence fields, and the entry count, `SHA256SUMS` path, and
+  digest.
+
+Preserved-file rule and non-claim caveats: sealing or validating a bundle never
+modifies `run-record.json`, artifacts, documentation, evidence files, or any
+issue/release status, and creates no evidence document. Re-sealing an already
+sealed bundle is refused rather than overwriting its `SHA256SUMS`.
+
+## 5. Stop and non-claim checklist
 
 - Stop and preserve logs/state before recording anything beyond `fail` or
   `blocker` if any prerequisite/gate is missing, a forbidden outcome is

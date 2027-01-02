@@ -10,13 +10,16 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -2176,6 +2179,753 @@ class RunBundleInitTests(unittest.TestCase):
         self.assertFalse(bundle.exists())
         self.assertFalse(bundle.is_symlink())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
+
+
+class RunBundleSealTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.temp = Path(self.tempdir.name)
+        self.commit = "53b1fa23"
+        self.run_id = "2026-12-30T120000Z-3-node-53b1fa2"
+
+    @contextlib.contextmanager
+    def offline_guard(self):
+        with mock.patch.object(
+            NESTED_LAB, "HostOps", side_effect=AssertionError("must not collect host state")
+        ), mock.patch.object(
+            NESTED_LAB,
+            "collect_host_observation",
+            side_effect=AssertionError("must not probe host"),
+        ), mock.patch.object(
+            NESTED_LAB.subprocess,
+            "run",
+            side_effect=AssertionError("must not invoke commands"),
+        ):
+            yield
+
+    def make_bundle(self, name="bundle", record=None):
+        bundle = self.temp / name
+        bundle.mkdir(mode=0o700)
+        (bundle / "artifacts").mkdir(mode=0o700)
+        record = record if record is not None else good_run_record()
+        (bundle / "artifacts/nl-s1.log").write_text("log\n", encoding="utf-8")
+        (bundle / "artifacts/nl-m5.json").write_text("{}\n", encoding="utf-8")
+        (bundle / "run-record.json").write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8"
+        )
+        return bundle
+
+    def write_record(self, bundle, record):
+        (bundle / "run-record.json").write_text(
+            json.dumps(record, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def seal(self, bundle):
+        with self.offline_guard():
+            return NESTED_LAB.seal_run_bundle(bundle)
+
+    def validate(self, bundle):
+        with self.offline_guard():
+            return NESTED_LAB.validate_run_bundle(bundle)
+
+    def run_cli(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with self.offline_guard(), contextlib.redirect_stdout(
+            stdout
+        ), contextlib.redirect_stderr(stderr):
+            rc = NESTED_LAB.main(argv)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    @contextlib.contextmanager
+    def fail_if_blocked(self, seconds=5.0):
+        if not hasattr(signal, "SIGALRM"):
+            yield
+            return
+
+        def raise_timeout(signum, frame):
+            raise AssertionError("operation blocked instead of failing closed")
+
+        previous = signal.signal(signal.SIGALRM, raise_timeout)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_seal_then_validate_library_and_cli_success(self):
+        bundle = self.make_bundle()
+        record_before = (bundle / "run-record.json").read_bytes()
+        artifact_before = (bundle / "artifacts/nl-s1.log").read_bytes()
+
+        summary = self.seal(bundle)
+        self.assertEqual(summary["schema"], NESTED_LAB.RUN_BUNDLE_SEAL_SCHEMA)
+        self.assertEqual(summary["mode"], "offline-seal")
+        self.assertTrue(summary["offline"])
+        self.assertFalse(summary["is_evidence"])
+        self.assertFalse(summary["executes_scenarios"])
+        self.assertFalse(summary["host_access"])
+        self.assertEqual(summary["bundle_dir"], str(bundle))
+        self.assertEqual(summary["run_id"], self.run_id)
+        self.assertEqual(summary["profile"], "3-node")
+        self.assertEqual(summary["topology_profile"], "3-node")
+        self.assertEqual(summary["commit"], self.commit)
+        self.assertEqual(summary["overall_status"], "pass")
+        self.assertEqual(summary["entry_count"], 3)
+        self.assertEqual(
+            summary["sha256sums_path"], str(bundle / "SHA256SUMS")
+        )
+
+        sums_path = bundle / "SHA256SUMS"
+        self.assertEqual(stat.S_IMODE(sums_path.stat().st_mode), 0o600)
+        expected_lines = [
+            f"{hashlib.sha256((bundle / 'artifacts/nl-m5.json').read_bytes()).hexdigest()}"
+            "  artifacts/nl-m5.json",
+            f"{hashlib.sha256((bundle / 'artifacts/nl-s1.log').read_bytes()).hexdigest()}"
+            "  artifacts/nl-s1.log",
+            f"{hashlib.sha256((bundle / 'run-record.json').read_bytes()).hexdigest()}"
+            "  run-record.json",
+        ]
+        expected_content = "\n".join(expected_lines) + "\n"
+        self.assertEqual(sums_path.read_text(encoding="utf-8"), expected_content)
+        self.assertEqual(
+            summary["sha256sums_sha256"],
+            hashlib.sha256(expected_content.encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual((bundle / "run-record.json").read_bytes(), record_before)
+        self.assertEqual(
+            (bundle / "artifacts/nl-s1.log").read_bytes(), artifact_before
+        )
+
+        if shutil.which("sha256sum"):
+            completed = subprocess.run(
+                ["sha256sum", "-c", "--strict", "SHA256SUMS"],
+                cwd=bundle,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+        validated = self.validate(bundle)
+        self.assertEqual(
+            validated["schema"], NESTED_LAB.RUN_BUNDLE_VALIDATE_SCHEMA
+        )
+        self.assertEqual(validated["mode"], "offline-validate")
+        self.assertTrue(validated["offline"])
+        self.assertFalse(validated["is_evidence"])
+        self.assertEqual(validated["entry_count"], 3)
+        self.assertEqual(validated["sha256sums_path"], str(sums_path))
+        self.assertEqual(
+            validated["sha256sums_sha256"], summary["sha256sums_sha256"]
+        )
+
+        cli_bundle = self.make_bundle("bundle-cli")
+        rc, stdout, stderr = self.run_cli(
+            ["seal-run-bundle", "--bundle-dir", str(cli_bundle), "--json"]
+        )
+        self.assertEqual(rc, 0, stderr)
+        cli_summary = json.loads(stdout)
+        self.assertEqual(
+            stdout, json.dumps(cli_summary, indent=2, sort_keys=True) + "\n"
+        )
+        self.assertEqual(
+            cli_summary["schema"], NESTED_LAB.RUN_BUNDLE_SEAL_SCHEMA
+        )
+        self.assertFalse(cli_summary["is_evidence"])
+        self.assertEqual(cli_summary["entry_count"], 3)
+        self.assertTrue((cli_bundle / "SHA256SUMS").is_file())
+
+        rc, stdout, stderr = self.run_cli(
+            ["validate-run-bundle", "--bundle-dir", str(cli_bundle), "--json"]
+        )
+        self.assertEqual(rc, 0, stderr)
+        cli_validated = json.loads(stdout)
+        self.assertEqual(
+            stdout, json.dumps(cli_validated, indent=2, sort_keys=True) + "\n"
+        )
+        self.assertEqual(
+            cli_validated["schema"], NESTED_LAB.RUN_BUNDLE_VALIDATE_SCHEMA
+        )
+        self.assertFalse(cli_validated["is_evidence"])
+
+        rc, stdout, stderr = self.run_cli(
+            ["validate-run-bundle", "--bundle-dir", str(cli_bundle)]
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("run-bundle ok", stdout)
+        self.assertIn("NOT evidence", stdout)
+        self.assertIn("offline", stdout)
+        self.assertIn(f"bundle_dir={cli_bundle}", stdout)
+
+        rc, stdout, stderr = self.run_cli(
+            ["seal-run-bundle", "--bundle-dir", str(cli_bundle)]
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing to overwrite existing SHA256SUMS", stderr)
+
+    def test_seal_deduplicates_repeated_artifact_references(self):
+        record = good_run_record()
+        record["rows"][1]["artifacts"] = ["artifacts/nl-s1.log"]
+        bundle = self.make_bundle("bundle-dedup", record=record)
+        (bundle / "artifacts/nl-m5.json").unlink()
+        summary = self.seal(bundle)
+        self.assertEqual(summary["entry_count"], 2)
+        paths = [
+            line.split("  ", 1)[1]
+            for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(paths, ["artifacts/nl-s1.log", "run-record.json"])
+        self.assertEqual(self.validate(bundle)["entry_count"], 2)
+
+    def test_validate_detects_artifact_and_run_record_tampering(self):
+        artifact_bundle = self.make_bundle("bundle-artifact-tamper")
+        self.seal(artifact_bundle)
+        (artifact_bundle / "artifacts/nl-s1.log").write_text(
+            "tampered log\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "SHA-256 mismatch"):
+            self.validate(artifact_bundle)
+
+        record_bundle = self.make_bundle("bundle-record-tamper")
+        self.seal(record_bundle)
+        record = json.loads(
+            (record_bundle / "run-record.json").read_text(encoding="utf-8")
+        )
+        record["host_facts"]["kernel"] = "6.8.0-tampered"
+        self.write_record(record_bundle, record)
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, r"SHA-256 mismatch for run-record\.json"
+        ):
+            self.validate(record_bundle)
+
+    def test_validate_rejects_missing_and_malformed_sha256sums(self):
+        missing_bundle = self.make_bundle("bundle-missing-sums")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "missing SHA256SUMS"):
+            self.validate(missing_bundle)
+
+        bundle = self.make_bundle("bundle-bad-sums")
+        self.seal(bundle)
+        sums_path = bundle / "SHA256SUMS"
+        good = sums_path.read_text(encoding="utf-8")
+        lines = good.splitlines()
+        cases = [
+            ("empty", "", "malformed SHA256SUMS"),
+            ("no trailing newline", good.rstrip("\n"), "malformed SHA256SUMS"),
+            ("blank line", good + "\n", "blank line"),
+            ("malformed line", good + "not a checksum line\n", "malformed line"),
+            (
+                "uppercase digest",
+                good.replace(lines[0][:64], lines[0][:64].upper(), 1),
+                "malformed line",
+            ),
+            (
+                "single space separator",
+                good.replace(
+                    lines[0][:64] + "  ",
+                    lines[0][:64] + " ",
+                    1,
+                ),
+                "malformed line",
+            ),
+            ("duplicate entry", good + lines[0] + "\n", "duplicate entry"),
+            (
+                "unknown entry",
+                good + ("0" * 64) + "  artifacts/unknown.log\n",
+                "unknown entry",
+            ),
+            (
+                "missing entry",
+                "\n".join(lines[1:]) + "\n",
+                "missing entry",
+            ),
+            (
+                "absolute path",
+                good + ("0" * 64) + "  /absolute/path\n",
+                "relative path",
+            ),
+            (
+                "dotdot path",
+                good + ("0" * 64) + "  ../escaped.log\n",
+                "normalised relative path",
+            ),
+            (
+                "whitespace path",
+                good + lines[0][:64] + "  artifacts/has space.log\n",
+                "whitespace, control, or backslash",
+            ),
+            (
+                "backslash path",
+                good + lines[0][:64] + "  artifacts/has\\backslash.log\n",
+                "whitespace, control, or backslash",
+            ),
+        ]
+        for label, content, expected in cases:
+            with self.subTest(label=label):
+                sums_path.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    self.validate(bundle)
+
+    def test_seal_refuses_existing_sha256sums_without_mutation(self):
+        bundle = self.make_bundle("bundle-existing-sums")
+        first = self.seal(bundle)
+        sum_before = (bundle / "SHA256SUMS").read_bytes()
+        record_before = (bundle / "run-record.json").read_bytes()
+        artifact_before = (bundle / "artifacts/nl-s1.log").read_bytes()
+        entries_before = sorted(entry.name for entry in bundle.iterdir())
+
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "refusing to overwrite existing SHA256SUMS"
+        ):
+            self.seal(bundle)
+        self.assertEqual((bundle / "SHA256SUMS").read_bytes(), sum_before)
+        self.assertEqual((bundle / "run-record.json").read_bytes(), record_before)
+        self.assertEqual(
+            (bundle / "artifacts/nl-s1.log").read_bytes(), artifact_before
+        )
+        self.assertEqual(
+            sorted(entry.name for entry in bundle.iterdir()), entries_before
+        )
+        self.assertEqual(
+            hashlib.sha256(sum_before).hexdigest(), first["sha256sums_sha256"]
+        )
+
+        directory_bundle = self.make_bundle("bundle-dir-sums")
+        (directory_bundle / "SHA256SUMS").mkdir()
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "refusing to overwrite existing SHA256SUMS"
+        ):
+            self.seal(directory_bundle)
+        self.assertTrue((directory_bundle / "SHA256SUMS").is_dir())
+
+        symlink_bundle = self.make_bundle("bundle-symlink-sums-seal")
+        external = self.temp / "external-sums-target"
+        external.write_text("do not touch\n", encoding="utf-8")
+        (symlink_bundle / "SHA256SUMS").symlink_to(external)
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "refusing to overwrite existing SHA256SUMS"
+        ):
+            self.seal(symlink_bundle)
+        self.assertEqual(external.read_text(encoding="utf-8"), "do not touch\n")
+        self.assertTrue((symlink_bundle / "SHA256SUMS").is_symlink())
+
+    def test_rejects_symlinks_unreferenced_and_special_bundle_entries(self):
+        real_bundle = self.make_bundle("bundle-real")
+        symlink_bundle = self.temp / "bundle-link"
+        symlink_bundle.symlink_to(real_bundle)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.seal(symlink_bundle)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.validate(symlink_bundle)
+
+        real_parent = self.temp / "real-parent"
+        real_parent.mkdir()
+        link_parent = self.temp / "link-parent"
+        link_parent.symlink_to(real_parent)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink component"):
+            self.seal(link_parent / "bundle")
+
+        sealed_bundle = self.make_bundle("bundle-symlink-sums-validate")
+        self.seal(sealed_bundle)
+        external = self.temp / "external-sums"
+        external.write_bytes((sealed_bundle / "SHA256SUMS").read_bytes())
+        (sealed_bundle / "SHA256SUMS").unlink()
+        (sealed_bundle / "SHA256SUMS").symlink_to(external)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink"):
+            self.validate(sealed_bundle)
+
+        artifact_symlink_bundle = self.make_bundle("bundle-artifact-link")
+        artifact = artifact_symlink_bundle / "artifacts/nl-s1.log"
+        artifact.unlink()
+        artifact.symlink_to(artifact_symlink_bundle / "artifacts/nl-m5.json")
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink"):
+            self.seal(artifact_symlink_bundle)
+
+        record_symlink_bundle = self.make_bundle("bundle-record-link")
+        record_target = self.temp / "record-target.json"
+        record_target.write_bytes(
+            (record_symlink_bundle / "run-record.json").read_bytes()
+        )
+        (record_symlink_bundle / "run-record.json").unlink()
+        (record_symlink_bundle / "run-record.json").symlink_to(record_target)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "symlink"):
+            self.seal(record_symlink_bundle)
+
+        extra_file_bundle = self.make_bundle("bundle-extra-file")
+        (extra_file_bundle / "extra.txt").write_text("extra\n", encoding="utf-8")
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "unreferenced file"
+        ):
+            self.seal(extra_file_bundle)
+        self.assertFalse((extra_file_bundle / "SHA256SUMS").exists())
+
+        sealed_extra_bundle = self.make_bundle("bundle-sealed-extra")
+        self.seal(sealed_extra_bundle)
+        (sealed_extra_bundle / "extra.txt").write_text(
+            "extra\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "unreferenced file"
+        ):
+            self.validate(sealed_extra_bundle)
+
+        extra_dir_bundle = self.make_bundle("bundle-extra-dir")
+        (extra_dir_bundle / "unexpected").mkdir()
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "unexpected directory"
+        ):
+            self.seal(extra_dir_bundle)
+
+        dir_artifact_bundle = self.make_bundle("bundle-dir-artifact")
+        (dir_artifact_bundle / "artifacts/nl-s1.log").unlink()
+        (dir_artifact_bundle / "artifacts/nl-s1.log").mkdir()
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError,
+            "expected regular file but found directory",
+        ):
+            self.seal(dir_artifact_bundle)
+
+        if hasattr(os, "mkfifo"):
+            fifo_bundle = self.make_bundle("bundle-fifo-artifact")
+            (fifo_bundle / "artifacts/nl-s1.log").unlink()
+            os.mkfifo(fifo_bundle / "artifacts/nl-s1.log")
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "non-regular file"
+            ):
+                self.seal(fifo_bundle)
+
+        missing_artifact_bundle = self.make_bundle("bundle-missing-artifact")
+        (missing_artifact_bundle / "artifacts/nl-m5.json").unlink()
+        with self.assertRaisesRegex(
+            NESTED_LAB.LabError, "missing referenced artifact"
+        ):
+            self.seal(missing_artifact_bundle)
+
+    def test_seal_rejects_unsafe_artifact_paths_and_unfilled_skeleton(self):
+        unsafe_cases = [
+            (
+                "whitespace",
+                "artifacts/bad name.log",
+                "whitespace, control, or backslash",
+            ),
+            (
+                "tab",
+                "artifacts/bad\tname.log",
+                "whitespace, control, or backslash",
+            ),
+            (
+                "backslash",
+                "artifacts/bad\\name.log",
+                "whitespace, control, or backslash",
+            ),
+            (
+                "double slash",
+                "artifacts//nl-s1.log",
+                "normalised relative path",
+            ),
+            (
+                "dot segment",
+                "artifacts/./nl-s1.log",
+                "normalised relative path",
+            ),
+            (
+                "reserved sums name",
+                "SHA256SUMS",
+                "reserved bundle file name",
+            ),
+            (
+                "artifacts directory collision",
+                "artifacts",
+                "conflicts with required artifacts directory",
+            ),
+        ]
+        for label, artifact_path, expected in unsafe_cases:
+            with self.subTest(label=label):
+                bundle = self.make_bundle(f"bundle-unsafe-{label.replace(' ', '-')}")
+                record = good_run_record()
+                record["rows"][0]["artifacts"] = [artifact_path]
+                self.write_record(bundle, record)
+                if "/" in artifact_path and not any(
+                    segment in ("", ".", "..") for segment in artifact_path.split("/")
+                ) and artifact_path != "SHA256SUMS":
+                    target = bundle / artifact_path
+                    if target.parent.is_dir():
+                        target.write_text("unsafe path content\n", encoding="utf-8")
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    self.seal(bundle)
+                self.assertFalse((bundle / "SHA256SUMS").exists())
+
+        skeleton = self.temp / "bundle-skeleton"
+        with self.offline_guard():
+            NESTED_LAB.init_run_bundle(
+                "3-node", self.commit, self.run_id, skeleton
+            )
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "invalid run record"):
+            self.seal(skeleton)
+        self.assertFalse((skeleton / "SHA256SUMS").exists())
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "missing SHA256SUMS"):
+            self.validate(skeleton)
+
+        skeleton_hash = hashlib.sha256(
+            (skeleton / "run-record.json").read_bytes()
+        ).hexdigest()
+        (skeleton / "SHA256SUMS").write_text(
+            f"{skeleton_hash}  run-record.json\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "invalid run record"):
+            self.validate(skeleton)
+
+    def test_fifo_entries_fail_closed_promptly_without_blocking(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo unavailable")
+
+        record_fifo_seal = self.make_bundle("bundle-fifo-record-seal")
+        (record_fifo_seal / "run-record.json").unlink()
+        os.mkfifo(record_fifo_seal / "run-record.json")
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "not a regular file"):
+                self.seal(record_fifo_seal)
+        with self.fail_if_blocked():
+            rc, _, stderr = self.run_cli(
+                ["seal-run-bundle", "--bundle-dir", str(record_fifo_seal)]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("not a regular file", stderr)
+        self.assertFalse((record_fifo_seal / "SHA256SUMS").exists())
+
+        record_fifo_validate = self.make_bundle("bundle-fifo-record-validate")
+        record_raw = (record_fifo_validate / "run-record.json").read_bytes()
+        (record_fifo_validate / "run-record.json").unlink()
+        os.mkfifo(record_fifo_validate / "run-record.json")
+        (record_fifo_validate / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(record_raw).hexdigest()}  run-record.json\n",
+            encoding="utf-8",
+        )
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "not a regular file"):
+                self.validate(record_fifo_validate)
+        with self.fail_if_blocked():
+            rc, _, stderr = self.run_cli(
+                ["validate-run-bundle", "--bundle-dir", str(record_fifo_validate)]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("not a regular file", stderr)
+
+        artifact_fifo_seal = self.make_bundle("bundle-fifo-artifact-seal")
+        (artifact_fifo_seal / "artifacts/nl-s1.log").unlink()
+        os.mkfifo(artifact_fifo_seal / "artifacts/nl-s1.log")
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "non-regular file"):
+                self.seal(artifact_fifo_seal)
+
+        artifact_fifo_validate = self.make_bundle("bundle-fifo-artifact-validate")
+        (artifact_fifo_validate / "artifacts/nl-s1.log").unlink()
+        os.mkfifo(artifact_fifo_validate / "artifacts/nl-s1.log")
+        (artifact_fifo_validate / "SHA256SUMS").write_text(
+            f"{'0' * 64}  run-record.json\n", encoding="utf-8"
+        )
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(NESTED_LAB.LabError, "non-regular file"):
+                self.validate(artifact_fifo_validate)
+
+        sums_fifo_seal = self.make_bundle("bundle-fifo-sums-seal")
+        os.mkfifo(sums_fifo_seal / "SHA256SUMS")
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "refusing to overwrite existing SHA256SUMS"
+            ):
+                self.seal(sums_fifo_seal)
+
+        sums_fifo_validate = self.make_bundle("bundle-fifo-sums-validate")
+        os.mkfifo(sums_fifo_validate / "SHA256SUMS")
+        with self.fail_if_blocked():
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "SHA256SUMS is not a regular file"
+            ):
+                self.validate(sums_fifo_validate)
+
+    def test_rejects_non_utf8_lone_surrogate_artifact_references(self):
+        bundle = self.make_bundle("bundle-surrogate-seal")
+        record = good_run_record()
+        record["rows"][0]["artifacts"] = ["artifacts/\udcff.log"]
+        self.write_record(bundle, record)
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must be valid UTF-8"):
+            self.seal(bundle)
+        self.assertFalse((bundle / "SHA256SUMS").exists())
+
+        validate_bundle = self.make_bundle("bundle-surrogate-validate")
+        self.write_record(validate_bundle, record)
+        (validate_bundle / "SHA256SUMS").write_text(
+            f"{'0' * 64}  run-record.json\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(NESTED_LAB.LabError, "must be valid UTF-8"):
+            self.validate(validate_bundle)
+
+        cli_bundle = self.make_bundle("bundle-surrogate-cli")
+        self.write_record(cli_bundle, record)
+        rc, stdout, stderr = self.run_cli(
+            ["seal-run-bundle", "--bundle-dir", str(cli_bundle), "--json"]
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("nested-lab: error:", stderr)
+        self.assertIn("rows[0].artifacts[0]", stderr)
+        self.assertIn("must be valid UTF-8", stderr)
+        self.assertFalse((cli_bundle / "SHA256SUMS").exists())
+
+    def test_rejects_unsafe_bundle_directory_ownership_and_mode(self):
+        bundle = self.make_bundle("bundle-unsafe-mode")
+        original_mode = stat.S_IMODE(bundle.stat().st_mode)
+        os.chmod(bundle, 0o777)
+        try:
+            for action in (self.seal, self.validate):
+                with self.assertRaisesRegex(
+                    NESTED_LAB.LabError,
+                    "unsafe run bundle dir.*group/other writable without sticky",
+                ):
+                    action(bundle)
+            os.chmod(bundle, 0o1777)
+            self.assertFalse(self.seal(bundle)["is_evidence"])
+        finally:
+            os.chmod(bundle, original_mode)
+
+        if os.geteuid() == 0:
+            owned_bundle = self.make_bundle("bundle-unsafe-owner")
+            os.chown(owned_bundle, 65534, -1)
+            try:
+                for action in (self.seal, self.validate):
+                    with self.assertRaisesRegex(
+                        NESTED_LAB.LabError,
+                        "unsafe run bundle dir.*owned by uid 65534",
+                    ):
+                        action(owned_bundle)
+            finally:
+                os.chown(owned_bundle, 0, -1)
+
+    def test_run_record_digest_binds_validated_raw_bytes_without_reopen(self):
+        bundle = self.make_bundle("bundle-record-digest-binding")
+        hashed: list[str] = []
+        original_hash = NESTED_LAB._hash_bundle_relative_file
+
+        def tracking_hash(bundle_fd, relative, bundle_root):
+            hashed.append(relative)
+            if relative == "run-record.json":
+                raise AssertionError("run-record.json must not be reopened for hashing")
+            return original_hash(bundle_fd, relative, bundle_root)
+
+        with mock.patch.object(
+            NESTED_LAB, "_hash_bundle_relative_file", side_effect=tracking_hash
+        ):
+            seal_summary = self.seal(bundle)
+            self.assertNotIn("run-record.json", hashed)
+            validate_summary = self.validate(bundle)
+            self.assertNotIn("run-record.json", hashed)
+        self.assertEqual(seal_summary["entry_count"], 3)
+        self.assertEqual(validate_summary["entry_count"], 3)
+
+    def test_seal_write_failure_cleans_partial_sha_without_touching_bundle(self):
+        bundle = self.make_bundle("bundle-write-failure")
+        record_before = (bundle / "run-record.json").read_bytes()
+        artifact_before = (bundle / "artifacts/nl-s1.log").read_bytes()
+        original_write = NESTED_LAB._write_all_fd
+
+        def failing_write(fd, data, path):
+            original_write(fd, data, path)
+            raise NESTED_LAB.LabError("injected seal write failure")
+
+        with mock.patch.object(
+            NESTED_LAB, "_write_all_fd", side_effect=failing_write
+        ):
+            with self.assertRaisesRegex(
+                NESTED_LAB.LabError, "injected seal write failure"
+            ):
+                self.seal(bundle)
+        self.assertFalse((bundle / "SHA256SUMS").exists())
+        self.assertEqual((bundle / "run-record.json").read_bytes(), record_before)
+        self.assertEqual(
+            (bundle / "artifacts/nl-s1.log").read_bytes(), artifact_before
+        )
+
+    def test_bundle_path_validation_errors_and_cli_exit_codes(self):
+        valid_bundle = self.make_bundle("bundle-path-valid")
+        file_bundle = self.temp / "bundle-path-file"
+        file_bundle.write_text("not a dir\n", encoding="utf-8")
+        cases = [
+            (Path("relative-bundle"), "must be absolute"),
+            (f"{self.temp}/x/../bundle", "normalised without"),
+            (f"{self.temp}/./bundle", "normalised without"),
+            ("//" + str(valid_bundle).lstrip("/"), "ambiguous '//' anchor"),
+            (f"{self.temp}//bundle", "normalised without '//'"),
+            (f"{self.temp}/bundle/", "trailing '/'"),
+            (f"{self.temp}/bad\0bundle", "NUL byte"),
+            (object(), "invalid bundle dir path"),
+            (self.temp / "missing-bundle", "not an existing directory"),
+            (file_bundle, "not a directory"),
+            ("", "non-empty filesystem path"),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=repr(value)):
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    with self.offline_guard():
+                        NESTED_LAB.seal_run_bundle(value)
+                with self.assertRaisesRegex(NESTED_LAB.LabError, expected):
+                    with self.offline_guard():
+                        NESTED_LAB.validate_run_bundle(value)
+
+        rc, _, stderr = self.run_cli(
+            ["seal-run-bundle", "--bundle-dir", str(self.temp / "missing")]
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("not an existing directory", stderr)
+
+        rc, _, stderr = self.run_cli(
+            ["validate-run-bundle", "--bundle-dir", "relative-bundle"]
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("must be absolute", stderr)
+
+        missing_sums_bundle = self.make_bundle("bundle-cli-missing-sums")
+        rc, _, stderr = self.run_cli(
+            ["validate-run-bundle", "--bundle-dir", str(missing_sums_bundle)]
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("missing SHA256SUMS", stderr)
+        self.assertFalse((missing_sums_bundle / "SHA256SUMS").exists())
+
+    def test_offline_commands_work_with_window_marker_and_never_touch_host(self):
+        marker = self.temp / "window-host.lock"
+        marker.write_text("claimed\n", encoding="utf-8")
+        library_bundle = self.make_bundle("bundle-marker-library")
+        cli_bundle = self.make_bundle("bundle-marker-cli")
+        with mock.patch.dict(
+            os.environ, {"CHV_WINDOW_HOST_MARKER": str(marker)}
+        ):
+            with self.offline_guard():
+                seal_summary = NESTED_LAB.seal_run_bundle(library_bundle)
+                validate_summary = NESTED_LAB.validate_run_bundle(library_bundle)
+            self.assertFalse(seal_summary["is_evidence"])
+            self.assertFalse(validate_summary["is_evidence"])
+            self.assertTrue(seal_summary["offline"])
+            self.assertTrue(validate_summary["offline"])
+
+            rc, stdout, stderr = self.run_cli(
+                ["seal-run-bundle", "--bundle-dir", str(cli_bundle), "--json"]
+            )
+            self.assertEqual(rc, 0, stderr)
+            summary = json.loads(stdout)
+            self.assertEqual(
+                summary["schema"], NESTED_LAB.RUN_BUNDLE_SEAL_SCHEMA
+            )
+            self.assertTrue((cli_bundle / "SHA256SUMS").is_file())
+
+            rc, stdout, stderr = self.run_cli(
+                ["validate-run-bundle", "--bundle-dir", str(cli_bundle)]
+            )
+            self.assertEqual(rc, 0, stderr)
+            self.assertIn("NOT evidence", stdout)
+            self.assertIn("offline", stdout)
 
 
 if __name__ == "__main__":

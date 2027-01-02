@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import ipaddress
 import json
 import os
@@ -46,6 +47,9 @@ SCENARIO_MANIFEST_SCHEMA = "chv-nested-lab-scenario-manifest-v1"
 SCENARIO_PLAN_SCHEMA = "chv-nested-lab-scenario-plan-v1"
 RUN_RECORD_SCHEMA = "chv-nested-lab-run-record-v1"
 RUN_BUNDLE_INIT_SCHEMA = "chv-nested-lab-run-bundle-init-v1"
+RUN_BUNDLE_SEAL_SCHEMA = "chv-nested-lab-run-bundle-seal-v1"
+RUN_BUNDLE_VALIDATE_SCHEMA = "chv-nested-lab-run-bundle-validate-v1"
+SHA256SUMS_NAME = "SHA256SUMS"
 SCENARIO_ID_RE = re.compile(r"^NL-[A-Z]+[0-9]+$")
 SCENARIO_MANIFEST_KEYS = frozenset({"schema", "profiles", "scenarios"})
 SCENARIO_ROW_KEYS = frozenset(
@@ -73,6 +77,7 @@ RUN_ID_RE = re.compile(
 )
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256SUMS_LINE_RE = re.compile(r"^(?P<digest>[0-9a-f]{64})  (?P<path>.+)$")
 LINKED_ISSUE_RE = re.compile(
     r"^(#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)$"
 )
@@ -1194,7 +1199,14 @@ def _dir_open_flags() -> int:
 
 
 def _file_open_flags() -> int:
-    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # O_NONBLOCK keeps a FIFO/special leaf from blocking before fstat can reject
+    # it as non-regular; regular-file reads are unaffected.
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
 
 
 def _verify_safe_ancestor_fd(fd: int, path: Path) -> None:
@@ -1214,6 +1226,27 @@ def _verify_safe_ancestor_fd(fd: int, path: Path) -> None:
     if mode & 0o022 and not (mode & stat.S_ISVTX):
         raise LabError(
             f"unsafe lab root parent {path} is group/other writable without sticky bit "
+            f"(mode {mode:04o})"
+        )
+
+
+def _verify_safe_bundle_dir_fd(fd: int, path: Path) -> None:
+    try:
+        details = os.fstat(fd)
+    except OSError as error:
+        raise LabError(f"cannot inspect run bundle dir {path}: {error}") from error
+    if not stat.S_ISDIR(details.st_mode):
+        raise LabError(f"run bundle dir is not a directory: {path}")
+    euid = os.geteuid()
+    if details.st_uid not in (0, euid):
+        raise LabError(
+            f"unsafe run bundle dir {path} is owned by uid {details.st_uid}; "
+            f"expected root or euid {euid}"
+        )
+    mode = stat.S_IMODE(details.st_mode)
+    if mode & 0o022 and not (mode & stat.S_ISVTX):
+        raise LabError(
+            f"unsafe run bundle dir {path} is group/other writable without sticky bit "
             f"(mode {mode:04o})"
         )
 
@@ -1763,6 +1796,601 @@ def init_run_bundle(
         "run_id": run_id,
         "not_run_count": len(scenario_ids),
     }
+
+
+# ---------------------------------------------------------------------------
+# Offline run-bundle sealing and integrity validation
+# ---------------------------------------------------------------------------
+def _validate_existing_run_bundle_dir(bundle_dir: Path | str) -> Path:
+    try:
+        raw = os.fspath(bundle_dir)
+    except (TypeError, ValueError) as error:
+        raise LabError(
+            f"invalid bundle dir path {bundle_dir!r}: {error}"
+        ) from error
+    if not isinstance(raw, str) or not raw:
+        raise LabError(f"bundle dir must be a non-empty filesystem path: {bundle_dir!r}")
+    if "\0" in raw:
+        raise LabError(f"bundle dir contains a NUL byte: {raw!r}")
+    if raw.startswith("//"):
+        raise LabError(f"refusing bundle dir with ambiguous '//' anchor: {raw}")
+    if "//" in raw:
+        raise LabError(f"bundle dir must be normalised without '//': {raw}")
+    if raw != "/" and raw.endswith("/"):
+        raise LabError(f"bundle dir must be normalised without a trailing '/': {raw}")
+    if any(part in (".", "..") for part in raw.split("/")):
+        raise LabError(
+            f"bundle dir must be normalised without '.' or '..': {raw}"
+        )
+    try:
+        path = Path(raw)
+    except (TypeError, ValueError) as error:
+        raise LabError(f"invalid bundle dir path {raw!r}: {error}") from error
+    if not path.is_absolute():
+        raise LabError(f"bundle dir must be absolute: {path}")
+    _ensure_no_symlink_components(path)
+    if path.name in ("", ".", ".."):
+        raise LabError(f"bundle dir must name a directory below '/': {path}")
+    return path
+
+
+def _open_existing_run_bundle(bundle_dir: Path | str) -> tuple[Path, int, int]:
+    path = _validate_existing_run_bundle_dir(bundle_dir)
+    parent_fd = _open_safe_parent_fd(path.parent)
+    bundle_fd: int | None = None
+    try:
+        try:
+            existing = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError as error:
+            raise LabError(
+                f"run bundle dir is not an existing directory: {path}"
+            ) from error
+        except OSError as error:
+            raise LabError(f"cannot inspect run bundle dir {path}: {error}") from error
+        if stat.S_ISLNK(existing.st_mode):
+            raise LabError(f"refusing path with symlink component: {path}")
+        if not stat.S_ISDIR(existing.st_mode):
+            raise LabError(f"run bundle path is not a directory: {path}")
+        try:
+            bundle_fd = os.open(path.name, _dir_open_flags(), dir_fd=parent_fd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise LabError(
+                    f"refusing path with symlink component: {path}"
+                ) from error
+            raise LabError(f"cannot open run bundle dir {path}: {error}") from error
+        _verify_safe_bundle_dir_fd(bundle_fd, path)
+        return path, parent_fd, bundle_fd
+    except BaseException:
+        if bundle_fd is not None:
+            os.close(bundle_fd)
+        os.close(parent_fd)
+        raise
+
+
+def _open_bundle_regular_file(bundle_fd: int, relative: str, display: Path) -> int:
+    parts = relative.split("/")
+    current_fd = bundle_fd
+    opened_dirs: list[int] = []
+    try:
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(component, _dir_open_flags(), dir_fd=current_fd)
+            except FileNotFoundError as error:
+                raise LabError(f"run bundle missing file: {display}") from error
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise LabError(
+                        f"run bundle contains symlink: {display}"
+                    ) from error
+                if error.errno == errno.ENOTDIR:
+                    raise LabError(
+                        f"run bundle path component is not a directory: {display}"
+                    ) from error
+                raise LabError(f"cannot open run bundle path {display}: {error}") from error
+            opened_dirs.append(next_fd)
+            current_fd = next_fd
+        try:
+            fd = os.open(parts[-1], _file_open_flags(), dir_fd=current_fd)
+        except FileNotFoundError as error:
+            raise LabError(f"run bundle missing file: {display}") from error
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise LabError(f"run bundle contains symlink: {display}") from error
+            if error.errno == errno.EISDIR:
+                raise LabError(
+                    f"run bundle entry is not a regular file: {display}"
+                ) from error
+            raise LabError(f"cannot open run bundle file {display}: {error}") from error
+        try:
+            details = os.fstat(fd)
+            if not stat.S_ISREG(details.st_mode):
+                raise LabError(f"run bundle entry is not a regular file: {display}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        for dir_fd in opened_dirs:
+            os.close(dir_fd)
+
+
+def _read_fd_bytes(fd: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as error:
+            raise LabError(f"cannot read {label}: {error}") from error
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _sha256_fd(fd: int, label: str) -> str:
+    hasher = hashlib.sha256()
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as error:
+            raise LabError(f"cannot read {label}: {error}") from error
+        if not chunk:
+            break
+        hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _load_bundle_run_record(bundle_fd: int, bundle: Path) -> tuple[dict, bytes]:
+    record_path = bundle / "run-record.json"
+    fd = _open_bundle_regular_file(bundle_fd, "run-record.json", record_path)
+    try:
+        raw = _read_fd_bytes(fd, f"run record {record_path}")
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LabError(f"cannot read run record {record_path}: {error}") from error
+    try:
+        record = _load_json_without_duplicate_keys(text)
+    except ValueError as error:
+        raise LabError(f"cannot parse run record {record_path}: {error}") from error
+    if not isinstance(record, dict):
+        raise LabError(
+            f"cannot parse run record {record_path}: expected a JSON object"
+        )
+    return record, raw
+
+
+def _validate_relative_bundle_path(
+    value: object, label: str, errors: list[str]
+) -> str | None:
+    """Validate a SHA256SUMS-safe relative path (no whitespace/control/backslash)."""
+    if not isinstance(value, str) or not value:
+        errors.append(f"{label} must be a non-empty relative path")
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        errors.append(f"{label} must be valid UTF-8: {value!r}")
+        return None
+    if any(
+        character.isspace()
+        or ord(character) < 0x20
+        or 0x7F <= ord(character) <= 0x9F
+        or character == "\\"
+        for character in value
+    ):
+        errors.append(
+            f"{label} contains whitespace, control, or backslash characters: {value!r}"
+        )
+        return None
+    if value.startswith("/"):
+        errors.append(f"{label} must be a relative path: {value}")
+        return None
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        errors.append(
+            f"{label} must be a normalised relative path without empty, '.' or "
+            f"'..' segments: {value}"
+        )
+        return None
+    if value == SHA256SUMS_NAME:
+        errors.append(
+            f"{label} uses reserved bundle file name {SHA256SUMS_NAME}: {value}"
+        )
+        return None
+    return value
+
+
+def _expected_run_bundle_entries(record: dict) -> tuple[set[str], list[str]]:
+    errors: list[str] = []
+    artifacts: set[str] = set()
+    rows = record.get("rows")
+    if isinstance(rows, list):
+        for row_index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            row_artifacts = row.get("artifacts")
+            if not isinstance(row_artifacts, list):
+                continue
+            for artifact_index, raw_artifact in enumerate(row_artifacts):
+                label = f"rows[{row_index}].artifacts[{artifact_index}]"
+                relative = _validate_relative_bundle_path(
+                    raw_artifact, label, errors
+                )
+                if relative is None:
+                    continue
+                if relative == "artifacts":
+                    errors.append(
+                        f"{label} conflicts with required artifacts directory: {relative}"
+                    )
+                    continue
+                artifacts.add(relative)
+    expected = {"run-record.json"} | artifacts
+    for relative in sorted(artifacts):
+        parts = relative.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            if parent in expected:
+                errors.append(
+                    f"artifact path {relative} conflicts with file path {parent}"
+                )
+    return expected, errors
+
+
+def _bundle_shape_errors(
+    bundle_fd: int,
+    bundle: Path,
+    expected_files: set[str],
+    *,
+    allow_sha256sums: bool,
+) -> list[str]:
+    errors: list[str] = []
+    allowed_files = set(expected_files)
+    if allow_sha256sums:
+        allowed_files.add(SHA256SUMS_NAME)
+    required_dirs = {"artifacts"}
+    for relative in expected_files:
+        parts = relative.split("/")
+        for depth in range(1, len(parts)):
+            required_dirs.add("/".join(parts[:depth]))
+    for relative in sorted(expected_files & required_dirs):
+        errors.append(
+            f"run bundle path is both a regular file and a directory: {relative}"
+        )
+    found_files: set[str] = set()
+    found_dirs: set[str] = set()
+
+    def walk(directory_fd: int, prefix: str) -> None:
+        try:
+            names = sorted(os.listdir(directory_fd))
+        except OSError as error:
+            raise LabError(
+                f"cannot list run bundle directory {bundle / prefix if prefix else bundle}: {error}"
+            ) from error
+        for name in names:
+            relative = f"{prefix}/{name}" if prefix else name
+            try:
+                details = os.lstat(name, dir_fd=directory_fd)
+            except OSError as error:
+                raise LabError(
+                    f"cannot inspect run bundle entry {bundle / relative}: {error}"
+                ) from error
+            mode = details.st_mode
+            if stat.S_ISLNK(mode):
+                errors.append(f"run bundle contains symlink: {relative}")
+            elif stat.S_ISDIR(mode):
+                found_dirs.add(relative)
+                if relative in expected_files:
+                    errors.append(
+                        "run bundle expected regular file but found directory: "
+                        f"{relative}"
+                    )
+                elif relative not in required_dirs:
+                    errors.append(
+                        f"run bundle contains unexpected directory: {relative}"
+                    )
+                else:
+                    try:
+                        child_fd = os.open(name, _dir_open_flags(), dir_fd=directory_fd)
+                    except OSError as error:
+                        if error.errno == errno.ELOOP:
+                            errors.append(f"run bundle contains symlink: {relative}")
+                        else:
+                            raise LabError(
+                                f"cannot open run bundle directory {bundle / relative}: {error}"
+                            ) from error
+                    else:
+                        try:
+                            walk(child_fd, relative)
+                        finally:
+                            os.close(child_fd)
+            elif stat.S_ISREG(mode):
+                found_files.add(relative)
+                if relative not in allowed_files:
+                    errors.append(f"run bundle contains unreferenced file: {relative}")
+            else:
+                errors.append(f"run bundle contains non-regular file: {relative}")
+
+    walk(bundle_fd, "")
+    for relative in sorted(required_dirs):
+        if relative not in found_dirs:
+            errors.append(f"run bundle missing required directory: {relative}")
+    for relative in sorted(expected_files):
+        if relative not in found_files:
+            if relative == "run-record.json":
+                errors.append("run bundle missing run-record.json")
+            else:
+                errors.append(
+                    f"run bundle missing referenced artifact: {relative}"
+                )
+    return errors
+
+
+def _refuse_existing_sha256sums(bundle_fd: int, sum_path: Path) -> None:
+    try:
+        os.lstat(SHA256SUMS_NAME, dir_fd=bundle_fd)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise LabError(f"cannot inspect {sum_path}: {error}") from error
+    raise LabError(f"refusing to overwrite existing SHA256SUMS: {sum_path}")
+
+
+def _require_sha256sums_regular(bundle_fd: int, sum_path: Path) -> None:
+    try:
+        details = os.lstat(SHA256SUMS_NAME, dir_fd=bundle_fd)
+    except FileNotFoundError as error:
+        raise LabError(f"run bundle missing SHA256SUMS: {sum_path}") from error
+    except OSError as error:
+        raise LabError(f"cannot inspect SHA256SUMS {sum_path}: {error}") from error
+    if stat.S_ISLNK(details.st_mode):
+        raise LabError(f"run bundle contains symlink: SHA256SUMS")
+    if not stat.S_ISREG(details.st_mode):
+        raise LabError(f"SHA256SUMS is not a regular file: {sum_path}")
+
+
+def _hash_bundle_relative_file(bundle_fd: int, relative: str, bundle: Path) -> str:
+    display = bundle / relative
+    fd = _open_bundle_regular_file(bundle_fd, relative, display)
+    try:
+        return _sha256_fd(fd, f"run bundle file {display}")
+    finally:
+        os.close(fd)
+
+
+def _parse_sha256sums(
+    raw: bytes, expected_files: set[str], sum_path: Path
+) -> dict[str, str]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LabError(
+            f"malformed SHA256SUMS {sum_path}: invalid UTF-8: {error}"
+        ) from error
+    if not text:
+        raise LabError(f"malformed SHA256SUMS {sum_path}: file is empty")
+    if not text.endswith("\n"):
+        raise LabError(
+            f"malformed SHA256SUMS {sum_path}: last line must end with a newline"
+        )
+    lines = text.split("\n")[:-1]
+    parsed: dict[str, str] = {}
+    errors: list[str] = []
+    for number, line in enumerate(lines, 1):
+        if line == "":
+            errors.append(f"blank line at line {number}")
+            continue
+        match = SHA256SUMS_LINE_RE.fullmatch(line)
+        if match is None:
+            errors.append(f"malformed line {number}")
+            continue
+        digest = match.group("digest")
+        relative = match.group("path")
+        path_errors: list[str] = []
+        safe_relative = _validate_relative_bundle_path(
+            relative, f"line {number}", path_errors
+        )
+        if safe_relative is None:
+            errors.extend(path_errors)
+            continue
+        if safe_relative in parsed:
+            errors.append(f"duplicate entry for {safe_relative}")
+            continue
+        if safe_relative not in expected_files:
+            errors.append(f"unknown entry {safe_relative}")
+            continue
+        parsed[safe_relative] = digest
+    for relative in sorted(expected_files):
+        if relative not in parsed:
+            errors.append(f"missing entry for {relative}")
+    if errors:
+        raise LabError(
+            f"invalid SHA256SUMS {sum_path}: " + "; ".join(errors)
+        )
+    return parsed
+
+
+def _bundle_summary(
+    schema: str,
+    mode: str,
+    bundle: Path,
+    validation: dict,
+    entry_count: int,
+    sum_path: Path,
+    sum_digest: str,
+) -> dict:
+    return {
+        "schema": schema,
+        "mode": mode,
+        "offline": True,
+        "is_evidence": False,
+        "executes_scenarios": False,
+        "host_access": False,
+        "bundle_dir": str(bundle),
+        "run_id": validation["run_id"],
+        "profile": validation["topology_profile"],
+        "topology_profile": validation["topology_profile"],
+        "commit": validation["commit"],
+        "overall_status": validation["overall_status"],
+        "entry_count": entry_count,
+        "sha256sums_path": str(sum_path),
+        "sha256sums_sha256": sum_digest,
+    }
+
+
+def seal_run_bundle(
+    bundle_dir: Path | str,
+    manifest: dict | None = None,
+) -> dict:
+    """Seal an existing offline run bundle with a deterministic SHA256SUMS file.
+
+    This is offline artifact-integrity preparation only. It never executes
+    scenarios, accesses host state, invokes subprocesses/network, or creates
+    qualification evidence, and it never overwrites an existing SHA256SUMS.
+    """
+    manifest = manifest if manifest is not None else load_scenario_manifest()
+    validate_scenario_manifest(manifest)
+    bundle, parent_fd, bundle_fd = _open_existing_run_bundle(bundle_dir)
+    sum_path = bundle / SHA256SUMS_NAME
+    try:
+        _refuse_existing_sha256sums(bundle_fd, sum_path)
+        record, record_raw = _load_bundle_run_record(bundle_fd, bundle)
+        expected_files, path_errors = _expected_run_bundle_entries(record)
+        if path_errors:
+            raise LabError("invalid run bundle: " + "; ".join(path_errors))
+        shape_errors = _bundle_shape_errors(
+            bundle_fd, bundle, expected_files, allow_sha256sums=False
+        )
+        if shape_errors:
+            raise LabError("invalid run bundle: " + "; ".join(shape_errors))
+        validation = validate_run_record(
+            record, manifest=manifest, artifact_base=bundle
+        )
+        entries = sorted(expected_files)
+        record_digest = hashlib.sha256(record_raw).hexdigest()
+        digests = {
+            relative: (
+                record_digest
+                if relative == "run-record.json"
+                else _hash_bundle_relative_file(bundle_fd, relative, bundle)
+            )
+            for relative in entries
+        }
+        content = "".join(
+            f"{digests[relative]}  {relative}\n" for relative in entries
+        )
+        data = content.encode("utf-8")
+        sum_digest = hashlib.sha256(data).hexdigest()
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(SHA256SUMS_NAME, flags, 0o600, dir_fd=bundle_fd)
+        except FileExistsError as error:
+            raise LabError(
+                f"refusing to overwrite existing SHA256SUMS: {sum_path}"
+            ) from error
+        except OSError as error:
+            raise LabError(f"cannot create {sum_path} exclusively: {error}") from error
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all_fd(fd, data, sum_path)
+            except BaseException as error:
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+                try:
+                    os.unlink(SHA256SUMS_NAME, dir_fd=bundle_fd)
+                except OSError:
+                    pass
+                if isinstance(error, LabError):
+                    raise
+                if isinstance(error, OSError):
+                    raise LabError(f"cannot write {sum_path}: {error}") from error
+                raise
+        finally:
+            if fd is not None:
+                os.close(fd)
+        return _bundle_summary(
+            RUN_BUNDLE_SEAL_SCHEMA,
+            "offline-seal",
+            bundle,
+            validation,
+            len(entries),
+            sum_path,
+            sum_digest,
+        )
+    finally:
+        os.close(bundle_fd)
+        os.close(parent_fd)
+
+
+def validate_run_bundle(
+    bundle_dir: Path | str,
+    manifest: dict | None = None,
+) -> dict:
+    """Verify an offline run bundle's file shape and SHA256SUMS fail closed.
+
+    This is an offline artifact-integrity check only. It never executes
+    scenarios, accesses host state, invokes subprocesses/network, or asserts
+    any qualification/evidence/claim status.
+    """
+    manifest = manifest if manifest is not None else load_scenario_manifest()
+    validate_scenario_manifest(manifest)
+    bundle, parent_fd, bundle_fd = _open_existing_run_bundle(bundle_dir)
+    sum_path = bundle / SHA256SUMS_NAME
+    try:
+        _require_sha256sums_regular(bundle_fd, sum_path)
+        record, record_raw = _load_bundle_run_record(bundle_fd, bundle)
+        expected_files, path_errors = _expected_run_bundle_entries(record)
+        if path_errors:
+            raise LabError("invalid run bundle: " + "; ".join(path_errors))
+        shape_errors = _bundle_shape_errors(
+            bundle_fd, bundle, expected_files, allow_sha256sums=True
+        )
+        if shape_errors:
+            raise LabError("invalid run bundle: " + "; ".join(shape_errors))
+        validation = validate_run_record(
+            record, manifest=manifest, artifact_base=bundle
+        )
+        fd = _open_bundle_regular_file(bundle_fd, SHA256SUMS_NAME, sum_path)
+        try:
+            raw_sums = _read_fd_bytes(fd, f"SHA256SUMS {sum_path}")
+        finally:
+            os.close(fd)
+        parsed = _parse_sha256sums(raw_sums, expected_files, sum_path)
+        record_digest = hashlib.sha256(record_raw).hexdigest()
+        for relative in sorted(parsed):
+            if relative == "run-record.json":
+                actual = record_digest
+            else:
+                actual = _hash_bundle_relative_file(bundle_fd, relative, bundle)
+            if actual != parsed[relative]:
+                raise LabError(
+                    f"SHA-256 mismatch for {relative}: SHA256SUMS has "
+                    f"{parsed[relative]}, computed {actual}"
+                )
+        sum_digest = hashlib.sha256(raw_sums).hexdigest()
+        return _bundle_summary(
+            RUN_BUNDLE_VALIDATE_SCHEMA,
+            "offline-validate",
+            bundle,
+            validation,
+            len(parsed),
+            sum_path,
+            sum_digest,
+        )
+    finally:
+        os.close(bundle_fd)
+        os.close(parent_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -3057,6 +3685,36 @@ def _print_run_bundle_summary(summary: dict) -> None:
     )
 
 
+def _print_run_bundle_seal_summary(summary: dict) -> None:
+    print("run-bundle sealed offline (offline integrity prep only; NOT evidence):")
+    print(f"  bundle_dir={summary['bundle_dir']}")
+    print(
+        f"  run_id={summary['run_id']} profile={summary['profile']} "
+        f"commit={summary['commit']} overall={summary['overall_status']}"
+    )
+    print(
+        f"  entries={summary['entry_count']} "
+        f"sha256sums={summary['sha256sums_path']} "
+        f"sha256={summary['sha256sums_sha256']}"
+    )
+    print("  no scenario execution, host access, or qualification/claim change")
+
+
+def _print_run_bundle_validate_summary(summary: dict) -> None:
+    print("run-bundle ok (offline integrity check only; NOT evidence):")
+    print(f"  bundle_dir={summary['bundle_dir']}")
+    print(
+        f"  run_id={summary['run_id']} profile={summary['profile']} "
+        f"commit={summary['commit']} overall={summary['overall_status']}"
+    )
+    print(
+        f"  entries={summary['entry_count']} "
+        f"sha256sums={summary['sha256sums_path']} "
+        f"sha256={summary['sha256sums_sha256']}"
+    )
+    print("  offline only: no scenario execution, host access, or claim change")
+
+
 def _print_scenario_plan(plan: dict) -> None:
     profile = plan["profile"]
     totals = profile["totals"]
@@ -3166,6 +3824,34 @@ def main(argv: list[str] | None = None) -> int:
         "--manifest", type=Path, default=SCENARIO_MANIFEST_PATH
     )
     run_bundle_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    seal_bundle_parser = subparsers.add_parser(
+        "seal-run-bundle",
+        help="seal an existing offline run bundle with SHA256SUMS (no host access, not evidence)",
+    )
+    seal_bundle_parser.add_argument(
+        "--bundle-dir",
+        required=True,
+        help="existing absolute run bundle directory",
+    )
+    seal_bundle_parser.add_argument(
+        "--manifest", type=Path, default=SCENARIO_MANIFEST_PATH
+    )
+    seal_bundle_parser.add_argument("--json", action="store_true", help="emit JSON")
+
+    validate_bundle_parser = subparsers.add_parser(
+        "validate-run-bundle",
+        help="validate an offline run bundle and SHA256SUMS (no host access, not evidence)",
+    )
+    validate_bundle_parser.add_argument(
+        "--bundle-dir",
+        required=True,
+        help="existing absolute run bundle directory",
+    )
+    validate_bundle_parser.add_argument(
+        "--manifest", type=Path, default=SCENARIO_MANIFEST_PATH
+    )
+    validate_bundle_parser.add_argument("--json", action="store_true", help="emit JSON")
 
     run_record_parser = subparsers.add_parser(
         "validate-run-record",
@@ -3298,6 +3984,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(summary, indent=2, sort_keys=True))
             else:
                 _print_run_bundle_summary(summary)
+            return 0
+
+        if args.command == "seal-run-bundle":
+            manifest = load_scenario_manifest(args.manifest)
+            summary = seal_run_bundle(args.bundle_dir, manifest=manifest)
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                _print_run_bundle_seal_summary(summary)
+            return 0
+
+        if args.command == "validate-run-bundle":
+            manifest = load_scenario_manifest(args.manifest)
+            summary = validate_run_bundle(args.bundle_dir, manifest=manifest)
+            if args.json:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+            else:
+                _print_run_bundle_validate_summary(summary)
             return 0
 
         if args.command == "validate-run-record":

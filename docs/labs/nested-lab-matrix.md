@@ -82,6 +82,12 @@ python3 -B "$HARNESS" init-run-bundle --profile 3-node \
   --run-id YYYY-MM-DDTHHMMSSZ-3-node-<shortsha> \
   --bundle-dir <fresh-bundle-dir>
 
+# Offline run-bundle sealing/integrity validation (no host access, no scenario
+# execution, not evidence; writes/validates deterministic GNU-style SHA256SUMS
+# at the bundle root and refuses to overwrite an existing SHA256SUMS).
+python3 -B "$HARNESS" seal-run-bundle --bundle-dir <bundle-dir>
+python3 -B "$HARNESS" validate-run-bundle --bundle-dir <bundle-dir>
+
 # Read-only host-safety preflight for a fresh, non-existent lab root.
 python3 -B "$HARNESS" preflight --profile 3-node --lab-root <lab-root> \
   --ch-binary <cloud-hypervisor>
@@ -222,7 +228,10 @@ evidence-directory skeleton, and run-record template are in
 [`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md). The
 `init-run-bundle` command only creates a fail-closed skeleton that is not
 evidence and must fail `validate-run-record` until filled by an actual
-authorized run.
+authorized run. The offline `seal-run-bundle` and `validate-run-bundle`
+commands seal and verify an existing run bundle with a deterministic GNU-style
+root `SHA256SUMS` (refusing overwrite) without host access, scenario execution,
+or evidence creation; see [`nested-lab-evidence-prep.md`](nested-lab-evidence-prep.md).
 
 This slice does **not** add an evidence file, change any release/support
 matrix, modify a capability token, or run any live lab command.
