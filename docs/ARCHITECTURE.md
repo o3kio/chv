@@ -96,7 +96,10 @@ mTLS gRPC transport (`[agent.grpc]`, default `:9443`) on multi-host and the
 existing Unix socket on single-host, bridged by the BFF behind the TLS edge.
 There is **no new node port**. The BFF-issued console URL is same-origin
 `/ws/vms/{node_id}/{vm_id}/console`; nginx proxies that path unchanged to the
-BFF on `127.0.0.1:8080`. The BFF validates the user session/ticket, resolves and
+BFF on `127.0.0.1:8080`. Direct binary `[http_tls]` supports basic WebUI/API
+only; browser and `chvctl` serial console and boot-log access require the
+installed proxy-only nginx TLS edge (#1345), and the edge alone does not enable
+or qualify the managed relay. The BFF validates the user session/ticket, resolves and
 authorizes the VM owner (`require_vm_owner`), checks that the path `node_id`
 matches the VM's live owning node, enforces per-VM/user/node caps and frame
 limits, and forwards console frames over the agent's gRPC `ConsoleService`.

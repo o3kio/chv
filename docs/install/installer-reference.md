@@ -38,15 +38,20 @@ This page documents both CHV host installers:
   `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
   Legacy direct mode requires explicit default-off
   `console_legacy_direct_enabled = true` opt-in. It does not install `chvctl`.
-  Basic WebUI/API access and the same-origin BFF console route do not require
-  nginx (the binary also supports `[http_tls]`); nginx is an optional
-  proxy-only TLS edge.
+  Basic WebUI/API access does not require nginx (the binary also supports
+  `[http_tls]`); browser and `chvctl` serial console and boot-log access
+  require the installed proxy-only nginx TLS edge (#1345), and the edge alone
+  does not enable or qualify the managed relay, which remains default-off and
+  unqualified.
 - `scripts/quick-install.sh` — the lab path, currently
   `[CONTAINER-VERIFIED]`. It prefers `.deb`/`.rpm` packages (or the tarball),
   has the control-plane binary serve the UI directly over HTTPS on
   `0.0.0.0:443` via `[http_tls]` (D7 default, HSTS, Secure cookies via
-  `/etc/chv/webui.env`), and installs no nginx. The BFF serves the same-origin
-  `/ws/vms/...` console route on that listener, but the managed relay remains
+  `/etc/chv/webui.env`), and installs no nginx. Direct `[http_tls]` supports
+  **basic WebUI/API only**; the same-origin `/ws/vms/...` route exists on that
+  listener, but browser and `chvctl` serial console and boot-log access require
+  the installed proxy-only nginx TLS edge (#1345). The managed relay remains
+  default-off/unqualified, is not enabled or qualified by the edge, and stays
   gated on manually provisioned hardened console-ticket signing keys (not
   generated or configured by this installer: set
   `[secrets] console_ticket_signing_key_path` on the control plane and
@@ -410,18 +415,21 @@ host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
 |---|---|---|
 | Purpose and tier | Qualified production installer; the candidate is not qualified until its Stage C window completes. | Lab path; `[CONTAINER-VERIFIED]`. |
 | Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
-| UI | Control-plane binary serves the UI and same-origin BFF `/ws/vms/...` route on loopback `:8080` behind an optional proxy-only nginx TLS edge `:443` (`:80` 301 redirect); basic UI/API/console can use binary `[http_tls]`. | Control-plane binary serves the UI directly with `[http_tls]` on `0.0.0.0:443`, including the same-origin BFF `/ws/vms/...` route. |
+| UI | Control-plane binary serves the UI and same-origin BFF `/ws/vms/...` route on loopback `:8080` behind the proxy-only nginx TLS edge `:443` (`:80` 301 redirect); basic UI/API can use binary `[http_tls]`, but browser and `chvctl` serial console/boot-log require the installed edge (#1345). | Control-plane binary serves basic WebUI/API directly with `[http_tls]` on `0.0.0.0:443`; the same-origin BFF `/ws/vms/...` route exists, but browser and `chvctl` serial console/boot-log require the installed proxy-only nginx TLS edge (#1345). |
 | TLS / edge | HTTPS edge on `:443` by default (TLSv1.2/1.3, HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key. | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key; no nginx edge proxy. Explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out serves plain HTTP on `0.0.0.0:8080`. |
-| `/ws/` console | nginx proxies `/ws/vms/{node_id}/{vm_id}/console` unchanged to the BFF on `127.0.0.1:8080`; the BFF bridges over existing agent mTLS gRPC/UDS (no new node port, `console_bind` loopback `127.0.0.1:8444`). Managed relay gated on manually provisioned hardened ticket signing keys + node `console.rpc-v1`; legacy `/etc/nginx/conf.d/chv-console-backends.conf` `$ws_backend` direct-agent map is deprecated, preserved on reruns, and requires `console_legacy_direct_enabled = true` opt-in. | Served same-origin by the BFF on the binary listener; managed relay gated on manually provisioned hardened ticket signing keys (`console_ticket_signing_key_path` / `console_ticket_verify_key_path`) + node `console.rpc-v1` (installer does not generate or configure those keys). |
+| `/ws/` console | nginx proxies `/ws/vms/{node_id}/{vm_id}/console` unchanged to the BFF on `127.0.0.1:8080`; the BFF bridges over existing agent mTLS gRPC/UDS (no new node port, `console_bind` loopback `127.0.0.1:8444`). Managed relay gated on manually provisioned hardened ticket signing keys + node `console.rpc-v1`; legacy `/etc/nginx/conf.d/chv-console-backends.conf` `$ws_backend` direct-agent map is deprecated, preserved on reruns, and requires `console_legacy_direct_enabled = true` opt-in. | Route exists on the binary listener, but direct `[http_tls]` supports basic WebUI/API only; browser and `chvctl` serial console/boot-log require the installed proxy-only nginx TLS edge (#1345). Managed relay remains default-off/unqualified and is not enabled or qualified by the edge; gated on manually provisioned hardened ticket signing keys (`console_ticket_signing_key_path` / `console_ticket_verify_key_path`) + node `console.rpc-v1` (installer does not generate or configure those keys). |
 | Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |
 | `chvctl` | Not installed. | Installed. |
 | Re-run | Refuses with persistent data; `--wipe` for a rebuild. | Upgrades in place; `--force` for a foreign layout. |
 | Removal | `--wipe` (destructive teardown/rebuild); no data-preserving uninstall. | `--uninstall` (keeps data) or `--uninstall --purge`. |
 
-**Exposure warning.** `quick-install.sh` serves the UI, admin login, API,
-and the same-origin BFF `/ws/vms/...` console route over HTTPS on
-`0.0.0.0:443` by default, with no nginx edge proxy; the managed console relay
-remains gated until hardened console-ticket signing keys are manually
+**Exposure warning.** `quick-install.sh` serves basic WebUI/API (UI, admin
+login, API) over HTTPS on `0.0.0.0:443` by default, with no nginx edge proxy.
+The same-origin BFF `/ws/vms/...` route exists on the listener, but browser
+and `chvctl` serial console and boot-log access require the installed
+proxy-only nginx TLS edge (#1345); the managed console relay remains
+default-off and unqualified, is not enabled or qualified by the edge, and
+stays gated until hardened console-ticket signing keys are manually
 provisioned (the installer does not generate or configure them) and the
 owning node advertises `console.rpc-v1`. `console_bind =
 "127.0.0.1:8444"` remains loopback-only and must never be exposed. Only an

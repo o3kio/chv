@@ -80,16 +80,22 @@ and a VM without it is fully usable).
 > until then console/boot-log fail closed with typed `CONSOLE_ROUTE_UNAVAILABLE`.
 > Restrict only the
 > existing management mTLS `:9443` to the control-plane/management network;
-> never open `8444` remotely for this feature. The example
+> never open `8444` remotely for this feature. Direct binary `[http_tls]`
+> supports **basic WebUI/API only**; browser and `chvctl` serial console and
+> boot-log access require the installed proxy-only nginx TLS edge (#1345),
+> and the edge alone does not enable or qualify the managed relay, which
+> remains default-off and unqualified. The example
 > does not serve
 > `/usr/share/chv/ui/` itself, does not set or override
 > `Content-Security-Policy` (the binary emits the per-build inline-bootstrap
 > hashes), and expects `/etc/chv/certs/edge.{crt,key}`.
 > The binary-served `[webui]` path also supports `[http_tls]` on `:443`
 > (D7 default) and emits HSTS when configured, and serves the same-origin BFF
-> `/ws/vms/...` route on its existing listener. Basic WebUI/API access and the
-> console bridge do not require nginx; nginx is an optional proxy-only edge.
-> Multi-host console/boot-log through the managed bridge remains
+> `/ws/vms/...` route on its existing listener. Basic WebUI/API access does
+> not require nginx; browser and `chvctl` serial console and boot-log access
+> require the installed proxy-only nginx TLS edge (#1345). The edge does not
+> enable or qualify the managed relay, which remains default-off and
+> unqualified. Multi-host console/boot-log through the managed bridge remains
 > `[CODE-SUPPORTED, UNQUALIFIED]` until live qualification evidence exists.
 > Serving the packaged tree this way is [CONTAINER-VERIFIED] (the container
 > package-smoke leg — #549, passed 2026-10-08, updated for TLS and #1345's
@@ -272,12 +278,16 @@ first produces a failing deployment.
    proxies `/` and `/ws/vms/{node_id}/{vm_id}/console` unchanged to loopback
    `:8080`, and rejects `/internal/` with 404; provide
    `/etc/chv/certs/edge.{crt,key}` and pin `CHV_COOKIE_SECURE=1` in
-   `/etc/chv/webui.env`) or configure `[http_tls]` on the binary with
-   `http_bind = "0.0.0.0:443"` and the same `/etc/chv/webui.env`. The BFF
-   serves the same-origin `/ws/vms/...` console route on its existing listener;
-   the managed relay remains gated on manually provisioned hardened
-   console-ticket signing keys (the package does not generate or configure
-   them) and the owning node advertising `console.rpc-v1`. Do not use `[http_tls]`
+   `/etc/chv/webui.env`) for basic WebUI/API plus browser/`chvctl` serial
+   console and boot-log access, or configure `[http_tls]` on the binary with
+   `http_bind = "0.0.0.0:443"` and the same `/etc/chv/webui.env` for **basic
+   WebUI/API only** (#1345; browser and `chvctl` serial console and boot-log
+   require the installed proxy-only nginx TLS edge). The same-origin
+   `/ws/vms/...` route exists on the listener, but the managed relay remains
+   default-off/unqualified, is not enabled or qualified by the edge, and stays
+   gated on manually provisioned hardened console-ticket signing keys (the
+   package does not generate or configure them) and the owning node
+   advertising `console.rpc-v1`. Do not use `[http_tls]`
    behind nginx. Without either, the binary serves plaintext on its configured
    `http_bind` (loopback `:8080` by default) — an explicit opt-out. Follow
    [Serving the Web UI in package mode](DEPLOYMENT.md#serving-the-web-ui-in-package-mode).

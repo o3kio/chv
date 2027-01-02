@@ -9,6 +9,17 @@ decision options, tradeoffs, recommendations, a threat model, stop conditions,
 and open maintainer/security decisions for Phase 4 of the W2/W3 work
 (`#1350` online node enrollment and `#1348`/`#1345` console/boot-log relay).
 
+**Current-truth note (2027-01-02):** maintainer Decision C on `#1345` accepted
+the direct-binary limitation boundary: direct binary `[http_tls]` supports
+basic WebUI/API only, while browser and `chvctl` serial console and boot-log
+access require the installed proxy-only nginx TLS edge; the edge alone does
+not enable or qualify the managed relay. `#1345` closes via the decision-closure
+PR once merged, and `#1348`/`#1350` remain separate. The preparation-time
+`#1345` option analysis and "remains open" statements below are preserved as
+the proposal history, not current status. See the
+[2027-01-02 open decision requests](../../plans/2027-01-02-open-decision-requests.md)
+§3.
+
 Nothing in this document approves a choice, changes production behavior,
 proto/generated Rust, migrations, capability tokens, advertisements,
 default-off gates, installer defaults, operator keys, release status, support

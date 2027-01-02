@@ -57,9 +57,13 @@ package-only host reaches a working stack on real hardware.
   console; must not be exposed), `9101` (stord metrics), `9102` (nwd metrics),
   `9103` (control-plane metrics), and `9901` (agent metrics). Ports `443`
   (HTTPS edge or binary `[http_tls]`) and optionally `80` (redirect) are
-  needed if you serve the UI; the packages install no web server. The shipped
-  edge example defaults to TLS `:443` with a `:80` 301 redirect and HSTS.
-  Remote serial console and boot-log use the existing control-plane → agent
+  needed if you serve the UI; the packages install no web server. Direct
+  binary `[http_tls]` supports basic WebUI/API only; browser and `chvctl`
+  serial console and boot-log access require the installed proxy-only nginx
+  TLS edge (#1345), and the edge alone does not enable or qualify the managed
+  relay. nginx is optional only for basic WebUI/API, not for console/boot-log.
+  The shipped edge example defaults to TLS `:443` with a `:80` 301 redirect and
+  HSTS. Remote serial console and boot-log use the existing control-plane → agent
   mTLS gRPC transport (`[agent.grpc]`, default `:9443`) on multi-host and the
   existing Unix socket on single-host, bridged by the BFF behind the TLS edge
   — **no new node port**. Only management mTLS `:9443` may be reachable from
@@ -253,8 +257,12 @@ edge proxy. For the default TLS front door, either put the shipped nginx edge
 in front (it terminates HTTPS `:443` and reaches loopback `:8080`) or configure
 `[http_tls]` on the binary with `http_bind = "0.0.0.0:443"` and
 `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; the binary emits HSTS when
-`[http_tls]` is configured. Serving plaintext is an explicit, deliberate
-opt-out.
+`[http_tls]` is configured. Direct binary `[http_tls]` supports basic
+WebUI/API only; browser and `chvctl` serial console and boot-log access require
+the installed proxy-only nginx TLS edge (#1345), and the edge alone does not
+enable or qualify the managed relay. nginx is optional only for basic
+WebUI/API, not for console/boot-log. Serving plaintext is an explicit,
+deliberate opt-out.
 
 #### 5. Bootstrap token and admin
 
@@ -272,9 +280,10 @@ and writing `/etc/chv/initial_admin_password` (`seed_admin_user()` in
 `scripts/install.sh`); that is installer code, not a package API. If you need a
 ready login, use the [quickstart](quickstart.md) instead.
 
-#### 6. Edge proxy (optional)
+#### 6. Edge proxy (optional for basic WebUI/API; required for console/boot-log)
 
-Only if you want the optional nginx edge: install an edge proxy. The package
+Install the nginx edge if you need browser or `chvctl` serial console and
+boot-log access; it is optional only for basic WebUI/API (#1345). The package
 ships a proxy-only example at `/usr/share/chv/examples/chv-example.conf`; it
 terminates HTTPS `:443` (TLSv1.2/1.3), redirects `:80` to HTTPS with 301,
 emits HSTS, forwards `/` to `127.0.0.1:8080`, and proxies
@@ -287,9 +296,10 @@ on single-host, bridged by the BFF behind the TLS edge — **no new node port**.
 `console_bind = "127.0.0.1:8444"` remains loopback-default and must never be
 exposed; only existing management mTLS `:9443` may be reachable from the
 control plane to nodes, restricted to the control-plane/management network;
-never open `8444` remotely for this feature. The managed relay is gated on
-hardened console-ticket signing keys and the owning node advertising
-`console.rpc-v1` (the installer does not generate or configure those keys;
+never open `8444` remotely for this feature. The managed relay remains
+default-off and unqualified; the edge alone does not enable or qualify it, and
+it is gated on hardened console-ticket signing keys and the owning node
+advertising `console.rpc-v1` (the installer does not generate or configure those keys;
 manually provision `console_ticket_signing_key_path` on the control plane and
 `console_ticket_verify_key_path` on the agent per
 [OPERATIONS.md](../OPERATIONS.md#console-and-boot-log-ticket-signing-keys-1348);

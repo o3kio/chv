@@ -16,7 +16,7 @@ install CHV or extend it into guests.
 | I want… | Use | Tier |
 |---|---|---|
 | One host, fastest working stack: HTTPS UI on `:443` behind nginx (`:80` redirects), seeded network and test VM | [Quickstart](quickstart.md) with `scripts/install.sh` | `[QUALIFIED — KVM-VERIFIED]` |
-| One host with the UI served by the control plane over HTTPS on `:443` (`[http_tls]`), no nginx | [Quickstart](quickstart.md) with `scripts/quick-install.sh` | `[CONTAINER-VERIFIED]` |
+| One host with basic WebUI/API served by the control plane over HTTPS on `:443` (`[http_tls]`), no nginx; browser/`chvctl` serial console and boot-log require the installed proxy-only nginx TLS edge (#1345) | [Quickstart](quickstart.md) with `scripts/quick-install.sh` | `[CONTAINER-VERIFIED]` |
 | A manual `.deb` install with my own TLS and edge proxy | [Debian / Ubuntu](debian-ubuntu.md) | `[CI-VERIFIED]` package mechanics; manual configuration unqualified |
 | A manual `.rpm` install | [RHEL / Rocky / AlmaLinux](rhel-rocky-alma.md) | `[CI-VERIFIED]` package mechanics; manual configuration unqualified |
 | An install from a local tarball, including offline/pre-staged artifacts | [From GitHub Releases](from-github-release.md), then [`INSTALL_CHV_TARBALL_PATH`](installer-reference.md#installsh-environment-variables) | `[CODE-SUPPORTED, UNQUALIFIED]` |

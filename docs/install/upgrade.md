@@ -377,6 +377,9 @@ edge; do not add `[http_tls]` there). On a `quick-install.sh` host there is no
 nginx; the binary listener follows the preserved config's `[http_tls]` shape
 (fresh installs default to HTTPS `:443`, while a pre-D7 plaintext config is
 preserved as plaintext on upgrade until the operator adopts `[http_tls]`).
+Direct binary `[http_tls]` supports basic WebUI/API only; browser and `chvctl`
+serial console and boot-log access require the installed proxy-only nginx TLS
+edge (#1345), and the edge alone does not enable or qualify the managed relay.
 Existing `/etc/chv/webui.env` is updated to match the effective TLS mode.
 
 ## Historical transitions that still matter

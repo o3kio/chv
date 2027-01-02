@@ -30,7 +30,17 @@ in force. `#1050` remains OPEN/NO-GO. See
 [#1262](https://github.com/o3kio/chv/issues/1262) (tracking). `#1399` is
 closed with the approved
 [Core `local_precopy` limitation/Q1 scope disposition](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md);
-open follow-up `#1416` tracks the `receiver_url` CLI/BFF carrier.
+follow-up `#1416` closed deferred on 2027-01-02 with no supported
+`receiver_url` CLI/BFF carrier (see the
+[#1416 limitation and deferral record](2027-01-02-1416-receiver-url-limitation-and-deferral.md)).
+Live `unix:` CLI/BFF remains unexecuted/unqualified/out of current scope because
+that carrier is absent.
+
+**Current-truth note (2027-01-02, later baseline):** the
+[D1 severity and pin decision record template](2027-01-02-1246-d1-severity-decision-record-template.md)
+is PENDING and selects no outcome; the
+[Stage C window path decision record template](2027-01-02-stage-c-window-path-decision-record-template.md)
+is PENDING and selects no path. The gate state below is otherwise unchanged.
 
 **Authoritative inputs:**
 [Q1/W1.3 evidence](../evidence/migration-tls-q1-qualification-1efaf7d0.md),
@@ -80,7 +90,7 @@ Related current state:
 | ID | Decision requested | Needed disposition / evidence reference |
 |---|---|---|
 | **D-1** | Accept or reject the custom patched v54.2 candidate as the qualification candidate, or choose an alternative upstream release tuple. | Candidate `987a2323…` is upstream v54.2 plus a `vmm/src/seccomp_filters.rs` `SYS_restart_syscall` patch; it is not an upstream release artifact. Provenance review is `NO FINDINGS`; advisory snapshot has no recorded affected range for the candidate **per this snapshot only**. Also disposition the candidate/provenance residual `ADR-056` §12/r4 wording handling requested in the evidence (§6 item 1). No advisory closure or CVE-fix qualification is implied. |
-| **D-2** | Disposition every unexecuted live item in the narrowed scope. | S10 live mixed-version N-1 peer deployment (new CP/old agent or old CP/new agent), rollout upgrade, in-flight upgrade drain, and old-CP/new-agent identity (deterministic contract only); live rotation during an in-flight migration (deterministic contract plus running-VM S9 only); live Core-managed `unix:` CLI/BFF (`#1416` blocked; deterministic regression only); live `#1396` malformed/mismatched/self/non-staging tombstone refusal (deterministic only; S21); live source Start/Reboot/Resume refusal and legacy non-VLAN acceptance (S21, `NOT EXECUTED`). |
+| **D-2** | Disposition every unexecuted live item in the narrowed scope. | S10 live mixed-version N-1 peer deployment (new CP/old agent or old CP/new agent), rollout upgrade, in-flight upgrade drain, and old-CP/new-agent identity (deterministic contract only); live rotation during an in-flight migration (deterministic contract plus running-VM S9 only); live Core-managed `unix:` CLI/BFF (`#1416` closed deferred 2027-01-02 with no supported `receiver_url` carrier; live proof unexecuted/unqualified/out of current scope; deterministic regression only); live `#1396` malformed/mismatched/self/non-staging tombstone refusal (deterministic only; S21); live source Start/Reboot/Resume refusal and legacy non-VLAN acceptance (S21, `NOT EXECUTED`). |
 | **D-3** | Disposition archive/provenance residuals and Q1 disclosure items. | S17 r4 archive 12-row residual matrix (Q1 has its own 990-entry manifest, scripts, host guards, and markers; r4 archive unchanged and no r4 evidence transferred); Q1 witness-expiry and stale `source_migration_volume_reminders` semantics (called `source_reminders` in the evidence's §6 list; see the `#1396` QFB evidence and `crates/cellhv-nodecache-migration/src/lib.rs`); Lane 0 `NOT EXECUTED` non-claims; and Q1 disclosures (secret quarantine/redaction, preserved failures, external lab-stop incident, post-S9 operator deletion with stale CP rows left unpatched, PCAP drops/gaps, uncaptured wrong-CA leg, empty S15 mgmt/storage captures, analyzer adaptations). |
 | **D-4** | Accept the post-baseline `#1427` firmware-provisioning fix without a new Q1 run, or require a bounded rerun on a baseline containing it. | Q1's `05a` failed before any VM/row due to missing CP-role firmware; `05b` remediated it in-lab with provenance. `#1427` merged the product fix after the Q1 baseline. |
 | **D-5** | Record the G2 technical/security outcomes. | Full independent high-risk review of the evidence package and migration TLS/authority/seccomp/pin surfaces to `NO FINDINGS` or recorded findings disposition, **and** security/data-protection approver acceptance of the candidate/advisory snapshot/security evidence. Candidate provenance review alone does not satisfy G2. |
@@ -161,4 +171,7 @@ Issue closure decision and follow-up issues: close #1246 only if checklist
   release status changes by this document.
 - Under the approved `#1399` disposition, Core-managed `local_precopy` `tcp:`
   remains separately unqualified/blocked and is not satisfied by shared-storage
-  evidence; live `unix:` CLI/BFF remains blocked by `#1416`.
+  evidence; live `unix:` CLI/BFF remains unexecuted/unqualified/out of current
+  scope because `#1416` closed deferred on 2027-01-02 with no supported
+  `receiver_url` carrier (see the
+  [#1416 limitation and deferral record](2027-01-02-1416-receiver-url-limitation-and-deferral.md)).
