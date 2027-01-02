@@ -82,6 +82,22 @@ required_source_guards=(
     'timestamp must be a valid UTC date/time'
     'refusing to reuse existing bundle dir'
     'offline-skeleton'
+    'chv-nested-lab-run-bundle-seal-v1'
+    'chv-nested-lab-run-bundle-validate-v1'
+    'refusing to overwrite existing SHA256SUMS'
+    'missing SHA256SUMS'
+    'invalid run bundle'
+    'run bundle contains symlink'
+    'run bundle contains unreferenced file'
+    'run bundle contains non-regular file'
+    'whitespace, control, or backslash'
+    'must be valid UTF-8'
+    'unsafe run bundle dir'
+    'O_NONBLOCK'
+    'normalised relative path'
+    'SHA-256 mismatch'
+    'seal-run-bundle'
+    'validate-run-bundle'
     'CHV_WINDOW_HOST_MARKER'
     '/run/chv/window-host.lock'
     'def refuse_if_window_host_reserved'
@@ -521,6 +537,118 @@ elif grep -q 'refusing to reuse existing bundle dir' "$plan_err" \
     pass "init-run-bundle refuses an existing bundle without mutation or host commands"
 else
     fail "failed init-run-bundle mutated the existing bundle or invoked host commands"
+fi
+
+# Offline run-bundle sealing/integrity validation: seals an initialized bundle
+# without host commands, validates its GNU-style SHA256SUMS, detects tampering,
+# and refuses to overwrite an existing SHA256SUMS without mutation.
+sealed_bundle="${tmp}/sealed-run-bundle"
+mkdir -p "${sealed_bundle}/artifacts"
+cp "$record_good" "${sealed_bundle}/run-record.json"
+printf 'fixture artifact log\n' > "${sealed_bundle}/artifacts/nl-s1.log"
+: > "$host_log"
+seal_summary="${tmp}/run-bundle-seal.json"
+if run_offline seal-run-bundle --bundle-dir "$sealed_bundle" --json >"$seal_summary" 2>&1 \
+    && [ ! -s "$host_log" ] \
+    && [ -f "${sealed_bundle}/SHA256SUMS" ] \
+    && [ "$(stat -c '%a' "${sealed_bundle}/SHA256SUMS")" = 600 ] \
+    && grep -q '"schema": "chv-nested-lab-run-bundle-seal-v1"' "$seal_summary" \
+    && grep -q '"mode": "offline-seal"' "$seal_summary" \
+    && grep -q '"offline": true' "$seal_summary" \
+    && grep -q '"is_evidence": false' "$seal_summary" \
+    && grep -q '"entry_count": 2' "$seal_summary" \
+    && [ "$(wc -l < "${sealed_bundle}/SHA256SUMS")" -eq 2 ] \
+    && head -n 1 "${sealed_bundle}/SHA256SUMS" \
+        | grep -Eq '^[0-9a-f]{64}  artifacts/nl-s1\.log$' \
+    && tail -n 1 "${sealed_bundle}/SHA256SUMS" \
+        | grep -Eq '^[0-9a-f]{64}  run-record\.json$' \
+    && (cd "$sealed_bundle" && sha256sum -c --strict SHA256SUMS >/dev/null 2>&1); then
+    pass "seal-run-bundle writes deterministic GNU SHA256SUMS with zero host commands"
+else
+    fail "seal-run-bundle failed or invoked host commands"
+fi
+: > "$host_log"
+validate_summary="${tmp}/run-bundle-validate.json"
+if run_offline validate-run-bundle --bundle-dir "$sealed_bundle" --json \
+    >"$validate_summary" 2>&1 \
+    && [ ! -s "$host_log" ] \
+    && grep -q '"schema": "chv-nested-lab-run-bundle-validate-v1"' "$validate_summary" \
+    && grep -q '"mode": "offline-validate"' "$validate_summary" \
+    && grep -q '"offline": true' "$validate_summary" \
+    && grep -q '"is_evidence": false' "$validate_summary" \
+    && grep -q '"entry_count": 2' "$validate_summary"; then
+    pass "validate-run-bundle accepts a sealed bundle with zero host commands"
+else
+    fail "validate-run-bundle failed on a sealed bundle or invoked host commands"
+fi
+
+tampered_bundle="${tmp}/tampered-run-bundle"
+cp -a "$sealed_bundle" "$tampered_bundle"
+printf 'tampered\n' >> "${tampered_bundle}/artifacts/nl-s1.log"
+: > "$host_log"
+if run_offline validate-run-bundle --bundle-dir "$tampered_bundle" \
+    >/dev/null 2>"$plan_err"; then
+    fail "validate-run-bundle accepted tampered artifacts"
+elif grep -q 'SHA-256 mismatch' "$plan_err" && [ ! -s "$host_log" ]; then
+    pass "validate-run-bundle rejects tampered artifacts without host commands"
+else
+    fail "validate-run-bundle did not reject tampered artifacts fail-closed"
+fi
+
+sealed_sums_hash="$(sha256sum "${sealed_bundle}/SHA256SUMS" | awk '{print $1}')"
+sealed_record_hash="$(sha256sum "${sealed_bundle}/run-record.json" | awk '{print $1}')"
+: > "$host_log"
+if run_offline seal-run-bundle --bundle-dir "$sealed_bundle" \
+    >/dev/null 2>"$plan_err"; then
+    fail "seal-run-bundle overwrote an existing SHA256SUMS"
+elif grep -q 'refusing to overwrite existing SHA256SUMS' "$plan_err" \
+    && [ "$(sha256sum "${sealed_bundle}/SHA256SUMS" | awk '{print $1}')" = "$sealed_sums_hash" ] \
+    && [ "$(sha256sum "${sealed_bundle}/run-record.json" | awk '{print $1}')" = "$sealed_record_hash" ] \
+    && [ ! -s "$host_log" ]; then
+    pass "seal-run-bundle refuses an existing SHA256SUMS without mutation or host commands"
+else
+    fail "failed seal-run-bundle mutated the existing bundle or invoked host commands"
+fi
+
+# A FIFO at run-record.json must fail closed promptly rather than blocking any
+# opening path, for both seal-run-bundle and validate-run-bundle.
+if command -v mkfifo >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    fifo_bundle="${tmp}/fifo-run-bundle"
+    mkdir -p "${fifo_bundle}/artifacts"
+    mkfifo "${fifo_bundle}/run-record.json"
+    printf 'fixture artifact log\n' > "${fifo_bundle}/artifacts/nl-s1.log"
+    : > "$host_log"
+    PATH="${fake_bin}:${PATH}" timeout 5 "$PYTHON" -B "$HARNESS" \
+        seal-run-bundle --bundle-dir "$fifo_bundle" \
+        >/dev/null 2>"$plan_err"
+    fifo_rc=$?
+    if [ "$fifo_rc" -eq 124 ]; then
+        fail "seal-run-bundle blocked on FIFO run-record.json"
+    elif [ "$fifo_rc" -ne 0 ] && grep -q 'not a regular file' "$plan_err" \
+        && [ ! -s "$host_log" ]; then
+        pass "seal-run-bundle rejects FIFO run-record.json promptly without host commands"
+    else
+        fail "seal-run-bundle did not fail closed promptly on FIFO run-record.json"
+    fi
+
+    printf '%s  run-record.json\n' \
+        '0000000000000000000000000000000000000000000000000000000000000000' \
+        > "${fifo_bundle}/SHA256SUMS"
+    : > "$host_log"
+    PATH="${fake_bin}:${PATH}" timeout 5 "$PYTHON" -B "$HARNESS" \
+        validate-run-bundle --bundle-dir "$fifo_bundle" \
+        >/dev/null 2>"$plan_err"
+    fifo_rc=$?
+    if [ "$fifo_rc" -eq 124 ]; then
+        fail "validate-run-bundle blocked on FIFO run-record.json"
+    elif [ "$fifo_rc" -ne 0 ] && grep -q 'not a regular file' "$plan_err" \
+        && [ ! -s "$host_log" ]; then
+        pass "validate-run-bundle rejects FIFO run-record.json promptly without host commands"
+    else
+        fail "validate-run-bundle did not fail closed promptly on FIFO run-record.json"
+    fi
+else
+    fail "mkfifo/timeout unavailable to verify FIFO fail-closed behavior"
 fi
 
 # Deprovision/cleanup dry-runs may only issue read-only probes (ip link show,
