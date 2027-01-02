@@ -2,7 +2,7 @@
 
 **Date:** 2027-01-02
 **Baseline:** `origin/main@876417de` (includes `#1434` Stage C window disposition checklist and `#1435` Q1 G2 review packet).
-**Status:** **decision request only.** This packet records pending maintainer dispositions for open issues that cannot close yet. It grants **no** approval, qualification, enablement, advertisement, limitation acceptance, pin move, Stage C window restart, or issue closure. It changes no repository file, issue, PR, release status, support matrix, or capability tier. No live KVM/lab command was run to produce it; it contains no secrets. Links are relative as if later placed under `docs/plans/` on a docs branch.
+**Status:** **decision request only.** This packet records pending maintainer dispositions for open issues that cannot close yet. It grants **no** approval, qualification, enablement, advertisement, limitation acceptance, pin move, Stage C window restart, or issue closure. It changes no repository file, issue, PR, release status, support matrix, or capability tier. No live KVM/lab command was run to produce it; it contains no secrets. Links are relative to this document under `docs/plans/`.
 
 ## Current release and repository truth
 
@@ -123,6 +123,8 @@ Follow-ups / non-claims:
 **Issue:** [#1416](https://github.com/o3kio/chv/issues/1416) · **Ledger:** `decision-needed`.
 
 **Current truth.** No supported `receiver_url` carrier exists in `chvctl` or the backend-for-frontend (BFF): `chvctl migrate start --receiver-url` is rejected and no BFF/API field carries it. The approved 2026-12-31 `#1399` limitation/scope disposition ([record](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)) remains in force, places Core-managed pause-first `local_precopy` out of current qualification scope, and **authorizes no code change** now. `local_precopy` `tcp:` TLS remains separately unqualified/blocked; live legacy `unix:` CLI/BFF proof is blocked by this missing carrier.
+
+**Draft plan (decision input only).** The [2027-01-02 #1416 receiver_url carrier draft implementation plan](2027-01-02-1416-receiver-url-carrier-draft-plan.md) is **unapproved** and is decision input only; it authorizes no code.
 
 **Options / disposition choices.**
 
