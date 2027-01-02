@@ -1,0 +1,92 @@
+{
+  "schema": "chv-window-host-baseline-v1",
+  "note": "Stage C rc.23 window-host baseline: binaries, control-plane migrations, host/KVM, firmware, and services are recorded from the clean install day-1 evidence (docs/evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md), with the day-2 non-qualifying observation (docs/evidence/production-readiness/v0.4.0-rc23/day2-status-check.md) showing the drift this guard must flag. The Cloud Hypervisor v53.0 sha256 is the pinned static-binary digest in scripts/install.sh, scripts/quick-install.sh, and scripts/integration/qual/env-preflight.sh (CHV_STATIC_SHA256), corroborated by docs/evidence/vmm-requalification/v53.0/README.md. A reviewed baseline update is required to roll forward; never edit this file to mask observed drift.",
+  "candidate": "v0.4.0-rc.23",
+  "tag_commit": "e057da25953f80c39783d9d1cd93594e56cc7300",
+  "tag_commit_short": "e057da25",
+  "version": "0.4.0",
+  "build": "2026-12-17",
+  "channel": "stable",
+  "binaries": {
+    "chv-controlplane": {
+      "version": "0.4.0",
+      "commit": "e057da25",
+      "build": "2026-12-17",
+      "channel": "stable"
+    },
+    "chv-agent": {
+      "version": "0.4.0",
+      "commit": "e057da25",
+      "build": "2026-12-17",
+      "channel": "stable"
+    },
+    "chv-stord": {
+      "version": "0.4.0",
+      "commit": "e057da25",
+      "build": "2026-12-17",
+      "channel": "stable"
+    },
+    "chv-nwd": {
+      "version": "0.4.0",
+      "commit": "e057da25",
+      "build": "2026-12-17",
+      "channel": "stable"
+    },
+    "chvctl": {
+      "version": "0.4.0",
+      "commit": "e057da25",
+      "build": "2026-12-17",
+      "channel": "stable"
+    }
+  },
+  "controlplane_migrations": {
+    "count": 100,
+    "max_version": 100,
+    "latest_description": "node agent credentials"
+  },
+  "cloud_hypervisor": {
+    "version": "v53.0",
+    "sha256": "448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
+  },
+  "host": {
+    "hostname": "dev.cos1.cluster.local",
+    "kernel": "6.8.0-155-generic",
+    "virt": "kvm",
+    "kvm_device": {
+      "type": "char",
+      "major": 10,
+      "minor": 232
+    },
+    "firmware": {
+      "size": 4194304,
+      "sha256": "dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+    },
+    "services": {
+      "chv-controlplane": {
+        "active": "active",
+        "sub_state": "running",
+        "n_restarts": 0
+      },
+      "chv-agent": {
+        "active": "active",
+        "sub_state": "running",
+        "n_restarts": 0
+      },
+      "chv-stord": {
+        "active": "active",
+        "sub_state": "running",
+        "n_restarts": 0
+      },
+      "chv-nwd": {
+        "active": "active",
+        "sub_state": "running",
+        "n_restarts": 0
+      },
+      "nginx": {
+        "active": "active",
+        "sub_state": "running",
+        "n_restarts": 0
+      }
+    }
+  }
+}

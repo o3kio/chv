@@ -40,6 +40,8 @@ CREATED_BY = "scripts/labs/nested-lab/nested_lab.py"
 SAFE_BASENAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 OWNER_TOKEN_FILE = ".lab-owner-token"
 OWNERSHIP_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
+WINDOW_HOST_MARKER_ENV = "CHV_WINDOW_HOST_MARKER"
+DEFAULT_WINDOW_HOST_MARKER = "/run/chv/window-host.lock"
 SCENARIO_MANIFEST_SCHEMA = "chv-nested-lab-scenario-manifest-v1"
 SCENARIO_PLAN_SCHEMA = "chv-nested-lab-scenario-plan-v1"
 RUN_RECORD_SCHEMA = "chv-nested-lab-run-record-v1"
@@ -94,6 +96,120 @@ SSH_PUBKEY_PREFIXES = ("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-")
 
 class LabError(RuntimeError):
     """Fail-closed harness error."""
+
+
+WINDOW_HOST_MARKER_REFUSAL_PREFIX = (
+    "refusing to run on host reserved for the Stage C window"
+)
+WINDOW_HOST_MARKER_REFUSAL_SUFFIX = (
+    "lab/qualification runs must use a separate host"
+)
+
+
+def window_host_marker_path() -> Path:
+    raw = os.environ.get(WINDOW_HOST_MARKER_ENV)
+    return Path(raw if raw is not None else DEFAULT_WINDOW_HOST_MARKER)
+
+
+def _validate_window_host_marker_path(raw: str) -> list[str]:
+    if not isinstance(raw, str) or not raw:
+        raise LabError("window-host reservation marker path must be non-empty")
+    if "\x00" in raw:
+        raise LabError("window-host reservation marker path contains a NUL byte")
+    if not raw.startswith("/"):
+        raise LabError(
+            f"window-host reservation marker path must be absolute: {raw!r}"
+        )
+    if raw == "/" or raw.endswith("/"):
+        raise LabError(
+            f"window-host reservation marker path is ambiguous or names a directory: {raw!r}"
+        )
+    if "//" in raw:
+        raise LabError(
+            f"window-host reservation marker path contains an ambiguous '//': {raw!r}"
+        )
+    parts = raw[1:].split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise LabError(
+            f"window-host reservation marker path contains an ambiguous component: {raw!r}"
+        )
+    return parts
+
+
+def _window_host_marker_entry_present(raw: str, parts: list[str]) -> bool:
+    """Walk parent components fd-relative without following symlinks.
+
+    A missing parent or final entry means no marker is present. A symlinked
+    or non-directory parent component, or another inspection error, fails
+    closed as an invalid marker path.
+    """
+    current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        walked = ""
+        for component in parts[:-1]:
+            walked += "/" + component
+            try:
+                next_fd = os.open(
+                    component,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=current_fd,
+                )
+            except FileNotFoundError:
+                return False
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise LabError(
+                        f"window-host reservation marker path component {walked} "
+                        f"is not a real directory ({error.strerror or error})"
+                    ) from error
+                raise LabError(
+                    f"cannot open window-host reservation marker path component "
+                    f"{walked}: {error}"
+                ) from error
+            os.close(current_fd)
+            current_fd = next_fd
+        try:
+            os.lstat(parts[-1], dir_fd=current_fd)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise LabError(
+                f"cannot inspect window-host reservation marker {raw}: {error}"
+            ) from error
+        return True
+    finally:
+        try:
+            os.close(current_fd)
+        except OSError:
+            pass
+
+
+def refuse_if_window_host_reserved(marker: Path | None = None) -> None:
+    """Fail closed while the host is claimed for the Stage C window.
+
+    Any lstat entry (regular file, directory, symlink, or dangling symlink)
+    counts as a reservation; only a missing marker in a validated path allows
+    lab host access. Relative, ambiguous, or symlinked-parent marker paths
+    fail closed as well.
+    """
+    if marker is not None:
+        raw = str(marker)
+    else:
+        env_value = os.environ.get(WINDOW_HOST_MARKER_ENV)
+        raw = env_value if env_value is not None else DEFAULT_WINDOW_HOST_MARKER
+    try:
+        parts = _validate_window_host_marker_path(raw)
+        present = _window_host_marker_entry_present(raw, parts)
+    except (LabError, OSError) as error:
+        raise LabError(
+            f"{WINDOW_HOST_MARKER_REFUSAL_PREFIX} (invalid marker path: {error}); "
+            f"{WINDOW_HOST_MARKER_REFUSAL_SUFFIX}"
+        ) from error
+    if present:
+        raise LabError(
+            f"{WINDOW_HOST_MARKER_REFUSAL_PREFIX} (marker present: {raw}); "
+            f"{WINDOW_HOST_MARKER_REFUSAL_SUFFIX}"
+        )
 
 
 def _q(value: object) -> str:
@@ -3204,6 +3320,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "preflight":
+            refuse_if_window_host_reserved()
             topology = build_topology(args.profile, control_plane_node=args.control_plane_node)
             validate_new_lab_root_path(args.lab_root)
             ops = HostOps()
@@ -3228,6 +3345,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report_ok(checks) else 1
 
         if args.command == "render":
+            refuse_if_window_host_reserved()
             topology = build_topology(args.profile, control_plane_node=args.control_plane_node)
             state = render_lab(
                 topology,
@@ -3245,6 +3363,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "provision":
+            refuse_if_window_host_reserved()
             topology = build_topology(args.profile, control_plane_node=args.control_plane_node)
             execute_provision(
                 topology,
@@ -3263,6 +3382,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command in ("deprovision", "cleanup"):
+            refuse_if_window_host_reserved()
             state = load_lab_state(args.lab_root)
             ops = HostOps()
             if args.command == "deprovision":

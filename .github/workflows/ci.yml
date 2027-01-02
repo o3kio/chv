@@ -270,6 +270,11 @@ jobs:
         # No live lab, network mutation, or /dev/kvm access.
         run: ./tests/scripts/nested-lab-invariants.sh
 
+      - name: Window-host drift guard offline tests
+        # Offline unittest for the Stage C rc.23 window-host drift guard and
+        # host-ownership marker wiring. No live host, KVM, or network access.
+        run: python3 -B -m unittest tests/test_window_host_guard.py
+
       - name: Install cargo-nextest
         # Nextest runs each test in its own process, isolates hangs, and
         # reports a per-test summary; it does not run doctests (see below).
