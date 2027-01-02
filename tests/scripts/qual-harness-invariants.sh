@@ -3382,4 +3382,79 @@ else
     printf 'skip: 0600 writer/dangling-symlink legs require root\n' >&2
 fi
 
+# ---------------------------------------------------------------------------
+# 7. Stage C window-host ownership refusal
+# ---------------------------------------------------------------------------
+# A host claimed for the Stage C window must be refused by the qualification
+# entry points before any mutation. Keep the shared helper (delegating to the
+# guard CLI's fd-relative, no-symlink path walk), strict env/default handling,
+# and all three entry-point calls pinned.
+grep -q '^qual_refuse_if_window_host()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the shared window-host refusal helper" \
+    || fail "lib.sh lost qual_refuse_if_window_host"
+grep -q 'CHV_WINDOW_HOST_MARKER-/run/chv/window-host.lock' "${QUAL}/lib.sh" \
+    && pass "qual window-host helper honors CHV_WINDOW_HOST_MARKER (empty override fail-closed) with the default marker" \
+    || fail "qual window-host helper lost the env override or default marker"
+grep -q 'window-host-guard.py' "${QUAL}/lib.sh" \
+    && grep -q 'assert-lab-allowed' "${QUAL}/lib.sh" \
+    && grep -qF -- '--marker "$marker"' "${QUAL}/lib.sh" \
+    && pass "qual window-host helper delegates to the guard CLI fd-relative path validation" \
+    || fail "qual window-host helper lost guard-CLI path validation delegation"
+if grep -Fq '[ -e "$marker" ] || [ -L "$marker" ]' "${QUAL}/lib.sh"; then
+    fail "qual window-host helper reverted to path-based -e/-L inspection"
+else
+    pass "qual window-host helper does not use path-based -e/-L inspection"
+fi
+grep -q 'host reserved for the Stage C window' "${QUAL}/lib.sh" \
+    && grep -q 'must use a separate host' "${QUAL}/lib.sh" \
+    && pass "qual window-host refusal message names the Stage C window and separate-host requirement" \
+    || fail "qual window-host refusal message lost its Stage C/separate-host wording"
+for entry in nightly-run.sh deploy.sh env-preflight.sh; do
+    grep -q '^qual_refuse_if_window_host$' "${QUAL}/${entry}" \
+        && pass "${entry} refuses a claimed window host" \
+        || fail "${entry} lost the qual_refuse_if_window_host call"
+done
+
+qual_refusal_tmp="$(mktemp -d "${TMPDIR:-/tmp}/qual-window-host.XXXXXX")"
+trap 'rm -rf -- "$qual_refusal_tmp"' EXIT
+printf '{}\n' > "${qual_refusal_tmp}/window-host.lock"
+ln -s "${qual_refusal_tmp}/missing-target" "${qual_refusal_tmp}/broken-window-host.lock"
+mkdir "${qual_refusal_tmp}/dir-window-host.lock"
+mkdir "${qual_refusal_tmp}/real-parent"
+ln -s "${qual_refusal_tmp}/real-parent" "${qual_refusal_tmp}/link-parent"
+run_qual_refusal() {
+    local marker="$1" err="$2"
+    bash -c '
+        source "$1"
+        qual_die() { printf "DIE:%s\n" "$*" >&2; exit 1; }
+        CHV_WINDOW_HOST_MARKER="$2" qual_refuse_if_window_host
+    ' _ "${QUAL}/lib.sh" "$marker" >/dev/null 2>"$err"
+}
+assert_qual_refusal() {
+    local label="$1" marker="$2"
+    local err="${qual_refusal_tmp}/${label}.err"
+    if run_qual_refusal "$marker" "$err"; then
+        fail "qual window-host helper accepted ${label} marker path"
+    elif grep -q 'Stage C window' "$err" \
+        && grep -q 'separate host' "$err"; then
+        pass "qual window-host helper refuses ${label} marker path"
+    else
+        fail "qual window-host helper did not refuse ${label} marker path clearly"
+    fi
+}
+assert_qual_refusal present "${qual_refusal_tmp}/window-host.lock"
+assert_qual_refusal dangling-symlink "${qual_refusal_tmp}/broken-window-host.lock"
+assert_qual_refusal directory "${qual_refusal_tmp}/dir-window-host.lock"
+assert_qual_refusal relative "relative/window-host.lock"
+assert_qual_refusal double-slash "${qual_refusal_tmp}//window-host.lock"
+assert_qual_refusal dotdot "${qual_refusal_tmp}/../$(basename "$qual_refusal_tmp")/window-host.lock"
+assert_qual_refusal symlink-parent "${qual_refusal_tmp}/link-parent/window-host.lock"
+assert_qual_refusal empty-env ""
+if run_qual_refusal "${qual_refusal_tmp}/absent.lock" "${qual_refusal_tmp}/absent.err" \
+    && [ ! -s "${qual_refusal_tmp}/absent.err" ]; then
+    pass "qual window-host helper allows a host with no marker"
+else
+    fail "qual window-host helper refused a host with no marker"
+fi
+
 exit "$rc"

@@ -82,6 +82,14 @@ required_source_guards=(
     'timestamp must be a valid UTC date/time'
     'refusing to reuse existing bundle dir'
     'offline-skeleton'
+    'CHV_WINDOW_HOST_MARKER'
+    '/run/chv/window-host.lock'
+    'def refuse_if_window_host_reserved'
+    'os.lstat'
+    'O_NOFOLLOW'
+    'invalid marker path'
+    'refusing to run on host reserved for the Stage C window'
+    'lab/qualification runs must use a separate host'
 )
 for guard in "${required_source_guards[@]}"; do
     if grep -Eq -- "$guard" "$HARNESS"; then
@@ -565,6 +573,97 @@ if awk '
     pass "cleanup dry-run issued only read-only host probes and no deletion"
 else
     fail "cleanup dry-run issued a mutating or unexpected host command"
+fi
+
+# A claimed Stage C window host reserves the host: every host-interacting
+# command must refuse before writing lab assets or invoking host commands.
+reserved_marker="${tmp}/window-host.lock"
+printf '%s\n' '{"schema":"chv-window-host-claim-v1"}' > "$reserved_marker"
+reserved_root="${tmp}/lab-reserved-never-created"
+assert_reserved_refusal() {
+    local label="$1"
+    shift
+    local err="${tmp}/reserved-${label}.err"
+    if CHV_WINDOW_HOST_MARKER="$reserved_marker" PATH="${fake_bin}:${PATH}" \
+        "$PYTHON" -B "$HARNESS" "$@" >/dev/null 2>"$err"; then
+        fail "${label} ran on a claimed window host"
+    elif grep -q 'reserved for the Stage C window' "$err" \
+        && grep -q 'separate host' "$err"; then
+        pass "${label} refuses a claimed window host"
+    else
+        fail "${label} did not refuse a claimed window host clearly"
+    fi
+}
+: > "$host_log"
+assert_reserved_refusal preflight preflight --profile 3-node \
+    --lab-root "$reserved_root" --ch-binary "${fixture}/cloud-hypervisor"
+assert_reserved_refusal render render --profile 3-node \
+    --lab-root "$reserved_root" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img"
+assert_reserved_refusal provision provision --profile 3-node \
+    --lab-root "$reserved_root" \
+    --lab-key "${fixture}/id_lab" \
+    --base-image "${fixture}/base.raw" \
+    --ch-binary "${fixture}/cloud-hypervisor" \
+    --kernel "${fixture}/vmlinuz" \
+    --initramfs "${fixture}/initrd.img"
+assert_reserved_refusal deprovision deprovision --lab-root "$lab_root"
+assert_reserved_refusal cleanup cleanup --lab-root "$lab_root"
+if [ ! -e "$reserved_root" ] && [ ! -s "$host_log" ] \
+    && [ -d "$lab_root" ] \
+    && [ "$(sha256sum "${lab_root}/lab-state.json" | awk '{print $1}')" = "$state_hash" ]; then
+    pass "window-host refusal prevents lab writes and host commands"
+else
+    fail "window-host refusal still created lab assets or invoked host commands"
+fi
+if CHV_WINDOW_HOST_MARKER="$reserved_marker" PATH="${fake_bin}:${PATH}" \
+    "$PYTHON" -B "$HARNESS" topology --profile 3-node >/dev/null 2>&1 \
+    && [ ! -s "$host_log" ]; then
+    pass "offline topology remains usable while the window-host marker is present"
+else
+    fail "offline topology was affected by the window-host marker"
+fi
+
+# Every non-regular marker entry, invalid/ambiguous marker path, or symlinked
+# parent component must also fail closed before host-command work.
+dangling_marker="${tmp}/window-host-dangling.lock"
+ln -s "${tmp}/missing-window-host-target" "$dangling_marker"
+directory_marker="${tmp}/window-host-directory.lock"
+mkdir "$directory_marker"
+real_parent="${tmp}/window-host-real-parent"
+mkdir "$real_parent"
+link_parent="${tmp}/window-host-link-parent"
+ln -s "$real_parent" "$link_parent"
+assert_marker_path_refusal() {
+    local label="$1" value="$2"
+    local err="${tmp}/marker-path-${label}.err"
+    if CHV_WINDOW_HOST_MARKER="$value" PATH="${fake_bin}:${PATH}" \
+        "$PYTHON" -B "$HARNESS" preflight --profile 3-node \
+        --lab-root "$reserved_root" --ch-binary "${fixture}/cloud-hypervisor" \
+        >/dev/null 2>"$err"; then
+        fail "${label} marker path ran on a reserved host"
+    elif grep -q 'reserved for the Stage C window' "$err" \
+        && grep -q 'separate host' "$err"; then
+        pass "${label} marker path fails closed"
+    else
+        fail "${label} marker path did not fail closed clearly"
+    fi
+}
+assert_marker_path_refusal dangling-symlink "$dangling_marker"
+assert_marker_path_refusal directory "$directory_marker"
+assert_marker_path_refusal relative "relative/window-host.lock"
+assert_marker_path_refusal double-slash "${tmp}//window-host.lock"
+assert_marker_path_refusal dotdot "${tmp}/../$(basename "$tmp")/window-host.lock"
+assert_marker_path_refusal symlink-parent "${link_parent}/window-host.lock"
+assert_marker_path_refusal empty-env ""
+if [ ! -e "$reserved_root" ] && [ ! -s "$host_log" ]; then
+    pass "invalid marker paths leave no lab writes or host commands"
+else
+    fail "invalid marker paths created lab assets or invoked host commands"
 fi
 
 # Missing/forged ownership state must fail closed and leave the directory.

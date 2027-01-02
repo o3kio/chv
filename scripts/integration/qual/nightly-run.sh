@@ -59,6 +59,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+qual_refuse_if_window_host
+
 case "$QUAL_ARTIFACT_ROOT" in
     /*) ;;
     *) QUAL_ARTIFACT_ROOT="${PWD}/${QUAL_ARTIFACT_ROOT}" ;;

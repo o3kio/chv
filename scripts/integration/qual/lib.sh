@@ -33,6 +33,26 @@ qual_error() {
 }
 qual_die() { echo "[QUAL][FATAL] $*" >&2; exit 1; }
 
+# qual_refuse_if_window_host — fail closed when this host is reserved for the
+# Stage C window (marker present, including a dangling symlink or directory)
+# or when the marker path itself is invalid/ambiguous or crosses a symlinked
+# parent component. The guard CLI performs the same fd-relative, no-symlink
+# path walk used by claim/release/assert. Lab and qualification runs must use
+# a separate host while the marker exists.
+qual_refuse_if_window_host() {
+    local marker="${CHV_WINDOW_HOST_MARKER-/run/chv/window-host.lock}"
+    local lib_dir guard output rc=0
+    lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    guard="${lib_dir}/../../labs/window-host-guard.py"
+    if [ ! -f "$guard" ]; then
+        qual_die "refusing to run on host reserved for the Stage C window (cannot validate marker ${marker}: missing ${guard}); lab/qualification runs must use a separate host"
+    fi
+    output="$(python3 -B "$guard" assert-lab-allowed --marker "$marker" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        qual_die "refusing to run on host reserved for the Stage C window (marker path ${marker}); lab/qualification runs must use a separate host: ${output}"
+    fi
+}
+
 qual_summary() {
     local label="$1"
     echo "" >&2
