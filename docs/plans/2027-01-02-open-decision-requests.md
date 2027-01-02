@@ -1,8 +1,13 @@
-# Open issue decision request packet (2027-01-02)
+# Open issue decisions (2027-01-02)
 
 **Date:** 2027-01-02
-**Baseline:** `origin/main@876417de` (includes `#1434` Stage C window disposition checklist and `#1435` Q1 G2 review packet).
-**Status:** **decision request only.** This packet records pending maintainer dispositions for open issues that cannot close yet. It grants **no** approval, qualification, enablement, advertisement, limitation acceptance, pin move, Stage C window restart, or issue closure. It changes no repository file, issue, PR, release status, support matrix, or capability tier. No live KVM/lab command was run to produce it; it contains no secrets. Links are relative to this document under `docs/plans/`.
+**Baseline:** `origin/main@be2290b1` (includes `#1434` Stage C window disposition checklist, `#1435` Q1 G2 review packet, `#1437` decision packet, and `#1438` unapproved `#1416` draft plan).
+**Status:** Planning decisions for #1208, #1256, #1345 and #1416 against
+`main@be2290b1`. The options below preserve the original rationale and
+conditions. Named maintainer sign-off is pending for each disposition.
+Record the approver, date and review link before acting on a disposition.
+No live run or issue closure is authorized by this document alone. Links
+are relative to this document under `docs/plans/`.
 
 ## Current release and repository truth
 
@@ -17,7 +22,7 @@
 
 ## 1. `#1208` — streamed image upload closure disposition
 
-**Issue:** [#1208](https://github.com/o3kio/chv/issues/1208) · **Ledger:** `decision-needed`.
+**Issue:** [#1208](https://github.com/o3kio/chv/issues/1208) · **Original ledger:** `decision-needed`.
 
 **Current truth.** Streamed image upload implementation, recovery, and safe delete/reclaim are merged. `#1344` requalification passed **176/176** (0 FAIL) on a clean standard locked build. `#1409` added UI component tests. Those do **not** close the recorded live gaps: exclusive `/dev/kvm` live boot and matching-node template/VM create, live `chv-stord` process restart, non-local delete end-to-end, live crash/race fault injection (existing rows were SQLite-seeded), and browser upload. `#1408` is a console WebSocket smoke, **not** an upload proof. Remaining non-claims include 100 GiB cap beyond metadata boundary, resumable upload, and raw upload.
 
@@ -36,20 +41,25 @@
 
 **Closure condition.** Bounded gap evidence is merged and reviewed, **or** a dated closure decision explicitly accepts the residual limitations. No claim beyond the proven upload path follows.
 
-```text
-Decision (#1208): [A bounded gap run | B accept residual limitations]
-Approver / date:
-Scope / candidate / artifact:
-Accepted gaps or limitations:
-Evidence / review reference (Option A):
-Follow-ups / non-claims:
-```
+**Decision A · 2027-01-02.** Run the five missing live checks together on
+one clean, locked build in the next exclusive slot after P0/P1 work. The
+176 passing checks cannot tell us whether an interrupted upload leaves a
+usable image or whether reclamation works across nodes. Accept no gaps.
+
+Before starting, record the candidate SHA, tree, package digest, lab owner
+and exclusive KVM lease. Use disposable storage outside Stage C. Upload
+through the browser, create a matching-node template and VM and boot it.
+Exercise a real stord restart, live crash and concurrent delete races, and
+non-local deletion. Verify recovered state, data integrity and reclamation
+after each case. Preserve failed attempts. A missing topology or skipped
+case keeps the row open. Route defects through QFB. Require the evidence
+and independent review above before closure. Keep all existing non-claims.
 
 ---
 
 ## 2. `#1256` — performance profiles next step
 
-**Issue:** [#1256](https://github.com/o3kio/chv/issues/1256) · **Ledger:** `decision-needed`.
+**Issue:** [#1256](https://github.com/o3kio/chv/issues/1256) · **Original ledger:** `decision-needed`.
 
 **Current truth.** Slices 1–2 are implemented with bounded **2 MiB** live evidence (`#1304`); slice-2 gaps remain: 1 GiB hugepage pool/allocation unqualified, cross-node migration blocked on `#1246` + independent multi-node lab, snapshot/restore requalification after `#1253` L2b, and the parallel-start CP/BFF projection/truthfulness gap. Slice 3b carrier/inventory is merged (`#1369`, CP migration `0119`) and adds internal field `cpu_topology_inventory = 23`; the other related internal fields are `compute_reservation_support = 22` from `#1204` B4.1 (`#1364`) and `live_compute_update_support = 24` from `#1204` B4.2 (`#1382`). Slice 3b is inventory/carrier only: no create/update acceptance, CH pinning payload, dedicated resolution, or remaining slice-3 stages (3a/3c–3f) are implemented; slice 4 NUMA/zones is unimplemented/deferred. `cpu-allocation` is default-off/unadvertised; `hugepage-accounting` is a fail-closed compatibility token only.
 
@@ -70,20 +80,27 @@ Follow-ups / non-claims:
 
 **Closure condition.** Adopted slices are qualified or explicitly descoped with recorded limitations, and separate `hugepage-accounting` and `cpu-allocation` enablement decisions are recorded. Closing `#1256` does not enable any token.
 
-```text
-Decision (#1256): [approve bounded slice-3 lane | defer slice 3 with trigger]
-Slice-2 requalification: [schedule date/lab owner | defer with trigger]
-Capacity / P0-P1 non-displacement condition:
-Slice 4 / token enablement: [remains deferred | separate decision ref]
-Approver / date:
-Scope / exclusions / follow-ups:
-```
+**Decision · 2027-01-02.** Defer the remaining slice 3 stages. The inventory
+carrier alone cannot enforce placement. Revisit at the first capacity review
+after independent review of the single-host slice 2 results, provided an
+exclusive slot remains free after P0/P1 commitments.
+
+**Slice 2.** Defer the live run until the parallel-start CP/BFF projection
+fix has a merged regression test and an exclusive host with a real 1 GiB
+pool is available. Resolve the projection mismatch first so a reported
+success can be checked against actual placement. Then run the single-host
+matrix above, including the 2 MiB baseline and post-L2b restore. Keep
+cross-node checks blocked on #1246 and an independent multi-node lab.
+Record them as outstanding even if single-host checks pass.
+
+**Enablement.** Keep both tokens off and unadvertised pending separate
+decisions. Reserve no migration slot. Slice 4 stays deferred.
 
 ---
 
 ## 3. `#1345` — nginx-free serial-console disposition
 
-**Issue:** [#1345](https://github.com/o3kio/chv/issues/1345) · **Ledger:** `decision-needed`.
+**Issue:** [#1345](https://github.com/o3kio/chv/issues/1345) · **Original ledger:** `decision-needed`.
 
 **Current truth.** CSP and nginx-scope fixes merged (`#1356`, `#1361`); same-origin console WebSocket smoke merged (`#1408`). The binary `[http_tls]` path serves basic WebUI/API. **No live nginx-free serial-console or boot-log proof exists.** The [draft limitation proposal](2026-12-30-1345-nginx-free-serial-console-limitation-proposal.md) merged as `#1389` is **not accepted** and is not current product documentation. Managed console/boot-log relay remains `[CODE-SUPPORTED, UNQUALIFIED]`, default-off, manual-key, and fail-closed.
 
@@ -106,21 +123,28 @@ Scope / exclusions / follow-ups:
 
 **Closure condition.** The maintainer decision and matching acceptance-criteria/docs update are merged. For Option A, live proof evidence is also merged and reviewed. `#1348` remains open for its separate live relay matrix and enablement decision.
 
-```text
-Decision (#1345): [A live nginx-free proof | B installed-edge limitation | C narrower support statement]
-Approver / date:
-Exact limitation wording / scope (B/C):
-Evidence or reason proof unavailable (A/B/C):
-Docs / acceptance-criteria updates required:
-No-:8444 / no-new-port / no-legacy-fallback confirmation:
-Follow-ups / non-claims:
-```
+**Decision C · 2027-01-02.** Limit direct binary support to basic WebUI/API.
+The same-origin route and #1408 smoke establish routing only. Neither proves
+guest serial I/O or boot-log retrieval. Narrowing the documented scope avoids
+a second live matrix while the managed relay itself remains unqualified.
+
+**Acceptance criteria.** For package, quick and manual installs using direct
+`[http_tls]`, exclude browser and `chvctl` serial console and boot-log access
+from support. Require the installed proxy-only nginx TLS edge for managed
+console and boot-log use. The edge alone does not enable or qualify the
+relay. Keep the existing ticket, mTLS and capability checks, joined-node
+defaults and fail-closed routing. Reject D in full.
+
+Align [deployment](../DEPLOYMENT-ARCHITECTURE.md),
+[operations](../OPERATIONS.md) and the [edge example](../examples/nginx/README.md).
+Record maintainer acceptance on #1345 before closure. Reconsider direct
+support only with reviewed Option A evidence. Keep #1348 and #1350 separate.
 
 ---
 
 ## 4. `#1416` — `receiver_url` carrier disposition (`#1399` item 2)
 
-**Issue:** [#1416](https://github.com/o3kio/chv/issues/1416) · **Ledger:** `decision-needed`.
+**Issue:** [#1416](https://github.com/o3kio/chv/issues/1416) · **Original ledger:** `decision-needed`.
 
 **Current truth.** No supported `receiver_url` carrier exists in `chvctl` or the backend-for-frontend (BFF): `chvctl migrate start --receiver-url` is rejected and no BFF/API field carries it. The approved 2026-12-31 `#1399` limitation/scope disposition ([record](2026-12-31-1399-core-local-precopy-limitation-and-q1-scope.md)) remains in force, places Core-managed pause-first `local_precopy` out of current qualification scope, and **authorizes no code change** now. `local_precopy` `tcp:` TLS remains separately unqualified/blocked; live legacy `unix:` CLI/BFF proof is blocked by this missing carrier.
 
@@ -141,14 +165,19 @@ Follow-ups / non-claims:
 
 **Closure condition.** Maintainer disposition is recorded. If Option A: the reviewed plan, implementation, and tests merge with `Closes #1416`. If Option B: the dated limitation/deferral record merges and the ledger/issue are updated. No `local_precopy`/`unix:` qualification claim follows either way.
 
-```text
-Decision (#1416): [A approve reviewed carrier plan then implement | B record limitation and close deferred]
-Approver / date:
-Scope / authority / TLS / default-off constraints (A):
-Limitation wording + revisit trigger (B):
-Plan / review / evidence references:
-Follow-ups / non-claims (no local_precopy/unix qualification claim):
-```
+**Decision B · 2027-01-02.** Defer the carrier for this program. Neither
+`chvctl` nor the BFF/API accepts a migration receiver URL. Do not add a flag,
+field or fallback. A new destination input would expand the authority
+surface for a path outside the approved #1399 scope.
+
+Revisit when a maintainer adopts a specific legacy `unix:` CLI/BFF acceptance
+case or formally reopens Core-managed `local_precopy` scope. Start with the
+Option A contract and security review. Preserve Core `shared_storage_memory`
+only, mandatory ADR-056 TLS for every `tcp:` migration, D-CL7 isolation and
+default-off gates. Neither `unix:` nor `local_precopy` is qualified.
+After named sign-off and merge, record this limitation and trigger on #1416
+and update the ledger note; reconcile the row and snapshot when closing as
+deferred.
 
 ---
 
@@ -160,7 +189,6 @@ Follow-ups / non-claims (no local_precopy/unix qualification claim):
 
 ## 6. Explicit non-claims
 
-- This document is a **decision request only**. It grants or records no approval, qualification, enablement, advertisement, limitation acceptance, Stage C window restart, Cloud Hypervisor pin move, issue closure, or claim change.
-- No live KVM/lab/host-mutating command was run to produce it; no secrets are included. No repository file, GitHub issue, pull request, tag, or release status was modified by producing this packet.
+- These decisions set scope and priorities only. No live tests were run. Qualification, claim approval, enablement and release decisions remain separate.
 - Release truth remains: stable `v0.3.0`; candidate `v0.4.0-rc.23` unqualified; Stage C open with day-1 evidence only; the 2027-01-02 host drift observation is non-qualifying; no default live run is authorized; Cloud Hypervisor pinned v53.0 with the `#1246` advisory-discharge plan in force.
-- `#1208`, `#1256`, `#1345`, and `#1416` remain open under their current ledger dispositions until a recorded maintainer decision and the applicable docs/evidence/ledger updates merge. `#1348`/`#1350`/`#1246`/`#1262` remain unchanged and governed by their existing records.
+- `#1208`, `#1256`, `#1345`, and `#1416` remain open until their respective sign-off, evidence and closure requirements are met. `#1348`/`#1350`/`#1246`/`#1262` remain unchanged and governed by their existing records.
